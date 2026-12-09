@@ -15,7 +15,7 @@ USAGE:
   sp500-probe list                     list USB devices (read-only, opens nothing)
   sp500-probe info   [opts]            open the scanner, print descriptors/speed (sends nothing)
   sp500-probe probe  [opts]            step-by-step handshake: listen, routing, read-only status
-  sp500-probe scan   [opts] --allow-hw quick scan to a folder (moves hardware)
+  sp500-probe scan   [opts] --allow-hw quick scan: prescan roll forward, then fine scan N..1 (moves hardware)
 
 OPTIONS:
   --listen <sec>        passive listen time in probe step S3 (default 3)
@@ -33,17 +33,18 @@ OPTIONS:
   --out <dir> (default ./scans)  --roll <name>  --frames <n> (default 6)
   --format jpg|tif|png (default jpg)  --quality <1-100> (default 92)  --raw
   --mode 0|1|2|3 (FINESCAN mode bit, default 1)  --film neg|pos|bw  --eject
+  --prescan-kind first-then-normal|normal|fast   which prescan request (default first-then-normal)
   --geom <xsize,ysize,dummy,planes>   image geometry override for decoding blocks
 ";
 
 struct Args { cmd: String, listen: u32, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
-              quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo> }
+              quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { cmd: String::new(), listen: 3, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
-                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None };
+                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -69,6 +70,7 @@ fn parse() -> Result<Args, String> {
             "--mode" => a.mode = Resolution::ALL[val("--mode")?.parse::<usize>().map_err(|_| "bad --mode")?.min(3)],
             "--film" => a.film = match val("--film")?.as_str() { "neg" => FilmType::ColorNeg, "pos" => FilmType::ColorPos, "bw" => FilmType::BwNeg, f => return Err(format!("unknown film {f}")) },
             "--eject" => a.eject = true,
+            "--prescan-kind" => a.pk = match val("--prescan-kind")?.as_str() { "first-then-normal" => scanflow::PrescanKind::FirstThenNormal, "normal" => scanflow::PrescanKind::AllNormal, "fast" => scanflow::PrescanKind::AllFast, f => return Err(format!("unknown prescan kind {f}")) },
             "--geom" => { let v: Vec<usize> = val("--geom")?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
                           if v.len() != 4 { return Err("--geom needs xsize,ysize,dummy,planes".into()); }
                           a.geom = Some(packed::PackInfo { xsize: v[0], ysize: v[1], dummy: v[2], planes: v[3] }); }
@@ -157,14 +159,18 @@ fn main() {
         "scan" => {
             if !policy.allow_hw { eprintln!("scan moves the film carrier and lamp: re-run with --allow-hw"); finish(&log, false); }
             let cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
-                                        roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, payloads, ..Default::default() };
+                                        roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads, ..Default::default() };
             match s.link_up() { Ok(true) => println!("link-up: scanner announced 0x3201"), Ok(false) => println!("link-up: no route notify seen (continuing)"), Err(e) => println!("link-up error {e:?}") }
             let r = scanflow::quick_scan(&mut s, &cfg, &mut |e| match e {
                 Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
-                Event::Preview { frame, img } => println!("  frame {frame}: preview {}x{}", img.w, img.h),
-                Event::Saved { path, .. } => println!("  saved {}", path.display()),
+                Event::Prescan { frame, img } => println!("  frame {frame}: prescan {}x{}", img.w, img.h),
+                Event::PrescanDone { frames } => println!("  prescan of {frames} frame(s) done; all accepted as-is; fine scan now runs N..1"),
+                Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
+                Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
+                Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
+                Event::FrameDone { .. } => {}
                 Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
-            }, &|| false);
+            });
             if let Err(e) = &r { println!("scan stopped: {e:?}"); log.err(format!("scan stopped: {e:?}")); }
             drop(s); finish(&log, r.is_ok());
         }

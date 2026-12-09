@@ -8,13 +8,13 @@ The project is at **Phase 1**: a WinUSB/libusb backend (nusb), the `sp500-probe`
 
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) covers the USB transport, logical channels, EDB messages, every application event code with its payload layout, DTM bulk transfer, and init / firmware download. Every item is tagged [CODE] / [DATA] / [ESTIMATE].
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) covers the Windows stack (WinUSB + Rust), the raw export format, signing, milestones P1–P5, the hardware list and the ordered hardware validation steps H1–H10.
-- [`docs/SCAN_FLOW.md`](docs/SCAN_FLOW.md) gives the legacy scan order (brief) and the Quick-scan simplification.
+- [`docs/SCAN_FLOW.md`](docs/SCAN_FLOW.md) gives the confirmed per-roll order (prescan forward → adjust → fine scan in reverse, pipelined), with evidence, and the Quick-scan simplification.
 - [`docs/SPEKTRAFILM_FINDINGS.md`](docs/SPEKTRAFILM_FINDINGS.md) lists what the protocol tells us about modelling the SP500 in spektrafilm.
 
 ## Build and test
 
 ```
-cargo test --features gui                     # unit + mock end-to-end tests (16)
+cargo test --features gui                     # unit + mock end-to-end tests (19)
 cargo run --bin sp500-mock-demo               # Quick scan of one frame against the mock -> out/
 cargo run --features usb --bin sp500-probe -- probe --mock      # step-by-step probe vs mock
 cargo run --release --features gui --bin sp500-gui              # GUI (choose "Simulated")

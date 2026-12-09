@@ -22,6 +22,15 @@ pub struct MockScanner {
     pub powered: bool,
     blocks: HashMap<u32, Vec<u8>>,
     next_tag: u32,
+    /// Simulated fine-scan duration (the real one is slow). Default 0.
+    pub fine_delay_ms: u64,
+    /// Frames prescanned / fine-scanned, in request order (for tests).
+    pub prescan_order: Vec<u32>,
+    pub fine_order: Vec<u32>,
+    /// MOCK carrier model: prescan walks forward, then the film travels back. A fine scan of a
+    /// frame *beyond* the carrier position counts as a violation (and is still served).
+    pub carrier_pos: u32,
+    pub order_violations: u32,
 }
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
@@ -36,7 +45,8 @@ impl MockScanner {
     pub fn new() -> Self {
         Self { msg_in: VecDeque::new(), data_in: VecDeque::new(), seq: [0; 4], expect_large: None, log: vec![],
                prescan: PackInfo { xsize: 303, ysize: 200, dummy: 3, planes: 4 }, frames_on_strip: 6,
-               routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100 }
+               routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
+               fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0 }
     }
 
     fn queue(&mut self, lch_i: u8, payload: Vec<u8>) {
@@ -69,6 +79,8 @@ impl MockScanner {
 
     /// Synthetic negative: a colourful scene converted to density codes with an orange mask,
     /// 10-bit at 256 codes/D (the transport scale derived in SPEKTRAFILM_FINDINGS §F2). [MOCK]
+    pub fn with_fine_delay(mut self, ms: u64) -> Self { self.fine_delay_ms = ms; self }
+
     pub fn synthetic_negative(w: usize, h: usize, frame: u32) -> Frame10 {
         let mut rgb = Vec::with_capacity(w * h * 3);
         let mut ir = Vec::with_capacity(w * h);
@@ -80,6 +92,8 @@ impl MockScanner {
             let mut s = if v < 0.55 { [0.35 + 0.3 * v, 0.55 + 0.2 * v, 0.95 - 0.3 * v] } else { [0.35 + 0.2 * u, 0.45 + 0.1 * (u * 9.0 + ph).sin().abs(), 0.18] };
             let (dx, dy) = (u - 0.7 + 0.05 * ph.sin(), v - 0.28);
             if dx * dx + dy * dy * 2.25 < 0.012 { s = [1.0, 0.92, 0.7]; }
+            // frame-number marker: `frame` white squares along the top edge [MOCK]
+            if v < 0.08 { let k = (u * 20.0) as u32; if k < frame * 2 && k % 2 == 0 { s = [1.0, 1.0, 1.0]; } }
             let bx = ((u * 6.0) as usize).min(5);
             if v > 0.82 && v < 0.95 { let pal = [[0.8, 0.1, 0.1], [0.1, 0.7, 0.1], [0.1, 0.2, 0.8], [0.9, 0.8, 0.1], [0.8, 0.3, 0.7], [0.5, 0.5, 0.5]]; s = pal[bx]; }
             for c in 0..3 {
@@ -135,8 +149,9 @@ impl MockScanner {
             }
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION => {
                 let frame = u32::from_be_bytes(e.payload.get(4..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
-                let len = if e.ec == ec::PRESCAN_EXECUTION { 0x14 } else { 0x14 };
-                self.reply(&e, resp(e.ec), len, |_| {});
+                self.prescan_order.push(frame);
+                self.carrier_pos = frame;
+                self.reply(&e, resp(e.ec), 0x14, |_| {});
                 if e.ec == ec::FIRST_PRESCAN_EXECUTION { self.reply(&e, ec::IND_FIRST_BASEDENSITY, 0x2c, |_| {}); }
                 let pi = self.prescan;
                 let tag = self.stage_block(pi, frame);
@@ -146,6 +161,10 @@ impl MockScanner {
             ec::FINESCAN_EXECUTION => {
                 let rd = |o: usize| u32::from_be_bytes(e.payload.get(o..o + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
                 let frame = rd(crate::payload::finescan::FRAME);
+                if frame > self.carrier_pos { self.order_violations += 1; self.log.push(format!("MOCK order violation: fine {frame} > carrier {}", self.carrier_pos)); }
+                self.carrier_pos = frame;
+                self.fine_order.push(frame);
+                if self.fine_delay_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(self.fine_delay_ms)); }
                 let flags = rd(crate::payload::finescan::MODE_FLAGS);
                 let mode = [0x400, 0x800, 0x1000, 0x2000].iter().position(|b| flags & b != 0).unwrap_or(1) as u32;
                 let pi = fine_geom(mode);

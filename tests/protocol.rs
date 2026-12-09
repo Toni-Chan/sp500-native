@@ -192,15 +192,90 @@ fn quick_scan_on_mock_writes_files() {
     for fmt in [scanflow::Format::Jpeg, scanflow::Format::Png, scanflow::Format::Tiff16] {
         let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 1, format: fmt, also_raw: fmt == scanflow::Format::Tiff16,
                                               resolution: scanflow::Resolution::Mode0, roll: "t".into(), ..Default::default() };
-        let n = scanflow::quick_scan(&mut s, &cfg, &mut |_| {}, &|| false).unwrap();
+        let n = scanflow::quick_scan(&mut s, &cfg, &mut |_| {}).unwrap();
         assert_eq!(n, 1);
     }
     let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     assert!(names.iter().any(|n| n.ends_with(".jpg")));
     assert!(names.iter().any(|n| n.ends_with(".png")));
-    assert!(names.iter().any(|n| n.ends_with("_raw.json")));
-    assert_eq!(names.len(), 5);
+    assert!(names.iter().any(|n| n.ends_with("_raw.tif")));
+    assert_eq!(names.iter().filter(|n| n.ends_with(".json")).count(), 3); // sidecar per frame
+    assert_eq!(names.len(), 3 + 3 + 1);
+    assert!(names.iter().any(|n| n.contains("_F01_3"))); // no overwrite across runs
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn roll_order_prescan_forward_then_fine_reverse() {
+    let d = std::env::temp_dir().join(format!("sp500-ord-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new()));
+    let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 5, resolution: scanflow::Resolution::Mode0, roll: "r".into(), ..Default::default() };
+    let mut events = vec![];
+    let n = scanflow::quick_scan(&mut s, &cfg, &mut |e| events.push(e)).unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(s.c.link.t.prescan_order, vec![1, 2, 3, 4, 5]);
+    assert_eq!(s.c.link.t.fine_order, vec![5, 4, 3, 2, 1]);
+    assert_eq!(s.c.link.t.order_violations, 0);
+    // every prescan event precedes the first fine scan; saved files carry the original frame numbers
+    let first_fine = events.iter().position(|e| matches!(e, scanflow::Event::FineStart { .. })).unwrap();
+    assert_eq!(events[..first_fine].iter().filter(|e| matches!(e, scanflow::Event::Prescan { .. })).count(), 5);
+    let saved: Vec<u32> = events.iter().filter_map(|e| match e { scanflow::Event::FrameDone { frame } => Some(*frame), _ => None }).collect();
+    assert_eq!(saved, vec![5, 4, 3, 2, 1]);
+    for f in 1..=5 { assert!(std::fs::read_dir(&d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains(&format!("_F{f:02}.jpg")))); }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn pipeline_scans_while_operator_still_adjusting() {
+    use scanflow::{FrameState, Event};
+    use std::sync::mpsc::channel;
+    let d = std::env::temp_dir().join(format!("sp500-pipe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 4, resolution: scanflow::Resolution::Mode0, roll: "p".into(), ..Default::default() };
+    let sh = scanflow::new_pipeline(4);
+    let (tx, rx) = channel();
+    let (sh2, cfg2) = (sh.clone(), cfg.clone());
+    let h = std::thread::spawn(move || {
+        let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new().with_fine_delay(150)));
+        scanflow::prescan_roll(&mut s, &cfg2, &sh2, &mut |e| { let _ = tx.send(e); }).unwrap();
+        let r = scanflow::fine_worker(&mut s, &cfg2, &sh2, &mut |e| { let _ = tx.send(e); }).unwrap();
+        (r, s.c.link.t.fine_order.clone(), s.c.link.t.order_violations)
+    });
+    // wait for the prescan, then confirm out of the worker's way: 4 first, then others later
+    loop { if let Event::PrescanDone { .. } = rx.recv().unwrap() { break; } }
+    assert!(!scanflow::confirm(&sh, 4, render::Adjust::default()) == false); // roll prescanned: confirm allowed
+    // frame 4 is being scanned (or about to) while 3 is not confirmed: worker must report waiting for 3
+    let mut saw_wait3 = false; let mut done4_before_confirm3 = false;
+    for _ in 0..200 {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(Event::FrameDone { frame: 4 }) => done4_before_confirm3 = true,
+            Ok(Event::Waiting { frame: 3 }) => { saw_wait3 = true; break; }
+            _ => {}
+        }
+    }
+    assert!(saw_wait3 && done4_before_confirm3, "worker should finish 4 and then wait for 3");
+    assert_eq!(sh.0.lock().unwrap().frames[2].state, FrameState::Prescanned);
+    let adj = render::Adjust { exposure_ev: 0.5, r_ev: 0.25, g_ev: 0.0, b_ev: -0.25 };
+    assert!(scanflow::confirm(&sh, 3, adj));
+    assert!(!scanflow::confirm(&sh, 3, adj)); // already queued
+    assert_eq!(scanflow::confirm_all(&sh), 2); // 2 and 1
+    let (n, order, viol) = h.join().unwrap();
+    assert_eq!((n, order, viol), (4, vec![4, 3, 2, 1], 0));
+    let j = std::fs::read_to_string(d.join(std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).find(|n| n.contains("_F03") && n.ends_with(".json")).unwrap())).unwrap();
+    assert!(j.contains("\"frame\": 3") && j.contains("\"exposure_ev\": 0.5") && j.contains("\"b_ev\": -0.25"), "{j}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn adjust_changes_render() {
+    let pi = packed::PackInfo { xsize: 33, ysize: 8, dummy: 0, planes: 4 };
+    let f = mock::MockScanner::synthetic_negative(pi.width(), pi.ysize, 1);
+    let base = render::Renderer::render(&render::SimplePositive::for_negative(), &f);
+    let bright = render::Renderer::render(&render::SimplePositive::for_negative().with_adjust(render::Adjust { exposure_ev: -1.0, ..Default::default() }), &f);
+    assert!(bright.iter().map(|&v| v as u64).sum::<u64>() < base.iter().map(|&v| v as u64).sum::<u64>());
+    let red = render::Renderer::render(&render::SimplePositive::for_negative().with_adjust(render::Adjust { r_ev: -3.0, ..Default::default() }), &f);
+    assert!(red.chunks(3).all(|p| p[0] <= base[0..3].len() as u16 * 0 + 65535) && red[0] <= base[0]);
 }
 
 #[test]

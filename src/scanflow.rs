@@ -1,9 +1,14 @@
-//! Scan operations and the one-button "Quick scan" flow (see docs/SCAN_FLOW.md).
+//! Scan operations and the "Quick scan" flow (see docs/SCAN_FLOW.md).
 //!
-//! Legacy ScanMain does: carrier/film select, FIRST_PRESCAN (+ base density), PRESCAN per frame,
-//! operator adjustment, FINESCAN per frame, writes a job to a temp folder, then runs a separate
-//! output/print job. Quick scan keeps the scanner-side order and skips the job/print stage:
-//! every fine scan is rendered and written straight to the output folder.
+//! Per-roll order (owner-confirmed, firmware-consistent):
+//! 1. **Prescan the whole roll forward**, frame 1..N (FIRST_PRESCAN for frame 1, PRESCAN after).
+//! 2. The film travels back. The operator adjusts frames **in reverse order** (N..1) and confirms
+//!    each one; every confirmed frame is **queued** for fine scan.
+//! 3. A scan worker fine-scans the queue in **reverse order, N..1, concurrently with the
+//!    adjustment** (it waits if the next frame is not confirmed yet) and writes each output as it
+//!    finishes. The FINESCAN request has no direction field [CODE]; the order is the host's.
+//!
+//! The legacy job-folder + output/print step is skipped: files go straight to the output folder.
 //!
 //! Labels: request ECs, lengths and the FINESCAN frame/mode fields are [CODE]; all other payload
 //! values are zero-filled [ESTIMATE] unless a payload file captured from XP supplies them.
@@ -14,7 +19,9 @@ use crate::packed::{self, Frame10, PackInfo};
 use crate::payload::{finescan, Builder};
 use crate::session::EdbClient;
 use crate::transport::Transport;
+use crate::render::Adjust;
 use crate::{dtm, ec, ids, Error, Result};
+use std::sync::{Arc, Condvar, Mutex};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -53,6 +60,22 @@ impl Resolution {
     pub fn label(self) -> &'static str { ["Mode 0 (smallest?)", "Mode 1", "Mode 2", "Mode 3 (largest?)"][self as usize] }
 }
 
+/// Which prescan request to use. ScanMain has two prescan sequences: `HSearchPI` sends
+/// FIRST_PRESCAN_EXECUTION 0x3112 ("fast prescan", FUN_004169c0) and `NSearchPI` sends
+/// PRESCAN_EXECUTION 0x310c (FUN_0041d430) [CODE]. Which one a normal 135 roll uses is UNKNOWN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrescanKind {
+    /// 0x3112 for frame 1 (gives the roll base density 0xb114), 0x310c afterwards. [ESTIMATE default]
+    FirstThenNormal,
+    /// 0x310c for every frame.
+    AllNormal,
+    /// 0x3112 for every frame.
+    AllFast,
+}
+impl PrescanKind {
+    pub fn fast_for(self, frame: u32) -> bool { match self { Self::FirstThenNormal => frame == 1, Self::AllNormal => false, Self::AllFast => true } }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format { Jpeg, Tiff16, Png }
 impl Format {
@@ -69,6 +92,7 @@ pub struct QuickScanConfig {
     pub format: Format,
     pub jpeg_quality: u8,
     pub also_raw: bool,
+    pub prescan_kind: PrescanKind,
     pub out_dir: PathBuf,
     pub roll: String,
     pub frames: u32,
@@ -81,7 +105,7 @@ pub struct QuickScanConfig {
 impl Default for QuickScanConfig {
     fn default() -> Self {
         Self { carrier: Carrier::Strip135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, format: Format::Jpeg,
-               jpeg_quality: 92, also_raw: false, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
+               jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
                eject_at_end: false, geom_override: None, payloads: HashMap::new() }
     }
 }
@@ -109,11 +133,94 @@ pub fn load_payload_file(text: &str) -> std::result::Result<HashMap<u16, Vec<u8>
 pub enum Event {
     Step(String),
     Warn(String),
-    Preview { frame: u32, img: Frame10 },
+    /// Forward prescan finished for this frame (arrives in order 1..N).
+    Prescan { frame: u32, img: Frame10 },
+    PrescanDone { frames: u32 },
+    /// The worker needs this frame (next in reverse order) but it is not confirmed yet.
+    Waiting { frame: u32 },
+    FineStart { frame: u32 },
     Saved { frame: u32, path: PathBuf },
+    FrameDone { frame: u32 },
     Done { saved: usize },
     Failed(String),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameState {
+    /// Not prescanned yet.
+    Pending,
+    Prescanned,
+    /// Operator is working on it (selected / changed) but has not pressed Enter.
+    Adjusting,
+    /// Confirmed; in the fine-scan queue.
+    Queued,
+    Scanning,
+    Done,
+    Failed,
+}
+impl FrameState {
+    pub fn label(self) -> &'static str {
+        match self { Self::Pending => "waiting for prescan", Self::Prescanned => "prescanned", Self::Adjusting => "adjusting", Self::Queued => "confirmed, queued",
+                     Self::Scanning => "scanning", Self::Done => "done", Self::Failed => "failed" }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameSlot { pub state: FrameState, pub adjust: Adjust, pub outputs: Vec<PathBuf>, pub error: Option<String> }
+
+/// Shared roll state between the operator side (GUI/CLI) and the fine-scan worker.
+#[derive(Debug)]
+pub struct Pipeline {
+    /// Index = frame number - 1.
+    pub frames: Vec<FrameSlot>,
+    pub prescan_done: bool,
+    pub cancel: bool,
+    /// Frame the worker is currently blocked on (not confirmed yet).
+    pub waiting_for: Option<u32>,
+    pub scanning: Option<u32>,
+    pub finished: bool,
+}
+pub type Shared = Arc<(Mutex<Pipeline>, Condvar)>;
+
+pub fn new_pipeline(n: u32) -> Shared {
+    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), outputs: vec![], error: None }).collect();
+    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false }), Condvar::new()))
+}
+
+/// Operator confirms a frame (Enter): it joins the fine-scan queue. Only possible once the whole
+/// roll is prescanned. Returns false if the frame cannot be confirmed (yet / any more).
+pub fn confirm(sh: &Shared, frame: u32, adjust: Adjust) -> bool {
+    let (m, cv) = &**sh;
+    let mut g = m.lock().unwrap();
+    if !g.prescan_done { return false; }
+    let Some(slot) = g.frames.get_mut(frame as usize - 1) else { return false };
+    if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) { return false; }
+    slot.adjust = adjust;
+    slot.state = FrameState::Queued;
+    cv.notify_all();
+    true
+}
+/// The operator is working on a frame (selected / sliders moved) but has not confirmed it.
+pub fn mark_adjusting(sh: &Shared, frame: u32, adjust: Adjust) {
+    let (m, _) = &**sh;
+    let mut g = m.lock().unwrap();
+    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+        if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) { slot.state = FrameState::Adjusting; slot.adjust = adjust; }
+    }
+}
+/// "Accept all as-is": confirm every frame not yet confirmed, highest frame number first.
+pub fn confirm_all(sh: &Shared) -> u32 {
+    let (m, cv) = &**sh;
+    let mut g = m.lock().unwrap();
+    if !g.prescan_done { return 0; }
+    let mut n = 0;
+    for slot in g.frames.iter_mut().rev() {
+        if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) { slot.state = FrameState::Queued; n += 1; }
+    }
+    cv.notify_all();
+    n
+}
+pub fn request_cancel(sh: &Shared) { let (m, cv) = &**sh; m.lock().unwrap().cancel = true; cv.notify_all(); }
 
 /// A fetched image block.
 #[derive(Debug, Clone)]
@@ -170,8 +277,8 @@ impl<T: Transport> Scanner<T> {
     }
 
     /// Prescan one frame; returns the completion indication (0xb10e / 0xb115).
-    pub fn prescan(&mut self, cfg: &QuickScanConfig, frame: u32, first: bool) -> Result<Edb> {
-        let (ec_, len, ind) = if first { (ec::FIRST_PRESCAN_EXECUTION, 0xd4, ec::IND_FIRST_PRESCAN_COMPLETION) } else { (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION) };
+    pub fn prescan(&mut self, cfg: &QuickScanConfig, frame: u32, fast: bool) -> Result<Edb> {
+        let (ec_, len, ind) = if fast { (ec::FIRST_PRESCAN_EXECUTION, 0xd4, ec::IND_FIRST_PRESCAN_COMPLETION) } else { (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION) };
         let mut p = self.payload(Some(cfg), ec_, len);
         if !cfg.payloads.contains_key(&ec_) && p.len() >= 8 { p[4..8].copy_from_slice(&frame.to_be_bytes()); } // MOCK-DEFINED frame field
         self.req(ec_, p, 120_000)?;
@@ -236,16 +343,14 @@ pub fn output_stem(dir: &std::path::Path, roll: &str, date: &str, frame: u32, ex
     let mut n = 1;
     loop {
         let stem = if n == 1 { base.clone() } else { format!("{base}_{n}") };
-        if !dir.join(format!("{stem}.{ext}")).exists() { return dir.join(stem); }
+        if !dir.join(format!("{stem}.{ext}")).exists() && !dir.join(format!("{stem}.json")).exists() && !dir.join(format!("{stem}_raw.tif")).exists() { return dir.join(stem); }
         n += 1;
     }
 }
 
-#[cfg(feature = "export")]
-pub fn quick_scan<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, emit: &mut dyn FnMut(Event), cancel: &dyn Fn() -> bool) -> Result<usize> {
-    use crate::export;
-    std::fs::create_dir_all(&cfg.out_dir).map_err(|e| Error::Io(e.to_string()))?;
-    let date = export::local_date();
+/// Phase 1: power on, initialize, then prescan the whole roll **forward** (frame 1..N).
+/// Emits `Prescan` per frame. Marks `prescan_done` when finished.
+pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<()> {
     emit(Event::Step(format!("Quick scan: {} / {} / {} -> {}", cfg.carrier.label(), cfg.film.label(), cfg.format.label(), cfg.out_dir.display())));
     emit(Event::Step("Power on (PWRON)".into()));
     s.power_on()?;
@@ -255,32 +360,101 @@ pub fn quick_scan<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, emit:
         Some(e) => emit(Event::Step(format!("Film detected ({})", ec::name(e)))),
         None => emit(Event::Warn("No film indication seen within 5 s; continuing".into())),
     }
-    let mut saved = 0;
     for frame in 1..=cfg.frames {
-        if cancel() { emit(Event::Warn("Cancelled".into())); break; }
-        emit(Event::Step(format!("Frame {frame}: prescan")));
-        let ind = s.prescan(cfg, frame, frame == 1)?;
+        if sh.0.lock().unwrap().cancel { emit(Event::Warn("Cancelled during prescan".into())); return Ok(()); }
+        emit(Event::Step(format!("Prescan frame {frame}/{} (forward)", cfg.frames)));
+        let ind = s.prescan(cfg, frame, cfg.prescan_kind.fast_for(frame))?;
         let pre = s.fetch(&ind, cfg, 60_000)?;
-        if let Some(pi) = pre.geom { if let Ok(f) = packed::unpack(&pre.bytes, &pi, true) { emit(Event::Preview { frame, img: f }); } }
-        emit(Event::Step(format!("Frame {frame}: fine scan ({})", cfg.resolution.label())));
-        let r = s.finescan(cfg, frame)?;
-        let blk = s.fetch(&r, cfg, 300_000)?;
-        let stem = output_stem(&cfg.out_dir, &cfg.roll, &date, frame, cfg.format.ext());
-        match blk.geom {
-            Some(pi) => {
-                let f = packed::unpack(&blk.bytes, &pi, true)?;
-                let p = export::write_frame(&f, cfg, &stem, &pi).map_err(Error::Io)?;
-                for x in p { emit(Event::Saved { frame, path: x }); }
+        match pre.geom.and_then(|pi| packed::unpack(&pre.bytes, &pi, true).ok()) {
+            Some(img) => emit(Event::Prescan { frame, img }),
+            None => emit(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len()))),
+        }
+        let (m, _) = &**sh;
+        m.lock().unwrap().frames[frame as usize - 1].state = FrameState::Prescanned;
+    }
+    let (m, cv) = &**sh;
+    m.lock().unwrap().prescan_done = true;
+    cv.notify_all();
+    emit(Event::PrescanDone { frames: cfg.frames });
+    Ok(())
+}
+
+/// Phases 2+3 (scanner side): fine-scan confirmed frames in **reverse order** N..1, waiting for
+/// each frame to be confirmed, and write every output as soon as its scan finishes. Runs
+/// concurrently with the operator adjusting later (lower-numbered) frames.
+#[cfg(feature = "export")]
+pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<usize> {
+    use crate::export;
+    std::fs::create_dir_all(&cfg.out_dir).map_err(|e| Error::Io(e.to_string()))?;
+    let date = export::local_date();
+    let (m, cv) = &**sh;
+    let mut saved = 0;
+    for frame in (1..=cfg.frames).rev() {
+        // wait until this frame is confirmed
+        let mut announced = false;
+        let adjust = {
+            let mut g = m.lock().unwrap();
+            loop {
+                if g.cancel { g.finished = true; emit(Event::Warn("Cancelled".into())); return Ok(saved); }
+                if g.frames[frame as usize - 1].state == FrameState::Queued { break; }
+                if !announced { g.waiting_for = Some(frame); announced = true; emit(Event::Waiting { frame }); }
+                g = cv.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap().0;
+            }
+            g.waiting_for = None;
+            g.scanning = Some(frame);
+            g.frames[frame as usize - 1].state = FrameState::Scanning;
+            g.frames[frame as usize - 1].adjust
+        };
+        emit(Event::FineStart { frame });
+        emit(Event::Step(format!("Fine scan frame {frame} ({}), reverse order", cfg.resolution.label())));
+        let res = (|| -> Result<Vec<PathBuf>> {
+            let r = s.finescan(cfg, frame)?;
+            let blk = s.fetch(&r, cfg, 300_000)?;
+            let stem = output_stem(&cfg.out_dir, &cfg.roll, &date, frame, cfg.format.ext());
+            match blk.geom {
+                Some(pi) => {
+                    let f = packed::unpack(&blk.bytes, &pi, true)?;
+                    export::write_frame(&f, cfg, &stem, &pi, frame, adjust).map_err(Error::Io)
+                }
+                None => {
+                    let p = stem.with_extension("bin");
+                    std::fs::write(&p, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
+                    emit(Event::Warn(format!("Frame {frame}: image geometry UNKNOWN; raw block ({} bytes) saved to {}", blk.bytes.len(), p.display())));
+                    Ok(vec![p])
+                }
+            }
+        })();
+        let mut g = m.lock().unwrap();
+        g.scanning = None;
+        match res {
+            Ok(paths) => {
+                g.frames[frame as usize - 1].state = FrameState::Done;
+                g.frames[frame as usize - 1].outputs = paths.clone();
+                drop(g);
+                for p in paths { emit(Event::Saved { frame, path: p }); }
+                emit(Event::FrameDone { frame });
                 saved += 1;
             }
-            None => {
-                let p = stem.with_extension("bin");
-                std::fs::write(&p, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
-                emit(Event::Warn(format!("Frame {frame}: image geometry UNKNOWN; raw block ({} bytes) saved to {}", blk.bytes.len(), p.display())));
+            Err(e) => {
+                g.frames[frame as usize - 1].state = FrameState::Failed;
+                g.frames[frame as usize - 1].error = Some(format!("{e:?}"));
+                g.finished = true;
+                return Err(e);
             }
         }
     }
+    m.lock().unwrap().finished = true;
     if cfg.eject_at_end { emit(Event::Step("Eject film (FILMEJECT)".into())); s.eject()?; }
     emit(Event::Done { saved });
     Ok(saved)
+}
+
+/// Non-interactive Quick scan (CLI): prescan forward, accept every frame as-is, fine-scan in
+/// reverse order. The GUI drives `prescan_roll` / `confirm` / `fine_worker` itself.
+#[cfg(feature = "export")]
+pub fn quick_scan<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, emit: &mut dyn FnMut(Event)) -> Result<usize> {
+    let sh = new_pipeline(cfg.frames);
+    prescan_roll(s, cfg, &sh, emit)?;
+    confirm_all(&sh);
+    fine_worker(s, cfg, &sh, emit)
 }

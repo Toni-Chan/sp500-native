@@ -81,8 +81,21 @@ pull). Expect this to fail with zero-filled payloads; the log is still useful.
 
 `sp500-gui.exe`: choose **Simulated** to try the workflow without hardware, or **SP500 via WinUSB** →
 **Connect** (runs the same read-only probe). Scanning on real hardware also needs the
-**Allow hardware commands** tick box. It writes straight to the chosen output folder. If the window
-does not open, the PC lacks OpenGL 2 (update the graphics driver); the probe still works.
+**Allow hardware commands** tick box. If the window does not open, the PC lacks OpenGL 2 (update the
+graphics driver); the probe still works.
+
+Quick scan follows the real per-roll order:
+1. **Prescan roll**: the whole roll is prescanned forward, thumbnails appear as they arrive.
+2. **Adjust**: frames are listed last to first. Pick a frame, set exposure/density and R/G/B balance, press **Enter** to confirm and move on
+   (Left/Right arrows move between frames; **Accept all remaining as-is** confirms the rest). Each confirmed frame is queued immediately.
+3. **Fine scan** runs at the same time in **reverse order** (last frame first) and writes each file
+   (`<roll>_<date>_F<NN>.<ext>` plus `.json` with the adjustments) to the output folder when done. If the
+   next frame is not confirmed yet the scanner waits ("waiting for frame N").
+
+Command line: `sp500-probe.exe scan --allow-hw --out <folder>` does the same with all frames accepted as-is
+(prescan 1..N, then fine scan N..1). `--prescan-kind first-then-normal|normal|fast` picks which prescan request
+(0x3112 / 0x310c) is used; which one the real roll needs is unknown, so if one fails try another.
+Frame numbers on the wire are assumed 1-based (unverified). Details and evidence: `docs/SCAN_FLOW.md`.
 
 ## 7. Logs: where they are and what to send back
 

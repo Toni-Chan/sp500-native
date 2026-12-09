@@ -449,7 +449,8 @@ What this means on the host side:
 
 ## 9. Prescan vs fine scan, resolution
 
-- **Prescan:** PRESCAN_EXECUTION (or FIRST_PRESCAN_EXECUTION for the first frame of a roll; it is longer, 0xd4, and also produces FIRST_BASEDENSITY). The result arrives as indication 0xb10e (0xb115), and the image arrives through DTM. [CODE]
+- **Order per roll:** prescan all frames forward, then fine scans in reverse (host-driven, pipelined; no direction field in FINESCAN). See docs/SCAN_FLOW.md.
+- **Prescan:** PRESCAN_EXECUTION 0x310c (ScanMain `NSearchPI`) or FIRST_PRESCAN_EXECUTION 0x3112 (the "fast" prescan, `HSearchPI`; longer, 0xd4, also produces FIRST_BASEDENSITY). Which one a normal roll uses is UNKNOWN (earlier text said "first frame of a roll": that was an [ESTIMATE]). The result arrives as indication 0xb10e (0xb115), and the image arrives through DTM. [CODE]
 - **Fine scan:** FINESCAN_EXECUTION. The mode bits in +0x0c select among 4 internal modes. [CODE] Their mapping to the SP500 output sizes (for example S/M/L sizes; GetPreScanPpch and ConvGiaPIXtoMM in ScanLib) is [ESTIMATE].
 - The firmware has a honeycomb **pixel‑shift** path (H_FINSCAN 0x330a / H_REFSCAN 0x330b; SCcore `doChidori_*` assembles the planes on the PC). So a "fine" scan may arrive as **several sub‑frames that the host must interleave** (UNKNOWN; H5).
 

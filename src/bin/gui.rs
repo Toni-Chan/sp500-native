@@ -1,19 +1,23 @@
 //! sp500-gui: minimal Quick-scan front end (mock or real WinUSB backend).
-//! Deliberately NOT a replica of the legacy Frontier UI: pick carrier/film/resolution/format and
-//! an output folder, press Scan; files are written straight to that folder.
+//! Not a replica of the legacy Frontier UI. Per-roll flow (docs/SCAN_FLOW.md):
+//!   1. "Prescan roll": the scanner prescans the whole roll forward, thumbnails appear as they arrive.
+//!   2. Adjust view: frames are shown in reverse (scan) order, last frame first. Enter confirms a
+//!      frame and moves on to the next one; confirmed frames join the fine-scan queue.
+//!   3. A background worker fine-scans the queue in reverse order while you keep adjusting, and
+//!      writes each output (original frame number) to the output folder as soon as it is done.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 use eframe::egui;
+use egui::{Color32, RichText};
 use sp500_core::capture::{CaptureLog, Logged};
 use sp500_core::handshake::{self, ProbeOptions};
 use sp500_core::packed::Frame10;
-use sp500_core::render::Renderer;
+use sp500_core::render::{Adjust, Renderer};
 use sp500_core::safety::Policy;
-use sp500_core::scanflow::{self, Carrier, Event, FilmType, Format, QuickScanConfig, Resolution, Scanner};
+use sp500_core::scanflow::{self, Carrier, Event, FilmType, FrameState, Format, QuickScanConfig, Resolution, Scanner, Shared};
 use sp500_core::session::EdbClient;
 use sp500_core::transport::Transport;
 use sp500_core::{export, mock, usb};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -21,8 +25,12 @@ type Dev = Scanner<Box<dyn Transport + Send>>;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Backend { Mock, Usb }
+#[derive(PartialEq, Clone, Copy)]
+enum Phase { Idle, Prescanning, Adjusting, Finished }
 
-enum Msg { Ev(Event), Connected(String), ConnectFailed(String), Busy(bool) }
+enum Msg { Ev(Event), Connected(String), ConnectFailed(String), Busy(bool), SessionEnd }
+
+struct FrameView { img: Option<Frame10>, tex: Option<egui::TextureHandle>, adjust: Adjust }
 
 struct App {
     backend: Backend,
@@ -33,15 +41,16 @@ struct App {
     log: CaptureLog,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    cancel: Arc<AtomicBool>,
     busy: bool,
+    connected: bool,
     status: String,
-    lines: Vec<String>,
-    thumbs: Vec<(u32, egui::TextureHandle)>,
-    pending_previews: Vec<(u32, Frame10)>,
+    phase: Phase,
+    shared: Option<Shared>,
+    views: Vec<FrameView>,
+    selected: u32,
     saved: Vec<PathBuf>,
     show_log: bool,
-    /// Screenshot/demo mode: connect and scan automatically (SP500_GUI_AUTOSCAN).
+    /// Screenshot/demo mode (SP500_GUI_AUTOSCAN): connect, prescan, confirm two frames automatically.
     auto: bool,
 }
 
@@ -52,26 +61,39 @@ fn default_out() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join("Pictures").join("SP500"))
         .unwrap_or_else(|| PathBuf::from("scans"))
 }
+fn state_color(s: FrameState) -> Color32 {
+    match s {
+        FrameState::Pending => Color32::GRAY, FrameState::Prescanned => Color32::from_rgb(120, 170, 255), FrameState::Adjusting => Color32::from_rgb(255, 220, 80),
+        FrameState::Queued => Color32::from_rgb(255, 160, 60), FrameState::Scanning => Color32::from_rgb(90, 255, 140), FrameState::Done => Color32::from_rgb(60, 200, 80),
+        FrameState::Failed => Color32::from_rgb(255, 80, 80),
+    }
+}
 
 impl App {
     fn new() -> Self {
         let (tx, rx) = channel();
         let log = CaptureLog::create(&log_dir(), "gui").unwrap_or_else(|_| CaptureLog::memory());
         let mut cfg = QuickScanConfig { out_dir: default_out(), ..Default::default() };
-        if std::env::var_os("SP500_GUI_OUT").is_some() { cfg.out_dir = PathBuf::from(std::env::var_os("SP500_GUI_OUT").unwrap()); }
+        if let Some(o) = std::env::var_os("SP500_GUI_OUT") { cfg.out_dir = PathBuf::from(o); }
         let backend = if std::env::var("SP500_GUI_BACKEND").map(|v| v == "usb").unwrap_or(false) { Backend::Usb } else { Backend::Mock };
         Self { backend, allow_hw: false, out_dir_text: cfg.out_dir.display().to_string(), cfg, dev: Arc::new(Mutex::new(None)), log, tx, rx,
-               cancel: Arc::new(AtomicBool::new(false)), busy: false, status: "Not connected".into(), lines: vec![], thumbs: vec![],
-               pending_previews: vec![], saved: vec![], show_log: true, auto: false }
+               busy: false, connected: false, status: "Not connected".into(), phase: Phase::Idle, shared: None, views: vec![], selected: 1,
+               saved: vec![], show_log: true, auto: false }
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
         let (tx, log, dev, backend, ctx) = (self.tx.clone(), self.log.clone(), self.dev.clone(), self.backend, ctx.clone());
         *dev.lock().unwrap() = None;
+        self.connected = false;
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Busy(true));
             let t: Result<Box<dyn Transport + Send>, String> = match backend {
-                Backend::Mock => { log.note("GUI backend: MOCK"); Ok(Box::new(Logged::new(mock::MockScanner::new(), log.clone()))) }
+                Backend::Mock => {
+                    // The real fine scan is slow; the simulator imitates that (SP500_MOCK_FINE_MS, default 3000).
+                    let ms = std::env::var("SP500_MOCK_FINE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+                    log.note(format!("GUI backend: MOCK (fine scan takes {ms} ms)"));
+                    Ok(Box::new(Logged::new(mock::MockScanner::new().with_fine_delay(ms), log.clone())))
+                }
                 Backend::Usb => usb::UsbScanner::open(&usb::OpenOptions::default(), log.clone()).map(|(s, r)| {
                     log.note(format!("GUI: opened USB, speed {}", r.speed)); Box::new(s) as Box<dyn Transport + Send> }).map_err(|e| format!("{e:?}")),
             };
@@ -92,13 +114,16 @@ impl App {
         });
     }
 
-    fn scan(&mut self, ctx: &egui::Context) {
+    /// Phase 1 (prescan the roll forward), then hand over to the fine-scan worker (phases 2+3).
+    fn start_roll(&mut self, ctx: &egui::Context) {
         self.cfg.out_dir = PathBuf::from(self.out_dir_text.trim());
         let cfg = self.cfg.clone();
+        let sh = scanflow::new_pipeline(cfg.frames);
+        self.shared = Some(sh.clone());
+        self.views = (0..cfg.frames).map(|_| FrameView { img: None, tex: None, adjust: Adjust::default() }).collect();
+        self.selected = cfg.frames; self.saved.clear(); self.phase = Phase::Prescanning;
         let allow = self.allow_hw || self.backend == Backend::Mock;
-        let (tx, dev, cancel, ctx, log) = (self.tx.clone(), self.dev.clone(), self.cancel.clone(), ctx.clone(), self.log.clone());
-        cancel.store(false, Ordering::Relaxed);
-        self.thumbs.clear(); self.saved.clear();
+        let (tx, dev, ctx, log) = (self.tx.clone(), self.dev.clone(), ctx.clone(), self.log.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Busy(true));
             let mut g = dev.lock().unwrap();
@@ -106,38 +131,81 @@ impl App {
                 None => { let _ = tx.send(Msg::Ev(Event::Failed("Not connected".into()))); }
                 Some(s) => {
                     s.c.policy.allow_hw = allow;
-                    let ctx2 = ctx.clone();
-                    let r = scanflow::quick_scan(s, &cfg, &mut |e| { let _ = tx.send(Msg::Ev(e)); ctx2.request_repaint(); }, &|| cancel.load(Ordering::Relaxed));
-                    if let Err(e) = r { log.err(format!("scan stopped: {e:?}")); let _ = tx.send(Msg::Ev(Event::Failed(format!("{e:?}")))); }
+                    let mut emit = |e: Event| { let _ = tx.send(Msg::Ev(e)); ctx.request_repaint(); };
+                    let r = scanflow::prescan_roll(s, &cfg, &sh, &mut emit).and_then(|_| scanflow::fine_worker(s, &cfg, &sh, &mut emit));
+                    if let Err(e) = r { log.err(format!("scan stopped: {e:?}")); emit(Event::Failed(format!("{e:?}"))); }
                     s.c.policy.allow_hw = false;
                 }
             }
+            let _ = tx.send(Msg::SessionEnd);
             let _ = tx.send(Msg::Busy(false));
             ctx.request_repaint();
         });
+    }
+
+    fn render_tex(&mut self, ctx: &egui::Context, frame: u32) {
+        let film = self.cfg.film;
+        let v = &mut self.views[frame as usize - 1];
+        let Some(img) = &v.img else { return };
+        let px = export::renderer_for(film, v.adjust).render(img);
+        let ci = egui::ColorImage::from_rgb([img.w, img.h], &export::to8(&px));
+        match &mut v.tex { Some(t) => t.set(ci, egui::TextureOptions::LINEAR), None => v.tex = Some(ctx.load_texture(format!("f{frame}"), ci, egui::TextureOptions::LINEAR)) }
+    }
+
+    fn states(&self) -> (Vec<FrameState>, Option<u32>, Option<u32>) {
+        match &self.shared {
+            Some(sh) => { let g = sh.0.lock().unwrap(); (g.frames.iter().map(|f| f.state).collect(), g.waiting_for, g.scanning) }
+            None => (vec![], None, None),
+        }
+    }
+
+    /// Select the next frame in reverse order that is not confirmed yet.
+    fn advance(&mut self, from: u32) {
+        let (st, _, _) = self.states();
+        for f in (1..from).rev() { if matches!(st[f as usize - 1], FrameState::Prescanned | FrameState::Adjusting) { self.selected = f; return; } }
+    }
+
+    fn confirm_selected(&mut self) {
+        let Some(sh) = self.shared.clone() else { return };
+        let f = self.selected;
+        if scanflow::confirm(&sh, f, self.views[f as usize - 1].adjust) { self.advance(f); }
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Busy(b) => self.busy = b,
-                Msg::Connected(s) => { self.status = s; if self.auto { self.auto = false; self.scan(ctx); } }
+                Msg::SessionEnd => { if matches!(self.phase, Phase::Prescanning | Phase::Adjusting) { self.phase = Phase::Finished; } }
+                Msg::Connected(s) => { self.status = s; self.connected = true;
+                    if self.auto { self.start_roll(ctx); } }
                 Msg::ConnectFailed(s) => self.status = format!("Connect failed: {s}"),
                 Msg::Ev(e) => match e {
-                    Event::Step(s) => { self.status = s.clone(); self.lines.push(s); }
-                    Event::Warn(s) => { self.lines.push(format!("WARNING: {s}")); }
-                    Event::Preview { frame, img } => self.pending_previews.push((frame, img)),
-                    Event::Saved { path, .. } => { self.lines.push(format!("saved {}", path.display())); self.saved.push(path); }
-                    Event::Done { saved } => { self.status = format!("Done: {saved} frame(s) written to {}", self.cfg.out_dir.display()); self.lines.push(self.status.clone()); }
-                    Event::Failed(s) => { self.status = format!("Stopped: {s}"); self.lines.push(self.status.clone()); }
+                    Event::Step(s) => { self.status = s.clone(); }
+                    Event::Warn(s) => { self.log.note(format!("WARNING {s}")); self.status = format!("WARNING: {s}"); }
+                    Event::Prescan { frame, img } => { self.views[frame as usize - 1].img = Some(img); self.render_tex(ctx, frame); }
+                    Event::PrescanDone { .. } => {
+                        self.phase = Phase::Adjusting; self.selected = self.cfg.frames;
+                        if self.auto { // demo: confirm the last two frames, start adjusting the third
+                            let n = self.cfg.frames;
+                            if let Some(sh) = self.shared.clone() {
+                                self.views[n as usize - 1].adjust = Adjust::default();
+                                scanflow::confirm(&sh, n, self.views[n as usize - 1].adjust);
+                                scanflow::confirm(&sh, n - 1, Adjust::default());
+                                self.selected = n - 2;
+                                let a = Adjust { exposure_ev: -0.3, r_ev: 0.15, g_ev: 0.0, b_ev: -0.15 };
+                                self.views[n as usize - 3].adjust = a;
+                                scanflow::mark_adjusting(&sh, n - 2, a);
+                                self.render_tex(ctx, n - 2);
+                            }
+                            self.auto = false;
+                        }
+                    }
+                    Event::Waiting { .. } | Event::FineStart { .. } | Event::FrameDone { .. } => {}
+                    Event::Saved { path, .. } => { self.saved.push(path); }
+                    Event::Done { saved } => { self.phase = Phase::Finished; self.status = format!("Finished: {saved} frame(s) written to {}", self.cfg.out_dir.display()); }
+                    Event::Failed(s) => { self.phase = Phase::Finished; self.status = format!("Stopped: {s}"); }
                 },
             }
-        }
-        for (frame, img) in self.pending_previews.drain(..) {
-            let px = export::renderer_for(self.cfg.film).render(&img);
-            let rgb8 = export::to8(&px);
-            let ci = egui::ColorImage::from_rgb([img.w, img.h], &rgb8);
-            self.thumbs.push((frame, ctx.load_texture(format!("f{frame}"), ci, egui::TextureOptions::LINEAR)));
         }
     }
 }
@@ -152,6 +220,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        let (states, waiting, scanning) = self.states();
+        let n = self.cfg.frames;
+        let adjusting = self.phase == Phase::Adjusting;
+
+        // keyboard: Enter confirms and advances, Left/Right move along the scan order (N..1)
+        if adjusting && !ctx.egui_wants_keyboard_input() {
+            let (enter, left, right) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Enter), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)));
+            if enter { self.confirm_selected(); }
+            if left && self.selected < n { self.selected += 1; }
+            if right && self.selected > 1 { self.selected -= 1; }
+        }
+
         egui::Panel::top("top").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("SP500 Quick Scan");
@@ -162,35 +242,33 @@ impl eframe::App for App {
                     ui.radio_value(&mut self.backend, Backend::Usb, "SP500 via WinUSB");
                     if ui.button("Connect").clicked() { self.connect(&ctx); }
                 });
-                if self.backend == Backend::Usb {
-                    ui.checkbox(&mut self.allow_hw, "Allow hardware commands (carrier, lamp, scan)");
-                }
+                if self.backend == Backend::Usb { ui.checkbox(&mut self.allow_hw, "Allow hardware commands (carrier, lamp, scan)"); }
             });
-            ui.label(egui::RichText::new(&self.status).strong());
+            ui.label(RichText::new(&self.status).strong());
         });
-        egui::Panel::bottom("log").resizable(true).default_size(160.0).show(ui, |ui| {
+        egui::Panel::bottom("log").resizable(true).default_size(110.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.show_log, "Show capture log");
                 if let Some(p) = self.log.path() { ui.label(format!("log file: {}", p.display())); }
             });
             if self.show_log {
                 egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    for l in self.log.tail(300) { ui.monospace(if l.len() > 220 { format!("{}…", &l[..220]) } else { l }); }
+                    for l in self.log.tail(200) { ui.monospace(if l.len() > 200 { format!("{}…", &l[..200]) } else { l }); }
                 });
             }
         });
         egui::Panel::left("quick").resizable(false).default_size(330.0).show(ui, |ui| {
             ui.add_space(6.0);
             ui.heading("Quick scan");
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(!self.busy && self.phase != Phase::Adjusting, |ui| {
                 combo(ui, "Carrier", &mut self.cfg.carrier, &Carrier::ALL, Carrier::label);
                 combo(ui, "Film type", &mut self.cfg.film, &FilmType::ALL, FilmType::label);
                 combo(ui, "Resolution", &mut self.cfg.resolution, &Resolution::ALL, Resolution::label);
                 combo(ui, "Format", &mut self.cfg.format, &Format::ALL, Format::label);
                 if self.cfg.format == Format::Jpeg { ui.add(egui::Slider::new(&mut self.cfg.jpeg_quality, 50..=100).text("JPEG quality")); }
-                ui.checkbox(&mut self.cfg.also_raw, "Also save raw (16-bit TIFF of scanner codes + JSON)");
+                ui.checkbox(&mut self.cfg.also_raw, "Also save raw 16-bit TIFF (scanner codes)");
                 ui.horizontal(|ui| { ui.label("Roll name"); ui.text_edit_singleline(&mut self.cfg.roll); });
-                ui.horizontal(|ui| { ui.label("Frames"); ui.add(egui::DragValue::new(&mut self.cfg.frames).range(1..=40)); });
+                ui.horizontal(|ui| { ui.label("Frames on roll"); ui.add(egui::DragValue::new(&mut self.cfg.frames).range(1..=40)); });
                 ui.checkbox(&mut self.cfg.eject_at_end, "Eject film when done");
                 ui.label("Output folder");
                 ui.horizontal(|ui| {
@@ -199,51 +277,115 @@ impl eframe::App for App {
                         if let Some(p) = rfd::FileDialog::new().set_directory(&self.out_dir_text).pick_folder() { self.out_dir_text = p.display().to_string(); }
                     }
                 });
-                ui.label(egui::RichText::new(format!("Files: {}_<date>_F01.{}", if self.cfg.roll.is_empty() { "roll" } else { &self.cfg.roll }, self.cfg.format.ext())).small());
+                ui.label(RichText::new(format!("Files: {}_<date>_F<frame>.{} + .json", if self.cfg.roll.is_empty() { "roll" } else { &self.cfg.roll }, self.cfg.format.ext())).small());
                 ui.add_space(8.0);
-                let connected = self.dev.try_lock().map(|g| g.is_some()).unwrap_or(true);
-                let can = connected && (self.backend == Backend::Mock || self.allow_hw);
-                let b = ui.add_enabled(can, egui::Button::new(egui::RichText::new("  Scan  ").size(22.0)).min_size(egui::vec2(300.0, 44.0)));
-                if b.clicked() { self.scan(&ctx); }
-                if !connected { ui.label("Connect first."); } else if !can { ui.label("Tick “Allow hardware commands” to scan."); }
+                let can = self.connected && !self.busy && (self.backend == Backend::Mock || self.allow_hw);
+                let b = ui.add_enabled(can, egui::Button::new(RichText::new("1. Prescan roll").size(20.0)).min_size(egui::vec2(300.0, 40.0)));
+                if b.clicked() { self.start_roll(&ctx); }
+                if !self.connected { ui.label("Connect first."); } else if !can && !self.busy { ui.label("Tick “Allow hardware commands” to scan."); }
             });
-            if self.busy && ui.button("Cancel after current frame").clicked() { self.cancel.store(true, Ordering::Relaxed); }
+            ui.add_space(8.0);
+            ui.label(RichText::new("2. Adjust (last frame first), Enter = confirm").strong());
+            ui.label(RichText::new("3. Confirmed frames are fine-scanned in reverse order in the background.").small());
+            if adjusting {
+                if ui.button("Accept all remaining as-is").clicked() { if let Some(sh) = &self.shared { scanflow::confirm_all(sh); } }
+            }
+            if self.busy && ui.button("Cancel (after current step)").clicked() { if let Some(sh) = &self.shared { scanflow::request_cancel(sh); } }
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Positive conversion: simple invert/auto-levels [ESTIMATE]. Use “raw” for your own pipeline.").small().weak());
+            ui.label(RichText::new("Keys: Enter confirm + next, Left/Right previous/next frame.\nPositive conversion: invert/auto-levels + your adjustments [ESTIMATE]. Use “raw” for your own pipeline.").small().weak());
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Frames");
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let tw = 200.0;
-                let per_row = ((ui.available_width() / (tw + 12.0)).floor() as usize).max(1);
-                for row in self.thumbs.chunks(per_row) {
-                    ui.horizontal(|ui| {
-                        for (f, t) in row {
+            let phase_txt = match self.phase {
+                Phase::Idle => "Phase 1: press “Prescan roll”".to_string(),
+                Phase::Prescanning => format!("Phase 1: prescanning roll forward ({}/{} frames)", self.views.iter().filter(|v| v.img.is_some()).count(), n),
+                Phase::Adjusting => match (scanning, waiting) {
+                    (Some(f), _) => format!("Phases 2+3: scanning frame {f} while you adjust"),
+                    (None, Some(f)) => format!("Phases 2+3: scanner is waiting for frame {f} - confirm it with Enter"),
+                    _ => "Phases 2+3: adjust frames, Enter confirms".to_string(),
+                },
+                Phase::Finished => "Finished".to_string(),
+            };
+            ui.heading(phase_txt);
+            if !states.is_empty() {
+                let done = states.iter().filter(|s| **s == FrameState::Done).count();
+                let conf = states.iter().filter(|s| matches!(s, FrameState::Queued | FrameState::Scanning | FrameState::Done)).count();
+                ui.label(format!("confirmed {conf}/{n}   fine-scanned {done}/{n}   scan order: frame {n} down to 1"));
+                ui.add(egui::ProgressBar::new(done as f32 / n as f32).desired_width(420.0).text("fine scan progress"));
+            }
+            // strip in scan (reverse) order
+            let mut click = None;
+            egui::ScrollArea::horizontal().id_salt("strip").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for f in (1..=n).rev() {
+                        let st = states.get(f as usize - 1).copied().unwrap_or(FrameState::Pending);
+                        let sel = adjusting && f == self.selected;
+                        let r = egui::Frame::NONE.stroke(egui::Stroke::new(if sel { 3.0 } else { 1.0 }, if sel { Color32::WHITE } else { Color32::from_gray(70) })).inner_margin(4.0).show(ui, |ui| {
                             ui.vertical(|ui| {
-                                let sz = t.resolution_vec2(); let k = tw / sz.x.max(1.0);
-                                ui.image((t.id(), sz * k));
-                                ui.label(format!("F{f:02}"));
+                                match self.views.get(f as usize - 1).and_then(|v| v.tex.as_ref()) {
+                                    Some(t) => { let sz = t.resolution_vec2(); ui.image((t.id(), sz * (120.0 / sz.x.max(1.0)))); }
+                                    None => { ui.allocate_space(egui::vec2(120.0, 80.0)); }
+                                }
+                                ui.label(RichText::new(format!("F{f:02}")).strong());
+                                ui.label(RichText::new(st.label()).color(state_color(st)).small());
+                                if waiting == Some(f) { ui.label(RichText::new("scanner waiting").color(Color32::LIGHT_RED).small()); }
                             });
+                        }).response.interact(egui::Sense::click());
+                        if r.clicked() { click = Some(f); }
+                    }
+                });
+            });
+            if let Some(f) = click { if adjusting { self.selected = f; } }
+
+            // adjust view for the selected frame
+            if adjusting {
+                ui.separator();
+                let f = self.selected;
+                let st = states.get(f as usize - 1).copied().unwrap_or(FrameState::Pending);
+                let editable = matches!(st, FrameState::Prescanned | FrameState::Adjusting);
+                ui.horizontal_top(|ui| {
+                    if let Some(t) = self.views[f as usize - 1].tex.clone() {
+                        let sz = t.resolution_vec2(); ui.image((t.id(), sz * (400.0 / sz.x.max(1.0))));
+                    }
+                    ui.vertical(|ui| {
+                        ui.heading(format!("Frame {f}"));
+                        ui.label(RichText::new(if editable { "not confirmed" } else { "confirmed (locked)" }).color(state_color(st)).strong());
+                        let mut a = self.views[f as usize - 1].adjust;
+                        let before = a;
+                        ui.add_enabled_ui(editable, |ui| {
+                            ui.add(egui::Slider::new(&mut a.exposure_ev, -2.0..=2.0).text("Exposure / density (EV)"));
+                            ui.add(egui::Slider::new(&mut a.r_ev, -1.0..=1.0).text("Red balance (EV)"));
+                            ui.add(egui::Slider::new(&mut a.g_ev, -1.0..=1.0).text("Green balance (EV)"));
+                            ui.add(egui::Slider::new(&mut a.b_ev, -1.0..=1.0).text("Blue balance (EV)"));
+                            ui.horizontal(|ui| {
+                                if ui.button("Reset").clicked() { a = Adjust::default(); }
+                                if ui.button(RichText::new("Confirm  (Enter)").strong()).clicked() { self.views[f as usize - 1].adjust = a; self.confirm_selected(); }
+                            });
+                        });
+                        if a != before {
+                            self.views[f as usize - 1].adjust = a;
+                            if let Some(sh) = &self.shared { scanflow::mark_adjusting(sh, f, a); }
+                            self.render_tex(&ctx, f);
                         }
                     });
-                }
-                if !self.saved.is_empty() {
-                    ui.separator();
-                    ui.label("Written:");
-                    for p in &self.saved { ui.monospace(p.display().to_string()); }
-                }
-            });
+                });
+            }
+            if !self.saved.is_empty() {
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("saved").max_height(90.0).stick_to_bottom(true).show(ui, |ui| {
+                    for p in self.saved.iter().filter(|p| p.extension().map(|e| e != "json").unwrap_or(true)) { ui.monospace(format!("written {}", p.display())); }
+                });
+            }
         });
-        if self.busy { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
+        if self.busy || self.phase == Phase::Adjusting { ctx.request_repaint_after(std::time::Duration::from_millis(150)); }
     }
 }
 
 fn main() -> eframe::Result {
-    let opts = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]).with_title("SP500 Quick Scan (prototype)"), ..Default::default() };
+    let opts = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]).with_title("SP500 Quick Scan (prototype)"), ..Default::default() };
     let auto = std::env::var_os("SP500_GUI_AUTOSCAN").is_some();
     eframe::run_native("sp500-gui", opts, Box::new(move |cc| {
         let mut app = App::new();
-        if auto { app.connect(&cc.egui_ctx); app.auto = true; }
+        if auto { app.auto = true; app.connect(&cc.egui_ctx); }
         Ok(Box::new(app))
     }))
 }
