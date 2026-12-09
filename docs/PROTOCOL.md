@@ -1,0 +1,456 @@
+# Fujifilm Frontier SP500 ("Luke"): USB protocol specification (Phase 0)
+
+This was reconstructed from the Frontier XP software and the scanner firmware image found in the Frontier VM. None of those binaries are in this repo. The sources are listed in §0.
+
+Every statement carries one tag:
+
+- **[CODE]** means it was read from disassembly or decompilation. The function or address is cited.
+- **[DATA]** means it was read from a file. The file is cited.
+- **[ESTIMATE]** means it is inferred and must be confirmed on hardware. Each one has a validation step in ARCHITECTURE.md §6.
+
+UNKNOWN means we could not determine it at all. The entry then says how to find out.
+
+## 0. Sources (referenced by path only, never committed)
+
+| Artifact | Path in VM image | md5 |
+|---|---|---|
+| ScanMain.exe | `C:\Fujifilm\...\ScanMain.exe` (`$SP500_SCANMAIN`) | 4f645a6101ac2e76260b912691e84964 |
+| LukeUsbDrv.sys (WDM bulk driver, "NcBulk", 2005‑09‑05) | `D:\Fujifilm\Frontier\TOOL\UsbForScanner\` | a642ef763aefe842ddf1dbd2a95ce2ac |
+| LukeUsbDp.exe (lch dispatcher) | Frontier bin | ad775b5fbe71b5c8e9af206cb252f796 |
+| LukeUsbApi.dll (client API) | Frontier bin | 54e8185d0a1ce8ba10310e8e2aabbab3 |
+| nnSystem_PC.exe (nn router, USB gateway, scansdlt) | Frontier bin | 79654403238ced83944e01dc6c51c254 |
+| Ez2DtmApp.exe (bulk data transfer manager) | Frontier bin | 4e2fbfada1f201bb01d9327c6e3c2cd8 |
+| Ez2LoaderPc.dll (firmware download client) | Frontier bin | 7e65dbbbd1a5fd8d02b7e58e160cc47a |
+| PPC25 firmware `.cbf`, unpacked to a VxWorks 5.4.2 PowerPC image loaded at 0x10000 (`fw` below) | `D:\Fujifilm\...\PPC25*.cbf` | n/a (see findings FIRMWARE_CBF.md) |
+| LUKEUSBDRV.INF | `C:\WINDOWS\inf\` | n/a |
+| SYSTEM registry hive | `C:\WINDOWS\system32\config\SYSTEM` | n/a |
+
+Firmware addresses (`fw 0x…`) are virtual addresses in the unpacked PPC image. The symbol names come from the VxWorks symbol table embedded in the image.
+
+## 1. Transport
+
+| Item | Value | Tag |
+|---|---|---|
+| Bus | USB 2.0, **High‑Speed required** | [CODE] LukeUsbDp FUN_004044c0 returns 480 only if pipe‑1 wMaxPacketSize = 512; FUN_00401740 logs error 0x1c26 otherwise |
+| VID / PID | **0x04CB / 0x6121** | [DATA] INF `USB\VID_04CB&PID_6121`; hive `Enum\USB\Vid_04cb&Pid_6121` (4 instances); fw device descriptor @ fw 0x167428 |
+| bcdDevice | 0x0100 | [DATA] hive `Rev_0100`, descriptor |
+| Re‑enumeration after firmware load | **none**: the only PID ever seen | [DATA] hive |
+| Device class | FF/00/FF; interface FF/00/00 | [DATA] descriptor, hive CompatibleIDs `USB\Class_ff&SubClass_00&Prot_00` |
+| EP0 max packet | 64 | [DATA] descriptor |
+| String descriptors | none (iManufacturer = iProduct = iSerial = 0); LangID 0x0409 present | [DATA] |
+| Config | 1 configuration, total length 0x35, self‑powered (0xC0), bMaxPower = 1 (2 mA) | [DATA] fw 0x167428 (HS), 0x167484 (FS) |
+| Setup class GUID | {EB40A4CF-0404-44CE-AD40-C749C227E3F9}, "USB Scanner Devices (SP500)" | [DATA] INF; [CODE] same GUID used as the device‑interface GUID, LukeUsbDp VA 0x4055f8 |
+| XP driver | LukeUsbDrv.sys 1.5.4.22 (DriverVer 09/05/2005), MaximumTransferSize 0x4000 | [DATA] INF |
+| Scanner‑side USB controller | PCI 0x136B:0xFF03 on the PPC's PCI bus | [CODE] fw PCI probe |
+| Number of scanners per PC | 2 (`FilmScannerLUKE_1/_2`) | [DATA] LUKEON.reg |
+
+The FireWire strings (`1394LchOpen`, 1394Setting.exe) are leftovers from the EZ2/printer code base. They are not part of the SP500 path. [CODE]
+
+### 1.1 Endpoints (interface 0, alt 0)
+
+The pipe index equals the order of the endpoint descriptors. LukeUsbDrv opens `\\?\<devpath>\INTERFACE_0x00\PIPE_0x0N`.
+
+| Pipe | EP | Type | HS / FS max packet | Use | Tag |
+|---|---|---|---|---|---|
+| 0 | 0x01 | bulk OUT | 512 / 64 | large payload OUT (after lch type‑2 announce) | [DATA] desc, [CODE] LukeUsbDp FUN_00401bb0 |
+| 1 | 0x82 | bulk IN | 512 / 64 | large payload IN, read in 1 MiB chunks | [CODE] FUN_00401f90 |
+| 2 | 0x03 | bulk OUT | 512 / 64 | lch headers and inline messages OUT | [CODE] |
+| 3 | 0x84 | bulk IN | 512 / 64 | lch headers and inline messages IN; reader thread FUN_004029a0 reads ≤ 0x1008 bytes with INFINITE timeout | [CODE] |
+| 4 | 0x85 | interrupt IN | 8 / 8, bInterval 8 | **not opened by LukeUsbDp**; purpose UNKNOWN (capture it, see H3) | [DATA]/[CODE] |
+
+### 1.2 XP kernel driver IOCTLs (for reference only; WinUSB replaces them)
+
+These are [CODE], from LukeUsbDrv dispatch near 0x12268. Device type is 0x22.
+
+| IOCTL | Meaning |
+|---|---|
+| 0x220000 | driver version (0x01050905) |
+| 0x220004 | GET_DESCRIPTOR (URB function 0x0B; 4‑byte input: type, index, langid) |
+| 0x220008 | reset device [ESTIMATE] |
+| 0x22000c | abort/reset pipe, by index |
+| 0x220010 | get value |
+| 0x220018 | zero‑length‑OUT flag / buffer allocation |
+| 0x22001c | version string |
+| 0x220020 | USBDI version |
+| 0x220024 | 1‑byte op |
+| 0x220028 | 2‑byte op |
+| 0x220030 | device state |
+| 0x222100 + 0x222104 | vendor control transfer: an 8‑byte setup packet followed by data |
+
+The logical protocol never needs vendor control requests. [CODE] No control‑transfer call appears on the LukeUsbDp lch path. Whether the firmware download uses them is UNKNOWN; see §4.
+
+## 2. Layer 1: logical channels ("lch")
+
+Four logical channels (0–3) are multiplexed over pipes 0–3. [CODE] PC side: LukeUsbDp FUN_00401bb0 (write) and FUN_00401f90 (read). Device side: fw gCtlUsbInit 0x236b8 and gCtlUsbTask 0x23be4, which use the same 0x1008 buffer, 4 lch and header types 1/2/3.
+
+### 2.1 Header (8 bytes, on pipe 2 / pipe 3)
+
+```
+byte 0   lch index 0..3
+byte 1   type
+byte 2   sequence number (per channel, incremented by the sender for each message, wraps at 8 bits)
+byte 3   0
+byte 4-7 length, big-endian u32
+```
+
+| Type | Meaning | Tag |
+|---|---|---|
+| 1 | Inline: payload (≤ 0x1000 bytes) follows the header in the **same** bulk transfer | [CODE] |
+| 2 | Large announce: payload of `length` bytes follows on the data pipe once the peer acks | [CODE] |
+| 3 | Ack: `length` echoes the accepted byte count; `seq` echoes the message | [CODE] |
+| 4 | Ack, receiver buffer smaller than the message (truncated); the PC maps it to 0x21200014 | [CODE] |
+| 5 | "waiting": an internal LukeUsbDp state; whether it is seen on the wire is UNKNOWN | [CODE]/[ESTIMATE] |
+| 6 | handled in the LukeUsbDp switch; meaning UNKNOWN | [CODE] |
+
+### 2.2 Sequences [CODE]
+
+These come from FUN_00401bb0 / FUN_00401f90.
+
+- **Write, len ≤ 0x1000:** send `hdr(type 1)+payload` on pipe 2, then wait on pipe 3 for `hdr(type 3, same lch, same seq)`.
+- **Write, len > 0x1000** (maximum 0x2000000): send `hdr(type 2)` on pipe 2, wait for the type‑3 ack, then send the payload raw on pipe 0.
+- **Read:** the pipe‑3 reader gets a header.
+  - On type 1 it copies the payload and answers type 3 (or type 4 if the buffer is smaller), echoing the length.
+  - On type 2 it answers with an ack, then reads `length` bytes from pipe 1 in chunks of 0x100000.
+  - The timeout is `len/((speed·0x4000)/480) + 0x1450` ms, with speed = 480.
+
+### 2.3 Channel assignment [CODE]
+
+| lch | Use | PC opener | Device opener |
+|---|---|---|---|
+| 0 | EDB messages (§3) | nnSystem_PC FUN_0040aa60 `LUKE_USBLchOpen(0,…)` | fw myDevOpen 0x299dc (UsbGway) |
+| 1 | DTM control (§6) | Ez2DtmApp `LUKE_USBLchOpen(1,…)` | fw GDTM_Initialize 0x497c0 (+0x238 = 1) |
+| 2 | DTM data, "low" | Ez2DtmApp `LUKE_USBLchOpen(2,…)` | fw GDTM (+0x398 = 2) |
+| 3 | DTM data, "high" | not opened by Ez2DtmApp | fw GDTM (+0x4c4 = 3) |
+
+### 2.4 PC API error codes [CODE] (LukeUsbApi / LukeUsbDp)
+
+| Code | Meaning |
+|---|---|
+| 0x21200001 | bad lch |
+| 0x21200003 | already open |
+| 0x21200004 | disconnected |
+| 0x21200005 | not open |
+| 0x21200009 | short read |
+| 0x2120000c | cancelled |
+| 0x2120000d | timeout |
+| 0x21200014 | short ack (type 4) |
+| 0x21200016 | parameter error |
+
+`LUKE_USBDpIsTargetStartup(lch, ms)` polls whether the device has opened its side of the channel.
+
+## 3. Layer 2: EDB messages ("nn system v2.1") on lch 0
+
+### 3.1 Frame [CODE]
+
+```
+u16 sid   source object id
+u16 did   destination object id
+u16 ec    event code
+u16 len   payload length
+u8  vp[len]
+padding to a multiple of 4: total = (len + 0xb) & ~3
+```
+
+- **Byte order: big‑endian on the wire.** [CODE] On the PC, nnSystem_PC FUN_0040aaf0 copies the EDB and calls FUN_0040a280(buf, 8), a 16‑bit swap of the 8‑byte header, before `LUKE_USBLchWrite`. FUN_0040ac30 swaps the header back after `LUKE_USBLchRead`. On the device, fw myDevWrite 0x29b40 and argwUsbGway_receive 0x296e0 read ≤ 0x1000 bytes and use them natively.
+- **The payload is not swapped by the gateway.** [CODE] Application payloads are swapped per ec inside ScanMain (§5.1). The nn‑router payloads (ec 0x1020, 0x1021, 0x9020, 0x9021) are swapped as u16 arrays by the gateway (FUN_0040a2f0).
+- **Response:** `ec_resp = (ec_req & 0x3fff) | 0x4000`. [CODE] fw repedb
+- **Indication:** `(ec & 0xc000) == 0x8000`. [CODE] fw; PC FUN_0040a2b0
+- ec 0x0001 means task start and 0x0002 means task terminate. [CODE] nnSystem FUN_00409220; fw nn objects
+
+### 3.2 Gateway / routing ECs
+
+| ec | Meaning | Tag |
+|---|---|---|
+| 0x1020 | resolve route: payload is a 0‑terminated u16 list of oids; the receiving gateway handles it in nnRoute_resolveRoute | [CODE] fw argwUsbGway_receive; PC FUN_0040a7b0 / FUN_00409220 |
+| 0x1021 | notify route (nnRoute_notifyRoute) | [CODE] |
+| 0x1022 | route‑internal; filtered out by PC FUN_0040a2b0 | [CODE] |
+| 0x3061 → 0x7061 | USBGW ENTRY: register for connection state; ScanMain sends `(did 0x1053, len 0xc)` | [CODE] ScanMain; fw UsbGway |
+| 0xb062 / 0xb063 | USB connection state indication | [CODE] |
+| 0x8001 / 0x8002 | PC gateway open / close (local only) | [CODE] |
+| 0x9020 / 0x9021 | forward with u16‑swapped payload | [CODE] |
+| 0x9022 | forward a referenced EDB (pointer in vp); sent only if its did is not local | [CODE] |
+| 0x8020 | nn send error notification | [CODE] fw edb_notifySendError |
+
+**Open point:** the exact handshake on link‑up. At `LUKE_USBDpIsTargetStartup` both sides exchange 0x1020 lists of their local oids. That sequence is [ESTIMATE]; capture it in P1 (H2).
+
+### 3.3 Object ids (oid) [DATA] fw object table 0x166db0–0x167044
+
+**PC side** [CODE]:
+
+| oid | Object |
+|---|---|
+| 0x3101 | ScanMain (normal) |
+| 0x3102 | ScanMain maintenance |
+| 0x1053 | PC USB gateway |
+| 0x1033 | PC scansdlt loader |
+
+**Scanner side:**
+
+| oid | Object | Role |
+|---|---|---|
+| 0x3201 | gmb_main | **application entry for all requests** |
+| 0x3202 | GMB_IMCR | |
+| 0x3c01 | GMB_GTLM | |
+| 0x3301 | sk0_main | scan engine |
+| 0x3302 | sk0_gia | DSP |
+| 0x3303 | sk0_log | |
+| 0x3304 | sk0_brg | |
+| 0x3305 | Rsc_Satu | |
+| 0x3401 | CyMain | carrier |
+| 0x3402 | Rsc_Cy | |
+| 0x3030 | loader_load | `-b1 -a0xffc00000`, flash at 0xFFC00000 |
+| 0x3031 | loader_boot | |
+| 0x3032 | Cxx_load | |
+| 0x3053 | UsbGway | |
+| 0x3012 | adam12 | |
+| 0x3013 | eve | |
+| 0x3014 | pingserv | |
+| 0x3020 | trcserv | |
+| 0x3021 | rtcsrv | |
+| 0x3040 | TestTsk | |
+
+## 4. Initialisation and firmware download
+
+### 4.1 Observed host sequence (ScanMain / Ez2LoaderPc) [CODE]
+
+1. Open lch 0 (nnSystem_PC) and wait for `LUKE_USBDpIsTargetStartup(0, …)`.
+2. Send `(0x3101 → 0x1053) ec 0x3061 len 0xc` (USBGW ENTRY) and wait for 0x7061.
+3. Version check: ScanMain FUN_0043eb40 compares the installed `.cbf` versions with the versions reported by the unit. [CODE] The query is `loader_load_getVerStr` on the device. Which ec carries it (0x1090 to 0x3030, or 0x1077 to 0x3031, both len 0) is [ESTIMATE]. Both are sent by ScanMain and are present in the swap table with an empty layout.
+4. If a version differs, run LukeLoaderPcDownLoad. The **download order is PPC25 → DSP25 → H8S25** [CODE] (ScanMain). CYA25, the AF unit firmware, is handled separately.
+   - Send a local IPC EDB `{0x3801, did 0x1033, ec 0x3000, len 0x82}` with payload `{u16 kind, char path[128]}`. `kind` = 0x3032 if the file name starts with 'H' (H8S), else 0x3030. [CODE] Ez2LoaderPc FUN_10001630
+   - Wait for ec 0x7000 with status 0. The timeout is 1,200,000 ms. [CODE]
+   - The **transfer itself is done by scansdlt inside nnSystem_PC** (`loader_CIF_cmm.cpp`). It talks to the device's loader_load (0x3030) or Cxx_load (0x3032), whose functions are erase / startDownload / loadProg / endDownload / startupTarget / getVerStr.
+   - **The wire format of that transfer is UNKNOWN.** Determine it from a USBPcap trace of a forced re‑download (H6), or by decompiling nnSystem_PC `loader_*`.
+5. LukeLoaderPcTargetStart sends `did 0x3030, ec 0x1071, len 0x90`, with the first u16 = 0x0100. It waits for 0x5071 with status 0 (timeout 60 s). [CODE] **Note:** 0x5071 = 0x1071 | 0x4000 confirms the response rule.
+6. The firmware is stored in flash on the scanner, at 0xFFC00000 for loader_load. A **native driver does not need to download firmware** as long as the flash is intact. [ESTIMATE, strong] The PID never changes and the download only runs on a version mismatch.
+7. Application power‑on: PWRON (§5) → INITIALIZE.
+
+## 5. Layer 3: application ECs (PC 0x3101 ↔ gmb_main 0x3201)
+
+### 5.1 Payload byte order and field widths: [CODE], full coverage
+
+ScanMain converts every payload with two per‑ec dispatchers:
+
+- send side: `0x004035c0(ec, data)`
+- receive side: `0x00401fd0(ec, &logid, &lvl, &cat, data)`
+
+Each case calls a field‑swapping routine. Examples: `0x403c50` swaps the leading u16 pair, `0x401f90` = bswap32, and `0x403ce0` swaps a 4×u32 block.
+
+We **emulated both dispatchers** (Unicorn, `tools/payload_layout_emu.py`) on every ec from 0x1000 to 0xBFFF. The resulting field maps are in `tools/payload_layouts.txt` and `src/layouts.rs`: 54 send‑side and 54 receive‑side ECs. Bytes that are not swapped are byte arrays (strings and tables). So:
+
+- **All payloads are big‑endian.** [CODE]
+- **Every application payload starts with `u16 src_oid, u16 dst_oid`.** For example, PRESCAN is built as `{0x3101, 0x3201, u32 …}` (ScanMain FUN_0041d430). The firmware handlers read u32 fields from EDB+0x0c, which is payload+4. [CODE]
+- Responses start with `u16, u16, u32 result`. The result is presumably 0 = OK. [ESTIMATE] The PC compares it with 0 before using the rest.
+
+### 5.2 Request table (PC → 0x3201)
+
+In the table below, **Layout** is the payload offset:width list from the emulation [CODE], and "u32×N @a" means N consecutive u32 starting at a. Lengths come from the ScanMain `FUN_0040a630(ec, logid, len, data)` call sites [CODE]. Names come from the firmware symbols `Gsgb_RcvSpReq_<NAME>` and the zSGB state classifiers 0x77ed0 / 0x77fd0 / 0x782b4. [CODE]
+
+| ec | Name | Req len | Layout | Resp ec / len | Resp layout |
+|---|---|---|---|---|---|
+| 0x3101 | PWRON | 4 | u16 u16 | 0x7101 / 0x4c (fw also sends 0xb2ff) | u16 u16 u32 u32 (rest bytes) |
+| 0x3102 | INITIALIZE | 0x24 | u16 u16 u32×7 @4, u16 @0x20 | 0x7102 / 8 | u16 u16 u32 |
+| 0x3103 | POFFCHK | 4 | u16 u16 | 0x7103 / 8 | u16 u16 u32 |
+| 0x3104 | RUNNINGLOG | 4 | u16 u16 | 0x7104 / 0xb0 | mixed u32/u16, see layouts.rs |
+| 0x3106 | AF_EXECUTION | 0x1c | u16 u16 u32×6 | 0x7106 / 0xc | u16 u16 u32 u32 |
+| 0x3107 | RTSCAN_EXECUTION | 0x28 | u16 u16 u32×9 | 0x7107 / 8 | |
+| 0x3108 | RTSCAN_DENSCHG | 0xc | u16 u16 u32×2 | 0x7108 / 8 | |
+| 0x3109 | GET_RTSCAN | 4 | u16 u16 | 0x7109 / 0x24 | u16 u16 u32×8 |
+| 0x310a | RTSCAN_COMPLETION | 4 | u16 u16 | 0x710a / 8 | |
+| 0x310b | MAG_MOVE | 8 | u16 u16 u32 | 0x710b / 8 | |
+| 0x310c | **PRESCAN_EXECUTION** | 0x40 | u16 u16 u32×15 | 0x710c / 0x14 | u16 u16 u32×4 |
+| 0x310d | PRESCAN_CANCEL | 4 | u16 u16 | 0x710d / 8 | |
+| 0x310f | REPRESCAN_EXECUTION | 0x38 | u16 u16 u32×13 | 0x710f / 0x16c | u32×18 @4, bytes 0x4c–0x163, u32×2 @0x164 |
+| 0x3110 | **FINESCAN_EXECUTION** | 100 | u16 u16 u32×24 | 0x7110 / 0x4c | u16 u16 u32×18 |
+| 0x3111 | FINESCAN_CANCEL | 0x10 | u16 u16 u32×3 | 0x7111 / 0x14 | |
+| 0x3112 | FIRST_PRESCAN_EXECUTION | 0xd4 | u16 u16 u32×52 | 0x7112 / 0x14 | |
+| 0x3113 | FIRST_PRESCAN_CANCEL | 4 | u16 u16 | 0x7113 / 8 | |
+| 0x3116 | FIRST_REPRESCAN_EXECUTION | 0x80 | u16 u16 u32×31 | 0x7116 / 0x1a4 | |
+| 0x3117 | FIRST_PRESCAN_COMPLETION | 0x10 | u16 u16 u32×3 | 0x7117 / 0x24 | |
+| 0x3118 | FIRST_FINESCAN_CANCEL | 4 | u16 u16 | 0x7118 / 8 | |
+| 0x3119 | FILMEJECT | 4 | u16 u16 | 0x7119 / 8 | |
+| 0x311a | **SCANNERCORRECT** (calibration) | 8 | u16 u16 u16 u16 | 0x711a / 8 | |
+| 0x311b | FRAME_EXECUTION | 4 | u16 u16 | 0x711b / 0x1c | u16 u16 u32×6 |
+| 0x311c | FRAME_CANCEL | 4 | u16 u16 | 0x711c / 8 | |
+| 0x311d | FRAME_DECISION | 4 | u16 u16 | 0x711d / 0x14 | |
+| 0x3120 | FRAME_MAGNET (MAGNET_INFO) | 0xc | u16 u16 u32 u16 u16 | 0x7120 / 8 (fw handler mentions 0x120) | |
+| 0x3121 | MEMORY_REF | 4 | u16 u16 | 0x7121 / 0x10 | |
+| 0x3122 | (unnamed) | 0x28 | u16 u16, bytes 4–0x23, u32 @0x24 | 0x7122 / 8 | |
+| 0x3126 | (unnamed) | 4 per swap table (0x24 at a call site) | u16 u16 | 0x7126 / 8 | |
+| 0x312b | CHANGE_MODE | 8 | u16 u16 u32 | 0x712b / 8 | |
+| 0x3130 | WRT_MODE | 0x10 | u16×8 | 0x7130 / 8 | |
+| 0x3134 | REPRESCAN_CANCEL | 0xc | u16 u16 u32×2 | 0x7134 / 0x10 | |
+| 0x3135 | FIRST_REPRESCAN_CANCEL | 0xc | u16 u16 u32×2 | 0x7135 / 0x10 | |
+
+The **maintenance object** (0x3102 → 0x3201) has these ECs [CODE]: 0x312c, 0x312e, 0x312f, 0x3131 SINGLESCAN, 0x3132 MNT_PRESCAN (0x44), 0x3133 MNT_FINESCAN and 0x3137 MNT_SN. The firmware handlers are Gsgb_RcvSpReq_MNT_* at 0x74db8–0x75ffc. They are not in ScanMain's swap table, because the maintenance tool converts them itself. [ESTIMATE]
+
+**Pass‑through ECs** are ECs ScanMain sends via 0x3201 that are routed to the carrier or sk0 [CODE swap table; ESTIMATE on routing]: 0x3390, 0x33c6, 0x340b (CY_FLM_PRS), 0x3440, 0x3493, 0x7124/0x7125/0x7128 (replies to scanner requests), 0xb123, 0xb127, 0xb136, 0xb138, 0xb139, 0xb387 (BT_CANCEL), 0xb389, 0xb38a, 0xb411 (MODE_SET_INF) and 0xb440.
+
+### 5.3 Scanner → PC
+
+| ec | Name | Len | Layout [CODE] | Notes |
+|---|---|---|---|---|
+| 0xb105 | STATE | 0x44 | u16×4, bytes 8–0x13, u16×17 @0x14, u32×3 @0x38 | state broadcast |
+| 0xb10e | **PRESCAN_COMPLETION** | 0x188 | u32×18 @4; **bytes 0x4c–0x163 (280 bytes, opaque)**; u16 u16 @0x164; u32×6 @0x168; u16 u16 @0x184 | per‑frame prescan result |
+| 0xb114 | FIRST_BASEDENSITY | 0x2c | u32×10 @4 | film base density [ESTIMATE on meaning]; compare ScanMain `dwBaseDensityR/G/B` + `Src` |
+| 0xb115 | FIRST_PRESCAN_COMPLETION | 0x1b4 | like 0xb10e, plus u32×17 @0x168 | |
+| 0xb11e | FILM_135 | 8 | u16×4 | DX/135 film detected [ESTIMATE] |
+| 0xb11f | FILM_240 | 0x18 | u16 u16 u32 u32 u16×6 | IX240 magnetic info [ESTIMATE] |
+| 0xb129 / 0xb12a | MESSAGE display / clear | 8 | u16×4 | |
+| 0xb305, 0xb494 | (unnamed) | 8 | u16×4 | |
+| 0x3124 | scanner request | 4 | u16 u16 | the PC answers 0x7124 |
+| 0x3125 | scanner request | 0x34 | u16 u16, bytes, u32×4 @0x24 | the PC answers 0x7125 |
+| 0x3128 | **UPLOAD** request | 0x3c | u16 u16, bytes 4–0x23 (file‑name‑like), u32×6 @0x24 | the PC answers 0x7128; fw Gsgb_SendSpReq_UPLOAD 0x770e8 builds a name from 3‑char codes and sizes 0x184/0x30 |
+| 0x3119 | interrupt film eject | 4 | | |
+
+### 5.4 Known field semantics
+
+**PRESCAN_EXECUTION (0x310c)** [CODE builder ScanMain FUN_0041d430 + fw parser 0x6fde0]. Offsets are payload offsets.
+
+| Off | Source (ScanMain) | Destination (fw) | Meaning |
+|---|---|---|---|
+| 0x00 / 0x02 | 0x3101 / 0x3201 | n/a | src / dst oid |
+| 0x04 | cond[0] | not read by the parser | frame / job id [ESTIMATE] |
+| 0x08 | cond[0x12] | DAT_0031bfa2 (also written by AF_EXECUTION +0x0c) | UNKNOWN |
+| 0x0c–0x18 | cond[1..4] | DAT_0031bf54..5a | area / rectangle? [ESTIMATE] |
+| 0x1c–0x28 | cond[9..12] | DAT_0031bf5c..62 | UNKNOWN |
+| 0x2c | `(g_499b18 << 5) \| g_499b64` | DAT_0031bf0a | packed mode bits; UNKNOWN |
+| 0x30–0x3c | ScanCond +0x24..+0x30 | DAT_0031bf64..6a | UNKNOWN |
+
+**FINESCAN_EXECUTION (0x3110)** [CODE fw 0x7001c / 0x70120]:
+
+- The whole 100‑byte payload is stored in a per‑frame table: base 0x2f61a0, 0x530 bytes per frame, 2 sub‑slots of 0x298.
+- +0x08 is the frame number (−1 → slot 98, −2 → slot 99).
+- +0x60 is the sub‑slot.
+- +0x0c is a flag word. Bits 0x400 / 0x800 / 0x1000 / 0x2000 select internal mode 0 / 1 / 2 / 3 (DAT_0031bf80). This is **probably the resolution or scan mode** [ESTIMATE].
+- +0x14..0x20 and +0x28..0x34 are two groups of 4×u32, probably rectangles [ESTIMATE].
+- +0x24 ∈ {1, 2, 3} maps to 0 / 1 / 2.
+- +0x10, +0x3c, +0x44..+0x5c are copied to sk0 (SK_FINSCAN 0x3309, len 0x20, and SK_H_FINSCAN 0x330a, len 0x38).
+
+**AF_EXECUTION (0x3106)** [CODE fw 0x6fb84]:
+
+| Off | Destination | Notes |
+|---|---|---|
+| +0x04 | Gsgb_SkSendInf | |
+| +0x08 | DAT_0031bf0a | same global as PRESCAN +0x2c |
+| +0x0c | DAT_0031bfa2 | |
+| +0x10 | frame | 0 = none, −1/−2 special |
+| +0x14 | DAT_0031a3a8 | |
+| +0x18 | DAT_0031bffe | |
+
+**INITIALIZE (0x3102)** [CODE fw 0x77000]:
+
+- First, the firmware turns the LED state on (Gsgb_SendSk_Led_STATE(0, 2) → sk0 ec 0xb38b).
+- +0x04 → DAT_0031bffc.
+- +0x08 → DAT_0031c000.
+- +0x0c..+0x1b: 16 bytes copied raw. Note that the layout swaps them as u32, so they are four u32.
+- +0x1c..+0x23: 8 bytes raw. The layout swaps +0x1c as u32 and +0x20 as u16.
+
+**SCANNERCORRECT (0x311a)**: `u16 src, u16 dst, u16 a, u16 b`. It triggers the dark/bright calibration path in sk0, which uses GIA 0x40B/0x40E (dark), 0x40C/0x40F (bright) and 0x40D/0x415 (DC offset). The meaning of a/b is UNKNOWN. [CODE layout; ESTIMATE purpose]
+
+## 6. Layer 3b: DTM bulk data (lch 1 control, lch 2/3 data)
+
+- **Control messages** on lch 1 are arrays of **big‑endian u32**. [CODE] Ez2DtmApp FUN_00403360 swaps every u32; fw GDTM_ControlCommandRecv 0x491f8 reads 0x28 bytes.
+- **Common header:** `[type, txid, status, body_len, body…]`. [CODE] Ez2DtmApp builders set w0 = type, w1 = FUN_00404370() (txid) and w3 = body length. Replies are checked for the expected type, the echoed txid and status == 0.
+
+| Type | Dir | Size | Content [CODE] | Meaning [ESTIMATE] |
+|---|---|---|---|---|
+| 1 | S→P | 0x14 | fw GDTM_DataWriteReqFunc: {1, id, 0, 4, channel} | ready to receive (PC→scanner write) |
+| 2 | P→S | 0x1c | {2, txid, 0, 0xc, tag, x, 2} | open / announce transfer |
+| 3 | S→P | 0x14 | fw GDTM_DataWriteEvtFunc: {3, id, status, 4, x} | write complete |
+| 4 | P→S | 0x28 | {4, txid, 0, 0x18, tag, a, b, block+1, 2, c} | read block request |
+| 5 | S→P | 0x14 | the PC waits for it after type 6 | read complete |
+| 6 | P→S | 0x20 | {6, txid, 0, 0x10, tag, a, block+1, 2} | release / commit block |
+| 7 | P→S | 0x1c | {7, txid, 0, 0xc, a, b, c} | query; reply type 8, result at +0x14 |
+| 8 | S→P | 0x14 | reply to 7 | |
+| 10, 12 | S→P | 0x10 | | UNKNOWN |
+
+- The data blocks are raw contents of firmware "CMM" memory blocks, addressed by tag and size. [CODE] fw GCMM_TagGet in GDTM_DataReadReqFunc 0x49a38: it checks that the requested size ≤ the block size, else error 0x20130008.
+- A block is sent on lch 2 ("low", fw task 0x2133) or lch 3 ("high", task 0x2134), selected by `channel − 2`. [CODE] The PC uses channel 2 only. [CODE]
+- **Image pixel format on the wire is UNKNOWN.** Host‑side frames in ScanMain are 16‑bit × 3 channels holding 12‑bit values. [CODE] (findings SCANMAIN_DENSITY.md) The byte order of the image payload (BE like everything else, or raw DMA order), the interleave and the row padding must be checked on hardware (H5).
+
+## 7. Lamp/LED, carrier, focus, exposure
+
+There are no direct host commands for these. All of them are driven inside the firmware by the high‑level ECs. [CODE] gmb_main sends the internal ECs below, which never appear on USB:
+
+**To sk0_main 0x3301:**
+
+| ec | Name | Len |
+|---|---|---|
+| 0x3301 | PWRON | |
+| 0x3302 | INIT | 0x24 |
+| 0x3303 | STARTUP | 0xc |
+| 0x3304 | MAGMOV | |
+| 0x3306 / 0x3307 | RTSCAN start / end | 0x34 / 4 |
+| 0x3308 | PRESCAN | 0x50 |
+| 0x3309 | FINSCAN | 0x20 |
+| 0x330a | H_FINSCAN | 0x38 |
+| 0x330b | H_REFSCAN | 0x38 |
+| 0x330c | SINGLESCAN | 0x1c |
+| 0x330e | AF | 0x28 |
+| 0x330f | END | |
+| 0xb38b | LED_STATE | 8 |
+| 0xb385 | SCAN_CANCEL | |
+| 0x33c2 | SN_MEASURE | |
+| 0x33c5 | MING_COMPENSATION | |
+
+**To CyMain 0x3401 (carrier):**
+
+| ec | Name | Len |
+|---|---|---|
+| 0x3401 | PWRON | 0xc |
+| 0x3402 | INI | |
+| 0x3405 | WRT_MOD | 0x14 |
+| 0x3407 | LOD_FLM (load film) | 0xc |
+| 0x3408 | DTC_FRM (detect frame) | |
+| 0x3409 | NXT_PRS (next prescan) | |
+| 0x340a | RES_PRS | 0x14 |
+| 0x340b | FLM_PRS | |
+| 0x340d | FLM_EJC (eject) | 10 |
+| 0x340e | RED_MAG (read magnetic) | |
+
+What this means on the host side:
+
+- **Lamp/LED:** switched on by INITIALIZE (LED_STATE). LED currents are per‑unit factory values stored on the unit (findings unit_led_cur.csv: for example unit 3163563 has R 67, G 150, B 135, IR 127). [DATA] There is no host‑side LED‑current command in the normal path. The maintenance "LED light‑level adjustment" uses MNT ECs [ESTIMATE].
+- **Carrier:** the firmware drives it. The host uses FRAME_EXECUTION / FRAME_DECISION / FILMEJECT / MAG_MOVE. The carrier type comes from LukeCtrl `updateCarrierKey` / `isExistCarrierKeyIf` [CODE export names].
+- **Focus:** AF_EXECUTION (0x3106) → sk0 SK_AF 0x330e. The CYA25 firmware belongs to the AF unit. [CODE]
+- **Exposure / gain:** computed in the firmware from the prescan (GIA 0x41A AD time, 0x421 high density). The host gets them back in the PRESCAN_COMPLETION fields. The PC‑side `PreFineInfo` names LightexpR/G/B, AdScale, … (findings prefineinfo_layout.csv) are probably derived from those fields [ESTIMATE].
+
+## 8. Calibration
+
+- **Dark:** the shutter closes and GIA 0x40B / 0x40E run. [CODE] (FIRMWARE_CBF.md, REPORT.md)
+- **White/bright:** GIA 0x40C / 0x40F with the diffusion box. [CODE]
+- **DC offset:** 0x40D / 0x415. [CODE]
+- **Host trigger:** SCANNERCORRECT 0x311a. [CODE name]
+- **PC‑side correction switches**: registry `…\Scanner\ScannerSS\{DarkRev, PixelRev, DensityRev, LightRev}`, bits 0–3. [CODE] ScanMain FUN_0045b940; findings darkrev_flag_bits.csv. These flags go into a request payload; which field is [ESTIMATE]. The PRESCAN packed word +0x2c is a candidate. **Turning them off is the route to linear raw data** (H7).
+
+## 9. Prescan vs fine scan, resolution
+
+- **Prescan:** PRESCAN_EXECUTION (or FIRST_PRESCAN_EXECUTION for the first frame of a roll; it is longer, 0xd4, and also produces FIRST_BASEDENSITY). The result arrives as indication 0xb10e (0xb115), and the image arrives through DTM. [CODE]
+- **Fine scan:** FINESCAN_EXECUTION. The mode bits in +0x0c select among 4 internal modes. [CODE] Their mapping to the SP500 output sizes (for example S/M/L sizes; GetPreScanPpch and ConvGiaPIXtoMM in ScanLib) is [ESTIMATE].
+- The firmware has a honeycomb **pixel‑shift** path (H_FINSCAN 0x330a / H_REFSCAN 0x330b; SCcore `doChidori_*` assembles the planes on the PC). So a "fine" scan may arrive as **several sub‑frames that the host must interleave** (UNKNOWN; H5).
+
+## 10. Status / error codes
+
+| Source | Codes |
+|---|---|
+| lch / API | §2.4 [CODE] |
+| DTM | 0x20130008 (size mismatch), 0x20130009 [CODE] |
+| EDB response | `u32 result` at payload +4 [CODE position; ESTIMATE that 0 = OK] |
+| Timeouts | nn ec 0x32fe [CODE] |
+| ScanMain log IDs | the receive dispatcher returns a log id (0x515–0x56a), level and category per ec, see `tools/payload_layouts.txt` / `swapemu` meta; usable for matching against the XP logs |
+
+## 11. Completeness summary
+
+| Area | Status |
+|---|---|
+| USB identity and endpoints | **complete** [DATA] |
+| lch framing | **complete** [CODE, both sides] |
+| EDB framing and byte order | **complete** [CODE] |
+| App EC numbers, names, lengths, field widths | **complete for everything ScanMain uses** [CODE] (54 send + 54 receive) |
+| Field semantics | partial: PRESCAN / FINESCAN / AF / INITIALIZE offsets traced into firmware globals; human meaning mostly [ESTIMATE] |
+| DTM control | header and types [CODE]; field meaning [ESTIMATE] |
+| Image wire format | UNKNOWN (H5) |
+| Link‑up route handshake (0x1020/0x1021) | partial [CODE]; exact sequence [ESTIMATE] (H2) |
+| Firmware download wire protocol | UNKNOWN; probably unnecessary (H6) |
+| Interrupt EP 0x85 | UNKNOWN (H3) |

@@ -1,0 +1,67 @@
+# What the native‑driver work tells us about simulating the SP500 in spektrafilm
+
+Tags: [CODE] / [DATA] / [ESTIMATE]. Earlier VM findings live in `/workspace/frontier-vm/findings/` and are cited by file name. This document does not modify `/workspace/spektrafilm`.
+
+## 1. Signal chain as the hardware sees it
+
+1. **Light source:** R/G/B/IR LED arrays (R 15, G 20, B 20, IR 38 LEDs) behind a diffusion box, temperature‑controlled to 40 °C. Each channel is exposed separately (field‑sequential) onto a **monochrome** Super CCD Honeycomb area sensor (3.2 MP) with piezo pixel shift. [DATA] REPORT.md (service manual)
+   - → In spektrafilm, model the scanner as **4 narrow‑band LED spectra × film transmittance × one mono sensor spectral response**, not as an RGB‑filter camera.
+   - Channel crosstalk comes only from LED spectral width and the film dyes' overlap, not from a Bayer CFA.
+2. **Per‑unit LED drive currents** are stored on the unit. The three units seen are:
+
+   | Unit | R | G | B | IR |
+   |---|---|---|---|---|
+   | 3160040 | 71 | 105 | 140 | 112 |
+   | 3163030 | 78 | 140 | 170 | 135 |
+   | 3163563 | 67 | 150 | 135 | 127 |
+
+   [DATA] unit_led_cur.csv, sp500_units.json. The drive is set at the factory to balance the channels. → Unit‑to‑unit color differences are real and per‑unit. The simulation should expose a per‑unit "LED balance" parameter rather than one fixed scanner.
+3. **On‑device dark and bright (shading) correction** before any data leaves the scanner: GIA 0x40B/0x40E dark with the shutter closed, 0x40C/0x40F bright, 0x40D/0x415 DC offset. [CODE] FIRMWARE_CBF.md; PROTOCOL §8
+4. **On‑device log conversion** (dsp25): `code = clamp(round(-1024·log10(n) + 4623.21), 0, 4095)`. [CODE] FIRMWARE_CBF.md
+   - That is **1024 codes per decade of transmittance = 1024 codes per 1.0 D**, 12‑bit.
+   - The offset 4623.21 puts n = 10^(4623.21/1024) ≈ 32,730 at code 0. So the linear stage is a ~15‑bit count domain, and code 4095 corresponds to n ≈ 3.28.
+   - Total log range ≈ 4.0 D. [CODE‑derived]
+   - → In the simulation, quantise **in density space at 1/1024 D per code**, clipping at ≈ 4.0 D above the brightest point. This step is in our decoder (`src/decode.rs`, `dsp_log` / `dsp_log_inv`).
+5. **Host frames:** 16‑bit × 3, treated as 12‑bit (PrePre / FineKoryo), with the PreFine analysis at 10 bits. [CODE] SCANMAIN_DENSITY.md
+6. **Prescan‑driven exposure:**
+   - The firmware returns per‑frame results in PRESCAN_COMPLETION (0xb10e): 18 u32 fields, a 280‑byte opaque block, and 2+6+2 trailing fields. [CODE] layout from the emulation, PROTOCOL §5.3
+   - For the first frame of a roll it also sends FIRST_BASEDENSITY (0xb114, 10 u32). [CODE]
+   - These are the hardware's own **film‑base (orange mask) density** and **exposure** decisions [ESTIMATE on meaning]. The PC uses them as `dwBaseDensityR/G/B` and `PreFineInfo` LightexpR/G/B and AdScale. [CODE names] SCANMAIN_DENSITY.md
+   - → Once captured (H4), these give ground truth for how the SP500 sets exposure per frame. Today spektrafilm has to guess that.
+7. **The PC look pipeline** (FILM_END → GRAY_BALANCE → … → 12TO10 → STDTONE / COLOR3D) runs on top. It is already decoded in findings AUTO_EXPOSURE.md, BUS_SCALE_AND_12TO10.md and DRIVER_AND_UI.md.
+
+## 2. New findings from this phase
+
+| # | Finding | Tag | Use in spektrafilm |
+|---|---|---|---|
+| F1 | The scanner protocol has **no host‑side LED‑current or integration‑time command** in normal scanning. Exposure is decided in firmware from the prescan. | [CODE] PROTOCOL §7 | Model "scanner auto exposure" as a firmware stage with its own per‑frame gain, separate from the Frontier AE neural net (NegaAeParam). There are two AE layers: the firmware's (hardware light) and the PC's (density shift). |
+| F2 | All request/response payload layouts are known (54 + 54 ECs). The prescan result holds ~30 numeric fields plus a 280‑byte table. | [CODE] | One USB capture will reveal the actual per‑channel exposure / base‑density numbers for real negatives, the missing calibration data for the "2‑stop daylight gap" and "residual hue" issues noted in SCANMAIN_DENSITY.md. |
+| F3 | The 280‑byte opaque block in PRESCAN_COMPLETION (and REPRESCAN 0x710f / 0x7116) is not byte‑swapped, so it is u8 data. | [CODE] | Probably 8‑bit histograms or density summaries [ESTIMATE]. If so, it shows exactly which statistics the hardware computes for AE. |
+| F4 | Fine scan has 4 internal modes, selected by the flag bits 0x400/0x800/0x1000/0x2000. A honeycomb pixel‑shift path exists (H_FINSCAN / H_REFSCAN; host `doChidori_*`). | [CODE] | Resolution modes come from pixel‑shift sub‑frames. Real "sharpness / MTF" depends on mode. Model the MTF per mode (honeycomb sampling + piezo shift), not as a generic Bayer demosaic. |
+| F5 | Shading (dark / bright) is done on‑device before the log LUT. | [CODE] | Simulated scans should have **flat field and zero dark offset** in linear space before log. Residual noise is shot / read noise of the mono CCD, quantised at 1/1024 D. LukeFTS.ini sets an S/N limit of 21 dB and ND 0.4/1.0/1.4 linearity tests. [DATA] |
+| F6 | IR is a 4th LED channel (38 LEDs), separate from RGB; SCcore `doScratch` uses it. | [DATA]/[CODE] | Optional IR channel for dust simulation. Dye IR transparency matters. |
+| F7 | Optical magnification spec 0.581–0.587 (LukeFTS.ini). | [DATA] | Sets the CCD pixel pitch → film‑plane sampling, and therefore grain aliasing at each output size. |
+| F8 | Correction flags DarkRev / PixelRev / DensityRev / LightRev exist as host switches. | [CODE] | With these off (H7), the native driver can dump **linear, un‑normalised** data. That is the cleanest way to measure film dye densities on the real light source and fit spektrafilm's scanner spectral model. |
+
+## 3. Proposed spektrafilm "SP500 scanner" model (to fit once hardware data exists)
+
+```
+T(λ)  film spectral transmittance (from spektrafilm film model)
+S_c   = ∫ LED_c(λ)·T(λ)·Q_ccd(λ) dλ · k_c(unit)        c ∈ {R,G,B,IR}   [ESTIMATE structure]
+k_c   from LED_CUR (unit) × exposure from prescan AE (firmware)           [DATA]/[ESTIMATE]
+n_c   = flat-field(S_c) + noise(shot, read)                               [CODE: on-device shading]
+code  = clamp(round(-1024·log10(n_c) + 4623.21), 0, 4095)                 [CODE]
+→ 16-bit×3 transport → Frontier PC pipeline (already modelled)            [CODE]
+```
+
+Hardware data needed to fit it:
+
+- LED spectra: measure with a cheap spectrometer through the diffusion box.
+- CCD QE: assume a typical Sony/Fuji interline CCD [ESTIMATE].
+- One step‑wedge scan in linear mode (H7).
+
+## 4. Open questions that block the simulation
+
+1. Is the data that leaves the scanner log (dsp LUT applied) or linear when DensityRev = 0? (H5 / H7)
+2. What are the field meanings in PRESCAN_COMPLETION / FIRST_BASEDENSITY? (H4)
+3. What is the per‑mode sub‑frame structure of fine scans? (H5)

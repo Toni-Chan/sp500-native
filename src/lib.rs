@@ -1,0 +1,38 @@
+//! sp500-core: clean-room protocol core for the Fujifilm Frontier SP500 scanner.
+//!
+//! Layering (see docs/PROTOCOL.md):
+//!   USB bulk pipes -> `lch` (logical channel framing) -> `edb` (nn-system messages)
+//!   -> application event codes (`ec`) ; bulk image data via `dtm` on lch 1/2.
+//!
+//! Every constant here carries a provenance tag in its doc comment:
+//! [CODE] = read from disassembly/decompilation, [DATA] = read from a file,
+//! [ESTIMATE] = inferred, must be confirmed on hardware.
+pub mod ids;
+pub mod lch;
+pub mod edb;
+pub mod ec;
+pub mod layouts;
+pub mod payload;
+pub mod dtm;
+pub mod transport;
+pub mod mock;
+pub mod decode;
+pub mod tiff;
+pub mod calib;
+pub mod session;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Short { need: usize, got: usize },
+    BadHeader(&'static str),
+    TooLarge(usize),
+    UnknownEc(u16),
+    Timeout,
+    Device(u32),
+    Io(String),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+}
+impl std::error::Error for Error {}
+pub type Result<T> = std::result::Result<T, Error>;

@@ -1,0 +1,18 @@
+[package]
+name = "sp500-core"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room protocol core for the Fujifilm Frontier SP500 film scanner (USB VID 04CB / PID 6121)"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sp500-mock-demo"
+path = "src/bin/mock_demo.rs"
+
+[dependencies]
+# Intentionally empty: the core must build offline on Linux and Windows.
+# The Windows WinUSB backend (Phase 2) will add `windows` behind cfg(windows).
