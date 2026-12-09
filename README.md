@@ -14,7 +14,7 @@ The project is at **Phase 1**: a WinUSB/libusb backend (nusb), the `sp500-probe`
 ## Build and test
 
 ```
-cargo test --features gui                     # unit + mock end-to-end tests (19)
+cargo test --features gui                     # unit + mock end-to-end tests (20)
 cargo run --bin sp500-mock-demo               # Quick scan of one frame against the mock -> out/
 cargo run --features usb --bin sp500-probe -- probe --mock      # step-by-step probe vs mock
 cargo run --release --features gui --bin sp500-gui              # GUI (choose "Simulated")

@@ -192,7 +192,7 @@ impl App {
                                 scanflow::confirm(&sh, n, self.views[n as usize - 1].adjust);
                                 scanflow::confirm(&sh, n - 1, Adjust::default());
                                 self.selected = n - 2;
-                                let a = Adjust { exposure_ev: -0.3, r_ev: 0.15, g_ev: 0.0, b_ev: -0.15 };
+                                let a = Adjust::new(3, -2, 1, 2);
                                 self.views[n as usize - 3].adjust = a;
                                 scanflow::mark_adjusting(&sh, n - 2, a);
                                 self.render_tex(ctx, n - 2);
@@ -216,7 +216,16 @@ fn combo<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, v: &mut T, all: &[
     });
 }
 
+impl App {
+    fn set_adjust(&mut self, ctx: &egui::Context, f: u32, a: Adjust) {
+        self.views[f as usize - 1].adjust = a;
+        if let Some(sh) = &self.shared { scanflow::mark_adjusting(sh, f, a); }
+        self.render_tex(ctx, f);
+    }
+}
+
 impl eframe::App for App {
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
@@ -224,12 +233,28 @@ impl eframe::App for App {
         let n = self.cfg.frames;
         let adjusting = self.phase == Phase::Adjusting;
 
-        // keyboard: Enter confirms and advances, Left/Right move along the scan order (N..1)
+        // keyboard: Enter confirms and advances, Left/Right move along the scan order (N..1).
+        // Legacy Frontier keypad layout (keyctrltbl.csv: +C 4, +M 5, +Y 6, -C 7, -M 8, -Y 9, +D 3, -D 1, N 2).
         if adjusting && !ctx.egui_wants_keyboard_input() {
-            let (enter, left, right) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Enter), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)));
+            use egui::Key::*;
+            let mut bumps: Vec<(usize, i32)> = vec![];
+            let (enter, left, right) = ctx.input_mut(|i| {
+                let (enter, left, right) = (i.consume_key(egui::Modifiers::NONE, Enter), i.consume_key(egui::Modifiers::NONE, ArrowLeft), i.consume_key(egui::Modifiers::NONE, ArrowRight));
+                for (key, k, d) in [(Num4, 0, 1), (Num7, 0, -1), (Num5, 1, 1), (Num8, 1, -1), (Num6, 2, 1), (Num9, 2, -1), (Num3, 3, 1), (Num1, 3, -1), (Num2, 3, 0)] {
+                    if i.consume_key(egui::Modifiers::NONE, key) { bumps.push((k, d)); }
+                }
+                (enter, left, right)
+            });
             if enter { self.confirm_selected(); }
             if left && self.selected < n { self.selected += 1; }
             if right && self.selected > 1 { self.selected -= 1; }
+            let f = self.selected;
+            let st = states.get(f as usize - 1).copied().unwrap_or(FrameState::Pending);
+            if !bumps.is_empty() && matches!(st, FrameState::Prescanned | FrameState::Adjusting) {
+                let mut a = self.views[f as usize - 1].adjust;
+                for (k, d) in bumps { if d == 0 { a.d = 0; } else { a.bump(k, d); } }
+                self.set_adjust(&ctx, f, a);
+            }
         }
 
         egui::Panel::top("top").show(ui, |ui| {
@@ -352,19 +377,29 @@ impl eframe::App for App {
                         let mut a = self.views[f as usize - 1].adjust;
                         let before = a;
                         ui.add_enabled_ui(editable, |ui| {
-                            ui.add(egui::Slider::new(&mut a.exposure_ev, -2.0..=2.0).text("Exposure / density (EV)"));
-                            ui.add(egui::Slider::new(&mut a.r_ev, -1.0..=1.0).text("Red balance (EV)"));
-                            ui.add(egui::Slider::new(&mut a.g_ev, -1.0..=1.0).text("Green balance (EV)"));
-                            ui.add(egui::Slider::new(&mut a.b_ev, -1.0..=1.0).text("Blue balance (EV)"));
+                            egui::Grid::new("cmyd").num_columns(5).spacing([6.0, 6.0]).show(ui, |ui| {
+                                for (k, name) in [(0usize, "C  Cyan"), (1, "M  Magenta"), (2, "Y  Yellow"), (3, "D  Density")] {
+                                    let v: &mut i8 = match k { 0 => &mut a.c, 1 => &mut a.m, 2 => &mut a.y, _ => &mut a.d };
+                                    ui.label(name);
+                                    if ui.button(" - ").clicked() { *v = (*v as i32 - 1).clamp(-10, 10) as i8; }
+                                    ui.spacing_mut().slider_width = 150.0;
+                                    ui.add(egui::Slider::new(v, -10..=10).step_by(1.0).show_value(false));
+                                    if ui.button(" + ").clicked() { *v = (*v as i32 + 1).clamp(-10, 10) as i8; }
+                                    ui.label(RichText::new(format!("{:+}", v)).strong().monospace());
+                                    ui.end_row();
+                                }
+                            });
+                            let dd = a.density_rgb();
+                            ui.label(RichText::new(format!("Density change of the print: R {:+.3} D,  G {:+.3} D,  B {:+.3} D", dd[0], dd[1], dd[2])).small());
+                            ui.label(RichText::new("1 C/M/Y step = 0.036 D, 1 D step = 0.068 D.  + = darker print / more of that colour\n(e.g. +C adds cyan = removes red). Applied on the PC, not sent to the scanner.").small().weak());
+                            ui.label(RichText::new("Keys (legacy keypad): 4/7 = C +/-   5/8 = M +/-   6/9 = Y +/-   3/1 = D +/-   2 = D 0").small().weak());
                             ui.horizontal(|ui| {
                                 if ui.button("Reset").clicked() { a = Adjust::default(); }
                                 if ui.button(RichText::new("Confirm  (Enter)").strong()).clicked() { self.views[f as usize - 1].adjust = a; self.confirm_selected(); }
                             });
                         });
                         if a != before {
-                            self.views[f as usize - 1].adjust = a;
-                            if let Some(sh) = &self.shared { scanflow::mark_adjusting(sh, f, a); }
-                            self.render_tex(&ctx, f);
+                            self.set_adjust(&ctx, f, a);
                         }
                     });
                 });

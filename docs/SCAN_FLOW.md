@@ -46,9 +46,34 @@ Output: `<roll>_<YYYYMMDD>_F<NN>.jpg|tif|png` (NN = original frame number, never
 the sidecar `<same name>.json` (frame number, adjustments, renderer, geometry) and, if selected, `..._raw.tif`
 (unscaled 10-bit codes in 16-bit).
 
-Adjustments (GUI): exposure/density (EV) and R/G/B balance (EV), applied as a gain inside the simple positive
-conversion (`src/render.rs`: per-channel auto levels, invert for slides, gain, gamma 2.2) [ESTIMATE]. They are stored
-in the JSON; the raw TIFF is unaffected.
+### Adjustments: legacy C / M / Y / D keys (integers −10..+10)
+
+The adjust view has four integer controls **C, M, Y, D**, each −10..+10, step 1: a slider that snaps to integers, − / + buttons, and the legacy keypad
+(Frontier key table `Message/Us/keyctrltbl.csv`, same as the manual's keyboard picture: **4 = +C, 5 = +M, 6 = +Y, 7 = −C, 8 = −M, 9 = −Y,
+3 = +D, 1 = −D, 2 = N** (density 0); Enter confirms) [DATA]. The legacy manual allows up to 20 colour and 50 density steps; the range here is the owner's ±10.
+
+| Item | Value | Evidence |
+|---|---|---|
+| Key step width, negative master channel | C/M/Y = **8**, density Dc/Dm/Dy = **15** key units per click (reversal 4 / 8) | [DATA] SP500 condition setup manual ("Multiply each of the correction values by the Key Step Width Setup value", example 8 × 2 = 16); `Param/imgp/corrch-sys.dat` holds `15,15,15,8,8,8` |
+| Key unit → 12-bit hub code | offset = key · 10000 / K, K = 4296 (negative) ⇒ **2.328 codes per key unit** | [CODE] FdiaSetup FUN_100048f0 / FUN_10004444 |
+| Codes per 1.0 D | 12-bit hub **512**/D (negative); 10-bit scanner domain 256/D Normal (384 Hi) | [CODE] ScanMain FUN_0045ddc0 / FUN_0045e3c0; [ESTIMATE-strong] that the hub is 512/D |
+| **One C/M/Y click** | 8 · 2.328 = 18.6 hub codes = **0.0364 D** | step width [DATA] × unit [CODE]; D scale [ESTIMATE-strong] |
+| **One D click** | 15 · 2.328 = 34.9 hub codes = **0.0682 D** | same |
+| Channel mapping | C → R, M → G, Y → B (cyan dye absorbs red, …); per channel key = 8·(C/M/Y) + 15·D | [ESTIMATE] (complementary dyes; the DCMY array is summed per channel index 0/1/2 in FUN_100048f0, channel 0 = R elsewhere [CODE]) |
+| Sign | The key sum is **negated for Scnrng (negative)** before scaling [CODE, string at 0x1029c070 = "Scnrng"]. The hub carries negative density: higher code = denser negative = brighter print [ESTIMATE-strong]. So **+ = darker print**; **+C adds cyan to the print, i.e. removes red** [ESTIMATE from [CODE] sign + hub polarity; agrees with the manual's "+C: cyan is increased by 1 step"] |
+| D affects all channels? | **Yes, equally**: D is stored as three equal density components Dc/Dm/Dy added to C/M/Y per channel. So D = +1 shifts R, G and B by the same −0.068 D | [DATA] Dc/Dm/Dy step widths 15,15,15; [CODE] v_c = k[c] + k[c+3] (+k[c+6]) |
+| Sent to the scanner? | **No, host-side only.** The corrections live in PC image tags (`/LI/ImageEdit/current/imgCorr/setup/{balance/color, corrColor/color, corrColor/density}/tpCMY/{c,m,y}`, read by ImgSysMgr `SetFdiaDcmyCorr` → `CFdiaSetupUserPrm::SetDcmyCorrection(9 shorts)`) and are applied by the PC pipeline stage **DCMY**, a per-channel offset after DENSITY/BLSL and before CONTRAST. Neither the ScanMain FINESCAN builder (`CScnEvsPISend::RequestFineScan`) nor the firmware has a CMY/DCMY field or symbol | [CODE] tags/setter/stage; absence in ScanMain + firmware [CODE, searched strings/symbols] |
+
+Tag → argument order in `SetDcmyCorrection` (which of the three triplets is balance, colour correction, density correction) is still [ESTIMATE]; it does not matter here because
+the triplets are summed per channel. For slides the legacy step widths and K differ (reversal 4/8, K = 3187) and DCMY is not negated; the app uses the negative
+numbers for all film types and flips the sign for inverted (slide) output so that +D is still darker [ESTIMATE].
+
+In the app (`src/render.rs`): the offset is **additive in the density-code domain**, added to the 10-bit code (hub offset × 256/512) *after* the auto-levels
+are computed from the unadjusted histogram (so the levels do not cancel it) and before gamma 2.2. With auto levels the code span of one frame is
+image-dependent, so one step is exactly 0.0364 D of hub code but a slightly varying fraction of the displayed range [ESTIMATE].
+
+JSON sidecar (`<stem>.json`): `"adjust": {"c": 3, "m": -2, "y": 1, "d": 2, "range": [-10, 10], "key_units_rgb": [...], "hub_offset_codes_rgb": [...], "density_D_rgb": [...], "sent_to_scanner": false}`.
+The raw TIFF is unaffected.
 
 The simulator (`mock.rs`) models a carrier: prescan walks forward, a fine scan of a frame beyond the carrier position counts as an order violation (tests assert none). It can emulate slow fine scans (`SP500_MOCK_FINE_MS`, GUI default 3000 ms).
 

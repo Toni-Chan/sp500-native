@@ -86,7 +86,8 @@ graphics driver); the probe still works.
 
 Quick scan follows the real per-roll order:
 1. **Prescan roll**: the whole roll is prescanned forward, thumbnails appear as they arrive.
-2. **Adjust**: frames are listed last to first. Pick a frame, set exposure/density and R/G/B balance, press **Enter** to confirm and move on
+2. **Adjust**: frames are listed last to first. Pick a frame, set the legacy **C / M / Y / D** corrections (integers −10..+10, slider or − / + buttons;
+   legacy keypad: 4/7 = C +/−, 5/8 = M +/−, 6/9 = Y +/−, 3/1 = D +/−, 2 = D 0), press **Enter** to confirm and move on
    (Left/Right arrows move between frames; **Accept all remaining as-is** confirms the rest). Each confirmed frame is queued immediately.
 3. **Fine scan** runs at the same time in **reverse order** (last frame first) and writes each file
    (`<roll>_<date>_F<NN>.<ext>` plus `.json` with the adjustments) to the output folder when done. If the

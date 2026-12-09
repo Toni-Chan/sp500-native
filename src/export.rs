@@ -39,6 +39,7 @@ pub fn write_frame(f: &Frame10, cfg: &QuickScanConfig, stem: &Path, pi: &PackInf
     let main = stem.with_extension(cfg.format.ext());
     write_image(&main, f.w, f.h, &px, cfg.format, cfg.jpeg_quality, &format!("sp500-native frame {frame}; renderer {} [ESTIMATE]", r.name()))?;
     out.push(main.clone());
+    let (ku, ho, dd) = (adjust.key_units_rgb(), adjust.hub_offset_rgb(), adjust.density_rgb());
     let mut raw_name = String::from("null");
     if cfg.also_raw {
         let raw = PathBuf::from(format!("{}_raw.tif", stem.display()));
@@ -52,10 +53,10 @@ pub fn write_frame(f: &Frame10, cfg: &QuickScanConfig, stem: &Path, pi: &PackInf
         "  \"width\": {},\n  \"height\": {},\n  \"pack\": {{\"xsize\": {}, \"ysize\": {}, \"dummy\": {}, \"planes\": {}}},\n",
         "  \"raw_sample_bits\": 10,\n  \"raw_stored_as\": \"uint16, value = code (0..1023), not rescaled\",\n  \"raw_encoding\": \"log/density-like; ~256 codes per 1.0 D in Normal mode [ESTIMATE]\",\n",
         "  \"raw_channel_order\": \"R,G,B from planes 3,2,1 [ESTIMATE naming]\",\n  \"ir_plane\": {},\n  \"honeycomb_interpolated\": false,\n",
-        "  \"adjust\": {{\"exposure_ev\": {}, \"r_ev\": {}, \"g_ev\": {}, \"b_ev\": {}}},\n  \"renderer\": \"{}\",\n",
+        "  \"adjust\": {{\"c\": {}, \"m\": {}, \"y\": {}, \"d\": {}, \"range\": [-10, 10], \"key_units_rgb\": [{}, {}, {}], \"hub_offset_codes_rgb\": [{:.2}, {:.2}, {:.2}], \"density_D_rgb\": [{:.4}, {:.4}, {:.4}], \"sent_to_scanner\": false}},\n  \"renderer\": \"{}\",\n",
         "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
         frame, main.file_name().unwrap().to_string_lossy(), raw_name, f.w, f.h, pi.xsize, pi.ysize, pi.dummy, pi.planes, f.ir.is_some(),
-        adjust.exposure_ev, adjust.r_ev, adjust.g_ev, adjust.b_ev, r.name().replace('"', "'"), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
+        adjust.c, adjust.m, adjust.y, adjust.d, ku[0], ku[1], ku[2], ho[0], ho[1], ho[2], dd[0], dd[1], dd[2], r.name().replace('"', "'"), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
     std::fs::write(&json, j).map_err(|e| e.to_string())?;
     out.push(json);
     Ok(out)

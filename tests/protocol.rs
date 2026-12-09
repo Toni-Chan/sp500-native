@@ -256,14 +256,14 @@ fn pipeline_scans_while_operator_still_adjusting() {
     }
     assert!(saw_wait3 && done4_before_confirm3, "worker should finish 4 and then wait for 3");
     assert_eq!(sh.0.lock().unwrap().frames[2].state, FrameState::Prescanned);
-    let adj = render::Adjust { exposure_ev: 0.5, r_ev: 0.25, g_ev: 0.0, b_ev: -0.25 };
+    let adj = render::Adjust::new(2, 0, -1, 3);
     assert!(scanflow::confirm(&sh, 3, adj));
     assert!(!scanflow::confirm(&sh, 3, adj)); // already queued
     assert_eq!(scanflow::confirm_all(&sh), 2); // 2 and 1
     let (n, order, viol) = h.join().unwrap();
     assert_eq!((n, order, viol), (4, vec![4, 3, 2, 1], 0));
     let j = std::fs::read_to_string(d.join(std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).find(|n| n.contains("_F03") && n.ends_with(".json")).unwrap())).unwrap();
-    assert!(j.contains("\"frame\": 3") && j.contains("\"exposure_ev\": 0.5") && j.contains("\"b_ev\": -0.25"), "{j}");
+    assert!(j.contains("\"frame\": 3") && j.contains("\"c\": 2") && j.contains("\"d\": 3") && j.contains("\"y\": -1"), "{j}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -271,11 +271,38 @@ fn pipeline_scans_while_operator_still_adjusting() {
 fn adjust_changes_render() {
     let pi = packed::PackInfo { xsize: 33, ysize: 8, dummy: 0, planes: 4 };
     let f = mock::MockScanner::synthetic_negative(pi.width(), pi.ysize, 1);
+    let sum = |v: &[u16]| v.iter().map(|&x| x as u64).sum::<u64>();
     let base = render::Renderer::render(&render::SimplePositive::for_negative(), &f);
-    let bright = render::Renderer::render(&render::SimplePositive::for_negative().with_adjust(render::Adjust { exposure_ev: -1.0, ..Default::default() }), &f);
-    assert!(bright.iter().map(|&v| v as u64).sum::<u64>() < base.iter().map(|&v| v as u64).sum::<u64>());
-    let red = render::Renderer::render(&render::SimplePositive::for_negative().with_adjust(render::Adjust { r_ev: -3.0, ..Default::default() }), &f);
-    assert!(red.chunks(3).all(|p| p[0] <= base[0..3].len() as u16 * 0 + 65535) && red[0] <= base[0]);
+    // +D = darker print (all channels), legacy sign
+    let dark = render::Renderer::render(&render::SimplePositive::for_negative().with_adjust(render::Adjust::new(0, 0, 0, 5)), &f);
+    assert!(sum(&dark) < sum(&base));
+    let light = render::Renderer::render(&render::SimplePositive::for_negative().with_adjust(render::Adjust::new(0, 0, 0, -5)), &f);
+    assert!(sum(&light) > sum(&base));
+    // +C removes red from the print, leaves G and B unchanged
+    let cyan = render::Renderer::render(&render::SimplePositive::for_negative().with_adjust(render::Adjust::new(6, 0, 0, 0)), &f);
+    let ch = |v: &[u16], c: usize| v.iter().skip(c).step_by(3).map(|&x| x as u64).sum::<u64>();
+    assert!(ch(&cyan, 0) < ch(&base, 0));
+    assert_eq!(ch(&cyan, 1), ch(&base, 1));
+    assert_eq!(ch(&cyan, 2), ch(&base, 2));
+}
+
+#[test]
+fn cmyd_step_sizes_and_clamp() {
+    let a = render::Adjust::new(1, 0, 0, 1);
+    let k = a.key_units_rgb();
+    assert_eq!(k, [8 + 15, 15, 15]);
+    let d = a.density_rgb();
+    // one C click = 8 * 10000/4296 / 512 D = 0.0364 D; one D click = 15 * ... = 0.0682 D
+    assert!(((-d[0]) - (23.0 * 10000.0 / 4296.0 / 512.0)).abs() < 1e-6);
+    assert!(((-d[1]) - 0.0681957).abs() < 1e-5, "{}", d[1]);
+    assert!(((-render::Adjust::new(1, 0, 0, 0).density_rgb()[0]) - 0.0363710).abs() < 1e-5);
+    let mut c = render::Adjust::new(10, -10, 0, 0);
+    c.bump(0, 1); c.bump(1, -1); c.bump(3, 25);
+    assert_eq!((c.c, c.m, c.d), (10, -10, 10));
+    assert_eq!(render::Adjust::new(99, 0, 0, -99), render::Adjust { c: 10, m: 0, y: 0, d: -10 });
+    // scanner 10-bit offset = half the 12-bit hub offset (256 vs 512 codes/D)
+    let h = a.hub_offset_rgb(); let sc = a.scanner_offset_rgb();
+    assert!((sc[0] * 2.0 - h[0]).abs() < 1e-4);
 }
 
 #[test]
