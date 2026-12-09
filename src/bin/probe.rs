@@ -1,0 +1,181 @@
+//! sp500-probe: bring-up and diagnostics for the Fujifilm Frontier SP500 over WinUSB/libusb.
+//! Read-only by default. Every USB transfer is hex-logged to a capture file.
+use sp500_core::capture::{CaptureLog, Logged};
+use sp500_core::handshake::{self, Outcome, ProbeOptions};
+use sp500_core::safety::Policy;
+use sp500_core::scanflow::{self, Event, Format, FilmType, QuickScanConfig, Resolution, Scanner};
+use sp500_core::session::EdbClient;
+use sp500_core::transport::Transport;
+use sp500_core::{capture, ids, mock, packed, usb};
+use std::path::PathBuf;
+
+const HELP: &str = "sp500-probe - Fujifilm Frontier SP500 (USB 04CB:6121) bring-up tool
+
+USAGE:
+  sp500-probe list                     list USB devices (read-only, opens nothing)
+  sp500-probe info   [opts]            open the scanner, print descriptors/speed (sends nothing)
+  sp500-probe probe  [opts]            step-by-step handshake: listen, routing, read-only status
+  sp500-probe scan   [opts] --allow-hw quick scan to a folder (moves hardware)
+
+OPTIONS:
+  --listen <sec>        passive listen time in probe step S3 (default 3)
+  --allow-hw            allow commands that move/energise hardware (PWRON, INITIALIZE, scans)
+  --prescan             (probe) also run FIRST_PRESCAN + image pull (needs --allow-hw)
+  --dry-run             log the EDBs that would be sent, send nothing (after link-up steps)
+  --payload-file <f>    payloads captured from XP: lines '<ec hex> <payload hex>'
+  --log-dir <dir>       capture log folder (default: sp500-logs next to the exe)
+  --allow-full-speed    do not refuse a Full-Speed (USB 1.1) link
+  --no-int              do not poll interrupt endpoint 0x85
+  --index <n>           pick the n-th SP500 if several are connected (default 0)
+  --mock                use the built-in simulated scanner instead of USB
+  --quiet               do not echo the capture log to the console
+ scan options:
+  --out <dir> (default ./scans)  --roll <name>  --frames <n> (default 6)
+  --format jpg|tif|png (default jpg)  --quality <1-100> (default 92)  --raw
+  --mode 0|1|2|3 (FINESCAN mode bit, default 1)  --film neg|pos|bw  --eject
+  --geom <xsize,ysize,dummy,planes>   image geometry override for decoding blocks
+";
+
+struct Args { cmd: String, listen: u32, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
+              allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
+              quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo> }
+
+fn parse() -> Result<Args, String> {
+    let mut a = Args { cmd: String::new(), listen: 3, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
+                       no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
+                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
+        match x.as_str() {
+            "-h" | "--help" | "help" => { print!("{HELP}"); std::process::exit(0); }
+            "--listen" => a.listen = val("--listen")?.parse().map_err(|_| "bad --listen")?,
+            "--allow-hw" => a.allow_hw = true,
+            "--prescan" => a.prescan = true,
+            "--dry-run" => a.dry_run = true,
+            "--payload-file" => a.payload_file = Some(val("--payload-file")?.into()),
+            "--log-dir" => a.log_dir = Some(val("--log-dir")?.into()),
+            "--allow-full-speed" => a.allow_fs = true,
+            "--no-int" => a.no_int = true,
+            "--index" => a.index = val("--index")?.parse().map_err(|_| "bad --index")?,
+            "--mock" => a.mock = true,
+            "--quiet" => a.quiet = true,
+            "--out" => a.out = val("--out")?.into(),
+            "--roll" => a.roll = val("--roll")?,
+            "--frames" => a.frames = val("--frames")?.parse().map_err(|_| "bad --frames")?,
+            "--format" => a.format = match val("--format")?.as_str() { "jpg" | "jpeg" => Format::Jpeg, "tif" | "tiff" => Format::Tiff16, "png" => Format::Png, f => return Err(format!("unknown format {f}")) },
+            "--quality" => a.quality = val("--quality")?.parse().map_err(|_| "bad --quality")?,
+            "--raw" => a.raw = true,
+            "--mode" => a.mode = Resolution::ALL[val("--mode")?.parse::<usize>().map_err(|_| "bad --mode")?.min(3)],
+            "--film" => a.film = match val("--film")?.as_str() { "neg" => FilmType::ColorNeg, "pos" => FilmType::ColorPos, "bw" => FilmType::BwNeg, f => return Err(format!("unknown film {f}")) },
+            "--eject" => a.eject = true,
+            "--geom" => { let v: Vec<usize> = val("--geom")?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                          if v.len() != 4 { return Err("--geom needs xsize,ysize,dummy,planes".into()); }
+                          a.geom = Some(packed::PackInfo { xsize: v[0], ysize: v[1], dummy: v[2], planes: v[3] }); }
+            c if !c.starts_with('-') && a.cmd.is_empty() => a.cmd = c.to_string(),
+            o => return Err(format!("unknown argument {o} (see --help)")),
+        }
+    }
+    if a.cmd.is_empty() { a.cmd = "probe".into(); }
+    Ok(a)
+}
+
+fn default_log_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("sp500-logs"))).unwrap_or_else(|| PathBuf::from("sp500-logs"))
+}
+
+fn open(a: &Args, log: &CaptureLog) -> Result<Box<dyn Transport + Send>, String> {
+    if a.mock {
+        log.note("backend: MOCK (simulated scanner, no USB)");
+        println!("[OK     ] S0-S2 mock backend (no USB)");
+        return Ok(Box::new(Logged::new(mock::MockScanner::new(), log.clone())));
+    }
+    let opts = usb::OpenOptions { allow_full_speed: a.allow_fs, poll_interrupt: !a.no_int, index: a.index };
+    match usb::UsbScanner::open(&opts, log.clone()) {
+        Ok((s, rep)) => {
+            println!("[OK     ] S0 enumerate 04CB:6121  (confidence: high [DATA])");
+            println!("[OK     ] S1 open + claim interface 0, speed {}  (confidence: high)", rep.speed);
+            for w in &rep.warnings { println!("           WARNING: {w}"); }
+            for (ep, t, mp) in &rep.endpoints { println!("           endpoint {ep:#04x} {t} maxpkt {mp}"); }
+            println!("[OK     ] S2 reader on EP 0x84{}  (confidence: high [CODE])", if a.no_int { "" } else { " + read-only poller on EP 0x85" });
+            Ok(Box::new(s))
+        }
+        Err(e) => {
+            println!("[FAILED ] S0/S1 open scanner: {e:?}");
+            Err(format!("{e:?}"))
+        }
+    }
+}
+
+fn main() {
+    let a = match parse() { Ok(a) => a, Err(e) => { eprintln!("error: {e}\n\n{HELP}"); std::process::exit(2); } };
+    if a.cmd == "list" {
+        match usb::list() {
+            Ok(v) => {
+                if v.is_empty() { println!("no USB devices visible"); }
+                for d in v { println!("{} {:04x}:{:04x} bus {} addr {:3} speed {:<8} usb {:04x} class {:02x} {} {}", if d.is_sp500 { "*SP500*" } else { "       " },
+                    d.vid, d.pid, d.bus, d.addr, d.speed, d.usb_version, d.class, d.manufacturer.unwrap_or_default(), d.product.unwrap_or_default()); }
+            }
+            Err(e) => { eprintln!("list failed: {e:?}"); std::process::exit(1); }
+        }
+        return;
+    }
+    let dir = a.log_dir.clone().unwrap_or_else(default_log_dir);
+    let log = match CaptureLog::create(&dir, &a.cmd) { Ok(l) => l, Err(e) => { eprintln!("cannot create log in {}: {e}", dir.display()); std::process::exit(1); } };
+    log.set_echo(!a.quiet);
+    log.note(format!("sp500-probe {} cmd={} args={:?}", env!("CARGO_PKG_VERSION"), a.cmd, std::env::args().collect::<Vec<_>>()));
+    println!("capture log: {}", log.path().unwrap().display());
+    let t = match open(&a, &log) { Ok(t) => t, Err(_) => { finish(&log, false); } };
+    if a.cmd == "info" { log.note("info: done (nothing sent)"); drop(t); finish(&log, true); }
+
+    let policy = Policy { allow_hw: a.allow_hw || (a.mock && a.cmd == "scan"), dry_run: a.dry_run };
+    let mut client = EdbClient::with(t, policy, log.clone());
+    let mut payloads = Default::default();
+    if let Some(p) = &a.payload_file {
+        match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| scanflow::load_payload_file(&s)) {
+            Ok(m) => { log.note(format!("payload file {}: {} entries", p.display(), m.len())); payloads = m; }
+            Err(e) => { eprintln!("payload file: {e}"); finish(&log, false); }
+        }
+    }
+    let _ = &mut client;
+    let mut s = Scanner::new(client);
+    match a.cmd.as_str() {
+        "probe" => {
+            if a.prescan && !a.allow_hw { println!("note: --prescan ignored without --allow-hw"); }
+            let o = ProbeOptions { listen_ms: a.listen * 1000, allow_hw: a.allow_hw, prescan: a.prescan };
+            println!("--- probe steps (nothing that moves hardware is sent{}) ---", if a.allow_hw { " except S7/S8, --allow-hw given" } else { "" });
+            let res = handshake::run(&mut s, &o, &mut |r| handshake::print_step(r));
+            println!("\n=== SUMMARY ===");
+            for r in &res { println!("{:<8} {:<4} {}", r.outcome.tag(), r.id, r.title); }
+            let last_ok = res.iter().rev().find(|r| r.outcome == Outcome::Ok).map(|r| r.id).unwrap_or("S2");
+            let failed = res.iter().find(|r| r.outcome == Outcome::Failed);
+            match failed { Some(f) => println!("stopped at {} ({}); last successful step {last_ok}", f.id, f.title),
+                           None => println!("all attempted steps completed; last successful step {last_ok}") }
+            log.note(format!("summary: {}", res.iter().map(|r| format!("{}={}", r.id, r.outcome.tag())).collect::<Vec<_>>().join(" ")));
+            drop(s); finish(&log, failed.is_none());
+        }
+        "scan" => {
+            if !policy.allow_hw { eprintln!("scan moves the film carrier and lamp: re-run with --allow-hw"); finish(&log, false); }
+            let cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
+                                        roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, payloads, ..Default::default() };
+            match s.link_up() { Ok(true) => println!("link-up: scanner announced 0x3201"), Ok(false) => println!("link-up: no route notify seen (continuing)"), Err(e) => println!("link-up error {e:?}") }
+            let r = scanflow::quick_scan(&mut s, &cfg, &mut |e| match e {
+                Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
+                Event::Preview { frame, img } => println!("  frame {frame}: preview {}x{}", img.w, img.h),
+                Event::Saved { path, .. } => println!("  saved {}", path.display()),
+                Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
+            }, &|| false);
+            if let Err(e) = &r { println!("scan stopped: {e:?}"); log.err(format!("scan stopped: {e:?}")); }
+            drop(s); finish(&log, r.is_ok());
+        }
+        c => { eprintln!("unknown command {c}\n\n{HELP}"); std::process::exit(2); }
+    }
+}
+
+fn finish(log: &CaptureLog, ok: bool) -> ! {
+    let p = log.path().map(|p| p.display().to_string()).unwrap_or_default();
+    println!("\ncapture log written to: {p}");
+    println!("Please send this log file back together with the console output.");
+    let _ = (ids::USB_VID, capture::utc_stamp());
+    std::process::exit(if ok { 0 } else { 1 });
+}

@@ -2,20 +2,28 @@
 
 This is clean‑room host software for the **Fujifilm Frontier SP500** film scanner. USB 2.0 HS, VID 04CB / PID 6121. It targets Windows 10/11 (WinUSB) and builds and tests on Linux against a mock device.
 
-The project is at **Phase 0**: protocol spec, skeleton and mock. It has not yet been run against real hardware.
+The project is at **Phase 1**: a WinUSB/libusb backend (nusb), the `sp500-probe` bring-up CLI with hex capture logs, and a minimal Quick-scan GUI (`sp500-gui`). Everything is tested against a simulator. **It has not yet been run against real hardware.** See [`README_HARDWARE_TEST.md`](README_HARDWARE_TEST.md).
 
 ## Docs
 
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) covers the USB transport, logical channels, EDB messages, every application event code with its payload layout, DTM bulk transfer, and init / firmware download. Every item is tagged [CODE] / [DATA] / [ESTIMATE].
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) covers the Windows stack (WinUSB + Rust), the raw export format, signing, milestones P1–P5, the hardware list and the ordered hardware validation steps H1–H10.
+- [`docs/SCAN_FLOW.md`](docs/SCAN_FLOW.md) gives the legacy scan order (brief) and the Quick-scan simplification.
 - [`docs/SPEKTRAFILM_FINDINGS.md`](docs/SPEKTRAFILM_FINDINGS.md) lists what the protocol tells us about modelling the SP500 in spektrafilm.
 
 ## Build and test
 
 ```
-cargo test                      # unit + mock end-to-end tests
-cargo run --bin sp500-mock-demo # PWRON/INITIALIZE/PRESCAN against the mock, writes out/mock_prescan.tiff/.json
+cargo test --features gui                     # unit + mock end-to-end tests (16)
+cargo run --bin sp500-mock-demo               # Quick scan of one frame against the mock -> out/
+cargo run --features usb --bin sp500-probe -- probe --mock      # step-by-step probe vs mock
+cargo run --release --features gui --bin sp500-gui              # GUI (choose "Simulated")
+# Windows x64 (from Linux): rustup target add x86_64-pc-windows-gnu; apt install gcc-mingw-w64-x86-64
+cargo build --release --target x86_64-pc-windows-gnu --features gui --bin sp500-probe --bin sp500-gui
 ```
+
+Safety: the probe is read-only by default (`src/safety.rs`). Commands that may move or energise
+hardware are refused unless `--allow-hw` is given. Unknown commands count as hardware commands.
 
 ## Layout
 
@@ -30,7 +38,15 @@ cargo run --bin sp500-mock-demo # PWRON/INITIALIZE/PRESCAN against the mock, wri
 | `src/dtm.rs` | DTM control messages (bulk image transfer) |
 | `src/transport.rs` | Pipe abstraction (WinUSB / nusb / mock backends) |
 | `src/session.rs` | Host lch link + EDB request / response client |
-| `src/mock.rs` | Scanner mock (framing‑accurate; synthetic payload values) |
+| `src/mock.rs` | Scanner mock (framing‑accurate; routing, read-only queries, packed 10-bit DTM blocks; synthetic payload values) |
+| `src/usb.rs` | Real backend (feature `usb`): enumerate 04CB:6121, High-Speed check, EP 01/82/03/84 (+0x85 read-only), ZLP rule |
+| `src/capture.rs` | Timestamped hex capture log of every transfer, with decode lines |
+| `src/safety.rs` | Read-only policy (routing / read-only / hardware classes) |
+| `src/handshake.rs` | Probe steps S3–S8 with confidence labels |
+| `src/scanflow.rs` | Scan operations, DTM pull, Quick scan flow, file naming |
+| `src/packed.rs` | 3×10-bit / 4-plane image block unpack/pack (SCcore format) |
+| `src/render.rs`, `src/export.rs` | Simple positive renderer [ESTIMATE]; JPEG/PNG/TIFF16 + raw TIFF/JSON |
+| `src/bin/probe.rs`, `src/bin/gui.rs` | `sp500-probe` CLI, `sp500-gui` (egui) |
 | `src/decode.rs` | Raw decoder stub: 16‑bit×3 unpack, 12‑bit mask, dsp25 log LUT and its inverse, flat field |
 | `src/tiff.rs`, `src/calib.rs` | 16‑bit TIFF writer and calibration JSON sidecar |
 | `tools/payload_layout_emu.py` | Re‑derives `payload_layouts.txt` from a local ScanMain.exe (`SP500_SCANMAIN=…`) |

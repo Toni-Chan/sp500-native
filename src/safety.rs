@@ -1,0 +1,39 @@
+//! Safety policy: read-only by default. Anything that can move hardware (carrier, lamp/LED,
+//! shutter, piezo, scan) or write to the scanner requires `allow_hw`.
+//! Classification is conservative: unknown ECs are treated as hardware-moving.
+use crate::ec;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Infrastructure on the wire with no device action (nn routing). [CODE]
+    Routing,
+    /// Response built from memory only. [CODE] fw Gsgb_SendSpRes_POFFCHK 0x713b8 / _RUNNINGLOG 0x71434;
+    /// absence of side effects in the request state machine is [ESTIMATE].
+    ReadOnly,
+    /// Moves or energises hardware, or changes device state.
+    Hardware,
+}
+
+pub fn classify(ec_: u16) -> Class {
+    match ec_ {
+        0x1020 | 0x1021 | 0x9020 | 0x9021 => Class::Routing,
+        ec::POFFCHK | ec::RUNNINGLOG => Class::ReadOnly,
+        // replies to scanner-initiated requests carry no action themselves [ESTIMATE]
+        0x7124 | 0x7125 | 0x7128 => Class::ReadOnly,
+        _ => Class::Hardware,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Policy { pub allow_hw: bool, pub dry_run: bool }
+
+impl Policy {
+    pub fn read_only() -> Self { Self { allow_hw: false, dry_run: false } }
+    pub fn check(&self, ec_: u16) -> Result<(), String> {
+        match classify(ec_) {
+            Class::Hardware if !self.allow_hw => Err(format!(
+                "refused {} (ec {ec_:#06x}): may move/energise hardware; re-run with --allow-hw", ec::name(ec_))),
+            _ => Ok(()),
+        }
+    }
+}

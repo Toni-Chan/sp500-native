@@ -43,6 +43,18 @@ Tags: [CODE] / [DATA] / [ESTIMATE]. Earlier VM findings live in `/workspace/fron
 | F7 | Optical magnification spec 0.581–0.587 (LukeFTS.ini). | [DATA] | Sets the CCD pixel pitch → film‑plane sampling, and therefore grain aliasing at each output size. |
 | F8 | Correction flags DarkRev / PixelRev / DensityRev / LightRev exist as host switches. | [CODE] | With these off (H7), the native driver can dump **linear, un‑normalised** data. That is the cleanest way to measure film dye densities on the real light source and fit spektrafilm's scanner spectral model. |
 
+## 2b. Phase 1 findings (native driver work)
+
+| # | Finding | Tag | Use in spektrafilm |
+|---|---|---|---|
+| F9 | **Image transport is 10-bit, not 16-bit.** SCcore `doChidori_*` consumes 4 planes of 3 × 10-bit samples per 32-bit word (bits 0–9/10–19/20–29). Plane 0 = IR, planes 3/2/1 = output channels 0/1/2. xsize % 3 == 0, plus "dummy" columns. | [CODE] SCcore FUN_10002980 / FUN_10003d30 | Quantise the simulated scanner output to **10 bits** before the PC pipeline, not 12. The IR plane is a real fourth channel (dust). |
+| F10 | **Resolution of the factor-2 discrepancy** (firmware log 1024 codes/D vs host hub 512 codes/D). ExpCorrUtil `_PreFineUtil` clamps input samples to 0x3ff (10-bit) and builds 1024-bin histograms. Its LUT slope is `s = (AdScale << 14) / Rela`, with 12-bit output. Rela = 256 (Normal) / 384 (Hi) and Abso = 512 (ScanMain FUN_0045e3c0 / e410). | [CODE]; AdScale = 512 [ESTIMATE] | Chain: firmware 12-bit at **1024/D** → **÷4 to 10-bit = 256/D** (= Rela Nm) → PreFine LUT ×(512/256) = **×2** → 12-bit hub at **512/D**. Both numbers are right; they belong to different stages. In the simulation: density → 10-bit at 256 codes/D (Normal) → ×2 → hub. The 4× loss of precision (1/256 D steps) is real and visible in smooth gradients. |
+| F11 | **Hi mode** uses Rela = 384: the scanner sends 384 codes/D (1.5× Normal), and PreFine scales by 512/384. | [CODE] Rela values; [ESTIMATE] interpretation | Hi mode = finer density quantisation (1/384 D) over a smaller density range (1023/384 ≈ 2.66 D vs 4.0 D). Use it to model "thin negative / high-contrast" behaviour. |
+| F12 | The resolution modes are honeycomb data: the output is (x − dummy − 1) × (2y − 1), so rows are interpolated from a staggered (chidori) grid. | [CODE] | The sampling grid is hexagonal-like. The vertical resolution is half the nominal line count before interpolation. Model MTF and grain aliasing on that grid. |
+| F13 | The prescan is required before every fine scan in the legacy flow, and the firmware decides exposure from it (F1). The Quick scan keeps it. | [CODE] | Any per-frame "scanner exposure" in the simulation should depend on prescan statistics of that frame, not on a fixed gain. |
+
+Still open: where in the firmware the 12 → 10 bit reduction happens (DSP output stage vs GSGB packing) [ESTIMATE], and whether a DTM block is exactly the SCcore input buffer (H5).
+
 ## 3. Proposed spektrafilm "SP500 scanner" model (to fit once hardware data exists)
 
 ```
@@ -51,7 +63,10 @@ S_c   = ∫ LED_c(λ)·T(λ)·Q_ccd(λ) dλ · k_c(unit)        c ∈ {R,G,B,IR}
 k_c   from LED_CUR (unit) × exposure from prescan AE (firmware)           [DATA]/[ESTIMATE]
 n_c   = flat-field(S_c) + noise(shot, read)                               [CODE: on-device shading]
 code  = clamp(round(-1024·log10(n_c) + 4623.21), 0, 4095)                 [CODE]
-→ 16-bit×3 transport → Frontier PC pipeline (already modelled)            [CODE]
+→ >>2 to 10-bit (256 codes/D, Nm mode)                                   [ESTIMATE location; CODE 10-bit]
+→ 3×10-bit packed, 4 planes (IR + 3 colour) over USB                    [CODE SCcore]
+→ honeycomb assembly (doChidori) → PreFine LUT ×2 → 12-bit hub 512/D   [CODE]
+→ Frontier PC pipeline (already modelled)                                [CODE]
 ```
 
 Hardware data needed to fit it:

@@ -15,7 +15,7 @@ ecs! {
     // ---- PC (0x3101) -> gmb_main (0x3201) requests. Response ec = req | 0x4000. ----
     PWRON = 0x3101, "PWRON", Some(4), Some(0x4c);
     INITIALIZE = 0x3102, "INITIALIZE", Some(0x24), Some(8);
-    POFFCHK = 0x3103, "POFFCHK", Some(4), None;
+    POFFCHK = 0x3103, "POFFCHK", Some(4), Some(8);
     RUNNINGLOG = 0x3104, "RUNNINGLOG", Some(4), Some(0xb0);
     AF_EXECUTION = 0x3106, "AF_EXECUTION", Some(0x1c), Some(0xc);
     RTSCAN_EXECUTION = 0x3107, "RTSCAN_EXECUTION", Some(0x28), None;
@@ -74,6 +74,11 @@ ecs! {
     NN_RESOLVE_ROUTE = 0x1020, "NN_RESOLVE_ROUTE", None, None;
     NN_NOTIFY_ROUTE = 0x1021, "NN_NOTIFY_ROUTE", None, None;
     NN_1022 = 0x1022, "NN_1022", None, None;
+    NN_RESOLVE_ROUTE_IND = 0x9020, "NN_RESOLVE_ROUTE(ind)", None, None;
+    NN_NOTIFY_ROUTE_IND = 0x9021, "NN_NOTIFY_ROUTE(ind)", None, None;
+    NN_FWD_EDB = 0x9022, "NN_FWD_EDB(local)", None, None;
+    LOADER_1090 = 0x1090, "LOADER_1090", Some(0), None;
+    LOADER_1077 = 0x1077, "LOADER_1077", Some(0), None;
     USBGW_ENTRY = 0x3061, "USBGW_ENTRY", Some(0xc), None;
     USBGW_STATE = 0xb062, "USBGW_STATE_IND", None, None;
     GW_OPEN = 0x8001, "GW_OPEN(internal)", None, None;

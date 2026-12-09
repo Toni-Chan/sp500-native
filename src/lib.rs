@@ -20,6 +20,16 @@ pub mod decode;
 pub mod tiff;
 pub mod calib;
 pub mod session;
+pub mod capture;
+pub mod safety;
+pub mod handshake;
+pub mod packed;
+pub mod render;
+pub mod scanflow;
+#[cfg(feature = "usb")]
+pub mod usb;
+#[cfg(feature = "export")]
+pub mod export;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -30,6 +40,7 @@ pub enum Error {
     Timeout,
     Device(u32),
     Io(String),
+    Refused(String),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }

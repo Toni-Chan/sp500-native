@@ -1,0 +1,111 @@
+# SP500 prototype: hardware test instructions (Windows 10/11 x64)
+
+This is a **prototype**. It has only been tested against the built-in simulator. The goal of the
+first hardware run is to **collect capture logs**, not to scan film. Defaults are read-only:
+nothing that moves the carrier or switches the lamp is sent unless you add `--allow-hw`.
+
+Package contents: `sp500-probe.exe` (command line), `sp500-gui.exe` (Quick scan window), this file,
+`docs/`. No Fujifilm software or data files are included or needed.
+
+## 0. Before you start
+
+- Use a Windows 10/11 x64 PC. Do **not** do this on the XP Frontier PC. That one keeps its original driver.
+- Connect the SP500 **directly** to a USB 2.0 or 3.x port (no hub, short cable). The scanner must run at High-Speed (480 Mbit/s); the probe refuses Full-Speed.
+- Power the SP500 on and wait until it has finished its own start-up (fans and lamp self-test).
+- Do not load film for steps 1–3.
+
+## 1. Bind WinUSB to the scanner (Zadig)
+
+1. Download Zadig from https://zadig.akeo.ie (a single exe, no installation).
+2. Run it. Menu **Options → List All Devices**.
+3. In the drop-down, pick the device whose USB ID is **04CB 6121**. It has no name strings, so it may appear as "Unknown Device" or similar. **Check that the USB ID boxes show `04CB` `6121`** before continuing.
+4. In the target-driver box, choose **WinUSB**, then click **Install Driver** (or **Replace Driver**). Wait for "successful".
+5. Check: Device Manager → *Universal Serial Bus devices* now lists it, using WinUSB.
+
+### How to revert (remove WinUSB again)
+
+- Device Manager → find the device (View → *Devices by connection* helps) → right-click → **Uninstall device** → tick **"Attempt to remove the driver for this device"** (or **"Delete the driver software…"**) → Uninstall. Unplug and replug the scanner.
+- Windows 10/11 has no driver for this device (the original LukeUsbDrv.sys is a 32-bit XP driver), so after reverting it appears as an unknown device. That is the original state on this PC.
+- Optional clean-up: `pnputil /enum-drivers` in an admin prompt lists the `oemNN.inf` Zadig created (provider "libwdi"). `pnputil /delete-driver oemNN.inf /uninstall` removes it.
+- Your XP Frontier PC is not affected by any of this.
+
+## 2. Step 1: list (opens nothing)
+
+Open a command prompt in the unzipped folder:
+
+```
+sp500-probe.exe list
+```
+
+Look for the line marked `*SP500*` with `04cb:6121` and `speed High`. If it says `Full`, change port or cable. If it is missing, check Zadig step 4.
+
+## 3. Step 2: info (opens the device, sends nothing)
+
+```
+sp500-probe.exe info
+```
+
+This prints the endpoint list (expect 0x01, 0x82, 0x03, 0x84 bulk with max packet 512, and 0x85 interrupt) and writes the raw descriptors to the log.
+
+## 4. Step 3: read-only probe (the important one)
+
+```
+sp500-probe.exe probe --listen 10
+```
+
+This runs these steps in order and stops at the first hard failure:
+
+| Step | What is sent | Moves hardware? |
+|---|---|---|
+| S0–S2 | nothing (open, claim, start readers on EP 0x84 and 0x85) | no |
+| S3 | nothing: listens 10 s for anything the scanner sends by itself | no |
+| S4 | route notify 0x9021 {0x3101} | no (routing table only) |
+| S5 | route resolve 0x9020 {0x3201} | no |
+| S6 | POFFCHK 0x3103, RUNNINGLOG 0x3104 (status/log queries answered from memory) | no [ESTIMATE: believed safe] |
+| S7 | skipped unless `--allow-hw` | — |
+
+At the end it prints a SUMMARY with OK / FAILED / SKIPPED per step and where it stopped.
+
+## 5. Step 4 (only after step 3 shows S6 OK): power on and initialize
+
+This **moves the carrier and switches the lamp/LED on**. Keep the film path clear and stay at the machine.
+
+```
+sp500-probe.exe probe --listen 5 --allow-hw
+```
+
+Optional, with a film strip loaded in the 135 carrier: `--allow-hw --prescan` (one prescan and image
+pull). Expect this to fail with zero-filled payloads; the log is still useful.
+
+## 6. GUI (optional)
+
+`sp500-gui.exe`: choose **Simulated** to try the workflow without hardware, or **SP500 via WinUSB** →
+**Connect** (runs the same read-only probe). Scanning on real hardware also needs the
+**Allow hardware commands** tick box. It writes straight to the chosen output folder. If the window
+does not open, the PC lacks OpenGL 2 (update the graphics driver); the probe still works.
+
+## 7. Logs: where they are and what to send back
+
+- Every run writes `sp500-logs\sp500-<command>-<UTC time>Z.log` **next to the exe**. Every USB transfer is in it as hex, with a decoded line under each message. Use `--log-dir <folder>` to change the location.
+- The GUI writes `sp500-logs\sp500-gui-…Z.log` in the same place.
+- Bulk image blocks are logged as the first 1 KiB only. Set `SP500_FULL_HEX=1` to log everything (large).
+
+**Please send back:**
+1. All files in `sp500-logs\`.
+2. The console output of each command (copy and paste, or `sp500-probe.exe probe --listen 10 > probe_console.txt 2>&1`).
+3. What you saw or heard (fans, lamp, carrier motion, front-panel messages) and at which step.
+4. Windows version, and whether the port was USB 2 or 3.
+
+Most useful for the next step: a USB capture of the **XP software** doing PWRON → INITIALIZE → one
+prescan → one fine scan (USBPcap/Wireshark on the XP machine, or a hardware analyser). It provides
+the real payloads, which this tool can replay via `--payload-file`.
+
+## Troubleshooting
+
+| Message | Meaning |
+|---|---|
+| `not found (0 matching device(s))` | not connected or powered, or WinUSB not bound (step 1) |
+| `open failed` | another driver owns it. Re-run Zadig |
+| `link speed is Full` | use another port or cable, no hub |
+| S4 `FAILED ... no lch ack` | the framing is not accepted. The log is exactly what we need |
+| S6 `Timeout` | link works but the scanner ignores the request. The log tells us why |

@@ -1,4 +1,4 @@
-# Fujifilm Frontier SP500 ("Luke"): USB protocol specification (Phase 0)
+# Fujifilm Frontier SP500 ("Luke"): USB protocol specification (Phase 0, updated in Phase 1)
 
 This was reconstructed from the Frontier XP software and the scanner firmware image found in the Frontier VM. None of those binaries are in this repo. The sources are listed in §0.
 
@@ -57,6 +57,8 @@ The pipe index equals the order of the endpoint descriptors. LukeUsbDrv opens `\
 | 2 | 0x03 | bulk OUT | 512 / 64 | lch headers and inline messages OUT | [CODE] |
 | 3 | 0x84 | bulk IN | 512 / 64 | lch headers and inline messages IN; reader thread FUN_004029a0 reads ≤ 0x1008 bytes with INFINITE timeout | [CODE] |
 | 4 | 0x85 | interrupt IN | 8 / 8, bInterval 8 | **not opened by LukeUsbDp**; purpose UNKNOWN (capture it, see H3) | [DATA]/[CODE] |
+
+**Zero-length packets** [CODE]: at open, LukeUsbDp enables IOCTL 0x220018(1). LukeUsbDrv then appends a ZLP after any OUT transfer whose length is a non-zero multiple of wMaxPacketSize (LukeUsbDrv ~line 1497 of the decompile). The native backend (`src/usb.rs`) does the same.
 
 ### 1.2 XP kernel driver IOCTLs (for reference only; WinUSB replaces them)
 
@@ -171,7 +173,21 @@ padding to a multiple of 4: total = (len + 0xb) & ~3
 | 0x9022 | forward a referenced EDB (pointer in vp); sent only if its did is not local | [CODE] |
 | 0x8020 | nn send error notification | [CODE] fw edb_notifySendError |
 
-**Open point:** the exact handshake on link‑up. At `LUKE_USBDpIsTargetStartup` both sides exchange 0x1020 lists of their local oids. That sequence is [ESTIMATE]; capture it in P1 (H2).
+### 3.2a Link-up (Phase 1 result)
+
+- **There is no lch-level USB handshake.** `LUKE_USBDpIsTargetStartup` is purely local: LukeUsbDp FUN_00404490 checks the device handle and DeviceIoControl 0x220030 (device state). Opening an lch (IOCTL 0x310000) sends nothing on the wire. [CODE]
+- **USBGW ENTRY 0x3061 is local to the PC gateway** (did 0x1053). Payload +4 u32 mode (1 = register), +8 u16 oid. The PC gateway answers locally with 0xb062 {gw oid, oid, u32 state}. It is never sent over USB. [CODE] nnSystem_PC FUN_0040a590
+- **nn routing on the wire** [CODE]:
+  - The PC router sends **0x9020** (indication form of 0x1020, "resolve route") with payload `{u16 oid, u16 0}` to gateways when it does not know a destination.
+  - **0x9021** (0x1021, "notify route") carries `{u16 oid, 0}` or a 0-terminated oid list.
+  - The PC gateway (FUN_0040a2f0) u16-swaps the payload (so BE on the wire) and writes the EDB as is.
+  - Firmware argwUsbGway_receive 0x296e0 masks the indication bit. 0x1020 → nnRoute_resolveRoute (sedb(gw, 2, 0x9010, list)). 0x1021 → nnRoute_notifyRoute (edb 0x9011 to router oid 2). Anything else is delivered locally. argwUsbGway_dispatch 0x28f9c writes outgoing 0x9020/0x9021 to USB and unwraps 0x9022.
+- **Host link-up used by sp500-probe:**
+  1. listen passively;
+  2. send 0x9021 notify {0x3101, 0} (sid 0x0002 = router, did 0x1053 [ESTIMATE; the device ignores both]);
+  3. answer any incoming 0x9020/0x1020 resolve for 0x3101 with a notify;
+  4. send 0x9020 resolve {0x3201, 0} and expect a 0x9021 notify back [ESTIMATE].
+- Whether the device router *needs* step 2 before it will reply to 0x3101 is [ESTIMATE]. Its replies are addressed to 0x3101, and the device router must have a route to it.
 
 ### 3.3 Object ids (oid) [DATA] fw object table 0x166db0–0x167044
 
@@ -367,7 +383,14 @@ The **maintenance object** (0x3102 → 0x3201) has these ECs [CODE]: 0x312c, 0x3
 
 - The data blocks are raw contents of firmware "CMM" memory blocks, addressed by tag and size. [CODE] fw GCMM_TagGet in GDTM_DataReadReqFunc 0x49a38: it checks that the requested size ≤ the block size, else error 0x20130008.
 - A block is sent on lch 2 ("low", fw task 0x2133) or lch 3 ("high", task 0x2134), selected by `channel − 2`. [CODE] The PC uses channel 2 only. [CODE]
-- **Image pixel format on the wire is UNKNOWN.** Host‑side frames in ScanMain are 16‑bit × 3 channels holding 12‑bit values. [CODE] (findings SCANMAIN_DENSITY.md) The byte order of the image payload (BE like everything else, or raw DMA order), the interleave and the row padding must be checked on hardware (H5).
+- **Image block format (host side) [CODE] SCcore.dll** (`doChidori_1plane` 0x10001000, FUN_10002980, FUN_10003d30):
+  - input packinfo = {ptr, xsize, ysize, dummysize, ichn}; ichn must be 4 and xsize % 3 == 0;
+  - **3 × 10-bit samples per 32-bit word** (bits 0–9, 10–19, 20–29; `& 0x3fffffff`);
+  - row = ceil((xsize − dummy)/3) words; 4 consecutive planes: plane 0 → IR, planes 3/2/1 → output channels 0/1/2;
+  - the honeycomb step outputs (x − dummy − 1) × (2y − 1), u16 × 3, holding 10-bit values.
+  - [ESTIMATE] output channel 0 = R; words are little-endian as the PC sees them (no swap found).
+  - UNKNOWN: whether a DTM block is exactly this buffer (H5). The earlier note "16-bit × 3 holding 12-bit" describes ScanMain frames **after** ExpCorrUtil's PreFine LUT (10 → 12 bit), not the wire format.
+  - Implemented in `src/packed.rs`.
 
 ## 7. Lamp/LED, carrier, focus, exposure
 
@@ -451,6 +474,6 @@ What this means on the host side:
 | Field semantics | partial: PRESCAN / FINESCAN / AF / INITIALIZE offsets traced into firmware globals; human meaning mostly [ESTIMATE] |
 | DTM control | header and types [CODE]; field meaning [ESTIMATE] |
 | Image wire format | UNKNOWN (H5) |
-| Link‑up route handshake (0x1020/0x1021) | partial [CODE]; exact sequence [ESTIMATE] (H2) |
+| Link‑up route handshake (0x1020/0x1021) | wire format [CODE]; no lch handshake [CODE]; host sequence §3.2a [ESTIMATE] (H2) |
 | Firmware download wire protocol | UNKNOWN; probably unnecessary (H6) |
 | Interrupt EP 0x85 | UNKNOWN (H3) |

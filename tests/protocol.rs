@@ -107,15 +107,100 @@ fn mock_end_to_end() {
     assert_eq!(c.recv().unwrap().ec, ec::IND_STATE);
     let r = c.request(g, ec::PRESCAN_EXECUTION, payload::Builder::new(o, g).pad_to(0x40).finish()).unwrap();
     assert_eq!(r.ec, 0x710c);
-    assert_eq!(c.recv().unwrap().ec, ec::IND_PRESCAN_COMPLETION);
-    let blk = c.link.recv(ids::lch_index::DTM_DATA_LOW).unwrap();
-    assert_eq!(blk.len(), 64 * 48 * 6);
-    let f = decode::unpack(&blk, 64, 48, decode::ByteOrder::Big, decode::Layout::Interleaved, true).unwrap();
-    assert!(f.rgb.iter().all(|&v| v <= 0x0fff));
-    // fine scan is > 0x1000 bytes so it exercises the large path
-    let _ = c.request(g, ec::FINESCAN_EXECUTION, payload::Builder::new(o, g).pad_to(100).finish()).unwrap();
-    let blk = c.link.recv(ids::lch_index::DTM_DATA_LOW).unwrap();
-    assert_eq!(blk.len(), 256 * 192 * 6);
+    let ind = c.recv().unwrap();
+    assert_eq!(ind.ec, ec::IND_PRESCAN_COMPLETION);
+    let (pi, tag) = scanflow::geom_from(&ind.payload).unwrap();
+    assert_eq!((pi.xsize, pi.dummy, pi.planes), (303, 3, 4));
+    let mut s = scanflow::Scanner::new(c);
+    let blk = s.pull_block(tag, 1000).unwrap();
+    assert_eq!(blk.len(), pi.total_bytes()); // > 0x1000: exercises the large-message path
+    let f = packed::unpack(&blk, &pi, true).unwrap();
+    assert!(f.rgb.iter().all(|&v| v <= 0x3ff));
+}
+
+#[test]
+fn packed10_roundtrip_and_layout() {
+    let pi = packed::PackInfo { xsize: 9, ysize: 2, dummy: 1, planes: 4 };
+    assert_eq!(pi.width(), 8);
+    assert_eq!(pi.words_per_row(), 3);
+    let n = pi.width() * pi.ysize;
+    let f = packed::Frame10 { w: 8, h: 2, rgb: (0..n * 3).map(|i| (i * 37 % 1024) as u16).collect(), ir: Some((0..n).map(|i| (1000 - i) as u16).collect()) };
+    let b = packed::pack(&f, &pi, true);
+    assert_eq!(b.len(), 4 * 3 * 4 * 2);
+    let g = packed::unpack(&b, &pi, true).unwrap();
+    assert_eq!(g.rgb, f.rgb);
+    assert_eq!(g.ir, f.ir);
+    // plane 0 = IR, word 0 holds samples 0..2 in bits 0-9, 10-19, 20-29 (SCcore FUN_10003d30)
+    let w0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    assert_eq!(w0 & 0x3ff, 1000);
+    assert_eq!((w0 >> 10) & 0x3ff, 999);
+    assert_eq!((w0 >> 20) & 0x3ff, 998);
+    // plane 3 = output channel 0
+    let o = 3 * pi.plane_bytes();
+    let w = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    assert_eq!((w & 0x3ff) as u16, f.rgb[0]);
+}
+
+#[test]
+fn routing_and_policy() {
+    let mut c = session::EdbClient::with(mock::MockScanner::new(), safety::Policy::read_only(), capture::CaptureLog::memory());
+    c.resolve_route(ids::oid::GMB_MAIN).unwrap();
+    c.listen(50).unwrap();
+    assert!(c.remote_oids.contains(&ids::oid::GMB_MAIN));
+    // read-only query allowed, hardware refused without --allow-hw
+    let r = c.request(ids::oid::GMB_MAIN, ec::RUNNINGLOG, payload::Builder::new(0x3101, 0x3201).finish()).unwrap();
+    assert_eq!(r.payload.len(), 0xb0);
+    let e = c.request(ids::oid::GMB_MAIN, ec::PWRON, payload::Builder::new(0x3101, 0x3201).finish()).unwrap_err();
+    assert!(matches!(e, Error::Refused(_)));
+    assert_eq!(safety::classify(ec::FINESCAN_EXECUTION), safety::Class::Hardware);
+    assert_eq!(safety::classify(0x9021), safety::Class::Routing);
+    // route notify wire format: {oid, 0} big-endian, ec 0x9021
+    let e = edb::Edb::new(session::PC_ROUTER_OID, ids::oid::PC_USBGWAY, ec::NN_NOTIFY_ROUTE_IND, vec![0x31, 0x01, 0, 0]).encode().unwrap();
+    assert_eq!(e, vec![0x00, 0x02, 0x10, 0x53, 0x90, 0x21, 0x00, 0x04, 0x31, 0x01, 0, 0]);
+}
+
+#[test]
+fn probe_steps_on_mock() {
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(mock::MockScanner::new(), safety::Policy::read_only(), capture::CaptureLog::memory()));
+    let r = handshake::run(&mut s, &handshake::ProbeOptions { listen_ms: 50, allow_hw: false, prescan: false }, &mut |_| {});
+    let ids: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+    use handshake::Outcome::*;
+    assert_eq!(ids, vec![("S3", Ok), ("S4", Ok), ("S5", Ok), ("S6", Ok), ("S6", Ok), ("S7", Skipped)]);
+}
+
+#[test]
+fn payload_file_and_naming() {
+    let m = scanflow::load_payload_file("# comment\n3102 31013201 00000000\n0x3110 31 01 32 01\n").unwrap();
+    assert_eq!(m[&0x3102], vec![0x31, 0x01, 0x32, 0x01, 0, 0, 0, 0]);
+    assert_eq!(m[&0x3110].len(), 4);
+    assert!(scanflow::load_payload_file("3102 abc").is_err());
+    let d = std::env::temp_dir().join(format!("sp500-name-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let s1 = scanflow::output_stem(&d, "My Roll/1", "20261209", 3, "jpg");
+    assert_eq!(s1.file_name().unwrap(), "My_Roll_1_20261209_F03");
+    std::fs::write(s1.with_extension("jpg"), b"x").unwrap();
+    let s2 = scanflow::output_stem(&d, "My Roll/1", "20261209", 3, "jpg");
+    assert_eq!(s2.file_name().unwrap(), "My_Roll_1_20261209_F03_2");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn quick_scan_on_mock_writes_files() {
+    let d = std::env::temp_dir().join(format!("sp500-qs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new()));
+    for fmt in [scanflow::Format::Jpeg, scanflow::Format::Png, scanflow::Format::Tiff16] {
+        let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 1, format: fmt, also_raw: fmt == scanflow::Format::Tiff16,
+                                              resolution: scanflow::Resolution::Mode0, roll: "t".into(), ..Default::default() };
+        let n = scanflow::quick_scan(&mut s, &cfg, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(n, 1);
+    }
+    let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    assert!(names.iter().any(|n| n.ends_with(".jpg")));
+    assert!(names.iter().any(|n| n.ends_with(".png")));
+    assert!(names.iter().any(|n| n.ends_with("_raw.json")));
+    assert_eq!(names.len(), 5);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

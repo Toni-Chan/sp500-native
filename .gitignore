@@ -39,3 +39,8 @@ fw_ppc*
 # captures may contain firmware downloads: keep them out of git
 *.pcap
 *.pcapng
+
+# runtime output
+sp500-logs/
+scans/
+*.log
