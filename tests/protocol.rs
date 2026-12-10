@@ -161,11 +161,11 @@ fn routing_and_policy() {
 
 #[test]
 fn probe_steps_on_mock() {
-    let mut s = scanflow::Scanner::new(session::EdbClient::with(mock::MockScanner::new(), safety::Policy::read_only(), capture::CaptureLog::memory()));
-    let r = handshake::run(&mut s, &handshake::ProbeOptions { listen_ms: 50, allow_hw: false, prescan: false }, &mut |_| {});
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(mock::MockScanner::app(), safety::Policy::read_only(), capture::CaptureLog::memory()));
+    let r = handshake::run(&mut s, &handshake::ProbeOptions { listen_ms: 50, allow_hw: false, prescan: false, ..Default::default() }, &mut |_| {});
     let ids: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
     use handshake::Outcome::*;
-    assert_eq!(ids, vec![("S3", Ok), ("S4", Ok), ("S5", Ok), ("S6", Ok), ("S6", Ok), ("S7", Skipped)]);
+    assert_eq!(ids, vec![("S3", Ok), ("S4", Ok), ("S5", Ok), ("S5b", Ok), ("S6", Ok), ("S6", Ok), ("S7", Skipped)]);
 }
 
 #[test]

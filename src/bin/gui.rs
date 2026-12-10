@@ -92,7 +92,7 @@ impl App {
                     // The real fine scan is slow; the simulator imitates that (SP500_MOCK_FINE_MS, default 3000).
                     let ms = std::env::var("SP500_MOCK_FINE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
                     log.note(format!("GUI backend: MOCK (fine scan takes {ms} ms)"));
-                    Ok(Box::new(Logged::new(mock::MockScanner::new().with_fine_delay(ms), log.clone())))
+                    Ok(Box::new(Logged::new(mock::MockScanner::app().with_fine_delay(ms), log.clone())))
                 }
                 Backend::Usb => usb::UsbScanner::open(&usb::OpenOptions::default(), log.clone()).map(|(s, r)| {
                     log.note(format!("GUI: opened USB, speed {}", r.speed)); Box::new(s) as Box<dyn Transport + Send> }).map_err(|e| format!("{e:?}")),
@@ -100,12 +100,15 @@ impl App {
             match t {
                 Ok(t) => {
                     let mut s = Scanner::new(EdbClient::with(t, Policy::read_only(), log.clone()));
-                    let res = handshake::run(&mut s, &ProbeOptions { listen_ms: 1000, allow_hw: false, prescan: false }, &mut |r| {
+                    let res = handshake::run(&mut s, &ProbeOptions { listen_ms: 1000, allow_hw: false, prescan: false, ..Default::default() }, &mut |r| {
                         log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title)); });
                     let ok = res.iter().any(|r| r.id == "S6" && r.outcome == handshake::Outcome::Ok);
                     let summary = res.iter().map(|r| format!("{}:{}", r.id, r.outcome.tag())).collect::<Vec<_>>().join(" ");
+                    let loader = sp500_core::nn::stage(&s.c.remote_oids) == sp500_core::nn::Stage::Loader;
                     *dev.lock().unwrap() = Some(s);
-                    let _ = tx.send(if ok { Msg::Connected(format!("Connected ({summary})")) } else { Msg::ConnectFailed(format!("Opened, but status query failed ({summary}); see log")) });
+                    let _ = tx.send(if ok { Msg::Connected(format!("Connected ({summary})")) }
+                        else if loader { Msg::ConnectFailed(format!("Scanner is in its loader stage (application not started). Run `sp500-probe probe --start-app` once, then Connect again ({summary})")) }
+                        else { Msg::ConnectFailed(format!("Opened, but status query failed ({summary}); see log")) });
                 }
                 Err(e) => { let _ = tx.send(Msg::ConnectFailed(e)); }
             }

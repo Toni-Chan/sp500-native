@@ -31,9 +31,20 @@ pub struct MockScanner {
     /// frame *beyond* the carrier position counts as a violation (and is still served).
     pub carrier_pos: u32,
     pub order_violations: u32,
+    /// Loader stage: only loader/system objects exist; gmb_main 0x3201 is not running. Requests to
+    /// absent objects get 4 route resolves and then 0x8020 (as on the first hardware run). [DATA+CODE]
+    pub loader_mode: bool,
+    /// 0x9020 resolves the mock router has sent (for tests).
+    pub resolves_sent: Vec<u16>,
+    pub app_starts: u32,
 }
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
+impl MockScanner {
+    /// Application stage: on link-up the router announces all hosted objects (as the fw router's
+    /// full announce FUN_000c21d4 does) [CODE]. Use `new()` for a mock that announces nothing.
+    pub fn app() -> Self { let mut m = Self::new(); let h = m.hosted(); m.announce(&h); m }
+}
 
 /// Fine-scan geometry per FINESCAN mode bit (mock values). [MOCK]
 pub fn fine_geom(mode: u32) -> PackInfo {
@@ -46,7 +57,31 @@ impl MockScanner {
         Self { msg_in: VecDeque::new(), data_in: VecDeque::new(), seq: [0; 4], expect_large: None, log: vec![],
                prescan: PackInfo { xsize: 303, ysize: 200, dummy: 3, planes: 4 }, frames_on_strip: 6,
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
-               fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0 }
+               fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
+               loader_mode: false, resolves_sent: vec![], app_starts: 0 }
+    }
+
+    /// Scanner as seen on the first hardware run: powered up in the loader, announcing
+    /// `nn::SEEN_LOADER_ANNOUNCE` and polling for the PC RTC master 0x1021. [DATA]
+    pub fn loader() -> Self {
+        let mut m = Self::new();
+        m.loader_mode = true;
+        m.announce(&crate::nn::SEEN_LOADER_ANNOUNCE);
+        m.router_resolve(crate::nn::pc::RTCSRV);
+        m
+    }
+
+    /// Objects this mock hosts in its current stage.
+    pub fn hosted(&self) -> Vec<u16> {
+        if self.loader_mode { crate::nn::SEEN_LOADER_ANNOUNCE.to_vec() }
+        else { let mut v = crate::nn::APP_OBJECTS.to_vec(); v.extend_from_slice(&crate::nn::SEEN_LOADER_ANNOUNCE); v }
+    }
+    fn announce(&mut self, oids: &[u16]) {
+        self.send_edb(Edb::new(crate::nn::ROUTER, ids::oid::USB_GWAY, ec::NN_NOTIFY_ROUTE_IND, crate::nn::encode_list(oids)));
+    }
+    fn router_resolve(&mut self, oid: u16) {
+        self.resolves_sent.push(oid);
+        self.send_edb(Edb::new(crate::nn::ROUTER, ids::oid::USB_GWAY, ec::NN_RESOLVE_ROUTE_IND, crate::nn::encode_list(&[oid])));
     }
 
     fn queue(&mut self, lch_i: u8, payload: Vec<u8>) {
@@ -127,12 +162,40 @@ impl MockScanner {
         let base = if edb::is_indication(e.ec) { e.ec & 0x3fff } else { e.ec };
         match base {
             0x1021 => { self.routes_known = true; return; }
-            0x1020 => { // resolve: answer with notify of what we host
-                let mut p = vec![];
-                for o in [ids::oid::GMB_MAIN, ids::oid::GMB_IMCR, ids::oid::CY_MAIN, 0] { p.extend_from_slice(&o.to_be_bytes()); }
-                self.send_edb(Edb::new(2, ids::oid::USB_GWAY, ec::NN_NOTIFY_ROUTE_IND, p));
+            0x1020 => { // resolve: the fw router answers 0x9021 {oid,0} for each oid it hosts (fw 0xc2418) [CODE]
+                for o in crate::nn::u16_list(&e.payload) {
+                    if o == 0xffff { let h = self.hosted(); self.announce(&h); }
+                    else if self.hosted().contains(&o) { self.announce(&[o]); }
+                }
                 return;
             }
+            _ => {}
+        }
+        if self.loader_mode {
+            // RTC slave keeps polling for the PC master [DATA: periodic 9020 {1021}]
+            self.router_resolve(crate::nn::pc::RTCSRV);
+        }
+        if !self.hosted().contains(&e.did) {
+            // unknown destination: 1 + RESOLVE_RETRIES resolves, then NN_SEND_ERROR {router, ec, 1} [CODE+DATA]
+            for _ in 0..=crate::nn::RESOLVE_RETRIES { self.router_resolve(e.did); }
+            let mut p = crate::nn::ROUTER.to_be_bytes().to_vec();
+            p.extend_from_slice(&e.ec.to_be_bytes());
+            p.extend_from_slice(&1u16.to_be_bytes());
+            self.send_edb(Edb::new(e.did, e.sid, ec::NN_SEND_ERROR, p));
+            return;
+        }
+        match (e.did, e.ec) {
+            (ids::oid::LOADER_LOAD, ec::LDR_1090) => {
+                let li = crate::nn::LoaderInfo { mode: if self.loader_mode { 0 } else { 1 }, ppc: "MOCK-PPC 0.0".into(), dsp: "MOCK-DSP 0.0".into(), h8s: "MOCK-H8S 0.0".into() };
+                self.send_edb(Edb::new(ids::oid::LOADER_LOAD, e.sid, resp(e.ec), li.encode()));
+                return;
+            }
+            (ids::oid::LOADER_BOOT, ec::LDR_1077) => {
+                self.send_edb(Edb::new(ids::oid::LOADER_BOOT, e.sid, resp(e.ec), vec![]));
+                if self.loader_mode { self.loader_mode = false; self.app_starts += 1; let h = self.hosted(); self.announce(&h); }
+                return;
+            }
+            (d, _) if d != ids::oid::GMB_MAIN => { return; }
             _ => {}
         }
         match e.ec {

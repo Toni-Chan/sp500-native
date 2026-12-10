@@ -182,23 +182,36 @@ padding to a multiple of 4: total = (len + 0xb) & ~3
   - **0x9021** (0x1021, "notify route") carries `{u16 oid, 0}` or a 0-terminated oid list.
   - The PC gateway (FUN_0040a2f0) u16-swaps the payload (so BE on the wire) and writes the EDB as is.
   - Firmware argwUsbGway_receive 0x296e0 masks the indication bit. 0x1020 → nnRoute_resolveRoute (sedb(gw, 2, 0x9010, list)). 0x1021 → nnRoute_notifyRoute (edb 0x9011 to router oid 2). Anything else is delivered locally. argwUsbGway_dispatch 0x28f9c writes outgoing 0x9020/0x9021 to USB and unwraps 0x9022.
-- **Host link-up used by sp500-probe:**
-  1. listen passively;
-  2. send 0x9021 notify {0x3101, 0} (sid 0x0002 = router, did 0x1053 [ESTIMATE; the device ignores both]);
-  3. answer any incoming 0x9020/0x1020 resolve for 0x3101 with a notify;
-  4. send 0x9020 resolve {0x3201, 0} and expect a 0x9021 notify back [ESTIMATE].
-- Whether the device router *needs* step 2 before it will reply to 0x3101 is [ESTIMATE]. Its replies are addressed to 0x3101, and the device router must have a route to it.
+- **Host link-up used by sp500-probe (0.2.1)** — see §3.4/§3.5 for the evidence:
+  1. listen passively; the scanner announces its objects by itself (0x9021, 0002 → 3053) [DATA];
+  2. send 0x9021 notify {0x3101, 0} (sid 0x0002 = router, did 0x1053 = PC usbgway) [CODE format, DATA: acked];
+  3. answer an incoming 0x9020/0x1020 resolve **only for oids the host owns** (0x3101) with 0x9021 {oid,0};
+     a resolve for 0xffff is answered with all host oids; everything else (notably 0x1021) gets no answer,
+     which is what the fw router itself does when no gateway has the oid [CODE fw FUN_000c2418];
+  4. decide the firmware stage from the announcement (§3.6): gmb_main 0x3201 present = application;
+     loader_load/loader_boot present without 0x3201 = loader;
+  5. loader stage: optional read-only 0x1090 to 0x3030 (versions), opt-in 0x1077 to 0x3031 (start app);
+  6. application stage: requests 0x3101 → 0x3201.
 
 ### 3.3 Object ids (oid) [DATA] fw object table 0x166db0–0x167044
 
-**PC side** [CODE]:
+**PC side** [CODE] nnSystem_PC.exe object table 0x40c160 (node prefix 0x10xx) plus ScanMain:
 
-| oid | Object |
-|---|---|
-| 0x3101 | ScanMain (normal) |
-| 0x3102 | ScanMain maintenance |
-| 0x1053 | PC USB gateway |
-| 0x1033 | PC scansdlt loader |
+| oid | Object | Notes |
+|---|---|---|
+| 0x0002 | router | exists on every node; sid of all 0x9020/0x9021 [CODE] |
+| 0x1012 / 0x1013 / 0x1014 | adam12 / eve / pingserv | |
+| 0x1020 | trcserv | |
+| 0x1021 | rtcsrv | **RTC master**; the scanner's rtcsrv (0x3021, args `-rtc=a-w- -master=0x1021`) resolves it periodically [CODE] |
+| 0x1033 | scansdlt | firmware download (only on version mismatch) |
+| 0x1051 | ipcgway | ScanMain attaches to the router through it |
+| 0x1053 | usbgway | PC USB gateway, did of host routing messages |
+| 0x3101 | ScanMain (normal) | sid of every request to gmb_main [CODE] |
+| 0x3102 | ScanMain maintenance | |
+
+sp500-native implements only 0x3101 (and the router behaviour of 0x0002). It does not implement the
+RTC master, so scanner resolves for 0x1021 stay unanswered; they do not block scanning [ESTIMATE, strong:
+rtcsrv is a clock-sync service with no reference from gmb_main].
 
 **Scanner side:**
 
@@ -215,7 +228,7 @@ padding to a multiple of 4: total = (len + 0xb) & ~3
 | 0x3401 | CyMain | carrier |
 | 0x3402 | Rsc_Cy | |
 | 0x3030 | loader_load | `-b1 -a0xffc00000`, flash at 0xFFC00000 |
-| 0x3031 | loader_boot | |
+| 0x3031 | loader_boot | `-w0`: does not auto-start the application, waits for 0x1077 from the host [CODE] |
 | 0x3032 | Cxx_load | |
 | 0x3053 | UsbGway | |
 | 0x3012 | adam12 | |
@@ -225,13 +238,70 @@ padding to a multiple of 4: total = (len + 0xb) & ~3
 | 0x3021 | rtcsrv | |
 | 0x3040 | TestTsk | |
 
+### 3.4 First hardware run (sp500-probe 0.2.0, Dec 2026) [DATA]
+
+Source: the 0.2.0 capture log of the owner's unit (not in the repo). Recorded facts:
+
+- Enumeration as 04CB:6121 at High Speed; WinUSB claim OK. Endpoints: 0x01 bulk OUT 512, 0x82 bulk IN 512,
+  0x03 bulk OUT 512, 0x84 bulk IN 512, 0x85 interrupt IN 8 bytes, bInterval 8. **EP 0x85 delivered nothing.**
+- lch framing, acks and sequence numbers work in both directions (§2).
+- Without any host message, the scanner sends **0x9021, sid 0x0002 → did 0x3053**, listing
+  `3020 3021 3305 3032 3012 3013 3014 3031 3030 3040 3c01`, then keeps sending **0x9020 {0x1021,0}**.
+- Our 0x9021 {3101} and 0x9020 {3201} (0002 → 1053) are acked. No 0x9021 for 0x3201 ever comes back.
+- POFFCHK 0x3103 and RUNNINGLOG 0x3104 (3101 → 3201): the scanner sends 0x9020 {0x3201} about **4 times,
+  1 s apart**, then **0x8020 sid 0x3201 → did 0x3101, payload `00 02 31 03 00 01`** (resp. `00 02 31 04 00 01`),
+  about **4 s** after the request.
+
+### 3.5 Routing semantics (explains §3.4) [CODE] fw_ppc.bin router, edb_send, edb_notifySendError
+
+- Full announce (FUN_000c21d4): the router sends 0x9021 to each gateway with all its type‑0 (application)
+  and type‑2 (system) objects, sid = router 0x0002, did = the gateway (0x3053). Matches §3.4.
+- Incoming resolve (FUN_000c2418): `{0xffff}` → full announce; oid local → 0x9021 {oid,0}; oid known via
+  another gateway → notify; otherwise forward 0x9020 to the other gateways (there are none on the scanner,
+  so our resolve for an absent object is simply never answered).
+- EDB to an unknown did (FUN_000c2724/FUN_000c28c8): queue the EDB, send 0x9020 {did,0} to all gateways,
+  arm a 1000 ms timer with 3 retries, re-send the resolve on each expiry; after the last one call
+  `edb_notifySendError(edb, router, reason 1)`. = 4 resolves, error after ~4 s (§3.4).
+- **0x8020 NN_SEND_ERROR**: header sid = did of the failed EDB, did = its sid; payload
+  `{u16 reporter oid (0x0002 router), u16 original ec, u16 reason}`; reason 1 = no route / undeliverable.
+  sp500-native decodes it (`nn::SendError`) and ends the wait for the response immediately.
+- The host answers a scanner resolve with 0x9021 {oid,0} (0002 → 1053) **only for oids it owns**, like
+  nnSystem_PC (same nn library) [CODE].
+- oid layout: 0x10xx = PC node, 0x30xx–0x3cxx = scanner node, 0x0001/0x0002 = per-node sytimm/router;
+  0x1053 / 0x3053 = the two ends of the USB gateway [CODE object tables].
+
+### 3.6 Firmware stage: loader vs application
+
+- The application image (PPC25 / fw_ppc.bin) registers gmb_main 0x3201, GMB_IMCR 0x3202, sk0_* 0x3301–0x3304,
+  CyMain 0x3401 and Rsc_Cy 0x3402 in addition to the system/loader objects [CODE nnApConfig].
+- §3.4's announcement lacks all of them, so the unit was running its **loader/boot stage** and gmb_main did
+  not exist. That alone explains why POFFCHK/RUNNINGLOG could not be routed. [ESTIMATE, strong: CODE + DATA]
+- loader_boot 0x3031 is started with `-w0`: FUN_0002f194 reads `-w` (default 3 s auto-start) and with 0 never
+  arms the auto-start timer, so the application only starts when the host asks. [CODE]
+- **What ScanMain does** (SSStart, FUN_0043f9b0 / FUN_0043f030) [CODE]:
+  1. `0x1090` 3101 → 0x3030, len 0. Reply `0x5090`, 100 bytes: `u32 mode`, `char[32]` PPC version (flash
+     header at 0xFFC00000), `char[32]` DSP version (0xFFD70000), `char[32]` H8S version (asked from
+     Rsc_Satu 0x3305 with ec 0x33e8). Read-only. [CODE fw FUN_00032d8c]
+  2. Versions compared with the installed .cbf files (FUN_0043eb40). Equal and mode == 0 → step 3.
+     mode != 0 → PWRON straight away (application already running) [CODE; meaning of mode ESTIMATE].
+     Different → firmware download (§4.1), not implemented here.
+  3. `0x1077` 3101 → 0x3031, len 0. loader_boot cancels its timer, asks loader_load for
+     startupTarget (0x1071 {u16 1}), replies `0x5077`. loader_load replies 0x5071, sleeps 700 ms, calls
+     FUN_00025e78(0) and jumps to the application entry. [CODE]
+  4. The USB device is then expected to drop and re-enumerate [ESTIMATE]; after that the application's
+     announcement should include 0x3201.
+- sp500-probe 0.2.1: S5 detects the stage, S5b sends 0x1090 (read-only, allowed by default), S5c sends
+  0x1077 only with `--start-app`, then reconnects and repeats the steps. 0x1077/0x1071 are in safety class
+  `Boot`. Whether starting the application moves the carrier or lights the lamp is UNKNOWN (the legacy
+  software sends PWRON only afterwards, which suggests not); stay at the machine the first time.
+
 ## 4. Initialisation and firmware download
 
 ### 4.1 Observed host sequence (ScanMain / Ez2LoaderPc) [CODE]
 
 1. Open lch 0 (nnSystem_PC) and wait for `LUKE_USBDpIsTargetStartup(0, …)`.
 2. Send `(0x3101 → 0x1053) ec 0x3061 len 0xc` (USBGW ENTRY) and wait for 0x7061.
-3. Version check: ScanMain FUN_0043eb40 compares the installed `.cbf` versions with the versions reported by the unit. [CODE] The query is `loader_load_getVerStr` on the device. Which ec carries it (0x1090 to 0x3030, or 0x1077 to 0x3031, both len 0) is [ESTIMATE]. Both are sent by ScanMain and are present in the swap table with an empty layout.
+3. Version check: 0x1090 to loader_load 0x3030 returns mode + PPC/DSP/H8S version strings; ScanMain FUN_0043eb40 compares them with the installed `.cbf` files. If equal and mode == 0, 0x1077 to loader_boot 0x3031 starts the application. [CODE] details in §3.6.
 4. If a version differs, run LukeLoaderPcDownLoad. The **download order is PPC25 → DSP25 → H8S25** [CODE] (ScanMain). CYA25, the AF unit firmware, is handled separately.
    - Send a local IPC EDB `{0x3801, did 0x1033, ec 0x3000, len 0x82}` with payload `{u16 kind, char path[128]}`. `kind` = 0x3032 if the file name starts with 'H' (H8S), else 0x3030. [CODE] Ez2LoaderPc FUN_10001630
    - Wait for ec 0x7000 with status 0. The timeout is 1,200,000 ms. [CODE]

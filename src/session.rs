@@ -94,10 +94,11 @@ impl<T: Transport> LchLink<T> {
     pub fn take_pending(&mut self, lch: u8) -> Option<Vec<u8>> { self.pending[lch as usize].pop_front() }
 }
 
-/// Oid the PC nn router uses as sid for route messages. [ESTIMATE]; the fw uses oid 2 for its
-/// router (nnRoute_resolveRoute sedb(.., 2, 0x9010, ..) at fw 0xc2be8) and the device gateway does
-/// not look at sid/did of 0x1020/0x1021 (argwUsbGway_receive 0x296e0) [CODE].
-pub const PC_ROUTER_OID: u16 = 0x0002;
+/// Oid used as sid for route messages: the nn router object 0x0002, which exists on every node.
+/// [CODE] fw router sends its 0x9020/0x9021 as sid 0x0002 (fw 0xc21d4/0xc2724); [DATA] first
+/// hardware run: scanner announce arrived as 0002 -> 3053. The device gateway ignores sid/did of
+/// 0x1020/0x1021 (argwUsbGway_receive 0x296e0) [CODE].
+pub const PC_ROUTER_OID: u16 = crate::nn::ROUTER;
 
 /// EDB client: sends requests as `PC_SCANMAIN` to `GMB_MAIN` on lch 0, answers routing messages,
 /// enforces the safety policy, and collects indications in `inbox`.
@@ -111,13 +112,17 @@ pub struct EdbClient<T: Transport> {
     pub remote_oids: Vec<u16>,
     /// Local oids we announce and answer resolves for.
     pub local_oids: Vec<u16>,
+    /// 0x8020 send errors received (also delivered as EDBs).
+    pub send_errors: Vec<crate::nn::SendError>,
+    /// How often the scanner asked for each oid we do not host.
+    pub unanswered_resolves: std::collections::BTreeMap<u16, u32>,
 }
 
 impl<T: Transport> EdbClient<T> {
-    pub fn new(t: T) -> Self { Self::with(t, Policy { allow_hw: true, dry_run: false }, CaptureLog::memory()) }
+    pub fn new(t: T) -> Self { Self::with(t, Policy { allow_hw: true, dry_run: false, allow_boot: true }, CaptureLog::memory()) }
     pub fn with(t: T, policy: Policy, log: CaptureLog) -> Self {
         Self { link: LchLink::new(t), inbox: VecDeque::new(), sid: ids::oid::PC_SCANMAIN, policy, log,
-               remote_oids: vec![], local_oids: vec![ids::oid::PC_SCANMAIN] }
+               remote_oids: vec![], local_oids: vec![ids::oid::PC_SCANMAIN], send_errors: vec![], unanswered_resolves: Default::default() }
     }
 
     fn raw_send(&mut self, e: Edb) -> Result<()> {
@@ -148,26 +153,52 @@ impl<T: Transport> EdbClient<T> {
         self.raw_send(Edb::new(PC_ROUTER_OID, ids::oid::PC_USBGWAY, ec::NN_RESOLVE_ROUTE_IND, p))
     }
 
-    fn u16_list(p: &[u8]) -> Vec<u16> {
-        p.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).take_while(|&x| x != 0).collect()
-    }
+    fn u16_list(p: &[u8]) -> Vec<u16> { crate::nn::u16_list(p) }
 
     /// Handle routing traffic; returns true if consumed.
+    /// Resolve (0x1020/0x9020): answer 0x9021 {oid,0} (0002 -> 1053) for every oid we host; a
+    /// request for 0xffff means "announce everything". Oids we do not host get no answer, exactly
+    /// like the fw router with no other gateway (fw FUN_000c2418) [CODE]. 0x1021 is the PC RTC
+    /// master the scanner's rtcsrv (-master=0x1021) looks for; we do not provide it [CODE].
     fn infra(&mut self, e: &Edb) -> Result<bool> {
         let base = if edb::is_indication(e.ec) { e.ec & 0x3fff } else { e.ec };
         match base {
             0x1020 => {
                 let want = Self::u16_list(&e.payload);
-                self.log.note(format!("scanner asks route for {want:04x?}"));
-                for o in want { if self.local_oids.contains(&o) { self.notify_route(o)?; } }
+                for o in want {
+                    if o == 0xffff {
+                        self.log.note("scanner asks for a full route announcement");
+                        for l in self.local_oids.clone() { self.notify_route(l)?; }
+                    } else if self.local_oids.contains(&o) {
+                        self.log.note(format!("scanner asks route for {o:04x} ({}): answering 0x9021 {{{o:04x},0}}", crate::nn::name(o)));
+                        self.notify_route(o)?;
+                    } else {
+                        let n = self.unanswered_resolves.entry(o).or_insert(0);
+                        *n += 1;
+                        if *n == 1 || *n % 10 == 0 {
+                            let why = if o == crate::nn::pc::RTCSRV { "PC RTC master; the scanner's rtcsrv slave polls for it to sync its clock. Not provided by sp500-native (harmless)" }
+                                      else if (0x1000..0x2000).contains(&o) { "a legacy PC-side object we do not implement" } else { "not a host object" };
+                            self.log.note(format!("scanner asks route for {o:04x} ({}) x{n}: not answered - {why}", crate::nn::name(o)));
+                        }
+                    }
+                }
                 Ok(true)
             }
             0x1021 => {
                 for o in Self::u16_list(&e.payload) { if !self.remote_oids.contains(&o) { self.remote_oids.push(o); } }
-                self.log.note(format!("scanner announced oids {:04x?}", self.remote_oids));
+                if let Some(d) = crate::nn::describe_edb(e.sid, e.did, e.ec, &e.payload) { self.log.note(d); }
+                self.log.note(format!("scanner stage now: {:?}; known scanner oids {:04x?}", crate::nn::stage(&self.remote_oids), self.remote_oids));
                 Ok(true)
             }
-            _ => Ok(false),
+            _ => {
+                if e.ec == ec::NN_SEND_ERROR {
+                    if let Some(se) = crate::nn::SendError::decode(e.sid, e.did, &e.payload) {
+                        self.log.note(se.describe());
+                        self.send_errors.push(se);
+                    }
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -205,9 +236,33 @@ impl<T: Transport> EdbClient<T> {
             if left == 0 { return Err(Error::Timeout); }
             let e = self.recv_timeout(left)?;
             if e.ec == want { return Ok(e); }
+            if e.ec == ec::NN_SEND_ERROR {
+                if let Some(se) = crate::nn::SendError::decode(e.sid, e.did, &e.payload) {
+                    if se.ec == ec_ && se.unreachable == did { return Err(Error::Undeliverable { did, ec: ec_, reason: se.reason }); }
+                }
+            }
             self.inbox.push_back(e);
         }
     }
+    /// Read-only loader query 0x1090 -> loader_load 0x3030; reply 0x5090 (100 bytes). [CODE]
+    pub fn loader_info(&mut self, timeout_ms: u32) -> Result<crate::nn::LoaderInfo> {
+        let r = self.request_timeout(ids::oid::LOADER_LOAD, ec::LDR_1090, vec![], timeout_ms)?;
+        self.log.note(format!("0x5090 loader info payload ({} bytes): {}", r.payload.len(), crate::capture::hex(&r.payload)));
+        crate::nn::LoaderInfo::decode(&r.payload).ok_or(Error::Short { need: 4, got: r.payload.len() })
+    }
+    /// Start the application firmware: 0x1077 -> loader_boot 0x3031 (len 0), what ScanMain sends when
+    /// the loader reports mode 0 and versions match [CODE ScanMain FUN_0043f9d0]. loader_boot then
+    /// asks loader_load for startupTarget (0x1071 {1}), which replies, sleeps 700 ms, calls
+    /// FUN_00025e78(0) and jumps to the application [CODE fw 0x2f194/0x32d8c]. The USB device is
+    /// expected to drop and re-enumerate [ESTIMATE]. Gated by Policy::allow_boot.
+    pub fn start_application(&mut self, timeout_ms: u32) -> Result<Option<Edb>> {
+        match self.request_timeout(ids::oid::LOADER_BOOT, ec::LDR_1077, vec![], timeout_ms) {
+            Ok(e) => Ok(Some(e)),
+            Err(Error::Timeout) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn request(&mut self, did: u16, ec_: u16, payload: Vec<u8>) -> Result<Edb> {
         let t = self.link.msg_timeout_ms.max(5000);
         self.request_timeout(did, ec_, payload, t)

@@ -26,6 +26,8 @@ pub mod handshake;
 pub mod packed;
 pub mod render;
 pub mod scanflow;
+pub mod nn;
+pub mod replay;
 #[cfg(feature = "usb")]
 pub mod usb;
 #[cfg(feature = "export")]
@@ -41,6 +43,8 @@ pub enum Error {
     Device(u32),
     Io(String),
     Refused(String),
+    /// The scanner router reported 0x8020 NN_SEND_ERROR for our request (see nn::SendError).
+    Undeliverable { did: u16, ec: u16, reason: u16 },
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }

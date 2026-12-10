@@ -49,22 +49,41 @@ This prints the endpoint list (expect 0x01, 0x82, 0x03, 0x84 bulk with max packe
 
 ## 4. Step 3: read-only probe (the important one)
 
+First run the link-up logger. It only announces the host object and records what the scanner says by itself:
+
+```
+sp500-probe.exe linkup --listen 30
+```
+
+Then the probe:
+
 ```
 sp500-probe.exe probe --listen 10
 ```
 
-This runs these steps in order and stops at the first hard failure:
-
 | Step | What is sent | Moves hardware? |
 |---|---|---|
 | S0–S2 | nothing (open, claim, start readers on EP 0x84 and 0x85) | no |
-| S3 | nothing: listens 10 s for anything the scanner sends by itself | no |
-| S4 | route notify 0x9021 {0x3101} | no (routing table only) |
-| S5 | route resolve 0x9020 {0x3201} | no |
-| S6 | POFFCHK 0x3103, RUNNINGLOG 0x3104 (status/log queries answered from memory) | no [ESTIMATE: believed safe] |
+| S3 | nothing: listens for anything the scanner sends by itself | no |
+| S4 | route notify 0x9021 {0x3101}; answers scanner route requests for 0x3101 | no (routing table only) |
+| S5 | (only if needed) route resolve 0x9020 {0x3201}; reports the firmware stage: APPLICATION or LOADER | no |
+| S5b | loader version query 0x1090 to 0x3030 (reads version strings) | no |
+| S5c | **only with `--start-app`**: 0x1077 to 0x3031 = start the application firmware, then reconnect | not expected (UNKNOWN) |
+| S6 | POFFCHK 0x3103, RUNNINGLOG 0x3104 to gmb_main 0x3201; skipped in LOADER stage | no [ESTIMATE: believed safe] |
 | S7 | skipped unless `--allow-hw` | — |
 
-At the end it prints a SUMMARY with OK / FAILED / SKIPPED per step and where it stopped.
+**First run result (0.2.0):** the scanner was in its LOADER stage (gmb_main 0x3201 not running), so S6
+could not be delivered. If S5 says LOADER again, start the application the same way the Fuji software does:
+
+```
+sp500-probe.exe probe --start-app --listen 5
+```
+
+Expect the scanner to drop off USB for a few seconds after S5c; the probe waits up to 60 s and reconnects
+by itself (Windows may play the disconnect/connect sounds). After that S5 should say APPLICATION and S6
+should be OK. Stay at the machine for this run.
+
+Any capture log can be analysed offline: `sp500-probe.exe decode sp500-logs\<file>.log`.
 
 ## 5. Step 4 (only after step 3 shows S6 OK): power on and initialize
 
@@ -122,4 +141,8 @@ the real payloads, which this tool can replay via `--payload-file`.
 | `open failed` | another driver owns it. Re-run Zadig |
 | `link speed is Full` | use another port or cable, no hub |
 | S4 `FAILED ... no lch ack` | the framing is not accepted. The log is exactly what we need |
+| S5 `LOADER stage` | application firmware not started yet; use `probe --start-app` |
+| `NN_SEND_ERROR ... reason 1` | the scanner had no route to the target object (it is not running) |
+| `scanner asks route for 1021` | the scanner looks for the PC clock master; harmless, not answered |
+| S5c `USB link dropped` then no reconnect | unplug/replug USB, run `probe` again (without --start-app) and send the logs |
 | S6 `Timeout` | link works but the scanner ignores the request. The log tells us why |

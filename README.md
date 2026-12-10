@@ -2,7 +2,7 @@
 
 This is clean‑room host software for the **Fujifilm Frontier SP500** film scanner. USB 2.0 HS, VID 04CB / PID 6121. It targets Windows 10/11 (WinUSB) and builds and tests on Linux against a mock device.
 
-The project is at **Phase 1**: a WinUSB/libusb backend (nusb), the `sp500-probe` bring-up CLI with hex capture logs, and a minimal Quick-scan GUI (`sp500-gui`). Everything is tested against a simulator. **It has not yet been run against real hardware.** See [`README_HARDWARE_TEST.md`](README_HARDWARE_TEST.md).
+The project is at **Phase 1**: a WinUSB/libusb backend (nusb), the `sp500-probe` bring-up CLI with hex capture logs, and a minimal Quick-scan GUI (`sp500-gui`). Everything is tested against a simulator. **First hardware contact (0.2.0):** USB, framing and nn routing work; the unit was in its loader stage, so 0.2.1 adds stage detection, the read-only loader version query, opt-in application start (`probe --start-app`), a `linkup` logger, offline `decode` of capture logs and replay tests (`tests/hw_replay.rs`). See [`README_HARDWARE_TEST.md`](README_HARDWARE_TEST.md).
 
 ## Docs
 
@@ -17,6 +17,8 @@ The project is at **Phase 1**: a WinUSB/libusb backend (nusb), the `sp500-probe`
 cargo test --features gui                     # unit + mock end-to-end tests (20)
 cargo run --bin sp500-mock-demo               # Quick scan of one frame against the mock -> out/
 cargo run --features usb --bin sp500-probe -- probe --mock      # step-by-step probe vs mock
+cargo run --features usb --bin sp500-probe -- probe --mock-loader --start-app  # mock in loader stage
+cargo run --features usb --bin sp500-probe -- decode <capture.log>   # offline log analysis
 cargo run --release --features gui --bin sp500-gui              # GUI (choose "Simulated")
 # Windows x64 (from Linux): rustup target add x86_64-pc-windows-gnu; apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu --features gui --bin sp500-probe --bin sp500-gui
@@ -46,6 +48,7 @@ hardware are refused unless `--allow-hw` is given. Unknown commands count as har
 | `src/scanflow.rs` | Scan operations, DTM pull, Quick scan flow, file naming |
 | `src/packed.rs` | 3×10-bit / 4-plane image block unpack/pack (SCcore format) |
 | `src/render.rs`, `src/export.rs` | Simple positive renderer [ESTIMATE]; JPEG/PNG/TIFF16 + raw TIFF/JSON |
+| `src/nn.rs`, `src/replay.rs` | nn addressing / send-error / loader-stage logic; capture-log parser + replay transport |
 | `src/bin/probe.rs`, `src/bin/gui.rs` | `sp500-probe` CLI, `sp500-gui` (egui) |
 | `src/decode.rs` | Raw decoder stub: 16‑bit×3 unpack, 12‑bit mask, dsp25 log LUT and its inverse, flat field |
 | `src/tiff.rs`, `src/calib.rs` | 16‑bit TIFF writer and calibration JSON sidecar |
