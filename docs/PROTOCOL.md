@@ -565,6 +565,68 @@ Physical expectations [ESTIMATE]:
 - Then 0xb115 arrives and the block pull takes well under a second.
 - If nothing moves and only b129 messages arrive, the payload was rejected. That is harmless; send the log.
 
+### 3.12 Hardware run of sp500-probe 0.2.5 (`probe --listen 5 --allow-hw --prescan`): carrier link error, and the missing carrier power-on [DATA + CODE]
+
+**What the user saw:** the green "ready" lamp never came on, the red lamp stayed on the whole run (on the 0.2.4 run it went off), and the carrier made no sound.
+
+**Timeline [DATA]** (seconds from probe start; there was no reconnect, the scanner was already in the Application stage at S5, i.e. not power-cycled since the 0.2.4 run):
+
+| t (s) | dir | what |
+|---|---|---|
+| 8.5 | S→P | S6 POFFCHK / RUNNINGLOG answered status 1 + 0xb129 0x3201 (request not handled before PWRON; harmless) |
+| 9.54 | P→S | PWRON 0x3101 |
+| 9.5–12.7 | S→P | unanswered resolves for 0x1021 (RTC master) and 0x3800 (log receiver, see below) |
+| 13.576 | S→P | from CyMain 0x3401 via gmb: 0xb12a clear 0x15ee, 0xb12a clear 0x15ed, **0xb105** (gmb state 0, carrier block `00 00 00 00 00 40 00 00 00 30 00 00 ff ff 00 0e` + zeros), **0xb129 display 0x14b4** |
+| 15.005 | S→P | 0x7101 PWRON OK |
+| 15.007 | P→S | INITIALIZE (zero parameters) |
+| 15.0 / 20.6 / 30.8 | S→P | 0xb105 gmb state 1, same carrier block each time |
+| 37.8 | both | UPLOAD 0x3128 of the ID file serviced; 0x7102 INITIALIZE status 0 |
+| 46.39 | P→S | S8 FIRST_PRESCAN 0x3112 (0.2.5 wrongly counted the non-zero carrier block as "carrier reported") |
+| 46.39 | S→P | 0x7112 status 1 + 0xb129 0x3201 (request not handled in this state) |
+
+No film indication (0xb11e/0xb11f) was seen.
+
+**0x14b4 = serial communication error between the scan controller and the film carrier [CODE].** Cy_Cmn_SipRcvResErr sets CmnFgComErr = 1, sends the carrier status (Cy EV_STS 0xb430 → gmb → 0xb105) and calls ErrMyMesDisplay(0x14b4) (0xb433 → gmb → 0xb129). It runs from CyMan state m0 e3 when Rsc_Cy 0x3402 answers CyMain's own SIP power-on request (sent by CyMain when gmb forwards PWRON, before any carrier command from the PC) with an error. The preceding Cy_Cmn_NonBtnMesClr clears 0x15ee/0x15ed. That order (clear, clear, status, 0x14b4) is exactly what the log shows. The Rsc_Cy error strings include "start code response packet not received" and "receive timeout". In the manual this is probably the E-SP-7074/7075 family "communication error between CTL CB and carrier / carrier not installed correctly" [ESTIMATE mapping].
+
+**Carrier block (0xb105 +4, 0x1c bytes) [CODE Cy_Cmn_BseParSet / Cy_Cmn_StsSave]:** 16 bytes of carrier base parameters, then the carrier version words (Cy_Ver, 0 until the carrier answered its version request). As big-endian words w0..w7:
+- `w2 >> 12` = carrier type: 1 = 135 auto film carrier (AFC), 2 = manual carrier with mask (MFC), 0 = none / not identified, 0xf = power-up placeholder.
+- `w2 & 0xc0 == 0x40` = carrier not initialised.
+- `(w4 >> 4) & 0xf == 3` = link error (set when CmnFgComErr = 1).
+- The 0.2.5 block decodes as **type 0, not initialised, link error, version 0** [DATA + CODE]. The 0.2.4 block was all zero (CyMain never reported).
+
+**The lamps [CODE + ESTIMATE colours]:** gmb keeps one LED level per source (Gsgb_SendSk_Led_STATE(index, param) → LedLevel[7]) and sends the highest level to sk0 as 0xb38b {c, a}. Param → level: 0→0, 2→1, 1→2, 5→3, 6→4. Level → (c, a): 0 = off, 1 = (0,1), 2 = (1,1), 3 = (1,2), 4 = (0,2). Read as a = 1 red, a = 2 green, c = 1 blinking [ESTIMATE; fits both runs and the manual: "red blinks on a film loading error", "green lights during scanning"]. Sources: 0 = INITIALIZE, 1 = USB/PWRON, 2 = scan-engine startup, 4 = carrier (Cy_Cmn_EvLed via 0xb438), 6 = mask. The carrier's error state zCyMan_0_m0Es3 calls EvLed(2) → level 1 = **red steady** and nothing clears it until the carrier recovers. That is why the red lamp stayed on in 0.2.5. In 0.2.4 the carrier never set a level, so after INITIALIZE all levels were 0 and the lamp went off. **The zero INITIALIZE parameters did not cause the red lamp** [CODE].
+
+**What the Fujifilm software sends between PWRON OK and INITIALIZE [CODE ScanMain CScnEvsSSStart, FUN_0043f030…f640]:**
+1. PWRON 0x3101.
+2. On 0x7101 OK: **CY_VERSION_TABLE 0x3493** (0x54 bytes) to gmb 0x3201, payload oids {0x3101, 0x3401}.
+3. On 0x7493: **CY_AFC_FEED 0x3440** (0xc bytes) {0x3101, 0x3401, u16 135AfcFeedFull, u16 135AfcFeedHalf, 0, 0}, clamped to 3600..4000 / 1900..2000. The Frontier controller's registry has 3810 / 1940 [DATA].
+4. On the reply: an internal job, then INITIALIZE 0x3102, then 0x7102.
+
+gmb passes both requests through to CyMain (payload destination ≠ gmb) and passes CyMain's replies back [CODE dispatch; ESTIMATE forward detail]. **sp500-native up to 0.2.5 never sent 0x3493.**
+
+**Why that matters [CODE fw CyMan m0_1]:**
+- CyMain switches carrier power on only when 0x3493 arrives (state s1 e12).
+- It first checks Cy_Cmn_GetCySet (carrier DSR line and lock line both 1 = carrier seated and latched). If not set, it replies 0x7493 at once, without power.
+- Otherwise: Cy_Cmn_CyPowerOn, sleep 1 s, 0x3400 to the carrier → 0x7400 → version check → 0x3401 → 0x7401. Then CyVerSet, StsSave(2) (carrier status → 0xb105), CyFgPwrOn = 1, reply **0x7493** {0x3401, 0x3101, base parameters with bytes +4..+8 zeroed}.
+- Without 0x3493 the carrier is never powered, never identified and never homes. That explains the 0.2.4 symptoms: no movement, carrier block zero.
+
+**0x3493 payload and firmware-update safety [CODE]:**
+- Layout: {0x3101, 0x3401}, then 4 entries × {u16 carrier type, u16 sub type, char[16] version}, copied into Cy_CmnVerStr.
+- Cy_Cmn_CmpVerStr reports "same version" when no entry matches the carrier's type/subtype or the string is empty.
+- ScanMain fills one entry {1, 1, version string from CYA25.CBF}. On a mismatch, CyMain asks the PC for the carrier firmware (0x3125, file "CYA25.CBF") and flashes it.
+- **sp500-native 0.2.6 sends an all-zero table**, so the update path cannot be entered. It also never answers a 0x3125; we have no Fuji files.
+
+**0x3800 = the PC-side log receiver of the scanner's GTLM log task [CODE GTLM_Init / GTLM_RequestUpload: 0x7001, 0x3128 uploads of logs to 0x3800].** Unanswered resolves only mean that the scanner's logs are not uploaded. Harmless. **0x1021** = RTC master, harmless (§3.3).
+
+**0.2.6 changes:**
+- **S7a2 (new, default under `--allow-hw`):** after PWRON OK, listen 1.5 s.
+  - If CyMain already reported the link error (0x14b4 or the error bits), send **nothing** to the carrier and report "switch off, re-seat the carrier, switch on".
+  - Otherwise send 0x3493 (zero table), wait ≤ 60 s for 0x7493 and decode the carrier status.
+  - Then send 0x3440 (3810/1940, `--afc-feed`), wait ≤ 10 s; a timeout is not fatal.
+  - `--no-carrier-init` skips the step.
+- **Readiness:** the carrier counts as ready only if its type is 1 or 2, it is initialised and there is no link error. With a link error, S8 / the GUI prescan are refused even with `--prescan-force`.
+- **S7w `--watch <s>`:** a read-only listen that logs every state / carrier / message indication. It sends nothing and never powers off.
+
 ## 4. Initialisation and firmware download
 
 ### 4.1 Observed host sequence (ScanMain / Ez2LoaderPc) [CODE]
@@ -734,7 +796,7 @@ The **maintenance object** (0x3102 → 0x3201) has these ECs [CODE]: 0x312c, 0x3
 
 ## 7. Lamp/LED, carrier, focus, exposure
 
-There are no direct host commands for these. All of them are driven inside the firmware by the high‑level ECs. [CODE] gmb_main sends the internal ECs below, which never appear on USB:
+There are no direct host commands for these. All of them are driven inside the firmware by the high‑level ECs. The exception is the carrier power-on: the host must send 0x3493 (and 0x3440) after PWRON, see §3.12. [CODE] gmb_main sends the internal ECs below, which never appear on USB:
 
 **To sk0_main 0x3301:**
 

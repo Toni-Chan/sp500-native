@@ -31,9 +31,18 @@ OPTIONS:
                         0x3031 to start the application firmware (what the legacy software does),
                         then reconnect. No carrier/lamp command is sent by this step.
   --allow-hw            allow commands that move/energise hardware (PWRON, INITIALIZE, scans)
-  --prescan             (probe) after INITIALIZE, if the scanner reports a carrier status or a film
-                        indication, prescan frame 1 and pull the image over DTM (needs --allow-hw)
-  --prescan-force       prescan even if no carrier/film report was seen (not recommended)
+  --prescan             (probe) after INITIALIZE, if the carrier reports ready (identified, powered,
+                        no link error) or film is detected, prescan frame 1 and pull the image over
+                        DTM (needs --allow-hw). Never sent while the carrier reports a link error.
+  --prescan-force       prescan even if no carrier/film report was seen (not recommended; still
+                        refused on a carrier link error)
+  --no-carrier-init     (probe/scan) do NOT send the carrier power-on 0x3493 + feed lengths 0x3440
+                        between PWRON and INITIALIZE (0.2.5 behaviour; the carrier then stays unpowered)
+  --afc-feed <full,half> 135 auto-carrier feed lengths for 0x3440 (default 3810,1940 = the Frontier
+                        controller's registry; clamped to 3600..4000 / 1900..2000 like ScanMain)
+  --watch <sec>         (probe) read-only diagnostic: after S7c (or after S6 without --allow-hw) log
+                        every state / carrier / message / film indication for <sec> seconds. Sends
+                        nothing and never powers the scanner off; stop any time with Ctrl+C.
   --settle <sec>        after INITIALIZE listen this long, read-only (default 8)
   --film-wait <sec>     then wait up to this long for a carrier/film report (default 30)
   --init-from-idfile <f> INITIALIZE parameters as ScanMain builds them from a saved ID file of THIS
@@ -60,13 +69,15 @@ OPTIONS:
 struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<PathBuf>, start_app: bool, listen: Option<u32>, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
               quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
-              compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf> }
+              compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
+              no_carrier_init: bool, afc_feed: (u16, u16), watch: u32 }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
                        quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal,
-                       compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None };
+                       compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
+                       no_carrier_init: false, afc_feed: (3810, 1940), watch: 0 };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -78,6 +89,11 @@ fn parse() -> Result<Args, String> {
             "--prescan" => a.prescan = true,
             "--dry-run" => a.dry_run = true,
             "--prescan-force" => a.prescan_force = true,
+            "--no-carrier-init" => a.no_carrier_init = true,
+            "--watch" => a.watch = val("--watch")?.parse().map_err(|_| "bad --watch")?,
+            "--afc-feed" => { let v: Vec<u16> = val("--afc-feed")?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                              if v.len() != 2 { return Err("--afc-feed needs full,half".into()); }
+                              a.afc_feed = (v[0], v[1]); }
             "--settle" => a.settle = val("--settle")?.parse().map_err(|_| "bad --settle")?,
             "--film-wait" => a.film_wait = val("--film-wait")?.parse().map_err(|_| "bad --film-wait")?,
             "--init-from-idfile" => a.init_from = Some(val("--init-from-idfile")?.into()),
@@ -222,13 +238,14 @@ fn main() {
     }
     let scan_cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
                                      roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),
-                                     settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force, ..Default::default() };
+                                     settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
+                                     carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, ..Default::default() };
     let init_serial = init_params.as_ref().map(|f| f.serial);
     let mut s = Scanner::new(client);
     match a.cmd.as_str() {
         "probe" => {
             if a.prescan && !a.allow_hw { println!("note: --prescan ignored without --allow-hw"); }
-            let o = ProbeOptions { listen_ms: a.listen.unwrap_or(3) * 1000, allow_hw: a.allow_hw, prescan: a.prescan, start_app: a.start_app, scan: scan_cfg.clone(), ..Default::default() };
+            let o = ProbeOptions { listen_ms: a.listen.unwrap_or(3) * 1000, allow_hw: a.allow_hw, prescan: a.prescan, start_app: a.start_app, scan: scan_cfg.clone(), watch_ms: a.watch * 1000, ..Default::default() };
             println!("--- probe steps (nothing that moves hardware is sent{}{}) ---", if a.allow_hw { " except S7/S8, --allow-hw given" } else { "" },
                      if a.start_app { "; --start-app: S5c may start the application firmware" } else { "" });
             let mut res = handshake::run(&mut s, &o, &mut |r| handshake::print_step(r));

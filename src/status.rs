@@ -56,7 +56,7 @@ impl MsgDisplay {
             0x3202..=0x3204 => "0x3202..0x3204 = power-off progress messages of the state machine [CODE sender; ESTIMATE text]",
             0x3205 | 0x3206 => "0x3205/0x3206 = image-area / tag allocation problem [CODE sender; ESTIMATE text]",
             0x3210 => "0x3210 = seen on the 0.2.3 hardware run exactly 15 s after the scanner's UPLOAD request 0x3128 went unanswered, just before INITIALIZE finished with status 1 [DATA]. The literal 0x3210 is not in the firmware's static error calls (0x3201/05/06/08/09 only), so it is computed; read it as 'upload/initialise timed out' [ESTIMATE]",
-            _ => "meaning UNKNOWN",
+            id => match carrier_message(id) { Some(t) if self.src == 0x3401 || self.p4 == 0x3401 => t, _ => "meaning UNKNOWN" },
         };
         format!("message display from {:04x} ({}): id {:04x} - {m}", self.src, crate::nn::name(self.src), self.msg)
     }
@@ -83,6 +83,8 @@ pub fn describe_ec(ec: u16, p: &[u8]) -> Option<String> {
         0x7104 => runninglog(p),
         0xb129 | 0xb12a => MsgDisplay::decode(p).map(|m| m.describe()),
         0xb105 => ind_state(p),
+        0x7493 => cy_version_reply(p),
+        0x7440 => RespHead::decode(p).map(|h| format!("carrier feed-length reply {:04x}->{:04x}: word {:#x}", h.src, h.dst, h.status)),
         0x3128 => crate::upload::UploadReq::decode(p).map(|r| r.describe()),
         0x7128 => crate::upload::describe_reply(p),
         0x5090 => crate::nn::LoaderInfo::decode(p).map(|li| {
@@ -118,19 +120,106 @@ pub fn power_reply(name: &str, p: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// Carrier status block (CyMain 0x3401) [CODE fw Cy_Cmn_CY_EV_STS 0x50e90, Cy_Cmn_BseParSet 0x51988,
+/// Cy_Cmn_StsSave 0x4f6ec; gmb copies it into 0xb105 +4 (Gsgb receive of 0xb430, memcpy 0x1c)].
+/// Layout (big-endian u16 words): +0x00..+0x10 = the carrier's 16-byte "base parameter" block
+/// (`DAT_0031a480`), then +0x10 Cy_Ver, +0x12 Cy_Ver2, +0x14..+0x1a three more version words
+/// (`Cy_Cmn_CyVerSet`, from the carrier's 0x7401 answer).
+/// - word +4 bits 12..15 = **carrier type**: 1 = 135 auto film carrier (the "AFC" branch of StsSave, feed
+///   lengths 135AfcFeed*) [CODE]; 2 = manual carrier with masks ("MFC", Gsgb_Flg_MFC_State) [CODE];
+///   0 = none / not identified [CODE: BseParSet clears it while the carrier is not initialised];
+///   0xf = power-up placeholder (Cy_Cmn_InitInit writes 0xf040) [CODE]. gmb tests this nibble as
+///   `(block+4 as u32) >> 28 == 1` before AFC-only actions (MODE_SET_INF, frame detect) [CODE].
+/// - word +4 bits 6..7 = 01: carrier not initialised / link not up (set by BseParSet when CmnFgCyIni == 0
+///   and when CmnFgComErr == 1) [CODE].
+/// - word +8 bits 4..7 = 3: **serial communication error** between the scan controller and the carrier
+///   (BseParSet with CmnFgComErr == 1; set by Cy_Cmn_SipRcvResErr) [CODE].
+/// - Cy_Ver == 0: the carrier never answered its version (it is written only from a good 0x7401) [CODE].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CarrierStatus { pub w: [u16; 8], pub ver: Option<(u16, u16)> }
+impl CarrierStatus {
+    /// `b` = the block (16 bytes of base parameters, optionally followed by the version words).
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < 16 { return None; }
+        let mut w = [0u16; 8];
+        for (i, x) in w.iter_mut().enumerate() { *x = u16::from_be_bytes([b[2 * i], b[2 * i + 1]]); }
+        let ver = if b.len() >= 0x14 { Some((u16::from_be_bytes([b[0x10], b[0x11]]), u16::from_be_bytes([b[0x12], b[0x13]]))) } else { None };
+        Some(Self { w, ver })
+    }
+    pub fn all_zero(&self) -> bool { self.w.iter().all(|&x| x == 0) && self.ver.map_or(true, |v| v == (0, 0)) }
+    pub fn kind(&self) -> u16 { self.w[2] >> 12 }
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind() { 1 => "135 auto film carrier (AFC)", 2 => "manual carrier with mask (MFC)", 0 => "none / not identified", 0xf => "power-up placeholder", _ => "UNKNOWN type" }
+    }
+    pub fn not_initialised(&self) -> bool { self.w[2] & 0x00c0 == 0x0040 }
+    pub fn comm_error(&self) -> bool { (self.w[4] >> 4) & 0xf == 3 }
+    pub fn version_known(&self) -> bool { self.ver.map_or(false, |v| v != (0, 0)) }
+    /// Carrier identified, link up, version read: what the Fujifilm start sequence ends with.
+    pub fn ready(&self) -> bool { matches!(self.kind(), 1 | 2) && !self.comm_error() && !self.not_initialised() }
+    pub fn describe(&self) -> String {
+        if self.all_zero() { return "all zero (carrier has not reported: CyMain sent no status yet)".into(); }
+        let mut v = vec![format!("type {} = {}", self.kind(), self.kind_name())];
+        if self.comm_error() { v.push("SERIAL LINK ERROR scan controller <-> carrier (CmnFgComErr)".into()); }
+        if self.not_initialised() { v.push("carrier not initialised".into()); }
+        match self.ver { Some(vv) if vv != (0, 0) => v.push(format!("carrier version {:#06x}/{:#06x}", vv.0, vv.1)), Some(_) => v.push("carrier version not read (0)".into()), None => {} }
+        v.push(format!("words [{}]", self.w.iter().map(|x| format!("{x:04x}")).collect::<Vec<_>>().join(" ")));
+        v.join("; ")
+    }
+}
+
+/// Message ids that the carrier (CyMain 0x3401) displays/clears through gmb (0xb433 -> 0xb129,
+/// 0xb434 -> 0xb12a) [CODE fw Cy_Cmn_ErrMyMesDisplay 0x4ff54 / Cy_Cmn_ErrMyMesReset 0x50008].
+pub fn carrier_message(id: u16) -> Option<&'static str> {
+    Some(match id {
+        0x14b4 => "0x14b4 = carrier serial communication error: the carrier did not answer the scan controller's serial start/request (raised by Cy_Cmn_SipRcvResErr / zCyMan_0_m0_1e3s1p when the power-on request 0x34f0 to Rsc_Cy fails, and on later send errors) [CODE]. The Fujifilm manual's matching text is E-SP-7074/7075 'communication error between the CTL CB and carrier - carrier not installed correctly' [ESTIMATE mapping]",
+        0x15ed | 0x15ee => "0x15ed/0x15ee = the carrier's two non-button prompt messages, cleared together by Cy_Cmn_NonBtnMesClr at every carrier state change [CODE]; their text is UNKNOWN",
+        0x13b4 => "0x13b4 = carrier ROM/user-program check failed (Cy_Cmn_InsRomChk) [CODE]",
+        0x145b => "0x145b = carrier holder/mask switch opened (Cy_Cmn_StsSave, manual carrier type 2) [CODE sender; ESTIMATE text]",
+        _ => return None,
+    })
+}
+
+/// 0x7493 reply to CY_VERSION_TABLE (0x14 = 20 bytes): +0 src (0x3401), +2 0x3101, +4 the carrier base
+/// parameter block with its first 4 bytes cleared [CODE fw zCyMan_0_m0_1e5s3p / e10s2p / e12s1p].
+pub fn cy_version_reply(p: &[u8]) -> Option<String> {
+    let src = u16_at(p, 0)?; let dst = u16_at(p, 2)?;
+    let cs = CarrierStatus::decode(p.get(4..0x14)?)?;
+    Some(format!("carrier power-on reply {src:04x}->{dst:04x}: {}", cs.describe()))
+}
+
 /// 0xb105 IND_STATE (0x44 = 68 bytes) [CODE fw Gsgb_SendSpInd_STATE 0x714d8]: +0 src, +2 dst 0x3101,
-/// +4 0x1c bytes = last carrier (CyMain 0x3401) status block, +0x20 0x18 bytes = last scan-engine (sk0)
-/// SKSTS block (begins with 3301 3201 on the 0.2.3 run), +0x38 u32 = gmb root state (0 before PWRON,
-/// 1 after PWRON, still 1 in both indications of the 0.2.3 run (before and after the unanswered upload), 2.. later [meaning UNKNOWN]), +0x3c u32 and +0x40 u32 = two more state words
-/// (UNKNOWN). Field meanings inside the carrier / sk0 blocks are UNKNOWN.
+/// +4 0x1c bytes = last carrier status block (see `CarrierStatus`), +0x20 0x18 bytes = last scan-engine
+/// (sk0) SKSTS block, +0x38 u32 = gmb root state number (`Gsgb_GetGmbState` = zSGB_Main_0_stateno:
+/// 0 before PWRON, 1 after PWRON; stays 1 after INITIALIZE OK on the 0.2.4/0.2.5 runs) [CODE + DATA],
+/// +0x3c u32 = scanner-startup word (1 while the sk0 STARTUP 0x3303 runs, 2 when it finished OK with a
+/// carrier present, else 0) [CODE Gsgb_ChangeEvent_SgbRootStm], +0x40 u32 mask word (Gsgb_RecvSkRes_MASK) [CODE].
 pub fn ind_state(p: &[u8]) -> Option<String> {
     let h = RespHead::decode(p)?;
     if p.len() < 0x44 { return None; }
-    let cy = &p[4..0x20];
-    let cy_s = if cy.iter().all(|&b| b == 0) { "all zero (carrier has not reported)".to_string() } else { crate::capture::hex(cy) };
+    let cy_s = CarrierStatus::decode(&p[4..0x20]).map(|c| c.describe()).unwrap_or_default();
     let w16 = |b: &[u8]| b.chunks_exact(2).map(|c| format!("{:04x}", u16::from_be_bytes([c[0], c[1]]))).collect::<Vec<_>>().join(" ");
     let st = u32_at(p, 0x38)?;
-    let sn = match st { 0 => "0 = before PWRON", 1 => "1 = after PWRON (also while INITIALIZE runs; still 1 in the b105 just before the 0x7102 OK on the 0.2.4 run)", 2 => "2 = next state after 1 [meaning UNKNOWN]", n => return Some(format!("state indication {:04x}->{:04x}: gmb state {n} (UNKNOWN); carrier block {cy_s}; sk0 block [{}]", h.src, h.dst, w16(&p[0x20..0x38]))) };
-    Some(format!("state indication {:04x}->{:04x}: gmb state {sn}; carrier block {cy_s}; sk0 block [{}]; words {:#x} {:#x}",
+    let sn = match st { 0 => "0 = before PWRON", 1 => "1 = after PWRON (stays 1 after INITIALIZE OK on the 0.2.4/0.2.5 runs)", 2 => "2 [meaning UNKNOWN]", n => return Some(format!("state indication {:04x}->{:04x}: gmb state {n} (UNKNOWN); carrier block {cy_s}; sk0 block [{}]", h.src, h.dst, w16(&p[0x20..0x38]))) };
+    Some(format!("state indication {:04x}->{:04x}: gmb state {sn}; carrier block {cy_s}; sk0 block [{}]; startup word {:#x}; mask word {:#x}",
         h.src, h.dst, w16(&p[0x20..0x38]), u32_at(p, 0x3c)?, u32_at(p, 0x40)?))
+}
+
+#[cfg(test)]
+mod carrier_tests {
+    use super::*;
+    #[test]
+    fn carrier_block_decodes() {
+        // layout of the 0.2.5 hardware block (link error, type 0, not initialised) — generic, not unit-specific
+        let mut b = [0u8; 0x1c];
+        b[5] = 0x40; b[9] = 0x30; b[12] = 0xff; b[13] = 0xff; b[15] = 0x0e;
+        let c = CarrierStatus::decode(&b).unwrap();
+        assert!(c.comm_error() && c.not_initialised() && !c.ready() && c.kind() == 0 && !c.version_known());
+        assert!(c.describe().contains("SERIAL LINK ERROR"));
+        let mut g = [0u8; 0x1c];
+        g[4] = 0x10; g[0x11] = 1;
+        let c = CarrierStatus::decode(&g).unwrap();
+        assert!(c.ready() && c.kind() == 1 && c.version_known());
+        assert!(CarrierStatus::decode(&[0u8; 0x1c]).unwrap().all_zero());
+        assert!(carrier_message(0x14b4).is_some());
+    }
 }

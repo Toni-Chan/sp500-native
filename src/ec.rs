@@ -46,6 +46,11 @@ ecs! {
     WRT_MODE = 0x3130, "WRT_MODE", Some(0x10), None;
     REPRESCAN_CANCEL = 0x3134, "REPRESCAN_CANCEL", Some(0xc), Some(0x10);
     FIRST_REPRESCAN_CANCEL = 0x3135, "FIRST_REPRESCAN_CANCEL", Some(0xc), Some(0x10);
+    // ---- PC -> carrier CyMain 0x3401, sent like ScanMain: nn did 0x3201 (gmb_main), payload oids
+    //      {0x3101, 0x3401}; gmb_main passes requests whose payload dst is not itself through [CODE
+    //      ScanMain FUN_0043fa20 / FUN_0043fbd0; fw Gsgb_ChangeEvent_SgbRootStm pass-through count]. ----
+    CY_VERSION_TABLE = 0x3493, "CY_VERSION_TABLE(carrier power-on)", Some(0x54), Some(0x14);
+    CY_AFC_FEED = 0x3440, "CY_AFC_FEED(135 feed lengths)", Some(0xc), None;
     // ---- maintenance object (0x3102) ----
     MNT_312C = 0x312c, "MNT_312C", None, None;
     MNT_312E = 0x312e, "MNT_312E", None, None;
@@ -64,6 +69,11 @@ ecs! {
     IND_MSG_DISPLAY = 0xb129, "IND_MSG_DISPLAY", Some(8), None;
     IND_MSG_CLEAR = 0xb12a, "IND_MSG_CLEAR", Some(8), None;
     IND_PWRON_EXTRA = 0xb2ff, "IND_PWRON_B2FF", None, None;
+    // carrier -> gmb_main (firmware-internal; gmb turns them into 0xb105 / 0xb129 / 0xb12a) [CODE]
+    CY_EV_STS = 0xb430, "CY_EV_STS(internal)", Some(0x20), None;
+    CY_MSG_DISPLAY = 0xb433, "CY_MSG_DISPLAY(internal)", Some(0x20), None;
+    CY_MSG_CLEAR = 0xb434, "CY_MSG_CLEAR(internal)", Some(0x24), None;
+    CY_LED = 0xb438, "CY_LED(internal)", Some(8), None;
     // ---- scanner -> PC requests ----
     SREQ_3124 = 0x3124, "SREQ_3124", Some(4), None;
     SREQ_3125 = 0x3125, "SREQ_3125", Some(0x34), None;

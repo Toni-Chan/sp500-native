@@ -101,8 +101,9 @@ sp500-probe.exe probe --listen 5 --allow-hw
 - `--allow-hw` never starts the application firmware. If the scanner is still in its LOADER stage, S5c,
   S6 and S7 are skipped; run `probe --start-app --listen 5` first, then repeat the command above.
 - `--dry-run` together with `--allow-hw` logs what would be sent and sends nothing.
-- S7 sends only **PWRON 0x3101** (`31 01 32 01`) and then **INITIALIZE 0x3102** (36 bytes: `31 01 32 01`
-  + zeros). No prescan, no film transport.
+- S7 sends **PWRON 0x3101** (`31 01 32 01`), then (0.2.6, S7a2) the **carrier power-on** 0x3493 and feed
+  lengths 0x3440 exactly as the Fujifilm software does, then **INITIALIZE 0x3102** (36 bytes: `31 01 32 01`
+  + zeros). No prescan, no film transport. `--no-carrier-init` leaves out S7a2 (0.2.5 behaviour).
 - Expected: PWRON powers the carrier and scan engine (status LED may change, fans may start);
   INITIALIZE switches the scan LED on and initialises the carrier (probably a homing move) [ESTIMATE].
   Each reply is decoded (`status 0 = OK`). Allow up to 60 s per reply.
@@ -122,6 +123,55 @@ sp500-probe.exe probe --listen 5 --allow-hw
 - **0.2.4 result:** S7a and S7b were OK on hardware. The upload took about 8 ms, and INITIALIZE answered status 0 straight after the acknowledgement.
 - 0.2.5 adds **S7c**, a read-only watch after INITIALIZE. It listens 8 s, then waits up to 30 s for the carrier/film to report, and prints every state / film / message indication. Nothing is sent.
 
+## 5a. 0.2.6: next run — carrier power-on (do this before 5b)
+
+**What the 0.2.5 log says:** about 4 s after PWRON the scanner reported **message 0x14b4: it cannot talk
+to the film carrier** (serial link error). That is what kept the **red lamp on**: the carrier sets the red
+"error" level and nothing clears it while the link is down. Separately, every earlier version also lacked the
+command that switches the carrier on (0x3493). The Fujifilm software sends it between PWRON and INITIALIZE.
+Without it the carrier never powers up or homes, so there was no sound and no green lamp (docs/PROTOCOL.md §3.12).
+
+**Before the run:**
+1. Switch the scanner **off** at its power switch. Wait 10 s.
+2. Remove the 135 auto film carrier **NC100AR** and seat it again, pushing until it **latches** (click), as the
+   SP500 manual shows. The firmware only powers the carrier when it senses it seated and locked.
+3. **No film** for this run.
+4. Switch the scanner **on** and wait until it is quiet (about 1 min). Then run step 3 once (`probe --start-app --listen 5`).
+
+**Command:**
+
+```
+sp500-probe.exe probe --listen 5 --allow-hw --watch 60
+```
+
+What happens and what to expect:
+- **S7a** PWRON as before.
+- **S7a2** carrier power-on. If the scanner already reports the link error, the probe sends nothing to the
+  carrier and says so: switch off, re-seat the carrier, switch on, and run again.
+  - Otherwise it sends 0x3493 with an **empty carrier-firmware version table**. That table can never trigger a
+    carrier firmware update.
+  - Then it waits up to 60 s for the answer and prints the carrier status. **Expected:**
+    `type 1 = 135 auto film carrier (AFC)`, a carrier version, no link error.
+  - **You should hear the carrier** power up / home here [ESTIMATE], and **the red lamp should go off**.
+  - Then it sends the 135 feed lengths (3810/1940, the Frontier's own values).
+- **S7b** INITIALIZE as before (ID-file upload serviced).
+- **S7c** shows `carrier ready (type 1 …)` if everything worked.
+- **S7w** listens 60 s and prints every state / carrier / message / lamp-related indication with timestamps.
+  It **sends nothing** and does not power anything off. Try the following during this minute and note the times
+  (the log will show what the scanner reported):
+  - insert film;
+  - press the carrier's buttons.
+  - The green lamp is expected while the scanner is busy/scanning. Whether it lights at "ready" is UNKNOWN.
+- Then the probe ends. The scanner stays powered; switch it off at its power switch when done.
+- **Stop at any time:** Ctrl+C (the probe stops sending) or the scanner's power switch (stops all motion).
+  Never use POFFCHK to abort after PWRON.
+
+If S7a2 shows `type 0 = none` without a link error, the scanner does not sense a latched carrier (CyMain
+replied without powering it). Re-seat and retry. If the log shows 0x3125 (carrier firmware download
+request), the probe logs it and does not answer; send the log.
+
+Only after S7c says the carrier is ready, go on to 5b with film (`--prescan`).
+
 ### Decode the uploaded ID file (offline, nothing is sent)
 
 ```
@@ -138,7 +188,7 @@ This moves **film**. Only try it after step 4 passed on the same power cycle.
 
 **Preconditions:**
 1. Power-cycle the scanner, then run step 3 (`probe --start-app --listen 5`) once.
-2. The **135 auto film carrier (NC100AY)** is attached and latched. The manual holders are not supported yet.
+2. The **135 auto film carrier (NC100AR)** is attached and latched. The manual holders are not supported yet.
 3. Take a short, expendable **colour-negative strip** (2–6 frames, not your best roll). Insert it the way the SP500 manual shows, until the carrier takes it. If the carrier only accepts film once it is initialised, insert it during the "waiting for carrier/film" phase of S7c.
 4. Stay at the machine, hands clear. **Abort:** Ctrl+C stops the probe. If the carrier keeps moving, use the scanner's power switch. The carrier's eject button returns the film.
 
@@ -150,12 +200,12 @@ sp500-probe.exe probe --listen 5 --allow-hw --prescan
 
 What it does:
 - PWRON, then INITIALIZE (the ID-file upload is serviced).
-- S7c watches for a **carrier status or film indication**.
+- S7c watches for a **ready carrier (type 1/2, initialised, no link error) or film indication**.
 - **Only if one was seen**, S8 sends FIRST_PRESCAN 0x3112 for frame 1 and waits up to 120 s for the completion (0xb115).
 - It then reads the image block named in that message over the data channel and saves it as `sp500-logs\upload-prescan_F01_tag<…>.bin`.
 - Nothing else: no further frames, no eject.
 
-If S7c saw nothing, S8 is **SKIPPED** with the reason. Do not force it on the first try; send the log. `--prescan-force` exists for a later, deliberate test. `--film-wait <s>` and `--settle <s>` change the waits.
+If S7c saw nothing, S8 is **SKIPPED** with the reason. With a carrier link error (0x14b4) S8 is always skipped, even with `--prescan-force`. Do not force it on the first try; send the log. `--prescan-force` exists for a later, deliberate test. `--film-wait <s>` and `--settle <s>` change the waits.
 
 What you should see [ESTIMATE]:
 - The carrier may pull the strip in during S7c.
@@ -217,5 +267,8 @@ the real payloads, which this tool can replay via `--payload-file`.
 | S5 `LOADER stage` | application firmware not started yet; use `probe --start-app` |
 | `NN_SEND_ERROR ... reason 1` | the scanner had no route to the target object (it is not running) |
 | `scanner asks route for 1021` | the scanner looks for the PC clock master; harmless, not answered |
+| `scanner asked … for 3800` | the scanner wants to upload its own logs to a PC log receiver; harmless, not answered |
+| `message display from 3401 (CyMain): id 14b4` / `carrier LINK ERROR` | the scanner cannot talk to the film carrier; red lamp stays on. Switch off, re-seat and latch the carrier, switch on, run again |
+| S7a2 `type 0 = none` | the scanner does not sense a seated + latched carrier; re-seat it |
 | S5c `USB link dropped` then no reconnect | unplug/replug USB, run `probe` again (without --start-app) and send the logs |
 | S6 `Timeout` | link works but the scanner ignores the request. The log tells us why |

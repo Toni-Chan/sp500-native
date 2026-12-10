@@ -12,6 +12,13 @@ use std::collections::{HashMap, VecDeque};
 pub struct MockScanner {
     /// Send a FILM_135 indication after INITIALIZE (default true; false = carrier/film never reported).
     pub film_on_init: bool,
+    /// MOCK of the 0.2.5 hardware run: CyMain's serial link to the carrier fails at PWRON, so the
+    /// scanner sends 0xb12a x2, 0xb105 with the link-error carrier block and 0xb129 0x14b4 [DATA 0.2.5 order].
+    pub carrier_link_error: bool,
+    /// Carrier status block reported in 0xb105 (+4, 0x1c bytes). Zero until the host sends 0x3493.
+    pub carrier_block: Vec<u8>,
+    /// 0x3493 / 0x3440 requests received (for tests).
+    pub carrier_requests: Vec<(u16, Vec<u8>)>,
     msg_in: VecDeque<Vec<u8>>,
     data_in: VecDeque<Vec<u8>>,
     seq: [u8; 4],
@@ -73,7 +80,8 @@ impl MockScanner {
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
-               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, film_on_init: true }
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, film_on_init: true,
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![] }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -250,19 +258,44 @@ impl MockScanner {
             ec::RUNNINGLOG => self.reply(&e, resp(e.ec), 0xb0, |p| { p[4..8].copy_from_slice(&1u32.to_be_bytes()); p[8..16].copy_from_slice(b"MOCKLOG\0"); }),
             ec::PWRON => {
                 self.powered = true;
+                if self.carrier_link_error {
+                    for m in [0x15eeu16, 0x15ed] { self.send_edb(Edb::new(ids::oid::GMB_MAIN, e.sid, ec::IND_MSG_CLEAR, [0x3401u16, 0x3101, 0x3401, m].iter().flat_map(|x| x.to_be_bytes()).collect())); }
+                    // carrier block as recorded in 0.2.5: type 0, "not initialised" bits, link-error nibble 3
+                    self.carrier_block = vec![0; 0x1c];
+                    self.carrier_block[5] = 0x40; self.carrier_block[9] = 0x30; self.carrier_block[12] = 0xff; self.carrier_block[13] = 0xff; self.carrier_block[15] = 0x0e;
+                    let cb = self.carrier_block.clone();
+                    self.reply(&e, ec::IND_STATE, 0x44, |p| p[4..0x20].copy_from_slice(&cb));
+                    self.send_edb(Edb::new(ids::oid::GMB_MAIN, e.sid, ec::IND_MSG_DISPLAY, [0x3401u16, 0x3101, 0x3401, 0x14b4].iter().flat_map(|x| x.to_be_bytes()).collect()));
+                }
                 let id4: [u8; 4] = self.upload.as_ref().map(|u| [u.1[0], u.1[1], u.1[2], u.1[3]]).unwrap_or([0; 4]);
                 self.reply(&e, resp(e.ec), 0x4c, |p| {
                     p[8..12].copy_from_slice(&id4); // PWRON reply carries the first 4 bytes of the ID file [CODE]
                     for i in 0..7 { p[0x14 + 8 * i..0x14 + 8 * i + 7].copy_from_slice(b"0000000"); }
                 });
-                self.reply(&e, ec::IND_STATE, 0x44, |_| {});
+                let cb = self.carrier_block.clone();
+                self.reply(&e, ec::IND_STATE, 0x44, |p| p[4..0x20].copy_from_slice(&cb));
             }
+            ec::CY_VERSION_TABLE => {
+                // fw zCyMan_0_m0_1e12s1p..e5s3p: power the carrier, version exchange, reply 0x7493 {3401, 3101, base params with +4..+8 zeroed} [CODE]
+                self.carrier_requests.push((e.ec, e.payload.clone()));
+                if self.carrier_link_error { return; } // MOCK: no answer while the link is down [ESTIMATE]
+                let mut cb = vec![0u8; 0x1c];
+                cb[4] = 0x10; // type 1 = 135 AFC, initialised
+                cb[0x10..0x14].copy_from_slice(&[0x00, 0x01, 0x00, 0x02]); // MOCK carrier version
+                self.carrier_block = cb.clone();
+                let mut p = vec![0x34, 0x01, 0x31, 0x01, 0, 0, 0, 0];
+                p.extend_from_slice(&cb[4..0x10]);
+                self.send_edb(Edb::new(0x3401, e.sid, 0x7493, p));
+                self.reply(&e, ec::IND_STATE, 0x44, |q| q[4..0x20].copy_from_slice(&cb));
+            }
+            ec::CY_AFC_FEED => { self.carrier_requests.push((e.ec, e.payload.clone())); self.reply(&e, resp(e.ec), 8, |_| {}); }
             ec::INITIALIZE if self.upload.is_some() => {
                 // hardware 0.2.3 order: IND_STATE, then the UPLOAD request; the reply waits for 0x7128 [DATA]
                 let (name, data) = self.upload.clone().unwrap();
                 let tag = 0x0100_0001u32;
                 self.blocks.insert(tag, data.clone());
-                self.reply(&e, ec::IND_STATE, 0x44, |p| p[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes()));
+                let cb = self.carrier_block.clone();
+                self.reply(&e, ec::IND_STATE, 0x44, |p| { p[4..0x20].copy_from_slice(&cb); p[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes()); });
                 let mut p = vec![0x32, 0x01, 0x31, 0x01];
                 let mut n = name.as_bytes().to_vec(); n.resize(32, 0); p.extend(n);
                 for w in [tag, data.len() as u32, data.len() as u32, 1, 0, 0] { p.extend(w.to_be_bytes()); }

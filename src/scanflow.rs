@@ -116,12 +116,24 @@ pub struct QuickScanConfig {
     pub film_wait_ms: u32,
     /// Prescan even if neither a film indication nor a carrier report was seen (default false).
     pub prescan_force: bool,
+    /// Between PWRON and INITIALIZE, power the film carrier up the way ScanMain does: CY_VERSION_TABLE
+    /// 0x3493 then CY_AFC_FEED 0x3440 [CODE ScanMain CScnEvsSSStart states 2..4]. Default true (only ever
+    /// sent after an explicit --allow-hw PWRON). Without it the carrier is never powered [CODE fw
+    /// zCyMan_0_m0_1e12s1p: Cy_Cmn_CyPowerOn only on 0x3493].
+    pub carrier_init: bool,
+    /// 135 auto-carrier feed lengths for 0x3440 (ScanMain registry 135AfcFeedFull / 135AfcFeedHalf; clamped
+    /// like ScanMain to 3600..4000 / 1900..2000). Default 3810 / 1940 = the values in the Frontier
+    /// controller's registry [DATA].
+    pub afc_feed: (u16, u16),
+    /// How long to wait for the carrier's 0x7493 (carrier power + 1 s + version exchange).
+    pub carrier_timeout_ms: u32,
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
         Self { carrier: Carrier::Strip135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, format: Format::Jpeg,
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
-               eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false }
+               eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
+               carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000 }
     }
 }
 
@@ -263,17 +275,34 @@ pub struct Readiness {
     pub gmb_state: Option<u32>,
     /// The carrier block of the last 0xb105 was not all zero.
     pub carrier_reported: bool,
+    /// Decoded carrier block of the last 0xb105 (or 0x7493).
+    pub carrier: Option<crate::status::CarrierStatus>,
+    /// The carrier reported a serial-link error (0xb129 0x14b4 or the error bits in its status block).
+    pub carrier_link_error: bool,
     /// Film indication seen (0xb11e 135 / 0xb11f 240).
     pub film: Option<u16>,
     /// Decoded 0xb105 / 0xb129 / film lines, in order.
     pub notes: Vec<String>,
 }
 impl Readiness {
-    pub fn ready_for_prescan(&self) -> bool { self.film.is_some() || self.carrier_reported }
+    /// Film indication, or a carrier that is identified, initialised and has no link error.
+    /// (0.2.5 accepted any non-zero carrier block; the 0.2.5 hardware run showed a block that only
+    /// carried the link-error bits, so that is no longer enough.)
+    pub fn ready_for_prescan(&self) -> bool {
+        !self.carrier_link_error && (self.film.is_some() || self.carrier.map_or(false, |c| c.ready()))
+    }
+    pub fn carrier_text(&self) -> String {
+        match (&self.carrier, self.carrier_link_error) {
+            (_, true) => format!("LINK ERROR (the scanner cannot talk to the film carrier: message 0x14b4{})",
+                self.carrier.map(|c| format!("; {}", c.describe())).unwrap_or_default()),
+            (Some(c), _) if c.ready() => format!("ready ({})", c.describe()),
+            (Some(c), _) if !c.all_zero() => format!("reported but NOT ready ({})", c.describe()),
+            _ => "has not reported (carrier block all zero / no 0xb105)".into(),
+        }
+    }
     pub fn summary(&self) -> String {
         format!("gmb state {}; carrier {}; film {}", self.gmb_state.map(|s| s.to_string()).unwrap_or_else(|| "not reported".into()),
-            if self.carrier_reported { "reported a status" } else { "has not reported (carrier block all zero / no 0xb105)" },
-            self.film.map(|e| ec::name(e).to_string()).unwrap_or_else(|| "no film indication".into()))
+            self.carrier_text(), self.film.map(|e| ec::name(e).to_string()).unwrap_or_else(|| "no film indication".into()))
     }
 }
 
@@ -320,6 +349,97 @@ impl<T: Transport> Scanner<T> {
     /// INITIALIZE; status 1 = failed (hardware 0.2.3: the scanner's UPLOAD was not serviced) -> `Error::Device(1)`.
     pub fn initialize(&mut self, cfg: Option<&QuickScanConfig>) -> Result<Edb> { let r = self.initialize_raw(cfg)?; Self::ok_status(r) }
     fn ok_status(r: Edb) -> Result<Edb> { match rd32(&r.payload, 4) { 0 => Ok(r), st => Err(Error::Device(st)) } }
+
+    /// Did the carrier report a serial-link error so far (0xb129 0x14b4 from CyMain, or the error bits in
+    /// a 0xb105 carrier block)? Read from the session's state history; nothing is sent.
+    pub fn carrier_link_error_seen(&self) -> bool {
+        let mut rd = Readiness::default();
+        for e in &self.c.state_history { Self::note_readiness(&mut rd, e); }
+        rd.carrier_link_error
+    }
+
+    /// CY_VERSION_TABLE 0x3493 payload (0x54 bytes): oids {0x3101, 0x3401}, then the carrier firmware
+    /// version table = 4 entries x {u16 carrier type, u16 sub type, char[16] version} [CODE fw
+    /// zCyMan_0_m0Ee122s* memcpy(Cy_CmnVerStr, payload+4, 0x50); Cy_Cmn_CmpVerStr]. ScanMain puts one
+    /// entry {1, 1, <version string from CYA25.CBF>} there [CODE ScanMain FUN_0043fa20]. **We send an
+    /// all-zero table**: Cy_Cmn_CmpVerStr then finds no entry for the carrier and reports "same version",
+    /// so the carrier firmware update path (0x3125 file request, flash write) is never entered [CODE].
+    pub fn cy_version_table_payload() -> Vec<u8> {
+        let mut p = vec![0u8; 0x54];
+        p[0..2].copy_from_slice(&ids::oid::PC_SCANMAIN.to_be_bytes());
+        p[2..4].copy_from_slice(&0x3401u16.to_be_bytes());
+        p
+    }
+    /// CY_AFC_FEED 0x3440 payload (0xc bytes): oids {0x3101, 0x3401}, u16 full-frame feed, u16 half-frame
+    /// feed, 4 zero bytes; values clamped exactly like ScanMain FUN_0043fbd0 [CODE].
+    pub fn cy_afc_feed_payload(full: u16, half: u16) -> Vec<u8> {
+        let full = full.clamp(0xe10, 4000);
+        let half = half.clamp(0x76c, 2000);
+        let mut p = vec![0u8; 0xc];
+        p[0..2].copy_from_slice(&ids::oid::PC_SCANMAIN.to_be_bytes());
+        p[2..4].copy_from_slice(&0x3401u16.to_be_bytes());
+        p[4..6].copy_from_slice(&full.to_be_bytes());
+        p[6..8].copy_from_slice(&half.to_be_bytes());
+        p
+    }
+
+    /// The ScanMain step between PWRON OK and INITIALIZE that powers the film carrier [CODE ScanMain
+    /// CScnEvsSSStart: PWRON reply -> 0x3493 -> its reply -> 0x3440 -> its reply -> ... -> INITIALIZE].
+    /// In the firmware, CyMain powers the carrier only when 0x3493 arrives and the carrier is seated and
+    /// latched (Cy_Cmn_GetCySet: DSR and lock lines) [CODE zCyMan_0_m0_1e12s1p]; it then switches carrier
+    /// power on, waits 1 s, exchanges version packets with the carrier and replies 0x7493 with the
+    /// carrier status. Refuses (sends nothing) if the carrier already reported a serial-link error.
+    /// Returns the decoded carrier status from 0x7493 and whether 0x3440 was answered.
+    pub fn carrier_power_on(&mut self, cfg: &QuickScanConfig) -> Result<(Option<crate::status::CarrierStatus>, Option<bool>)> {
+        if self.carrier_link_error_seen() {
+            return Err(Error::Refused("carrier power-on not sent: the scanner already reported a serial-link error with the film carrier (message 0x14b4) during PWRON. \
+                Switch the scanner off, re-seat the carrier until it latches, switch on and start again".into()));
+        }
+        let p = cfg.payloads.get(&ec::CY_VERSION_TABLE).cloned().unwrap_or_else(Self::cy_version_table_payload);
+        self.c.log.note(format!("carrier power-on: {} (all-zero version table: no carrier firmware update can be triggered)", ec::name(ec::CY_VERSION_TABLE)));
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_VERSION_TABLE, p, cfg.carrier_timeout_ms)?;
+        let cs = r.payload.get(4..0x14).and_then(crate::status::CarrierStatus::decode);
+        self.c.log.note(crate::status::cy_version_reply(&r.payload).unwrap_or_else(|| format!("0x7493 len {}", r.payload.len())));
+        let fp = cfg.payloads.get(&ec::CY_AFC_FEED).cloned().unwrap_or_else(|| Self::cy_afc_feed_payload(cfg.afc_feed.0, cfg.afc_feed.1));
+        let feed = match self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_AFC_FEED, fp, 10_000) {
+            Ok(_) => Some(true),
+            Err(Error::Timeout) => { self.c.log.note("no reply to CY_AFC_FEED 0x3440 within 10 s (not fatal; the reply format is UNKNOWN)"); Some(false) }
+            Err(e) => return Err(e),
+        };
+        Ok((cs, feed))
+    }
+
+    /// Diagnostic watch (read-only): listen for `ms` and return one decoded line per state / carrier /
+    /// message / film indication, with the time since the watch started. Nothing is sent; scanner
+    /// requests (UPLOAD) keep being serviced by the session.
+    pub fn watch(&mut self, ms: u32) -> Result<(Vec<String>, Readiness)> {
+        let t0 = std::time::Instant::now();
+        let deadline = t0 + std::time::Duration::from_millis(ms as u64);
+        let mut rd = Readiness::default();
+        for e in &self.c.state_history.clone() { Self::note_readiness(&mut rd, e); }
+        let mut lines = vec![format!("+0.0 s start: {}", rd.summary())];
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+            if left == 0 { break; }
+            match self.c.recv_timeout(left.min(500)) {
+                Ok(e) => {
+                    let n = rd.notes.len();
+                    Self::note_readiness(&mut rd, &e);
+                    let txt = if rd.notes.len() > n { rd.notes.last().cloned().unwrap_or_default() }
+                        else { crate::status::describe_ec(e.ec, &e.payload).unwrap_or_else(|| format!("{} {:04x}->{:04x} len {}", ec::name(e.ec), e.sid, e.did, e.payload.len())) };
+                    let line = format!("+{:.1} s {}", t0.elapsed().as_secs_f32(), txt);
+                    self.c.log.note(format!("WATCH {line}"));
+                    lines.push(line);
+                    self.c.inbox.push_back(e);
+                }
+                Err(Error::Timeout) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if rd.film.is_some() { self.film_seen = rd.film; }
+        lines.push(format!("+{:.1} s end: {}", t0.elapsed().as_secs_f32(), rd.summary()));
+        Ok((lines, rd))
+    }
 
     /// Wait for a film indication (0xb11e 135 / 0xb11f 240). Returns the ec seen.
     pub fn wait_film(&mut self, ms: u32) -> Result<Option<u16>> {
@@ -376,10 +496,21 @@ impl<T: Transport> Scanner<T> {
             ec::IND_STATE if e.payload.len() >= 0x44 => {
                 rd.gmb_state = Some(rd32(&e.payload, 0x38));
                 rd.carrier_reported = e.payload[4..0x20].iter().any(|&b| b != 0);
+                rd.carrier = crate::status::CarrierStatus::decode(&e.payload[4..0x20]);
+                if rd.carrier.map_or(false, |c| c.comm_error()) { rd.carrier_link_error = true; }
+                if rd.carrier.map_or(false, |c| c.ready()) { rd.carrier_link_error = false; }
                 rd.notes.push(crate::status::ind_state(&e.payload).unwrap_or_default());
             }
             ec::IND_FILM_135 | ec::IND_FILM_240 => { rd.film = Some(e.ec); rd.notes.push(format!("{} payload {}", ec::name(e.ec), crate::capture::hex(&e.payload))); }
-            ec::IND_MSG_DISPLAY | ec::IND_MSG_CLEAR => rd.notes.push(crate::status::MsgDisplay::decode(&e.payload).map(|m| format!("{} {}", ec::name(e.ec), m.describe())).unwrap_or_default()),
+            ec::IND_MSG_DISPLAY | ec::IND_MSG_CLEAR => {
+                let m = crate::status::MsgDisplay::decode(&e.payload);
+                if e.ec == ec::IND_MSG_DISPLAY && m.map_or(false, |m| m.msg == 0x14b4) { rd.carrier_link_error = true; }
+                rd.notes.push(m.map(|m| format!("{} {}", ec::name(e.ec), m.describe())).unwrap_or_default());
+            }
+            0x7493 => {
+                rd.carrier = e.payload.get(4..0x14).and_then(crate::status::CarrierStatus::decode);
+                rd.notes.push(crate::status::cy_version_reply(&e.payload).unwrap_or_default());
+            }
             _ => {}
         }
     }
@@ -388,7 +519,11 @@ impl<T: Transport> Scanner<T> {
     /// unless `cfg.prescan_force`. Nothing is sent.
     pub fn prescan_preflight(&mut self, cfg: &QuickScanConfig) -> Result<Readiness> {
         let rd = self.observe_readiness(cfg)?;
-        if !rd.ready_for_prescan() && !cfg.prescan_force {
+        if rd.carrier_link_error || (!rd.ready_for_prescan() && !cfg.prescan_force) {
+            if rd.carrier_link_error {
+                return Err(Error::Refused(format!("not prescanning: {}. The scanner reported that it cannot talk to the film carrier. \
+                    Switch the scanner off, remove and re-seat the carrier until it latches, switch on and start again (README_HARDWARE_TEST S8)", rd.summary())));
+            }
             return Err(Error::Refused(format!("not prescanning: {}. Check that the film carrier is attached and film is loaded (see README_HARDWARE_TEST S8); \
                 override with --prescan-force only if the carrier is known to be ready", rd.summary())));
         }
@@ -510,12 +645,17 @@ pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh:
     emit(Event::Step(format!("Quick scan: {} / {} / {} -> {}", cfg.carrier.label(), cfg.film.label(), cfg.format.label(), cfg.out_dir.display())));
     emit(Event::Step("Power on (PWRON)".into()));
     s.power_on()?;
+    if cfg.carrier_init {
+        emit(Event::Step("Powering the film carrier (0x3493 / 0x3440, as the Fujifilm software does)".into()));
+        let (cs, _) = s.carrier_power_on(cfg)?;
+        if let Some(c) = cs { emit(Event::Step(format!("Carrier: {}", c.describe()))); }
+    }
     emit(Event::Step("Initialize (INITIALIZE)".into()));
     s.initialize(Some(cfg))?;
     emit(Event::Step(format!("Waiting for the scanner to report carrier / film (up to {} s)", (cfg.settle_ms + cfg.film_wait_ms) / 1000)));
     let rd = s.prescan_preflight(cfg)?;
     match rd.film { Some(e) => emit(Event::Step(format!("Film detected ({})", ec::name(e)))),
-                    None if rd.carrier_reported => emit(Event::Step("Carrier reported a status (no film indication yet)".into())),
+                    None if rd.carrier.map_or(false, |c| c.ready()) => emit(Event::Step(format!("Carrier {} (no film indication yet)", rd.carrier_text()))),
                     None => emit(Event::Warn("No film or carrier report; prescanning anyway because prescan_force is set".into())) }
     for frame in 1..=cfg.frames {
         if sh.0.lock().unwrap().cancel { emit(Event::Warn("Cancelled during prescan".into())); return Ok(()); }

@@ -34,9 +34,12 @@ pub struct ProbeOptions {
     pub scan: crate::scanflow::QuickScanConfig,
     /// Where S8 saves the raw prescan block (default: next to the capture log).
     pub out_dir: Option<std::path::PathBuf>,
+    /// `--watch <s>`: after S7c, listen read-only this long and log every state / carrier / message
+    /// indication (S7w). Nothing is sent; the scanner is left powered (no power-off).
+    pub watch_ms: u32,
 }
 impl Default for ProbeOptions { fn default() -> Self { Self { listen_ms: 3000, allow_hw: false, prescan: false, start_app: false, app_wait_ms: 15000, query_timeout_ms: 6000, stage_wait_ms: 2500, followup_ms: 500,
-    scan: Default::default(), out_dir: None } } }
+    scan: Default::default(), out_dir: None, watch_ms: 0 } } }
 
 /// Detail text for the scanner stage.
 pub fn stage_text(st: crate::nn::Stage) -> &'static str {
@@ -254,6 +257,13 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
     if !o.allow_hw {
         push(StepResult { id: "S7", title: "PWRON + INITIALIZE (moves carrier, lamp/LED)", confidence: "medium", outcome: Outcome::Skipped,
                           detail: "not sent: needs --allow-hw".into() }, &mut out);
+        if o.watch_ms > 0 {
+            let r = match s.watch(o.watch_ms) {
+                Ok((lines, _)) => StepResult { id: "S7w", title: "diagnostic watch (read-only, nothing sent)", confidence: "n/a", outcome: Outcome::Ok, detail: lines.join("\n") },
+                Err(e) => StepResult { id: "S7w", title: "diagnostic watch", confidence: "n/a", outcome: Outcome::Failed, detail: format!("{e:?}") },
+            };
+            push(r, &mut out);
+        }
         return finish(out, on_step);
     }
     let status_of = |resp: &crate::edb::Edb| crate::status::RespHead::decode(&resp.payload).map(|h| h.status);
@@ -268,6 +278,34 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
     };
     let ok = r.outcome == Outcome::Ok; push(r, &mut out);
     if ok {
+        // S7a2: carrier power-on as ScanMain does between PWRON and INITIALIZE (0x3493 / 0x3440).
+        let _ = s.c.listen(o.followup_ms.max(1500)); // CyMain reports a carrier link error within ~1.5 s of PWRON [DATA 0.2.5]
+        let title = "carrier power-on 0x3493 (all-zero version table) + 0x3440 feed lengths";
+        let r = if !o.scan.carrier_init {
+            StepResult { id: "S7a2", title, confidence: "n/a", outcome: Outcome::Skipped, detail: "not sent: --no-carrier-init. Without it the carrier is never powered [CODE fw CyMan m0_1].".into() }
+        } else {
+            match s.carrier_power_on(&o.scan) {
+                Ok((cs, feed)) => {
+                    let ready = cs.map_or(false, |c| c.ready());
+                    let mut detail = format!("0x7493 carrier status: {}
+", cs.map(|c| c.describe()).unwrap_or_else(|| "not decodable".into()));
+                    detail += &format!("0x3440 feed lengths {}/{} (clamped 3600..4000 / 1900..2000): {}
+", o.scan.afc_feed.0, o.scan.afc_feed.1,
+                        match feed { Some(true) => "answered", Some(false) => "no reply within 10 s (not fatal)", None => "not sent" });
+                    if !ready { detail += "carrier NOT ready: if the block says 'no carrier', the carrier is not seated/latched (CyMain checks the DSR + lock lines before powering it) [CODE].
+"; }
+                    detail += &summarize_inbox(&mut s.c);
+                    StepResult { id: "S7a2", title, confidence: "medium [CODE ScanMain CScnEvsSSStart + fw zCyMan_0_m0_1]",
+                        outcome: if ready { Outcome::Ok } else { Outcome::Partial }, detail }
+                }
+                Err(e @ crate::Error::Refused(_)) => StepResult { id: "S7a2", title, confidence: "medium [CODE fw Cy_Cmn_SipRcvResErr -> 0x14b4]", outcome: Outcome::Failed,
+                    detail: format!("{e:?}
+{}", summarize_inbox(&mut s.c)) },
+                Err(e) => StepResult { id: "S7a2", title, confidence: "medium", outcome: Outcome::Failed, detail: format!("{e:?}
+{}", summarize_inbox(&mut s.c)) },
+            }
+        };
+        push(r, &mut out); // not a stop condition: INITIALIZE still runs (it did in 0.2.4/0.2.5 without the carrier)
         let r = match s.initialize_raw(Some(&o.scan)) {
             Ok(resp) => {
                 let _ = s.c.listen(o.followup_ms); // indications that follow the reply (b105, b129)
@@ -299,16 +337,27 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
                 Ok(r) => { detail += &format!("{}\n", r.summary()); for n in &r.notes { detail += &format!("{n}\n"); } }
                 Err(e) => detail += &format!("{e:?}\n"),
             }
-            if o.prescan && !ready { detail += "S8 preconditions NOT met: no carrier status and no film indication. Check carrier attached / film loaded (README_HARDWARE_TEST S8); --prescan-force overrides.\n"; }
-            if o.scan.prescan_force { detail += "--prescan-force given: S8 runs even without a carrier/film report\n"; }
+            let link_err = matches!(&rd, Ok(r) if r.carrier_link_error);
+            let ready = ready && !link_err;
+            if link_err { detail += "CARRIER LINK ERROR: the scanner cannot talk to the film carrier (0x14b4). S8 is never sent in this state, not even with --prescan-force. Switch the scanner off, re-seat the carrier until it latches, switch on, run again.\n"; }
+            else if o.prescan && !ready { detail += "S8 preconditions NOT met: carrier not ready and no film indication. Check carrier attached / film loaded (README_HARDWARE_TEST S8); --prescan-force overrides.\n"; }
+            if o.scan.prescan_force && !link_err { detail += "--prescan-force given: S8 runs even without a carrier/film report\n"; }
             detail += &summarize_inbox(&mut s.c);
             push(StepResult { id: "S7c", title: "after INITIALIZE: watch state / carrier / film (read-only)", confidence: "medium [CODE b105/b11e layouts]",
-                outcome: if rd.is_err() { Outcome::Failed } else if ready || !o.prescan { Outcome::Ok } else { Outcome::Partial }, detail }, &mut out);
+                outcome: if rd.is_err() { Outcome::Failed } else if link_err { Outcome::Failed } else if ready || !o.prescan { Outcome::Ok } else { Outcome::Partial }, detail }, &mut out);
+            if o.watch_ms > 0 {
+                let r = match s.watch(o.watch_ms) {
+                    Ok((lines, rd)) => StepResult { id: "S7w", title: "diagnostic watch (read-only, nothing sent, no power-off)", confidence: "n/a",
+                        outcome: Outcome::Ok, detail: format!("{}\n{}", lines.join("\n"), if rd.carrier_link_error { "carrier link error still present" } else { "" }) },
+                    Err(e) => StepResult { id: "S7w", title: "diagnostic watch", confidence: "n/a", outcome: Outcome::Failed, detail: format!("{e:?}") },
+                };
+                push(r, &mut out);
+            }
             if !o.prescan {
                 push(StepResult { id: "S8", title: "prescan", confidence: "n/a", outcome: Outcome::Skipped, detail: "not sent: needs --prescan (see README_HARDWARE_TEST S8)".into() }, &mut out);
             } else if !ready {
                 push(StepResult { id: "S8", title: "prescan", confidence: "n/a", outcome: Outcome::Skipped,
-                    detail: "not sent: after INITIALIZE the scanner reported neither a carrier status nor a film indication (see S7c)".into() }, &mut out);
+                    detail: if link_err { "not sent: carrier link error (see S7c)".into() } else { "not sent: after INITIALIZE the carrier is not ready and no film indication was seen (see S7c)".into() } }, &mut out);
             } else {
                 let fast = o.scan.prescan_kind.fast_for(1);
                 let title = if fast { "FIRST_PRESCAN 0x3112 frame 1 + DTM image pull" } else { "PRESCAN 0x310c frame 1 + DTM image pull" };

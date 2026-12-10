@@ -237,7 +237,7 @@ impl<T: Transport> EdbClient<T> {
             let e = Edb::decode(&self.link.recv_timeout(ids::lch_index::EDB, left)?)?;
             if self.infra(&e)? { continue; }
             if self.service(&e)? { continue; }
-            if matches!(e.ec, 0xb105 | 0xb11e | 0xb11f | 0xb129 | 0xb12a) {
+            if matches!(e.ec, 0xb105 | 0xb11e | 0xb11f | 0xb129 | 0xb12a | 0x7493) {
                 if self.state_history.len() >= 64 { self.state_history.remove(0); }
                 self.state_history.push(e.clone());
             }

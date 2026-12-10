@@ -416,7 +416,8 @@ fn hw_0_2_3_ordered_replay_host_services_the_upload() {
     let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
     let mut s = scanflow::Scanner::new(session::EdbClient::with(t, pol, CaptureLog::memory()));
     s.c.upload_dir = Some(dir.clone());
-    let o = ProbeOptions { listen_ms: 100, stage_wait_ms: 300, query_timeout_ms: 300, app_wait_ms: 300, allow_hw: true, followup_ms: 50, ..Default::default() };
+    let mut o = ProbeOptions { listen_ms: 100, stage_wait_ms: 300, query_timeout_ms: 300, app_wait_ms: 300, allow_hw: true, followup_ms: 50, ..Default::default() };
+    o.scan.carrier_init = false; // recorded with 0.2.3 (no 0x3493)
     let r = handshake::run(&mut s, &o, &mut |_| {});
     let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
     // S7a OK; S7b is FAILED because the recorded 0x7102 says status 1 (history cannot change), and it says why
@@ -492,7 +493,9 @@ fn hw_0_2_4_ordered_replay_initialize_ok_then_s8_gated() {
         let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
         let mut s = scanflow::Scanner::new(session::EdbClient::with(t, pol, CaptureLog::memory()));
         s.c.upload_dir = Some(dir.clone());
-        let r = handshake::run(&mut s, &fast_opts(prescan), &mut |_| {});
+        let mut o = fast_opts(prescan);
+        o.scan.carrier_init = false; // recorded with 0.2.4, which sent no 0x3493: replay the same requests
+        let r = handshake::run(&mut s, &o, &mut |_| {});
         let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
         assert!(got.contains(&("S7a", Ok)) && got.contains(&("S7b", Ok)), "{got:?}\n{}", r.iter().map(|x| format!("{} {}", x.id, x.detail)).collect::<Vec<_>>().join("\n"));
         // S7c observes: no carrier report and no film -> with --prescan the step is PARTIAL and S8 is not sent
@@ -534,11 +537,118 @@ fn mock_probe_prescan_pulls_the_block_named_in_the_tag_area() {
     m.film_on_init = false;
     let mut s = scanflow::Scanner::new(session::EdbClient::with(m, pol, CaptureLog::memory()));
     s.c.upload_dir = Some(dir.clone());
-    let r = handshake::run(&mut s, &fast_opts(true), &mut |_| {});
+    let mut o = fast_opts(true);
+    o.scan.carrier_init = false; // 0.2.5 behaviour: carrier never powered -> no carrier report
+    let r = handshake::run(&mut s, &o, &mut |_| {});
+    assert_eq!(r.iter().find(|x| x.id == "S7a2").unwrap().outcome, Skipped);
     assert_eq!(r.iter().find(|x| x.id == "S8").unwrap().outcome, Skipped);
     assert!(!s.c.link.t.prescan_order_nonempty());
     // and the scan path refuses as well
     let cfg = scanflow::QuickScanConfig { settle_ms: 100, film_wait_ms: 100, ..Default::default() };
     match s.prescan_preflight(&cfg) { Err(Error::Refused(m)) => assert!(m.contains("not prescanning"), "{m}"), x => panic!("{x:?}") }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- 0.2.5 run: carrier serial link error at PWRON
+
+#[test]
+fn hw_0_2_5_log_decodes_carrier_link_error() {
+    let Some(text) = data("hw_run_0.2.5_prescan.log") else { eprintln!("skipped"); return; };
+    let a = replay::analyse(&text);
+    // CyMain (0x3401) displayed 0x14b4 shortly after PWRON, and the b105 carrier block carries the error bits [DATA]
+    let msg = a.scanner_edbs.iter().filter(|(_, e)| e.ec == ec::IND_MSG_DISPLAY).filter_map(|(_, e)| status::MsgDisplay::decode(&e.payload)).find(|m| m.msg == 0x14b4).expect("0x14b4");
+    assert_eq!(msg.src, 0x3401);
+    assert!(msg.describe().contains("carrier"), "{}", msg.describe());
+    let st: Vec<_> = a.scanner_edbs.iter().filter(|(_, e)| e.ec == ec::IND_STATE && e.payload.len() >= 0x20)
+        .map(|(_, e)| status::CarrierStatus::decode(&e.payload[4..0x20]).unwrap()).collect();
+    assert!(!st.is_empty());
+    for c in &st { assert!(c.comm_error() && c.not_initialised() && !c.ready() && c.kind() == 0, "{}", c.describe()); }
+    // the scanner never sent a carrier power-on reply (no 0x3493 was sent by 0.2.5)
+    assert!(!a.scanner_edbs.iter().any(|(_, e)| e.ec == 0x7493));
+}
+
+#[test]
+fn hw_0_2_5_ordered_replay_link_error_blocks_carrier_init_and_s8() {
+    let Some(text) = data("hw_run_0.2.5_prescan.log") else { eprintln!("skipped"); return; };
+    let dir = std::env::temp_dir().join(format!("sp500-025-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let t = replay::DtmServer::new(replay::OrderedReplay::from_log(&text)).with_blob(0x0100_0001, fake_idfile(&text));
+    let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(t, pol, CaptureLog::memory()));
+    s.c.upload_dir = Some(dir.clone());
+    let mut o = fast_opts(true);
+    o.scan.prescan_force = true; // even forced, a link error must stop S8
+    let r = handshake::run(&mut s, &o, &mut |_| {});
+    let dump = r.iter().map(|x| format!("{} {:?} {}", x.id, x.outcome, x.detail)).collect::<Vec<_>>().join("\n");
+    let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+    assert!(got.contains(&("S7a", Ok)), "{dump}");
+    assert!(got.contains(&("S7a2", Failed)), "{dump}");
+    let s7a2 = r.iter().find(|x| x.id == "S7a2").unwrap();
+    assert!(s7a2.detail.contains("0x14b4") && s7a2.detail.contains("re-seat"), "{}", s7a2.detail);
+    assert!(got.contains(&("S7b", Ok)), "{dump}");
+    let s7c = r.iter().find(|x| x.id == "S7c").unwrap();
+    assert_eq!(s7c.outcome, Failed, "{}", s7c.detail);
+    assert!(s7c.detail.contains("LINK ERROR"), "{}", s7c.detail);
+    assert_eq!(r.iter().find(|x| x.id == "S8").unwrap().outcome, Skipped);
+    let sent = host_edbs(&s.c.link.t.inner.written);
+    assert!(!sent.iter().any(|e| matches!(e.ec, ec::FIRST_PRESCAN_EXECUTION | ec::PRESCAN_EXECUTION | ec::CY_VERSION_TABLE | ec::CY_AFC_FEED)),
+        "no prescan / carrier request may be sent: {:?}", sent.iter().map(|e| e.ec).collect::<Vec<_>>());
+    // POFFCHK only before PWRON (S6), never after
+    let pw = sent.iter().position(|e| e.ec == ec::PWRON).unwrap();
+    assert!(!sent[pw..].iter().any(|e| e.ec == ec::POFFCHK));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_carrier_power_on_sequence() {
+    let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
+    let mut m = mock::MockScanner::app().with_upload_demo();
+    m.film_on_init = false;
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(m, pol, CaptureLog::memory()));
+    let dir = std::env::temp_dir().join(format!("sp500-mock-cy-{}", std::process::id()));
+    s.c.upload_dir = Some(dir.clone());
+    let mut o = fast_opts(false);
+    o.watch_ms = 200;
+    let r = handshake::run(&mut s, &o, &mut |_| {});
+    let dump = r.iter().map(|x| format!("{} {:?} {}", x.id, x.outcome, x.detail)).collect::<Vec<_>>().join("\n");
+    let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+    assert!(got.contains(&("S7a2", Ok)) && got.contains(&("S7b", Ok)) && got.contains(&("S7c", Ok)) && got.contains(&("S7w", Ok)), "{dump}");
+    let s7c = r.iter().find(|x| x.id == "S7c").unwrap();
+    assert!(s7c.detail.contains("ready (type 1"), "{}", s7c.detail);
+    // order on the wire: PWRON, 0x3493, 0x3440, INITIALIZE; payloads as ScanMain builds them (zero version table)
+    let names = [ec::PWRON, ec::CY_VERSION_TABLE, ec::CY_AFC_FEED, ec::INITIALIZE].map(|x| format!("<- {} len=", ec::name(x)));
+    let order: Vec<usize> = names.iter().map(|n| s.c.link.t.log.iter().position(|l| l.starts_with(n.as_str())).unwrap_or_else(|| panic!("{n} not sent"))).collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "order {order:?}");
+    let req = &s.c.link.t.carrier_requests;
+    assert_eq!(req.len(), 2);
+    assert_eq!(req[0].0, ec::CY_VERSION_TABLE);
+    assert_eq!(req[0].1.len(), 0x54);
+    assert_eq!(&req[0].1[..4], &[0x31, 0x01, 0x34, 0x01]);
+    assert!(req[0].1[4..].iter().all(|&b| b == 0), "version table must be all zero (no carrier fw update)");
+    assert_eq!(req[1].1, vec![0x31, 0x01, 0x34, 0x01, 0x0e, 0xe2, 0x07, 0x94, 0, 0, 0, 0]); // 3810 / 1940
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_link_error_refuses_carrier_init_and_prescan() {
+    let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
+    let mut m = mock::MockScanner::app().with_upload_demo();
+    m.carrier_link_error = true;
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(m, pol, CaptureLog::memory()));
+    let dir = std::env::temp_dir().join(format!("sp500-mock-cyerr-{}", std::process::id()));
+    s.c.upload_dir = Some(dir.clone());
+    let r = handshake::run(&mut s, &fast_opts(true), &mut |_| {});
+    let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+    assert!(got.contains(&("S7a2", Failed)) && got.contains(&("S8", Skipped)), "{got:?}");
+    assert!(s.c.link.t.carrier_requests.is_empty(), "nothing may be sent to the carrier");
+    assert!(!s.c.link.t.prescan_order_nonempty());
+    let cfg = scanflow::QuickScanConfig { settle_ms: 100, film_wait_ms: 100, prescan_force: true, ..Default::default() };
+    match s.prescan_preflight(&cfg) { Err(Error::Refused(m)) => assert!(m.contains("cannot talk to the film carrier"), "{m}"), x => panic!("{x:?}") }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn carrier_payload_clamps_like_scanmain() {
+    let p = scanflow::Scanner::<mock::MockScanner>::cy_afc_feed_payload(9999, 10);
+    assert_eq!(&p[4..8], &[0x0f, 0xa0, 0x07, 0x6c]); // 4000 / 1900
 }

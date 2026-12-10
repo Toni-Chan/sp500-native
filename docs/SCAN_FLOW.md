@@ -87,12 +87,16 @@ The simulator (`mock.rs`) models a carrier: prescan walks forward, a fine scan o
 - Whether the firmware really needs the whole roll prescanned before the first fine scan, and what happens if FINESCAN is sent for frame N−1 while N is still scanning (the queue is designed for it [ESTIMATE]; the tool sends one request at a time and waits for the reply, which is the safe subset).
 - Mode-bit → output-size mapping; honeycomb interpolation (rows are kept raw).
 
-## Preflight and image retrieval (0.2.5)
+## Start sequence (0.2.6) [CODE ScanMain CScnEvsSSStart]
+
+PWRON 0x3101 → **carrier power-on CY_VERSION_TABLE 0x3493** (all-zero version table, so a carrier firmware update can never be triggered) → **CY_AFC_FEED 0x3440** (135 feed lengths 3810/1940) → INITIALIZE 0x3102 (with ID-file UPLOAD servicing) → preflight. The GUI / `scan` and the probe (S7a2) use the same code (`Scanner::carrier_power_on`). If the scanner already reported the carrier link error 0x14b4 after PWRON, nothing is sent to the carrier and the run stops before any prescan (PROTOCOL.md §3.12). `--no-carrier-init` skips the carrier step.
+
+## Preflight and image retrieval (0.2.5, gate tightened in 0.2.6)
 
 - Before the first prescan, `prescan_preflight` watches the scanner read-only:
   - settle 8 s, then up to 30 s for film;
-  - it refuses to prescan unless the carrier has reported (non-zero carrier block in 0xb105) or a film indication (0xb11e/0xb11f) arrived.
-  - `--prescan-force` / the GUI tick box overrides.
+  - it refuses to prescan unless the carrier is ready (0xb105 / 0x7493 carrier block: type 1 or 2, initialised, no link error; 0.2.5 accepted any non-zero block, which let a prescan through on a link error) or a film indication (0xb11e/0xb11f) arrived.
+  - `--prescan-force` / the GUI tick box overrides, **except** on a carrier link error (0x14b4), which always refuses.
   - The probe (S8, one frame) and the GUI / `scan` (whole roll) share this gate and the same INITIALIZE path, including the ID-file upload servicing.
 - Prescan completions (0xb10e/0xb115) name the image block in a tag area. The host reads exactly `blk+4` bytes per block over DTM (PROTOCOL.md §3.11).
 - The image geometry is not in the message. Frames are saved raw until the block header layout is known (`--geom` decodes them).
