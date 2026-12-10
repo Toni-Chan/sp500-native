@@ -104,10 +104,12 @@ impl App {
                         log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title)); });
                     let ok = res.iter().any(|r| r.id == "S6" && r.outcome == handshake::Outcome::Ok);
                     let summary = res.iter().map(|r| format!("{}:{}", r.id, r.outcome.tag())).collect::<Vec<_>>().join(" ");
-                    let loader = sp500_core::nn::stage(&s.c.remote_oids) == sp500_core::nn::Stage::Loader;
+                    let stage = s.c.evidence().stage();
+                    let loader = stage == sp500_core::nn::Stage::Loader;
                     *dev.lock().unwrap() = Some(s);
                     let _ = tx.send(if ok { Msg::Connected(format!("Connected ({summary})")) }
                         else if loader { Msg::ConnectFailed(format!("Scanner is in its loader stage (application not started). Run `sp500-probe probe --start-app` once, then Connect again ({summary})")) }
+                        else if stage == sp500_core::nn::Stage::Unknown { Msg::ConnectFailed(format!("Scanner stage unknown (no object announcement in this session and no loader reply). Power-cycle the scanner and Connect again, or run `sp500-probe probe` ({summary})")) }
                         else { Msg::ConnectFailed(format!("Opened, but status query failed ({summary}); see log")) });
                 }
                 Err(e) => { let _ = tx.send(Msg::ConnectFailed(e)); }

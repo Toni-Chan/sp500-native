@@ -25,8 +25,10 @@ pub struct ProbeOptions {
     /// Reply timeout for the read-only queries (0x1090, POFFCHK, RUNNINGLOG). Must exceed the
     /// router's ~4 s resolve/send-error cycle to see a 0x8020.
     pub query_timeout_ms: u32,
+    /// How long S5 waits for answers to its active route resolves.
+    pub stage_wait_ms: u32,
 }
-impl Default for ProbeOptions { fn default() -> Self { Self { listen_ms: 3000, allow_hw: false, prescan: false, start_app: false, app_wait_ms: 15000, query_timeout_ms: 6000 } } }
+impl Default for ProbeOptions { fn default() -> Self { Self { listen_ms: 3000, allow_hw: false, prescan: false, start_app: false, app_wait_ms: 15000, query_timeout_ms: 6000, stage_wait_ms: 2500 } } }
 
 /// Detail text for the scanner stage.
 pub fn stage_text(st: crate::nn::Stage) -> &'static str {
@@ -67,16 +69,19 @@ pub fn linkup<T: Transport>(c: &mut EdbClient<T>, listen_ms: u32, on_step: &mut 
     };
     let bad = r.outcome == Outcome::Failed; on_step(&r); out.push(r);
     if bad { return out; }
-    c.log.note(format!("L3 logging unsolicited scanner messages for {listen_ms} ms"));
+    c.log.note("L3 active route resolves 0x9020 {ffff,0}, {3030,0}, {3201,0} (routing only)");
+    let _ = c.resolve_routes(&[0xffff]).and_then(|_| c.resolve_route(ids::oid::LOADER_LOAD)).and_then(|_| c.resolve_route(ids::oid::GMB_MAIN));
+    c.log.note(format!("L3 logging scanner messages for {listen_ms} ms"));
     let t0 = std::time::Instant::now();
     let mut counts: std::collections::BTreeMap<u16, u32> = Default::default();
     let res = c.listen(listen_ms);
     let mut detail = String::new();
+    let announced_seen = !c.remote_oids.is_empty();
     for e in c.inbox.iter() { *counts.entry(e.ec).or_insert(0) += 1; }
     detail += &summarize_inbox(c);
     for (k, n) in counts { detail += &format!("ec {k:04x} {}: {n}x\n", ec::name(k)); }
-    let st = crate::nn::stage(&c.remote_oids);
-    detail += &format!("scanner objects: {}\nstage: {}\n{}", c.remote_oids.iter().map(|o| format!("{o:04x}({})", crate::nn::name(*o))).collect::<Vec<_>>().join(", "), stage_text(st), routing_notes(c));
+    detail += &format!("{}\n{}", c.evidence().explain(), routing_notes(c));
+    if !announced_seen { detail += &format!("\n{}", crate::nn::ANNOUNCE_ONCE_NOTE); }
     let r = match res {
         Ok(_) => StepResult { id: "L3", title: "listen and log unsolicited scanner messages", confidence: "high", outcome: Outcome::Ok,
                               detail: format!("listened {:.1} s\n{detail}", t0.elapsed().as_secs_f32()) },
@@ -131,28 +136,40 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
     let fatal = r.outcome == Outcome::Failed; push(r, &mut out);
     if fatal { return finish(out, on_step); }
 
-    // S5 stage: is the application (gmb_main 0x3201) running?
-    let mut st = crate::nn::stage(&c.remote_oids);
+    // S5 stage: learn it actively (the scanner announces only once, on the first connection after power-on)
+    let ldr = ids::oid::LOADER_LOAD;
+    let mut st = c.evidence().stage();
+    let announced_seen = !c.remote_oids.is_empty();
+    let mut probe_log = String::new();
     if st != crate::nn::Stage::Application {
-        c.log.note("S5 route resolve 0x9020 {0x3201,0}");
-        let _ = c.resolve_route(gmb).and_then(|_| c.listen(1500));
-        st = crate::nn::stage(&c.remote_oids);
+        c.log.note("S5 route resolves 0x9020 {ffff,0} (announce all), {3030,0}, {3201,0}");
+        let r = c.resolve_routes(&[0xffff]).and_then(|_| c.resolve_route(ldr)).and_then(|_| c.resolve_route(gmb))
+            .and_then(|_| c.listen(o.stage_wait_ms));
+        if let Err(e) = r { probe_log += &format!("route resolve error {e:?}\n"); }
+        st = c.evidence().stage();
     }
-    let objs = c.remote_oids.iter().map(|o| format!("{o:04x}({})", crate::nn::name(*o))).collect::<Vec<_>>().join(", ");
-    push(StepResult { id: "S5", title: "scanner firmware stage (from its route announcement)", confidence: "high [DATA announce + CODE object tables]",
-        outcome: if st == crate::nn::Stage::Application { Outcome::Ok } else { Outcome::Partial },
-        detail: format!("{}\nscanner objects: {objs}\n{}{}", stage_text(st), routing_notes(c), summarize_inbox(c)) }, &mut out);
 
-    // S5b loader version query (read-only)
-    if c.remote_oids.contains(&ids::oid::LOADER_LOAD) {
+    // S5b loader version query (read-only) whenever the application is not known to run
+    let mut s5b: Option<StepResult> = None;
+    if st != crate::nn::Stage::Application {
         c.log.note("S5b loader info 0x1090 -> 0x3030 (read-only)");
-        let r = match c.loader_info(o.query_timeout_ms) {
-            Ok(li) => StepResult { id: "S5b", title: "loader info 0x1090 -> loader_load 0x3030 (read-only)", confidence: "high [CODE fw 0x32d8c]; mode meaning [ESTIMATE]", outcome: Outcome::Ok,
+        let title = "loader info 0x1090 -> loader_load 0x3030 (read-only)";
+        s5b = Some(match c.loader_probe(o.query_timeout_ms) {
+            Ok(crate::session::LoaderOutcome::Info(li)) => StepResult { id: "S5b", title, confidence: "high [CODE fw 0x32d8c]; mode meaning [ESTIMATE]", outcome: Outcome::Ok,
                 detail: format!("mode={} (ScanMain: 0 -> start application with 0x1077; non-zero -> application already up)\nPPC firmware: '{}'\nDSP firmware: '{}'\nH8S firmware: '{}'", li.mode, li.ppc, li.dsp, li.h8s) },
-            Err(e) => StepResult { id: "S5b", title: "loader info 0x1090 -> loader_load 0x3030 (read-only)", confidence: "high [CODE]", outcome: Outcome::Partial, detail: format!("{e:?} (non-fatal)\n{}", summarize_inbox(c)) },
-        };
-        push(r, &mut out);
+            Ok(crate::session::LoaderOutcome::NoRoute) => StepResult { id: "S5b", title, confidence: "high [CODE]", outcome: Outcome::Partial,
+                detail: format!("not delivered: {}\n{}", c.send_errors.last().map(|x| x.describe()).unwrap_or_default(), summarize_inbox(c)) },
+            Ok(_) => StepResult { id: "S5b", title, confidence: "high [CODE]", outcome: Outcome::Partial, detail: format!("no reply within {} ms (non-fatal)\n{}", o.query_timeout_ms, summarize_inbox(c)) },
+            Err(e) => StepResult { id: "S5b", title, confidence: "high [CODE]", outcome: Outcome::Partial, detail: format!("{e:?} (non-fatal)\n{}", summarize_inbox(c)) },
+        });
+        st = c.evidence().stage();
     }
+    let mut detail = probe_log + &c.evidence().explain();
+    if !announced_seen { detail += &format!("\n{}", crate::nn::ANNOUNCE_ONCE_NOTE); }
+    detail += &format!("\n{}{}", routing_notes(c), summarize_inbox(c));
+    push(StepResult { id: "S5", title: "scanner firmware stage (announcement, active route resolves, loader query)", confidence: "high for announcement content [DATA+CODE]; active resolves [CODE fw 0xc2418]",
+        outcome: if st == crate::nn::Stage::Application { Outcome::Ok } else { Outcome::Partial }, detail }, &mut out);
+    if let Some(r) = s5b { push(r, &mut out); }
 
     // S5c start the application (opt-in)
     if st == crate::nn::Stage::Loader {
@@ -163,7 +180,7 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
             c.log.note("S5c start application 0x1077 -> 0x3031");
             let r = match c.start_application(o.query_timeout_ms) {
                 Ok(reply) => {
-                    let got = reply.map(|e| format!("reply {} len={}", ec::name(e.ec), e.payload.len())).unwrap_or_else(|| "no 0x5077 reply within 5 s (the scanner may already be rebooting)".into());
+                    let got = reply.map(|e| format!("reply {} len={}", ec::name(e.ec), e.payload.len())).unwrap_or_else(|| "no 0x5077 reply within the timeout (the scanner may already be rebooting)".into());
                     c.log.note(format!("S5c waiting up to {} ms for the application's route announcement", o.app_wait_ms));
                     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(o.app_wait_ms as u64);
                     let mut link_err = None;
@@ -180,12 +197,16 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
             };
             push(r, &mut out);
         }
+    } else if st == crate::nn::Stage::Unknown {
+        push(StepResult { id: "S5c", title: "start application 0x1077 -> loader_boot 0x3031", confidence: "medium", outcome: Outcome::Skipped,
+            detail: "not sent: the scanner stage is UNKNOWN (no object list, no loader reply), so 0x1077 is not sent even with --start-app.\nPower-cycle the scanner (clean slate: it announces its objects again on the first connection) and retry.".into() }, &mut out);
     }
 
     // S6 read-only queries (only meaningful when gmb_main exists)
     if st != crate::nn::Stage::Application {
         push(StepResult { id: "S6", title: "POFFCHK 0x3103 / RUNNINGLOG 0x3104 -> gmb_main 0x3201", confidence: "high", outcome: Outcome::Skipped,
-            detail: "not sent: gmb_main 0x3201 is not running (see S5); the scanner router would answer with 0x8020 NN_SEND_ERROR after ~4 s".into() }, &mut out);
+            detail: if st == crate::nn::Stage::Unknown { "not sent: scanner stage UNKNOWN, gmb_main 0x3201 not confirmed (see S5)".into() }
+                else { "not sent: gmb_main 0x3201 is not running (see S5); the scanner router would answer with 0x8020 NN_SEND_ERROR after ~4 s".into() } }, &mut out);
         return finish(out, on_step);
     }
     let mut any = false;

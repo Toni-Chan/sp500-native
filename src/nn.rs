@@ -99,6 +99,44 @@ pub fn stage(remote: &[u16]) -> Stage {
     else { Stage::Unknown }
 }
 
+/// Combined evidence about the scanner's firmware stage. The scanner announces its objects only once,
+/// on the first host connection after power-on/plug-in [DATA 0.2.1 runs: lch seq continued at 52, no
+/// announcement], so later sessions must learn the stage actively (route resolves, 0x1090).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageEvidence {
+    /// Objects the scanner said it has (0x9021 notify, spontaneous or as answer to our resolve).
+    pub remote_oids: Vec<u16>,
+    /// Result of the read-only loader query 0x1090 -> 0x3030.
+    pub loader_query: LoaderQuery,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoaderQuery { #[default] NotTried, Replied, NoRoute, NoAnswer }
+
+impl StageEvidence {
+    fn has(&self, o: u16) -> bool { self.remote_oids.contains(&o) }
+    pub fn stage(&self) -> Stage {
+        if self.has(oid::GMB_MAIN) { return Stage::Application; }
+        if self.has(oid::LOADER_LOAD) || self.has(oid::LOADER_BOOT) || self.loader_query == LoaderQuery::Replied { return Stage::Loader; }
+        Stage::Unknown
+    }
+    pub fn explain(&self) -> String {
+        let objs = if self.remote_oids.is_empty() { "none".to_string() } else { self.remote_oids.iter().map(|o| format!("{o:04x}({})", name(*o))).collect::<Vec<_>>().join(", ") };
+        let lq = match self.loader_query {
+            LoaderQuery::NotTried => "not sent", LoaderQuery::Replied => "0x5090 reply: loader_load 0x3030 is running",
+            LoaderQuery::NoRoute => "0x8020 no-route: loader_load 0x3030 is not running", LoaderQuery::NoAnswer => "no reply within the timeout",
+        };
+        let concl = match self.stage() {
+            Stage::Application => "APPLICATION firmware running (gmb_main 0x3201 reachable)",
+            Stage::Loader => "LOADER stage: loader running, gmb_main 0x3201 not running.\n  The legacy software starts the application with 0x1077 -> loader_boot 0x3031 (loader_boot is\n  configured '-w0' = wait for the host). Run `sp500-probe probe --start-app` to do the same.",
+            Stage::Unknown => "UNKNOWN: the scanner neither announced objects nor answered the loader query",
+        };
+        format!("scanner objects learned: {objs}\nloader query 0x1090: {lq}\nstage: {concl}")
+    }
+}
+
+/// Printed when no announcement was seen: [DATA] 0.2.1 hardware runs.
+pub const ANNOUNCE_ONCE_NOTE: &str = "note: the scanner announces its objects only once, on the first host connection after it is powered on or plugged in; later sessions see nothing unsolicited (its lch sequence number keeps counting). Power-cycle the scanner for a clean slate.This version therefore asks actively (0x9020 {ffff} / {3030} / {3201}) and uses the read-only loader query 0x1090.";
+
 /// Reply to LOADER 0x1090 (sent 0x3101 -> loader_load 0x3030, len 0) = 0x5090, 100 bytes:
 /// u32 mode, char[32] PPC version (flash 0xFFC00000), char[32] DSP version (0xFFD70000),
 /// char[32] H8S version (via Rsc_Satu 0x3305 ec 0x33e8). [CODE] fw FUN_00032d8c case 0x1090.

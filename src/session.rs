@@ -116,13 +116,19 @@ pub struct EdbClient<T: Transport> {
     pub send_errors: Vec<crate::nn::SendError>,
     /// How often the scanner asked for each oid we do not host.
     pub unanswered_resolves: std::collections::BTreeMap<u16, u32>,
+    /// Result of the read-only loader query 0x1090 (for stage inference).
+    pub loader_query: crate::nn::LoaderQuery,
+    /// Scanner lch sequence number of the first scanner message seen (continues across host sessions) [DATA].
+    pub scanner_seq: Option<u8>,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoaderOutcome { Info(crate::nn::LoaderInfo), NoRoute, NoAnswer }
 
 impl<T: Transport> EdbClient<T> {
     pub fn new(t: T) -> Self { Self::with(t, Policy { allow_hw: true, dry_run: false, allow_boot: true }, CaptureLog::memory()) }
     pub fn with(t: T, policy: Policy, log: CaptureLog) -> Self {
         Self { link: LchLink::new(t), inbox: VecDeque::new(), sid: ids::oid::PC_SCANMAIN, policy, log,
-               remote_oids: vec![], local_oids: vec![ids::oid::PC_SCANMAIN], send_errors: vec![], unanswered_resolves: Default::default() }
+               remote_oids: vec![], local_oids: vec![ids::oid::PC_SCANMAIN], send_errors: vec![], unanswered_resolves: Default::default(), loader_query: Default::default(), scanner_seq: None }
     }
 
     fn raw_send(&mut self, e: Edb) -> Result<()> {
@@ -245,10 +251,36 @@ impl<T: Transport> EdbClient<T> {
         }
     }
     /// Read-only loader query 0x1090 -> loader_load 0x3030; reply 0x5090 (100 bytes). [CODE]
+    /// Stage evidence gathered so far (announced/answered objects + loader query result).
+    pub fn evidence(&self) -> crate::nn::StageEvidence {
+        crate::nn::StageEvidence { remote_oids: self.remote_oids.clone(), loader_query: self.loader_query }
+    }
+    /// Route resolve for several oids in one 0x9020 (0-terminated list). 0xffff = "announce all" [CODE fw 0xc2418].
+    pub fn resolve_routes(&mut self, oids: &[u16]) -> Result<()> {
+        self.raw_send(Edb::new(PC_ROUTER_OID, ids::oid::PC_USBGWAY, ec::NN_RESOLVE_ROUTE_IND, crate::nn::encode_list(oids)))
+    }
+
     pub fn loader_info(&mut self, timeout_ms: u32) -> Result<crate::nn::LoaderInfo> {
-        let r = self.request_timeout(ids::oid::LOADER_LOAD, ec::LDR_1090, vec![], timeout_ms)?;
+        match self.loader_probe(timeout_ms)? {
+            LoaderOutcome::Info(li) => Ok(li),
+            LoaderOutcome::NoRoute => Err(Error::Undeliverable { did: ids::oid::LOADER_LOAD, ec: ec::LDR_1090, reason: 1 }),
+            LoaderOutcome::NoAnswer => Err(Error::Timeout),
+        }
+    }
+    /// Read-only loader query 0x1090 -> loader_load 0x3030, classified for stage detection.
+    pub fn loader_probe(&mut self, timeout_ms: u32) -> Result<LoaderOutcome> {
+        use crate::nn::LoaderQuery;
+        let r = match self.request_timeout(ids::oid::LOADER_LOAD, ec::LDR_1090, vec![], timeout_ms) {
+            Ok(r) => r,
+            Err(Error::Undeliverable { .. }) => { self.loader_query = LoaderQuery::NoRoute; return Ok(LoaderOutcome::NoRoute); }
+            Err(Error::Timeout) => { self.loader_query = LoaderQuery::NoAnswer; return Ok(LoaderOutcome::NoAnswer); }
+            Err(e) => return Err(e),
+        };
         self.log.note(format!("0x5090 loader info payload ({} bytes): {}", r.payload.len(), crate::capture::hex(&r.payload)));
-        crate::nn::LoaderInfo::decode(&r.payload).ok_or(Error::Short { need: 4, got: r.payload.len() })
+        match crate::nn::LoaderInfo::decode(&r.payload) {
+            Some(li) => { self.loader_query = LoaderQuery::Replied; Ok(LoaderOutcome::Info(li)) }
+            None => Err(Error::Short { need: 4, got: r.payload.len() }),
+        }
     }
     /// Start the application firmware: 0x1077 -> loader_boot 0x3031 (len 0), what ScanMain sends when
     /// the loader reports mode 0 and versions match [CODE ScanMain FUN_0043f9d0]. loader_boot then

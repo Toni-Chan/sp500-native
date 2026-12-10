@@ -206,3 +206,100 @@ fn real_hardware_log_if_present() {
     assert!(r.iter().any(|x| x.id == "S5" && x.outcome == Partial));
     assert!(r.iter().any(|x| x.id == "S6" && x.outcome == Skipped));
 }
+
+// ---------------------------------------------------------------- 0.2.1 runs: scanner silent (already announced earlier)
+
+fn data(name: &str) -> Option<String> {
+    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)).ok()
+}
+
+/// Host EDBs written by the host code (lch inline frames on the OUT path are recorded by ReplayScanner).
+fn host_edbs(written: &[Vec<u8>]) -> Vec<Edb> {
+    written.iter().filter(|w| w.len() > 8 && w[1] == 1).filter_map(|w| Edb::decode(&w[8..]).ok()).collect()
+}
+
+fn replay_probe(text: &str, start_app: bool) -> (Vec<(&'static str, handshake::Outcome)>, session::EdbClient<ReplayScanner>, Vec<handshake::StepResult>) {
+    let rp = ReplayScanner::from_log(text);
+    let pol = safety::Policy { allow_boot: start_app, ..safety::Policy::read_only() };
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(rp, pol, CaptureLog::memory()));
+    let o = ProbeOptions { listen_ms: 100, stage_wait_ms: 300, query_timeout_ms: 300, app_wait_ms: 300, start_app, ..Default::default() };
+    let r = handshake::run(&mut s, &o, &mut |_| {});
+    let got = r.iter().map(|x| (x.id, x.outcome)).collect();
+    (got, s.c, r)
+}
+
+#[test]
+fn hw_0_2_0_log_replays_with_loader_stage() {
+    let Some(text) = data("hw_run_0.2.0.log") else { eprintln!("skipped"); return; };
+    let a = replay::analyse(&text);
+    check_first_run(&a);
+    let (_, c, r) = replay_probe(&text, false);
+    assert_eq!(c.evidence().stage(), nn::Stage::Loader);
+    assert!(r.iter().any(|x| x.id == "S5c" && x.outcome == Skipped));
+}
+
+#[test]
+fn hw_0_2_1_logs_are_silent_sessions() {
+    for name in ["hw_run_0.2.1_probe.log", "hw_run_0.2.1_gui.log"] {
+        let Some(text) = data(name) else { eprintln!("skipped {name}"); continue; };
+        let a = replay::analyse(&text);
+        assert!(a.scanner_oids.is_empty(), "{name}: no announcement expected");
+        assert!(a.send_errors.is_empty());
+        // scanner lch sequence continues from an earlier session (0x34 = 52 in the probe log)
+        let seqs: Vec<u8> = replay::scanner_frames(&replay::parse_capture(&text)).iter().map(|f| f[2]).collect();
+        if name.contains("probe") { assert_eq!(seqs.first(), Some(&0x34)); }
+        // host only sent routing
+        for (_, e) in &a.host_edbs { assert!(matches!(e.ec, 0x9020 | 0x9021)); }
+    }
+}
+
+#[test]
+fn hw_0_2_1_replay_probe_asks_actively_but_stage_unknown() {
+    // Recorded frames contain no answer to our resolves/0x1090 (0.2.1 never sent them), so the
+    // replayed session ends UNKNOWN; but 0.2.2 must have asked actively.
+    for name in ["hw_run_0.2.1_probe.log", "hw_run_0.2.1_gui.log"] {
+        let Some(text) = data(name) else { eprintln!("skipped {name}"); continue; };
+        let (got, c, r) = replay_probe(&text, true);
+        assert!(got.contains(&("S5", Partial)), "{name}: {got:?}");
+        let sent = host_edbs(&c.link.t.written);
+        let resolves: Vec<Vec<u16>> = sent.iter().filter(|e| e.ec == 0x9020).map(|e| nn::u16_list(&e.payload)).collect();
+        assert!(resolves.contains(&vec![0xffff]), "{name}: announce-all resolve sent");
+        assert!(resolves.contains(&vec![0x3030]) && resolves.contains(&vec![0x3201]), "{name}: {resolves:?}");
+        assert!(sent.iter().any(|e| e.ec == ec::LDR_1090 && e.did == 0x3030 && e.sid == 0x3101), "{name}: 0x1090 sent");
+        assert!(!sent.iter().any(|e| e.ec == ec::LDR_1077), "{name}: no 0x1077 while stage unknown");
+        assert!(!sent.iter().any(|e| matches!(e.ec, ec::POFFCHK | ec::RUNNINGLOG)));
+        let s5 = r.iter().find(|x| x.id == "S5").unwrap();
+        assert!(s5.detail.contains("UNKNOWN") && s5.detail.contains("Power-cycle"), "{}", s5.detail);
+    }
+}
+
+#[test]
+fn mock_silent_loader_is_detected_actively() {
+    for start in [false, true] {
+        let pol = safety::Policy { allow_boot: start, ..safety::Policy::read_only() };
+        let mut s = scanflow::Scanner::new(session::EdbClient::with(mock::MockScanner::loader_silent(), pol, CaptureLog::memory()));
+        let o = ProbeOptions { listen_ms: 50, stage_wait_ms: 300, query_timeout_ms: 1000, app_wait_ms: 1000, start_app: start, ..Default::default() };
+        let r: Vec<_> = handshake::run(&mut s, &o, &mut |_| {}).iter().map(|x| (x.id, x.outcome)).collect();
+        if start {
+            assert_eq!(r, vec![("S3", Ok), ("S4", Ok), ("S5", Partial), ("S5b", Ok), ("S5c", Ok), ("S6", Ok), ("S6", Ok), ("S7", Skipped)]);
+            assert_eq!(s.c.link.t.app_starts, 1);
+        } else {
+            assert_eq!(r, vec![("S3", Ok), ("S4", Ok), ("S5", Partial), ("S5b", Ok), ("S5c", Skipped), ("S6", Skipped)]);
+            assert_eq!(s.c.link.t.app_starts, 0);
+        }
+        assert!(!s.c.link.t.powered);
+    }
+}
+
+#[test]
+fn stage_evidence_rules() {
+    use nn::{LoaderQuery::*, Stage::*, StageEvidence};
+    let ev = |oids: &[u16], q| StageEvidence { remote_oids: oids.to_vec(), loader_query: q };
+    assert_eq!(ev(&[], NotTried).stage(), Unknown);
+    assert_eq!(ev(&[], Replied).stage(), Loader);
+    assert_eq!(ev(&[0x3030], NotTried).stage(), Loader);
+    assert_eq!(ev(&nn::SEEN_LOADER_ANNOUNCE, NotTried).stage(), Loader);
+    assert_eq!(ev(&[0x3201], NotTried).stage(), Application);
+    assert_eq!(ev(&[0x3201, 0x3030], Replied).stage(), Application);
+    assert_eq!(ev(&[], NoRoute).stage(), Unknown);
+}

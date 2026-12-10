@@ -182,14 +182,15 @@ padding to a multiple of 4: total = (len + 0xb) & ~3
   - **0x9021** (0x1021, "notify route") carries `{u16 oid, 0}` or a 0-terminated oid list.
   - The PC gateway (FUN_0040a2f0) u16-swaps the payload (so BE on the wire) and writes the EDB as is.
   - Firmware argwUsbGway_receive 0x296e0 masks the indication bit. 0x1020 → nnRoute_resolveRoute (sedb(gw, 2, 0x9010, list)). 0x1021 → nnRoute_notifyRoute (edb 0x9011 to router oid 2). Anything else is delivered locally. argwUsbGway_dispatch 0x28f9c writes outgoing 0x9020/0x9021 to USB and unwraps 0x9022.
-- **Host link-up used by sp500-probe (0.2.1)** — see §3.4/§3.5 for the evidence:
-  1. listen passively; the scanner announces its objects by itself (0x9021, 0002 → 3053) [DATA];
+- **Host link-up used by sp500-probe (0.2.2)** — see §3.4/§3.5 for the evidence:
+  1. listen passively; the scanner announces its objects by itself (0x9021, 0002 → 3053) only on the first
+     connection after power-on [DATA §3.4, §3.7];
   2. send 0x9021 notify {0x3101, 0} (sid 0x0002 = router, did 0x1053 = PC usbgway) [CODE format, DATA: acked];
   3. answer an incoming 0x9020/0x1020 resolve **only for oids the host owns** (0x3101) with 0x9021 {oid,0};
      a resolve for 0xffff is answered with all host oids; everything else (notably 0x1021) gets no answer,
      which is what the fw router itself does when no gateway has the oid [CODE fw FUN_000c2418];
-  4. decide the firmware stage from the announcement (§3.6): gmb_main 0x3201 present = application;
-     loader_load/loader_boot present without 0x3201 = loader;
+  4. decide the firmware stage (§3.6, §3.7): from the announcement if there was one, otherwise ask
+     actively with 0x9020 {ffff}/{3030}/{3201} and the read-only 0x1090;
   5. loader stage: optional read-only 0x1090 to 0x3030 (versions), opt-in 0x1077 to 0x3031 (start app);
   6. application stage: requests 0x3101 → 0x3201.
 
@@ -294,6 +295,26 @@ Source: the 0.2.0 capture log of the owner's unit (not in the repo). Recorded fa
   0x1077 only with `--start-app`, then reconnects and repeats the steps. 0x1077/0x1071 are in safety class
   `Boot`. Whether starting the application moves the carrier or lights the lamp is UNKNOWN (the legacy
   software sends PWRON only afterwards, which suggests not); stay at the machine the first time.
+
+### 3.7 Later sessions (sp500-probe 0.2.1 probe + GUI, Dec 2026) [DATA]
+
+- **No object announcement.** In both logs the scanner sent no 0x9021. The probe log starts with scanner
+  lch seq **0x34 = 52** (0x9020 {0x1021} burst, 4 frames within 1 ms, a backlog); the 0.2.0 log started at
+  seq 1–2. So the scanner keeps its lch state across host sessions, and it announces its objects only once,
+  on the first host connection after power-on/plug-in. [DATA; the "only once" part is inferred from these
+  two sessions, ESTIMATE]
+- The GUI log contains no scanner message at all (only the lch acks of our two routing EDBs).
+- Our 0x9021 {3101} and 0x9020 {3201} were acked; no answer to the 0x3201 resolve within 1.5 s.
+- Consequence for 0.2.1: `remote_oids` stayed empty → stage Unknown → S5b (0x1090) and S5c were skipped.
+- **0.2.2 active stage detection** (S5): send 0x9020 `{ffff,0}` (announce all), `{3030,0}`, `{3201,0}` and
+  listen 2.5 s; then, unless 0x3201 is known, send the read-only 0x1090 → 0x3030 (wait up to 6 s, longer
+  than the ~4 s send-error cycle). Stage rules (`nn::StageEvidence`):
+  - 0x3201 known → APPLICATION;
+  - else loader_load 0x3030 / loader_boot 0x3031 known, or 0x5090 reply → LOADER (S5c available with `--start-app`);
+  - else UNKNOWN (S5c skipped with an explanation; power-cycle for a clean slate).
+  - 0x8020 for 0x1090 → loader_load not running.
+  Whether the scanner answers a host resolve for an object it hosts (0x3030) or `{ffff}` is [CODE fw 0xc2418]
+  but **not yet observed on hardware**; the 0x1090 reply is the second, independent check.
 
 ## 4. Initialisation and firmware download
 

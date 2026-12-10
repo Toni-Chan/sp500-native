@@ -37,6 +37,10 @@ pub struct MockScanner {
     /// 0x9020 resolves the mock router has sent (for tests).
     pub resolves_sent: Vec<u16>,
     pub app_starts: u32,
+    /// The scanner already announced its objects to an earlier host session and sends nothing
+    /// unsolicited any more (0.2.1 hardware runs) [DATA]. It still answers route resolves and requests.
+    pub silent: bool,
+    scanner_seq: u8,
 }
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
@@ -58,7 +62,7 @@ impl MockScanner {
                prescan: PackInfo { xsize: 303, ysize: 200, dummy: 3, planes: 4 }, frames_on_strip: 6,
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
-               loader_mode: false, resolves_sent: vec![], app_starts: 0 }
+               loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0 }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -84,9 +88,20 @@ impl MockScanner {
         self.send_edb(Edb::new(crate::nn::ROUTER, ids::oid::USB_GWAY, ec::NN_RESOLVE_ROUTE_IND, crate::nn::encode_list(&[oid])));
     }
 
+    /// Loader stage, but the object announcement was already sent to a previous host session; the
+    /// scanner's lch sequence continues at 0x34 = 52 like the 0.2.1 probe log. Only a backlog of
+    /// 0x9020 {1021} resolves is delivered. [DATA]
+    pub fn loader_silent() -> Self {
+        let mut m = Self::new();
+        m.loader_mode = true;
+        m.silent = true;
+        m.scanner_seq = 0x34;
+        for _ in 0..4 { m.router_resolve(crate::nn::pc::RTCSRV); }
+        m
+    }
+
     fn queue(&mut self, lch_i: u8, payload: Vec<u8>) {
-        let seq = self.seq[lch_i as usize];
-        self.seq[lch_i as usize] = seq.wrapping_add(1);
+        let seq = if lch_i == 0 { let q = self.scanner_seq; self.scanner_seq = q.wrapping_add(1); q } else { self.seq[lch_i as usize] };
         if payload.len() <= lch::MAX_INLINE {
             let mut m = LchHeader { lch: lch_i, kind: LchType::Inline, seq, len: payload.len() as u32 }.encode().to_vec();
             m.extend_from_slice(&payload);
@@ -192,7 +207,7 @@ impl MockScanner {
             }
             (ids::oid::LOADER_BOOT, ec::LDR_1077) => {
                 self.send_edb(Edb::new(ids::oid::LOADER_BOOT, e.sid, resp(e.ec), vec![]));
-                if self.loader_mode { self.loader_mode = false; self.app_starts += 1; let h = self.hosted(); self.announce(&h); }
+                if self.loader_mode { self.loader_mode = false; self.app_starts += 1; if !self.silent { let h = self.hosted(); self.announce(&h); } }
                 return;
             }
             (d, _) if d != ids::oid::GMB_MAIN => { return; }

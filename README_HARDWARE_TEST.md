@@ -49,7 +49,7 @@ This prints the endpoint list (expect 0x01, 0x82, 0x03, 0x84 bulk with max packe
 
 ## 4. Step 3: read-only probe (the important one)
 
-First run the link-up logger. It only announces the host object and records what the scanner says by itself:
+First run the link-up logger. It announces the host object, asks the scanner for its object list (routing only) and records what the scanner says:
 
 ```
 sp500-probe.exe linkup --listen 30
@@ -66,18 +66,22 @@ sp500-probe.exe probe --listen 10
 | S0–S2 | nothing (open, claim, start readers on EP 0x84 and 0x85) | no |
 | S3 | nothing: listens for anything the scanner sends by itself | no |
 | S4 | route notify 0x9021 {0x3101}; answers scanner route requests for 0x3101 | no (routing table only) |
-| S5 | (only if needed) route resolve 0x9020 {0x3201}; reports the firmware stage: APPLICATION or LOADER | no |
-| S5b | loader version query 0x1090 to 0x3030 (reads version strings) | no |
+| S5 | route resolves 0x9020 {ffff} (announce all), {3030}, {3201}; reports the firmware stage: APPLICATION, LOADER or UNKNOWN | no (routing only) |
+| S5b | loader version query 0x1090 to 0x3030 (reads version strings); a reply also proves LOADER | no |
 | S5c | **only with `--start-app`**: 0x1077 to 0x3031 = start the application firmware, then reconnect | not expected (UNKNOWN) |
 | S6 | POFFCHK 0x3103, RUNNINGLOG 0x3104 to gmb_main 0x3201; skipped in LOADER stage | no [ESTIMATE: believed safe] |
 | S7 | skipped unless `--allow-hw` | — |
 
 **First run result (0.2.0):** the scanner was in its LOADER stage (gmb_main 0x3201 not running), so S6
-could not be delivered. If S5 says LOADER again, start the application the same way the Fuji software does:
+could not be delivered. **0.2.1 runs:** the scanner did not announce its objects again (it does so only on
+the first connection after power-on), so 0.2.1 could not tell the stage. 0.2.2 asks actively instead. If S5 says LOADER again, start the application the same way the Fuji software does:
 
 ```
 sp500-probe.exe probe --start-app --listen 5
 ```
+
+If S5 says **UNKNOWN**, nothing answered: power-cycle the scanner (switch it off and on) and run
+`probe` again; it then announces its objects on the first connection.
 
 Expect the scanner to drop off USB for a few seconds after S5c; the probe waits up to 60 s and reconnects
 by itself (Windows may play the disconnect/connect sounds). After that S5 should say APPLICATION and S6

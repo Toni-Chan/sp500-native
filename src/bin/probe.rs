@@ -14,7 +14,8 @@ const HELP: &str = "sp500-probe - Fujifilm Frontier SP500 (USB 04CB:6121) bring-
 USAGE:
   sp500-probe list                     list USB devices (read-only, opens nothing)
   sp500-probe info   [opts]            open the scanner, print descriptors/speed (sends nothing)
-  sp500-probe linkup [opts]            link-up only: announce host object 0x3101, then log every
+  sp500-probe linkup [opts]            link-up only: announce host object 0x3101, ask for the scanner's
+                                       object list (routing only), then log every
                                        unsolicited scanner message for --listen seconds (default 10)
   sp500-probe probe  [opts]            step-by-step handshake: listen, routing, firmware stage,
                                        loader version query, read-only status
@@ -36,6 +37,8 @@ OPTIONS:
   --index <n>           pick the n-th SP500 if several are connected (default 0)
   --mock                use the built-in simulated scanner instead of USB
   --mock-loader         simulated scanner that starts in its loader stage (like the first hardware run)
+  --mock-silent         simulated loader-stage scanner that already announced in an earlier session
+                        and sends no announcement (like the 0.2.1 hardware runs)
   --quiet               do not echo the capture log to the console
  scan options:
   --out <dir> (default ./scans)  --roll <name>  --frames <n> (default 6)
@@ -45,12 +48,12 @@ OPTIONS:
   --geom <xsize,ysize,dummy,planes>   image geometry override for decoding blocks
 ";
 
-struct Args { mock_loader: bool, cmd: String, file: Option<PathBuf>, start_app: bool, listen: Option<u32>, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
+struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<PathBuf>, start_app: bool, listen: Option<u32>, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
               quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind }
 
 fn parse() -> Result<Args, String> {
-    let mut a = Args { mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
+    let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
                        quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal };
     let mut it = std::env::args().skip(1);
@@ -70,6 +73,7 @@ fn parse() -> Result<Args, String> {
             "--index" => a.index = val("--index")?.parse().map_err(|_| "bad --index")?,
             "--mock" => a.mock = true,
             "--mock-loader" => { a.mock = true; a.mock_loader = true; }
+            "--mock-silent" => { a.mock = true; a.mock_loader = true; a.mock_silent = true; }
             "--quiet" => a.quiet = true,
             "--out" => a.out = val("--out")?.into(),
             "--roll" => a.roll = val("--roll")?,
@@ -101,7 +105,7 @@ fn open(a: &Args, log: &CaptureLog) -> Result<Box<dyn Transport + Send>, String>
     if a.mock {
         log.note("backend: MOCK (simulated scanner, no USB)");
         println!("[OK     ] S0-S2 mock backend (no USB)");
-        let m = if a.mock_loader { mock::MockScanner::loader() } else { mock::MockScanner::app() };
+        let m = if a.mock_silent { mock::MockScanner::loader_silent() } else if a.mock_loader { mock::MockScanner::loader() } else { mock::MockScanner::app() };
         return Ok(Box::new(Logged::new(m, log.clone())));
     }
     let opts = usb::OpenOptions { allow_full_speed: a.allow_fs, poll_interrupt: !a.no_int, index: a.index };
@@ -155,7 +159,7 @@ fn main() {
     if a.cmd == "linkup" {
         let mut c = EdbClient::with(t, policy, log.clone());
         let ms = a.listen.unwrap_or(10) * 1000;
-        println!("--- link-up only: sends 0x9021 {{3101,0}} and answers route resolves for 0x3101; nothing else ---");
+        println!("--- link-up only: sends nn routing EDBs (0x9021 {{3101,0}}, 0x9020 resolves for ffff/3030/3201) and answers route resolves for 0x3101; nothing else ---");
         let res = handshake::linkup(&mut c, ms, &mut |r| handshake::print_step(r));
         let ok = res.iter().all(|r| r.outcome != Outcome::Failed);
         log.note(format!("summary: {}", res.iter().map(|r| format!("{}={}", r.id, r.outcome.tag())).collect::<Vec<_>>().join(" ")));
