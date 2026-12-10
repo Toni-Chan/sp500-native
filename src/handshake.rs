@@ -27,8 +27,10 @@ pub struct ProbeOptions {
     pub query_timeout_ms: u32,
     /// How long S5 waits for answers to its active route resolves.
     pub stage_wait_ms: u32,
+    /// After an S6 reply, listen this long for following indications (0xb129). [DATA 0.2.2: ~1 ms later]
+    pub followup_ms: u32,
 }
-impl Default for ProbeOptions { fn default() -> Self { Self { listen_ms: 3000, allow_hw: false, prescan: false, start_app: false, app_wait_ms: 15000, query_timeout_ms: 6000, stage_wait_ms: 2500 } } }
+impl Default for ProbeOptions { fn default() -> Self { Self { listen_ms: 3000, allow_hw: false, prescan: false, start_app: false, app_wait_ms: 15000, query_timeout_ms: 6000, stage_wait_ms: 2500, followup_ms: 500 } } }
 
 /// Detail text for the scanner stage.
 pub fn stage_text(st: crate::nn::Stage) -> &'static str {
@@ -155,8 +157,9 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
         c.log.note("S5b loader info 0x1090 -> 0x3030 (read-only)");
         let title = "loader info 0x1090 -> loader_load 0x3030 (read-only)";
         s5b = Some(match c.loader_probe(o.query_timeout_ms) {
-            Ok(crate::session::LoaderOutcome::Info(li)) => StepResult { id: "S5b", title, confidence: "high [CODE fw 0x32d8c]; mode meaning [ESTIMATE]", outcome: Outcome::Ok,
-                detail: format!("mode={} (ScanMain: 0 -> start application with 0x1077; non-zero -> application already up)\nPPC firmware: '{}'\nDSP firmware: '{}'\nH8S firmware: '{}'", li.mode, li.ppc, li.dsp, li.h8s) },
+            Ok(crate::session::LoaderOutcome::Info(li)) => { let f = |v: &str| { let (id, d) = crate::status::split_version(v); if d.is_empty() { format!("'{id}'") } else { format!("'{id}'  date '{d}'") } };
+                StepResult { id: "S5b", title, confidence: "high [CODE fw 0x32d8c]; mode meaning [ESTIMATE]", outcome: Outcome::Ok,
+                detail: format!("mode={} (ScanMain: 0 -> start application with 0x1077; non-zero -> application already up)\nPPC firmware: {}\nDSP firmware: {}\nH8S firmware: {}", li.mode, f(&li.ppc), f(&li.dsp), f(&li.h8s)) } },
             Ok(crate::session::LoaderOutcome::NoRoute) => StepResult { id: "S5b", title, confidence: "high [CODE]", outcome: Outcome::Partial,
                 detail: format!("not delivered: {}\n{}", c.send_errors.last().map(|x| x.describe()).unwrap_or_default(), summarize_inbox(c)) },
             Ok(_) => StepResult { id: "S5b", title, confidence: "high [CODE]", outcome: Outcome::Partial, detail: format!("no reply within {} ms (non-fatal)\n{}", o.query_timeout_ms, summarize_inbox(c)) },
@@ -214,10 +217,20 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
         c.log.note(format!("S6 {name}"));
         let p = crate::payload::Builder::new(me, gmb).finish();
         let r = match c.request_timeout(gmb, ec_, p, o.query_timeout_ms) {
-            Ok(resp) => { any = true; StepResult { id: "S6", title: if ec_ == ec::POFFCHK { "status query POFFCHK 0x3103" } else { "running log RUNNINGLOG 0x3104" },
+            Ok(resp) => { any = true;
+                let dec = if ec_ == ec::POFFCHK { crate::status::poffchk(&resp.payload) } else { crate::status::runninglog(&resp.payload) }.unwrap_or_default();
+                let _ = c.listen(o.followup_ms); // collect indications that follow the reply (0xb129) [DATA 0.2.2]
+                let mut extra = String::new();
+                if !dec.is_empty() { extra += &format!("\ndecode: {dec}"); }
+                let msgs: Vec<String> = c.inbox.iter().filter(|e| e.ec == ec::IND_MSG_DISPLAY || e.ec == ec::IND_MSG_CLEAR)
+                    .filter_map(|e| crate::status::MsgDisplay::decode(&e.payload).map(|m| format!("{} {}", if e.ec == ec::IND_MSG_DISPLAY { "0xb129" } else { "0xb12a" }, m.describe()))).collect();
+                for m in msgs { extra += &format!("\n{m}"); }
+                let mut r = StepResult { id: "S6", title: if ec_ == ec::POFFCHK { "status query POFFCHK 0x3103" } else { "running log RUNNINGLOG 0x3104" },
                 confidence: "medium [CODE ec/len; ESTIMATE side-effect free]", outcome: Outcome::Ok,
                 detail: format!("{name}: reply ec={:04x} len={} (expected {:?})\npayload={}\n{}", resp.ec, resp.payload.len(),
-                                ec::info(ec_).and_then(|i| i.resp_len), short(&resp.payload), summarize_inbox(c)) } }
+                                ec::info(ec_).and_then(|i| i.resp_len), short(&resp.payload), extra) };
+                r.detail += &format!("\n{}", summarize_inbox(c));
+                r }
             Err(e) => { let d = match &e { crate::Error::Undeliverable { .. } => c.send_errors.last().map(|x| x.describe()).unwrap_or_default(), _ => format!("{e:?}") };
                 StepResult { id: "S6", title: if ec_ == ec::POFFCHK { "status query POFFCHK 0x3103" } else { "running log RUNNINGLOG 0x3104" },
                 confidence: "medium", outcome: Outcome::Failed, detail: format!("{name}: {d}\n{}", summarize_inbox(c)) } }
@@ -227,6 +240,11 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
     if !any { return finish(out, on_step); }
 
     // S7 power on / initialize
+    if o.allow_hw && s.c.policy.dry_run {
+        push(StepResult { id: "S7", title: "PWRON + INITIALIZE (moves carrier, lamp/LED)", confidence: "medium", outcome: Outcome::Skipped,
+                          detail: "not sent: --dry-run (the gate would block PWRON anyway)".into() }, &mut out);
+        return finish(out, on_step);
+    }
     if !o.allow_hw {
         push(StepResult { id: "S7", title: "PWRON + INITIALIZE (moves carrier, lamp/LED)", confidence: "medium", outcome: Outcome::Skipped,
                           detail: "not sent: needs --allow-hw".into() }, &mut out);
@@ -234,14 +252,14 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
     }
     let r = match s.power_on() {
         Ok(resp) => StepResult { id: "S7a", title: "PWRON 0x3101", confidence: "medium [CODE ec/len; ESTIMATE payload = oids only]", outcome: Outcome::Ok,
-            detail: format!("reply len={} payload={}\n{}", resp.payload.len(), short(&resp.payload), summarize_inbox(&mut s.c)) },
+            detail: format!("reply len={} payload={}\ndecode: {}\n{}", resp.payload.len(), short(&resp.payload), crate::status::power_reply("PWRON", &resp.payload).unwrap_or_default(), summarize_inbox(&mut s.c)) },
         Err(e) => StepResult { id: "S7a", title: "PWRON 0x3101", confidence: "medium", outcome: Outcome::Failed, detail: format!("{e:?}\n{}", summarize_inbox(&mut s.c)) },
     };
     let ok = r.outcome == Outcome::Ok; push(r, &mut out);
     if ok {
         let r = match s.initialize(None) {
             Ok(resp) => StepResult { id: "S7b", title: "INITIALIZE 0x3102", confidence: "medium-low [ESTIMATE zero payload]", outcome: Outcome::Ok,
-                detail: format!("reply len={} payload={}\n{}", resp.payload.len(), short(&resp.payload), summarize_inbox(&mut s.c)) },
+                detail: format!("reply len={} payload={}\ndecode: {}\n{}", resp.payload.len(), short(&resp.payload), crate::status::power_reply("INITIALIZE", &resp.payload).unwrap_or_default(), summarize_inbox(&mut s.c)) },
             Err(e) => StepResult { id: "S7b", title: "INITIALIZE 0x3102", confidence: "medium-low", outcome: Outcome::Failed, detail: format!("{e:?}\n{}", summarize_inbox(&mut s.c)) },
         };
         let ok2 = r.outcome == Outcome::Ok; push(r, &mut out);

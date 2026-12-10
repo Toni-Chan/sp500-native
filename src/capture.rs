@@ -95,6 +95,8 @@ pub fn describe(ep: u8, data: &[u8]) -> Option<String> {
         if let Ok(e) = Edb::decode(&data[8..]) {
             s += &format!(" | EDB {:04x}->{:04x} ec={:04x} {} len={}", e.sid, e.did, e.ec, ec::name(e.ec), e.payload.len());
             if let Some(d) = crate::nn::describe_edb(e.sid, e.did, e.ec, &e.payload) { s += &format!(" | {d}"); }
+            let d2 = crate::status::describe_ec(e.ec, &e.payload);
+            if let Some(d) = d2 { s += &format!(" | {d}"); }
         }
     } else if h.lch == 1 && data.len() >= 12 {
         let w: Vec<u32> = data[8..].chunks_exact(4).take(6).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();

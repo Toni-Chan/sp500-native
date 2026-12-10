@@ -183,6 +183,8 @@ fn main() {
                      if a.start_app { "; --start-app: S5c may start the application firmware" } else { "" });
             let mut res = handshake::run(&mut s, &o, &mut |r| handshake::print_step(r));
             let dropped = res.iter().any(|r| r.id == "S5c" && r.outcome == Outcome::Partial);
+            let first_len = res.len();
+            let mut reconnected = false;
             if dropped && !a.mock {
                 drop(s);
                 println!("\n--- reconnecting after application start (up to 60 s) ---");
@@ -194,17 +196,36 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
                 let Some(t2) = t2 else { println!("[FAILED ] scanner did not come back on USB within 60 s"); finish(&log, false); };
+                reconnected = true;
                 s = Scanner::new(EdbClient::with(t2, policy, log.clone()));
                 let o2 = ProbeOptions { start_app: false, ..o.clone() };
                 res.extend(handshake::run(&mut s, &o2, &mut |r| handshake::print_step(r)));
             }
+            if reconnected {
+                // the application came up after re-enumeration: S5c (start application) succeeded [DATA 0.2.2]
+                let app_after = res[first_len..].iter().any(|r| r.id == "S5" && r.outcome == Outcome::Ok)
+                    || s.c.remote_oids.contains(&ids::oid::GMB_MAIN);
+                if app_after {
+                    for r in res[..first_len].iter_mut().filter(|r| r.id == "S5c" && r.outcome == Outcome::Partial) {
+                        r.outcome = Outcome::Ok;
+                        r.detail += "\n-> confirmed after reconnect: the application announced gmb_main 0x3201";
+                    }
+                }
+            }
             println!("\n=== SUMMARY ===");
-            for r in &res { println!("{:<8} {:<4} {}", r.outcome.tag(), r.id, r.title); }
+            let mut lines = vec![];
+            for (i, r) in res.iter().enumerate() {
+                let phase = if reconnected { if i < first_len { "[before reconnect]" } else { "[after reconnect] " } } else { "" };
+                lines.push(format!("{:<8} {:<4} {:<19} {}", r.outcome.tag(), r.id, phase, r.title));
+            }
+            for l in &lines { println!("{l}"); }
             let last_ok = res.iter().rev().find(|r| r.outcome == Outcome::Ok).map(|r| r.id).unwrap_or("S2");
             let failed = res.iter().find(|r| r.outcome == Outcome::Failed);
             match failed { Some(f) => println!("stopped at {} ({}); last successful step {last_ok}", f.id, f.title),
                            None => println!("all attempted steps completed; last successful step {last_ok}") }
-            log.note(format!("summary: {}", res.iter().map(|r| format!("{}={}", r.id, r.outcome.tag())).collect::<Vec<_>>().join(" ")));
+            let note: Vec<String> = res.iter().enumerate().map(|(i, r)| format!("{}={}{}", r.id, r.outcome.tag(),
+                if reconnected { if i < first_len { "(before)" } else { "(after)" } } else { "" })).collect();
+            log.note(format!("summary: {}", note.join(" | ")));
             drop(s); finish(&log, failed.is_none());
         }
         "scan" => {

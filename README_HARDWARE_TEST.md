@@ -91,11 +91,25 @@ Any capture log can be analysed offline: `sp500-probe.exe decode sp500-logs\<fil
 
 ## 5. Step 4 (only after step 3 shows S6 OK): power on and initialize
 
-This **moves the carrier and switches the lamp/LED on**. Keep the film path clear and stay at the machine.
+This **moves the carrier and switches the lamp/LED on**. Stay at the machine, make sure the carrier is
+attached and latched and that **no film is loaded**, and keep hands clear of the carrier.
 
 ```
 sp500-probe.exe probe --listen 5 --allow-hw
 ```
+
+- `--allow-hw` never starts the application firmware. If the scanner is still in its LOADER stage, S5c,
+  S6 and S7 are skipped; run `probe --start-app --listen 5` first, then repeat the command above.
+- `--dry-run` together with `--allow-hw` logs what would be sent and sends nothing.
+- S7 sends only **PWRON 0x3101** (`31 01 32 01`) and then **INITIALIZE 0x3102** (36 bytes: `31 01 32 01`
+  + zeros). No prescan, no film transport.
+- Expected: PWRON powers the carrier and scan engine (status LED may change, fans may start);
+  INITIALIZE switches the scan LED on and initialises the carrier (probably a homing move) [ESTIMATE].
+  Each reply is decoded (`status 0 = OK`). Allow up to 60 s per reply.
+- Note: the S6 POFFCHK reply with status 1 seen on the 0.2.2 run is the firmware's "request not handled
+  in this state" answer (the application was freshly started, before PWRON). It is not a power-state
+  value and does not change this plan.
+- Abort: Ctrl+C stops the probe; the scanner power switch stops any motion. Do not use POFFCHK to abort.
 
 Optional, with a film strip loaded in the 135 carrier: `--allow-hw --prescan` (one prescan and image
 pull). Expect this to fail with zero-filled payloads; the log is still useful.

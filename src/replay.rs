@@ -62,6 +62,55 @@ impl Transport for ReplayScanner {
     }
 }
 
+/// Ordered replay: scanner frames are released only up to the host OUT transfer that preceded them
+/// in the recording. Unlike `ReplayScanner` (which hands out every recorded scanner frame as soon as
+/// the host reads), a passive listen at the start therefore sees nothing, as on hardware. Host acks
+/// (OUT, 8 bytes, lch type 3) do not advance the script; scanner acks are generated for host messages.
+pub struct OrderedReplay { script: Vec<(bool, Vec<u8>)>, pos: usize, released: usize, acks: VecDeque<Vec<u8>>, pub written: Vec<Vec<u8>> }
+impl OrderedReplay {
+    pub fn from_log(text: &str) -> Self {
+        let mut script = vec![];
+        for x in parse_capture(text) {
+            if x.ep != 0x84 && x.ep != 0x03 { continue; }
+            let Ok(h) = LchHeader::decode(&x.data) else { continue };
+            let is_ack = !matches!(h.kind, LchType::Inline | LchType::LargeAnnounce);
+            if x.out && x.ep == 0x03 { if !is_ack { script.push((true, x.data.clone())); } }
+            else if !x.out && x.ep == 0x84 && !is_ack { script.push((false, x.data.clone())); }
+        }
+        // scanner frames recorded before the first host message are unsolicited: available at once
+        let mut released = 0;
+        while released < script.len() && !script[released].0 { released += 1; }
+        Self { script, pos: 0, released, acks: VecDeque::new(), written: vec![] }
+    }
+}
+impl Transport for OrderedReplay {
+    fn write(&mut self, pipe: Pipe, data: &[u8], _t: u32) -> Result<usize> {
+        if pipe == Pipe::MsgOut {
+            if let Ok(h) = LchHeader::decode(data) {
+                if matches!(h.kind, LchType::Inline | LchType::LargeAnnounce) {
+                    self.acks.push_back(lch::ack_for(&h, h.len).to_vec());
+                    // release the scanner frames that follow this host message in the recording
+                    // `released` points at the next host entry not yet sent: pass it and every
+                    // scanner frame recorded after it, up to the following host entry.
+                    let mut k = self.released;
+                    if k < self.script.len() && self.script[k].0 { k += 1; }
+                    while k < self.script.len() && !self.script[k].0 { k += 1; }
+                    self.released = k;
+                }
+            }
+        }
+        self.written.push(data.to_vec());
+        Ok(data.len())
+    }
+    fn read(&mut self, pipe: Pipe, _max: usize, _t: u32) -> Result<Vec<u8>> {
+        if pipe != Pipe::MsgIn { return Err(Error::Timeout); }
+        if let Some(a) = self.acks.pop_front() { return Ok(a); }
+        while self.pos < self.released && self.script[self.pos].0 { self.pos += 1; } // skip host entries already passed
+        if self.pos < self.released { let f = self.script[self.pos].1.clone(); self.pos += 1; return Ok(f); }
+        Err(Error::Timeout)
+    }
+}
+
 /// Offline analysis of a capture log.
 #[derive(Debug, Default, Clone)]
 pub struct Analysis {
@@ -106,6 +155,7 @@ pub fn analyse(text: &str) -> Analysis {
         let who = if x.out { "HOST   " } else { "SCANNER" };
         let mut l = format!("+{:.3} {who} {:04x}->{:04x} {:04x} {} len={}", x.t, e.sid, e.did, e.ec, ec::name(e.ec), e.payload.len());
         if let Some(d) = nn::describe_edb(e.sid, e.did, e.ec, &e.payload) { l += &format!("  | {d}"); }
+        if let Some(d) = crate::status::describe_ec(e.ec, &e.payload) { l += &format!("  | {d}"); }
         a.lines.push(l);
         if x.out { a.host_edbs.push((x.t, e)); continue; }
         let base = if e.ec & 0xc000 == 0x8000 { e.ec & 0x3fff } else { e.ec };

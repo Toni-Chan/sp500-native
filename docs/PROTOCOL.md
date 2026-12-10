@@ -316,6 +316,108 @@ Source: the 0.2.0 capture log of the owner's unit (not in the repo). Recorded fa
   Whether the scanner answers a host resolve for an object it hosts (0x3030) or `{ffff}` is [CODE fw 0xc2418]
   but **not yet observed on hardware**; the 0x1090 reply is the second, independent check.
 
+
+### 3.8 Hardware run of sp500-probe 0.2.2 (`probe --start-app --listen 5`, Dec 2026) [DATA]
+
+Timeline (capture `hw_run_0.2.2.log`):
+
+| t (s) | Direction | Message | Result |
+|---|---|---|---|
+| 0–5 | — | S3 passive listen | nothing unsolicited |
+| 5.0 | P→S | 0x9021 {3101} | acked |
+| 6.0 | P→S | 0x9020 `{ffff,0}` (announce all), `{3030,0}` | scanner re-sent its loader object list (11 oids: 3020 3021 3305 3032 3012 3013 3014 3031 3030 3040 3c01) and `{3030}` |
+| 6.0 | P→S | 0x9020 `{3201,0}` | no answer (gmb_main not running) → stage LOADER |
+| 8.51 | P→S | 0x1090 3101→3030 | 0x5090, 100 bytes |
+| 8.53 | P→S | 0x1077 3101→3031 | 0x5077 immediately |
+| 9.23 | — | IN EP 0x84 STALL, USB device gone | re-enumerated at +14.26 (address 18 → 19), ~5 s |
+| 14.30 | S→P | 0x9021, 19 oids incl. **3201 gmb_main, 3202 GMB_IMCR, 3301–3304 sk0_*, 3305 Rsc_Satu, 3401 CyMain, 3402 Rsc_Cy** | stage APPLICATION; scanner lch seq restarted at 1 |
+| 20.29 | P→S | 0x3103 POFFCHK `31 01 32 01` | 0x7103 `32 01 31 01 00 00 00 01`, then 0xb129 `32 01 31 01 32 01 32 01` |
+| 20.29 | P→S | 0x3104 RUNNINGLOG `31 01 32 01` | 0x7104 (176 bytes) `32 01 31 01 00 00 00 01` + zeros, then 0xb129 (same payload) |
+
+Confirmed on hardware [DATA]: the `{ffff}` announce-all resolve (§3.7), the active loader query 0x1090,
+the application start 0x1077 with the USB drop and re-enumeration, and the application's own announcement
+after re-enumeration.
+
+**0x5090 loader info** (100 bytes) [CODE fw FUN_00032d8c; DATA values]:
+
+| Offset | Size | Field | 0.2.2 value |
+|---|---|---|---|
+| +0x00 | u32 | mode | 0 (= loader stage; ScanMain then sends 0x1077 [CODE]) |
+| +0x04 | char[32] | PPC firmware | `00000001` + `2006/01/20 10:57:02` (id and date concatenated, no separator) |
+| +0x24 | char[32] | DSP firmware | `Luke SST2 2006/01/20 14:46:44` |
+| +0x44 | char[32] | H8S firmware | `H8S060113222335` |
+
+**0x7103 POFFCHK reply** (8 bytes): `u16 src 0x3201, u16 dst 0x3101, u32 status`. The status is
+`(arg != 0)` of the sender [CODE fw Gsgb_SendSpRes_POFFCHK 0x713b8]. The observed **status 1** comes from
+the firmware's error responder: when a request is not handled by the state machine in the current state,
+`Gsgb_RcvMesError` (0x6e010) calls `Gsgb_SendErrorRes(msg, 1)`, which for 0x3103/0x3104 sends the reply with
+status 1 and then `Gsgb_SevdSsInd_Error(0x3201)` = 0xb129 [CODE].
+
+Why POFFCHK was "not handled" [CODE, state tables 0x17dbd4 / 0x17e45c / 0x17e534]:
+- Root state machine m0, state 0 (freshly started application) + event 0 (0x3101 PWRON / 0x3102
+  INITIALIZE / 0x3103 POFFCHK) → sub-machine m0_1. m0_1 maps 0x3101 → PWRON action (m0_1e0s0p); any other
+  ec → "other" event (m0_1e8s*) → Gsgb_RcvMesError.
+- Root state 1 (after PWRON) + event 0 → sub-machine m0_2, which maps 0x3103 → Cy END 0x3403 + Sk END
+  0x330f (**power-off sequence**) in its state 0.
+- RUNNINGLOG 0x3104 is root event 2; in root state 0 → Gsgb_RcvMesError.
+
+So status 1 means "the application is running but has not been powered on (PWRON) yet". It is **not** a
+power-state bit, and it does not mean PWRON should be skipped. The next step stays PWRON → INITIALIZE.
+
+**0xb129 IND_MSG_DISPLAY** (8 bytes): `+0 source task (0x3201 gmb_main)`, `+2 0x3101`, `+4 source task
+again (gmb variant)`, `+6 message id` [CODE fw Gsgb_SevdSsInd_Error 0x6e858]. Observed message id
+**0x3201** = "request not handled", sent only by the error responder [CODE]. Other ids 0x3202–0x3204 are
+power-off progress messages of the state machine, 0x3205/0x3206 image-area/tag problems [CODE sender;
+text ESTIMATE].
+
+**0x7104 RUNNINGLOG reply** (0xb0 = 176 bytes) [CODE fw Gsgb_SendSpRes_RUNNINGLOG 0x71434]:
+`+0x00 src, +0x02 dst, +0x04 u32 status` (same rule as POFFCHK), `+0x08 4 bytes`, `+0x0c 0x80 bytes carrier
+log` (from CyMain log), `+0x8c 0x24 bytes scan-engine run log` (sk0 RUNLOG, 8 u32 at +0x90). Block offsets
+[ESTIMATE from the stack layout]. Observed: status 1, everything else zero — plausible, the logs are
+empty right after the application starts (and the state actions clear them after sending).
+
+**Application objects** (announced after re-enumeration) [CODE nnApConfig; DATA]: 0x3201 gmb_main (scan
+request entry, receives all PC requests), 0x3202 GMB_IMCR (image/Gs part, target of Gs INIT 0x3201),
+0x3301 sk0_main (scan engine), 0x3302 sk0_gia (DSP/GIA), 0x3303 sk0_log, 0x3304 sk0_brg, 0x3305 Rsc_Satu
+(H8S resource), 0x3401 CyMain (film carrier), 0x3402 Rsc_Cy, plus the loader/system objects 3020, 3021,
+3030, 3031, 3032, 3012–3014, 3040, 3c01.
+
+### 3.9 S7 plan: PWRON + INITIALIZE (`probe --allow-hw`) [CODE unless marked]
+
+Sequence sent by the probe, only when S6 ran (application stage):
+
+1. **S7a PWRON** `0x3101`, 3101→3201, payload `31 01 32 01` (4 bytes = oids only, same as ScanMain
+   FUN_0043f9f0 [CODE]). Wait up to 60 s for `0x7101` (0x4c = 76 bytes: src, dst, u32 status, version
+   fields). Firmware (root state 0, m0_1e0s0p, FUN_0007b740): sets LedLevel 1, sends the power
+   indication to the log task (0x3c01, ec 0x3001), CyMain PWRON 0x3401 (carrier power), sk0 PWRON 0x3301
+   (scan engine power), Gs INIT 0x3201 → 0x3202; replies 0x7101 when all three are done (flag 7). The
+   reply builder also sends 0xb2ff and LED_STATE to sk0 (0xb38b). Moves to root state 1.
+2. **S7b INITIALIZE** `0x3102`, 3101→3201, 0x24 = 36 bytes: `31 01 32 01` + 32 zero bytes. Firmware
+   (FUN_0007bd60 / Gsgb_RecvSpReq_INITIAL): LED_STATE(0,2), CyMain INI 0x3402 if the carrier is not
+   initialised, sk0 INIT 0x3302 (gets the 0x24-byte parameter block), upload step; replies 0x7102
+   (8 bytes, u32 status). ScanMain fills the 32 parameter bytes from `ScannerSS\PintOffset` and a
+   control-board file (calibration / date data) [CODE ScanMain FUN_0043fb00]. **Our zeros differ from the
+   legacy content** [ESTIMATE: probably offsets/calibration; effect UNKNOWN]. `--payload-file` can supply
+   a captured payload.
+3. S8 FIRST_PRESCAN only with `--prescan`.
+
+Physical expectations [ESTIMATE unless marked]:
+- PWRON: power relays/supplies of the carrier and the scan engine switch on; the status LED/LED level
+  changes (LedLevel 1 [CODE]); fans of the LED/CCD (sk0 has `ledfan`/`ccdfan` control) may start. Carrier
+  motion not expected but UNKNOWN.
+- INITIALIZE: scan LED (lamp) turned on [CODE LED_STATE]; carrier initialisation (probably homing of the
+  carrier drive) [ESTIMATE]; scan-engine initialisation/calibration.
+- No film transport (load/eject) is requested by PWRON or INITIALIZE [CODE: LOD_FLM / FLM_EJC are other ECs].
+
+Precautions: stay at the machine; carrier attached and latched; film path empty (no film loaded) so a
+possible carrier homing cannot drag film; keep hands clear of the carrier. Abort: Ctrl+C stops the probe
+(sends nothing more); the scanner power switch is the safe stop for any motion. Do not send POFFCHK as an
+"abort": after PWRON (root state 1) POFFCHK starts the Cy/Sk END (power-off) sequence [CODE].
+
+`--start-app` stays explicit: `--allow-hw` alone never sends 0x1077. In the LOADER stage the probe stops
+after S5b (S5c/S6/S7 skipped). Use `probe --start-app` first (read-only otherwise), then
+`probe --allow-hw` once the scanner is in the APPLICATION stage.
+
 ## 4. Initialisation and firmware download
 
 ### 4.1 Observed host sequence (ScanMain / Ez2LoaderPc) [CODE]

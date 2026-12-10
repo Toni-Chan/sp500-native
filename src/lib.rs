@@ -28,6 +28,7 @@ pub mod render;
 pub mod scanflow;
 pub mod nn;
 pub mod replay;
+pub mod status;
 #[cfg(feature = "usb")]
 pub mod usb;
 #[cfg(feature = "export")]

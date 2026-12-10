@@ -10,6 +10,7 @@ use sp500_core::edb::Edb;
 use sp500_core::handshake::{self, Outcome::*, ProbeOptions};
 use sp500_core::lch::{LchHeader, LchType};
 use sp500_core::replay::{self, ReplayScanner};
+use sp500_core::status;
 use sp500_core::{ec, ids, mock, nn, safety, scanflow, session, Error};
 
 struct LogW { s: String, t: f64, seq_in: u8, seq_out: u8 }
@@ -302,4 +303,66 @@ fn stage_evidence_rules() {
     assert_eq!(ev(&[0x3201], NotTried).stage(), Application);
     assert_eq!(ev(&[0x3201, 0x3030], Replied).stage(), Application);
     assert_eq!(ev(&[], NoRoute).stage(), Unknown);
+}
+
+// ---------------------------------------------------------------- 0.2.2 run: loader -> start app -> reconnect -> application -> S6
+
+#[test]
+fn hw_0_2_2_log_decodes_status_replies() {
+    let Some(text) = data("hw_run_0.2.2.log") else { eprintln!("skipped"); return; };
+    let a = replay::analyse(&text);
+    let find = |ec: u16| a.scanner_edbs.iter().find(|(_, e)| e.ec == ec).map(|(_, e)| e.clone()).unwrap();
+    let li = nn::LoaderInfo::decode(&find(0x5090).payload).unwrap();
+    assert_eq!(li.mode, 0);
+    assert_eq!(status::split_version(&li.ppc), ("00000001".to_string(), "2006/01/20 10:57:02".to_string()));
+    assert_eq!(status::split_version(&li.dsp), ("Luke SST2".to_string(), "2006/01/20 14:46:44".to_string()));
+    assert_eq!(li.h8s, "H8S060113222335");
+    let p = status::RespHead::decode(&find(0x7103).payload).unwrap();
+    assert_eq!((p.src, p.dst, p.status), (0x3201, 0x3101, 1));
+    assert!(status::poffchk(&find(0x7103).payload).unwrap().contains("error responder"));
+    let r = find(0x7104);
+    assert_eq!(r.payload.len(), 176);
+    assert!(r.payload[0x0c..].iter().all(|&b| b == 0));
+    let b: Vec<_> = a.scanner_edbs.iter().filter(|(_, e)| e.ec == 0xb129).collect();
+    assert_eq!(b.len(), 2);
+    let m = status::MsgDisplay::decode(&b[0].1.payload).unwrap();
+    assert_eq!((m.src, m.dst, m.p4, m.msg), (0x3201, 0x3101, 0x3201, 0x3201));
+    let joined = a.lines.join("\n");
+    assert!(joined.contains("PPC=id '00000001', built '2006/01/20 10:57:02'"), "{joined}");
+    assert!(joined.contains("POFFCHK reply 3201->3101: status 1"));
+    assert!(joined.contains("carrier log 0x80 bytes: all zero"));
+}
+
+#[test]
+fn hw_0_2_2_ordered_replay_keeps_replies_for_their_requests() {
+    let Some(text) = data("hw_run_0.2.2.log") else { eprintln!("skipped"); return; };
+    let split = text.find("ERR\tIN ep84 Stall").expect("stall line");
+    let (before, after) = text.split_at(split);
+    let run = |t: &str, start_app: bool| {
+        let pol = safety::Policy { allow_boot: start_app, ..safety::Policy::read_only() };
+        let mut s = scanflow::Scanner::new(session::EdbClient::with(replay::OrderedReplay::from_log(t), pol, CaptureLog::memory()));
+        let o = ProbeOptions { listen_ms: 100, stage_wait_ms: 300, query_timeout_ms: 300, app_wait_ms: 300, start_app, ..Default::default() };
+        let r = handshake::run(&mut s, &o, &mut |_| {});
+        (r, s)
+    };
+    // session 1: loader stage -> 0x1090 answered 0x5090 -> 0x1077 answered 0x5077 -> USB drops
+    let (r, s) = run(before, true);
+    let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+    assert_eq!(s.c.evidence().stage(), nn::Stage::Loader);
+    assert!(got.contains(&("S5b", Ok)) && got.contains(&("S5c", Partial)), "{got:?}");
+    let s5b = r.iter().find(|x| x.id == "S5b").unwrap();
+    assert!(s5b.detail.contains("DSP firmware: 'Luke SST2'  date '2006/01/20 14:46:44'"), "{}", s5b.detail);
+    let sent = host_edbs(&s.c.link.t.written);
+    assert!(sent.iter().any(|e| e.ec == ec::LDR_1077 && e.did == 0x3031));
+    // session 2: application announced after re-enumeration; S6 POFFCHK/RUNNINGLOG answered (status 1)
+    let (r2, s2) = run(after, false);
+    let got2: Vec<_> = r2.iter().map(|x| (x.id, x.outcome)).collect();
+    assert_eq!(s2.c.evidence().stage(), nn::Stage::Application);
+    assert_eq!(got2.iter().filter(|x| x.0 == "S6" && x.1 == Ok).count(), 2, "{got2:?}");
+    let s6: Vec<_> = r2.iter().filter(|x| x.id == "S6").collect();
+    assert!(s6[0].detail.contains("status 1 = the request was answered by the firmware's error responder"), "{}", s6[0].detail);
+    assert!(s6[1].detail.contains("carrier log 0x80 bytes: all zero"), "{}", s6[1].detail);
+    assert!(s6.iter().any(|x| x.detail.contains("id 3201 - 0x3201 = request not handled")), "{}", s6[0].detail);
+    let sent2 = host_edbs(&s2.c.link.t.written);
+    assert!(!sent2.iter().any(|e| matches!(e.ec, ec::LDR_1077 | ec::PWRON | ec::INITIALIZE)), "read-only after reconnect");
 }
