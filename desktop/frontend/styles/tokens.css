@@ -1,0 +1,139 @@
+/* Precision Darkroom Design System — SP500 Native */
+:root {
+  color-scheme: dark;
+
+  /* Neutral calibrated surfaces (zero chromatic cast) */
+  --bg-canvas: #0c0d10;
+  --bg-panel: #131519;
+  --bg-elevated: #1a1d23;
+  --bg-hover: #232730;
+  --bg-active: #2b303c;
+  --bg-input: #0f1115;
+
+  /* Hairline borders */
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.22);
+
+  /* Typography */
+  --text-primary: #eceef2;
+  --text-secondary: #a1a8b5;
+  --text-muted: #676e7c;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Inter", system-ui, sans-serif;
+  --font-mono: "SF Mono", "Cascadia Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  /* Fujifilm Frontier semantic accents */
+  --accent-emerald: #10c97e;
+  --accent-emerald-dim: rgba(16, 201, 126, 0.14);
+  --accent-emerald-hover: #14de8c;
+  --accent-amber: #f59e0b;
+  --accent-amber-dim: rgba(245, 158, 11, 0.14);
+  --accent-crimson: #ef4444;
+  --accent-crimson-dim: rgba(239, 68, 68, 0.15);
+  --accent-sky: #38bdf8;
+  --accent-sky-dim: rgba(56, 189, 248, 0.14);
+
+  /* Optical CMY/D grading channels */
+  --ch-cyan: #22d3ee;
+  --ch-red: #f87171;
+  --ch-magenta: #e879f9;
+  --ch-green: #4ade80;
+  --ch-yellow: #facc15;
+  --ch-blue: #60a5fa;
+  --ch-density-light: #cbd5e1;
+  --ch-density-dark: #475569;
+
+  /* Radii & motion */
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 11px;
+  --radius-pill: 999px;
+  --ease-fast: 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Shell dimensions */
+  --topbar-h: 48px;
+  --sidebar-w: 282px;
+  --inspector-w: 312px;
+  --drawer-bar-h: 34px;
+  --drawer-open-h: 235px;
+}
+
+/* Calibrated viewing surround themes (default: 18% neutral gray) */
+body[data-surround="gray18"] {
+  --well-bg: #777777;
+  --well-border: rgba(0, 0, 0, 0.35);
+  --well-shadow: 0 14px 40px rgba(0, 0, 0, 0.36);
+}
+body[data-surround="darkroom"] {
+  --well-bg: #1c1e24;
+  --well-border: rgba(255, 255, 255, 0.12);
+  --well-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+body[data-surround="obsidian"] {
+  --well-bg: #0a0b0e;
+  --well-border: rgba(255, 255, 255, 0.08);
+  --well-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+input,
+textarea,
+.log-stream,
+.outputs-list,
+.unit-id-body {
+  user-select: text;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* Custom slim darkroom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}

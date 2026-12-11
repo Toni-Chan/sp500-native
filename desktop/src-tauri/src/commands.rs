@@ -1,0 +1,447 @@
+//! Tauri IPC command handlers for the SP500 Native darkroom UI.
+
+use crate::bridge::{
+    parse_carrier, parse_film, parse_format, parse_prescan_kind, parse_resolution, AppState,
+    BackendKind, ConfigDto, MockScenario, Phase, SnapshotDto, StatusKind,
+};
+use crate::imaging::{self, AdjustDto, AdjustMetricsDto};
+use serde::Serialize;
+use sp500_core::render::Adjust;
+use sp500_core::scanflow::{self, FrameState};
+use std::path::PathBuf;
+use tauri::ipc::Response;
+use tauri::{AppHandle, State};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogBatchDto {
+    pub total: usize,
+    pub path: Option<String>,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfirmResultDto {
+    pub confirmed: bool,
+    pub next_frame: Option<u32>,
+}
+
+#[tauri::command]
+pub fn get_snapshot(state: State<'_, AppState>) -> SnapshotDto {
+    state.snapshot()
+}
+
+#[tauri::command]
+pub fn update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: ConfigDto,
+) -> Result<SnapshotDto, String> {
+    {
+        let mut g = state.inner.lock().unwrap();
+        let locked_job = g.busy || g.phase == Phase::Adjusting;
+        // Safety & backend flags allowed when not busy
+        if !g.busy {
+            g.backend = cfg.backend;
+            g.mock_scenario = cfg.mock_scenario;
+            g.mock_fine_ms = cfg.mock_fine_ms.clamp(0, 15_000);
+            g.start_app = cfg.start_app;
+            g.allow_hw = cfg.allow_hw;
+            g.cfg.prescan_force = cfg.prescan_force;
+            g.cfg.carrier_init = cfg.carrier_init;
+        }
+        if !locked_job {
+            g.cfg.carrier = parse_carrier(&cfg.carrier);
+            g.cfg.film = parse_film(&cfg.film);
+            g.cfg.resolution = parse_resolution(&cfg.resolution);
+            g.cfg.format = parse_format(&cfg.format);
+            g.cfg.prescan_kind = parse_prescan_kind(&cfg.prescan_kind);
+            g.cfg.jpeg_quality = cfg.jpeg_quality.clamp(50, 100);
+            g.cfg.also_raw = cfg.also_raw;
+            g.cfg.roll = cfg.roll;
+            g.cfg.frames = cfg.frames.clamp(1, 40);
+            g.cfg.eject_at_end = cfg.eject_at_end;
+            let trimmed = cfg.out_dir.trim();
+            if !trimmed.is_empty() {
+                g.cfg.out_dir = PathBuf::from(trimmed);
+            }
+            g.cfg.afc_feed = (
+                cfg.afc_feed_full.clamp(3600, 4000),
+                cfg.afc_feed_half.clamp(1900, 2000),
+            );
+        }
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn connect_scanner(app: AppHandle, state: State<'_, AppState>) {
+    state.spawn_connect(app, false);
+}
+
+#[tauri::command]
+pub fn disconnect_scanner(app: AppHandle, state: State<'_, AppState>) -> Result<SnapshotDto, String> {
+    {
+        let g = state.inner.lock().unwrap();
+        if g.busy {
+            return Err("Cannot disconnect while a scan or handshake is active.".into());
+        }
+    }
+    *state.dev.lock().unwrap() = None;
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.connected = false;
+        g.phase = Phase::Idle;
+        g.stage = sp500_core::nn::Stage::Unknown;
+        g.usb_speed = None;
+        g.status = "Disconnected".into();
+        g.status_kind = StatusKind::Info;
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn start_roll(app: AppHandle, state: State<'_, AppState>) {
+    state.spawn_start_roll(app, false);
+}
+
+#[tauri::command]
+pub fn cancel_roll(app: AppHandle, state: State<'_, AppState>) {
+    let sh = state.inner.lock().unwrap().shared.clone();
+    if let Some(sh) = sh {
+        scanflow::request_cancel(&sh);
+        let mut g = state.inner.lock().unwrap();
+        g.status = "Cancellation requested — stopping after current scanner step…".into();
+        g.status_kind = StatusKind::Warn;
+    }
+    state.emit_snapshot(&app);
+}
+
+#[tauri::command]
+pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<SnapshotDto, String> {
+    {
+        let mut g = state.inner.lock().unwrap();
+        if g.busy {
+            return Err("Cannot reset roll while scanner is busy.".into());
+        }
+        g.phase = Phase::Idle;
+        g.shared = None;
+        g.waiting_for = None;
+        g.scanning = None;
+        g.frames.clear();
+        g.saved_files.clear();
+        g.status = if g.connected {
+            "Ready for next roll".into()
+        } else {
+            "Ready to connect".into()
+        };
+        g.status_kind = StatusKind::Info;
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn watch_scanner(app: AppHandle, state: State<'_, AppState>, duration_ms: Option<u32>) {
+    let ms = duration_ms.unwrap_or(5000).clamp(1000, 30_000);
+    state.spawn_watch(app, ms);
+}
+
+#[tauri::command]
+pub fn set_frame_adjust(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    frame: u32,
+    adjust: AdjustDto,
+) -> Result<AdjustMetricsDto, String> {
+    let adj: Adjust = adjust.into();
+    let sh = {
+        let mut g = state.inner.lock().unwrap();
+        let idx = frame.checked_sub(1).ok_or("Invalid frame index")? as usize;
+        let slot = g.frames.get_mut(idx).ok_or_else(|| format!("Frame F{frame:02} not found"))?;
+        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        }
+        slot.adjust = adj;
+        slot.state = FrameState::Adjusting;
+        g.shared.clone()
+    };
+    // Lock `sh` strictly outside `state.inner` lock (prevents AB/BA deadlock with worker).
+    if let Some(sh) = sh {
+        scanflow::mark_adjusting(&sh, frame, adj);
+    }
+    state.emit_snapshot(&app);
+    Ok(adj.into())
+}
+
+#[tauri::command]
+pub fn apply_adjust_to_remaining(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    adjust: AdjustDto,
+) -> Result<u32, String> {
+    let adj: Adjust = adjust.into();
+    let (sh, editable) = {
+        let mut g = state.inner.lock().unwrap();
+        let mut editable = vec![];
+        for (idx, slot) in g.frames.iter_mut().enumerate() {
+            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                slot.adjust = adj;
+                slot.state = FrameState::Adjusting;
+                editable.push(idx as u32 + 1);
+            }
+        }
+        (g.shared.clone(), editable)
+    };
+    if let Some(sh) = sh {
+        for &f in &editable {
+            scanflow::mark_adjusting(&sh, f, adj);
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(editable.len() as u32)
+}
+
+#[tauri::command]
+pub fn confirm_frame(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    frame: u32,
+) -> Result<ConfirmResultDto, String> {
+    let (sh, adj) = {
+        let g = state.inner.lock().unwrap();
+        let idx = frame.checked_sub(1).ok_or("Invalid frame index")? as usize;
+        let adj = g.frames.get(idx).map(|s| s.adjust).unwrap_or_default();
+        (g.shared.clone(), adj)
+    };
+    let Some(sh) = sh else {
+        return Ok(ConfirmResultDto {
+            confirmed: false,
+            next_frame: None,
+        });
+    };
+    // Call `scanflow::confirm` outside `state.inner` lock.
+    let ok = scanflow::confirm(&sh, frame, adj);
+    let next_frame = if ok {
+        let mut g = state.inner.lock().unwrap();
+        if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                slot.state = FrameState::Queued;
+            }
+        }
+        if g.waiting_for == Some(frame) {
+            g.waiting_for = None;
+        }
+        let n = g.frames.len() as u32;
+        let mut found = None;
+        for f in (1..frame).rev() {
+            if matches!(
+                g.frames[f as usize - 1].state,
+                FrameState::Prescanned | FrameState::Adjusting
+            ) {
+                found = Some(f);
+                break;
+            }
+        }
+        if found.is_none() {
+            for f in (frame..=n).rev() {
+                if matches!(
+                    g.frames[f as usize - 1].state,
+                    FrameState::Prescanned | FrameState::Adjusting
+                ) {
+                    found = Some(f);
+                    break;
+                }
+            }
+        }
+        found
+    } else {
+        None
+    };
+    state.emit_snapshot(&app);
+    Ok(ConfirmResultDto {
+        confirmed: ok,
+        next_frame,
+    })
+}
+
+#[tauri::command]
+pub fn confirm_all_remaining(app: AppHandle, state: State<'_, AppState>) -> u32 {
+    let (sh, to_sync) = {
+        let g = state.inner.lock().unwrap();
+        let list: Vec<(u32, Adjust)> = g
+            .frames
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.state, FrameState::Prescanned | FrameState::Adjusting))
+            .map(|(i, s)| (i as u32 + 1, s.adjust))
+            .collect();
+        (g.shared.clone(), list)
+    };
+    let Some(sh) = sh else { return 0 };
+    for (f, adj) in to_sync {
+        scanflow::mark_adjusting(&sh, f, adj);
+    }
+    let n = scanflow::confirm_all(&sh);
+    if n > 0 {
+        let mut g = state.inner.lock().unwrap();
+        for slot in &mut g.frames {
+            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                slot.state = FrameState::Queued;
+            }
+        }
+        g.waiting_for = None;
+    }
+    state.emit_snapshot(&app);
+    n
+}
+
+/// Fast binary frame render returning RGBA8 + 256-bin R/G/B/Luma histogram via `tauri::ipc::Response`.
+#[tauri::command]
+pub fn render_frame_buffer(
+    state: State<'_, AppState>,
+    frame: u32,
+    adjust: Option<AdjustDto>,
+    neutral: Option<bool>,
+) -> Result<Response, String> {
+    let (img, film, eff_adj) = {
+        let g = state.inner.lock().unwrap();
+        let idx = frame.checked_sub(1).ok_or("Invalid frame index")? as usize;
+        let slot = g.frames.get(idx).ok_or("Frame not found")?;
+        let img = slot.img.clone().ok_or("Frame not prescanned yet")?;
+        let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
+        (img, g.cfg.film, eff_adj)
+    };
+    let bytes = imaging::render_binary(&img, film, eff_adj, neutral.unwrap_or(false));
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn get_logs(state: State<'_, AppState>, limit: Option<usize>) -> LogBatchDto {
+    let n = limit.unwrap_or(400).clamp(20, 4000);
+    LogBatchDto {
+        total: state.log.lines().len(),
+        path: state.log.path().map(|p| p.display().to_string()),
+        lines: state.log.tail(n),
+    }
+}
+
+#[tauri::command]
+pub fn pick_output_folder(app: AppHandle, state: State<'_, AppState>) -> Option<String> {
+    let current = state.inner.lock().unwrap().cfg.out_dir.clone();
+    let picked = rfd::FileDialog::new()
+        .set_title("Choose SP500 Output Folder")
+        .set_directory(&current)
+        .pick_folder()?;
+    let path_str = picked.display().to_string();
+    {
+        let mut g = state.inner.lock().unwrap();
+        if !g.busy && g.phase != Phase::Adjusting {
+            g.cfg.out_dir = picked;
+        }
+    }
+    state.emit_snapshot(&app);
+    Some(path_str)
+}
+
+#[tauri::command]
+pub fn pick_payload_file(app: AppHandle, state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Load Captured XP Payload File (.txt)")
+        .add_filter("Text files", &["txt", "log"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let parsed = scanflow::load_payload_file(&text)?;
+    let count = parsed.len();
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.cfg.payloads = parsed;
+        g.payload_file = Some(path.display().to_string());
+        g.status = format!("Loaded {count} captured XP payload(s) from {}", path.display());
+        g.status_kind = StatusKind::Ok;
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(Some(snap))
+}
+
+#[tauri::command]
+pub fn clear_payload_file(app: AppHandle, state: State<'_, AppState>) -> SnapshotDto {
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.cfg.payloads.clear();
+        g.payload_file = None;
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    snap
+}
+
+#[tauri::command]
+pub fn open_folder(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    let target = if p.is_file() {
+        p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
+    } else {
+        p
+    };
+    if !target.exists() {
+        std::fs::create_dir_all(&target).map_err(|e| format!("Could not create folder: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open").arg(&target).spawn();
+    #[cfg(target_os = "windows")]
+    let res = std::process::Command::new("explorer").arg(&target).spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let res = std::process::Command::new("xdg-open").arg(&target).spawn();
+
+    res.map(|_| ()).map_err(|e| format!("Could not open folder: {e}"))
+}
+
+#[tauri::command]
+pub fn get_backend_options() -> serde_json::Value {
+    serde_json::json!({
+        "carriers": [
+            { "id": "Strip135", "label": "135 Strip / Roll (NC)", "short": "135 Strip" },
+            { "id": "Mount135", "label": "135 Mounted Slides (SC)", "short": "135 Slides" },
+            { "id": "Aps240", "label": "240 / APS (IX)", "short": "240 APS" }
+        ],
+        "films": [
+            { "id": "ColorNeg", "label": "Colour Negative (C-41)", "short": "C-41 Neg" },
+            { "id": "ColorPos", "label": "Colour Positive (Slide)", "short": "Slide" },
+            { "id": "BwNeg", "label": "B&W Negative", "short": "B&W Neg" }
+        ],
+        "resolutions": [
+            { "id": "Mode0", "label": "Mode 0 (Base / Smallest)", "bit": "0x0400" },
+            { "id": "Mode1", "label": "Mode 1 (Standard)", "bit": "0x0800" },
+            { "id": "Mode2", "label": "Mode 2 (High)", "bit": "0x1000" },
+            { "id": "Mode3", "label": "Mode 3 (Maximum)", "bit": "0x2000" }
+        ],
+        "formats": [
+            { "id": "Jpeg", "label": "JPEG 8-bit", "ext": "jpg" },
+            { "id": "Tiff16", "label": "TIFF 16-bit", "ext": "tif" },
+            { "id": "Png", "label": "PNG 8-bit", "ext": "png" }
+        ],
+        "prescan_kinds": [
+            { "id": "FirstThenNormal", "label": "Fast F01 (0x3112), then Normal (0x310c)" },
+            { "id": "AllNormal", "label": "Normal prescan (0x310c) for all frames" },
+            { "id": "AllFast", "label": "Fast prescan (0x3112) for all frames" }
+        ],
+        "backends": [
+            { "id": BackendKind::Mock, "label": "Simulated (Mock)" },
+            { "id": BackendKind::Usb, "label": "SP500 via WinUSB" }
+        ],
+        "mock_scenarios": [
+            { "id": MockScenario::AppNormal, "label": "Normal Application + Unit ID" },
+            { "id": MockScenario::LoaderStage, "label": "Loader Stage (requires 0x1077 boot)" },
+            { "id": MockScenario::CarrierLinkError, "label": "Carrier Link Error (0x14b4 fault)" }
+        ]
+    })
+}

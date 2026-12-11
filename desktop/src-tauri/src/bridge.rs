@@ -1,0 +1,1222 @@
+//! Bridge between the Tauri 2 frontend and `sp500-core`.
+//!
+//! Keeps 100% of protocol, safety policy, carrier power-on, unit ID upload,
+//! forward prescan, and pipelined reverse fine-scan behavior identical to
+//! `sp500-core` without modifying any backend source files.
+
+use crate::imaging::{AdjustDto, AdjustMetricsDto};
+use serde::{Deserialize, Serialize};
+use sp500_core::capture::{CaptureLog, Logged};
+use sp500_core::handshake::{self, Outcome, ProbeOptions, StepResult};
+use sp500_core::idfile::IdFile;
+use sp500_core::nn::Stage;
+use sp500_core::packed::Frame10;
+use sp500_core::render::Adjust;
+use sp500_core::safety::Policy;
+use sp500_core::scanflow::{
+    self, Carrier, Event, FilmType, Format, FrameState, PrescanKind, QuickScanConfig, Readiness,
+    Resolution, Scanner, Shared,
+};
+use sp500_core::session::EdbClient;
+use sp500_core::status::{CarrierStatus, MsgDisplay};
+use sp500_core::transport::Transport;
+use sp500_core::{ec, mock, usb};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter};
+
+pub type Dev = Scanner<Box<dyn Transport + Send>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    Mock,
+    Usb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MockScenario {
+    AppNormal,
+    LoaderStage,
+    CarrierLinkError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Idle,
+    Prescanning,
+    Adjusting,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusKind {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigDto {
+    pub backend: BackendKind,
+    pub mock_scenario: MockScenario,
+    pub mock_fine_ms: u64,
+    pub start_app: bool,
+    pub allow_hw: bool,
+    pub prescan_force: bool,
+    pub carrier_init: bool,
+    pub carrier: String,
+    pub film: String,
+    pub resolution: String,
+    pub format: String,
+    pub prescan_kind: String,
+    pub jpeg_quality: u8,
+    pub also_raw: bool,
+    pub roll: String,
+    pub frames: u32,
+    pub eject_at_end: bool,
+    pub out_dir: String,
+    pub afc_feed_full: u16,
+    pub afc_feed_half: u16,
+    pub payload_file: Option<String>,
+    pub payload_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StepResultDto {
+    pub id: String,
+    pub title: String,
+    pub confidence: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+impl From<&StepResult> for StepResultDto {
+    fn from(r: &StepResult) -> Self {
+        Self {
+            id: r.id.to_string(),
+            title: r.title.to_string(),
+            confidence: r.confidence.to_string(),
+            outcome: r.outcome.tag().to_string(),
+            detail: r.detail.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CarrierDto {
+    pub kind: u16,
+    pub kind_name: String,
+    pub ready: bool,
+    pub comm_error: bool,
+    pub not_initialised: bool,
+    pub version_known: bool,
+    pub version_text: String,
+    pub describe: String,
+    pub all_zero: bool,
+}
+
+impl From<CarrierStatus> for CarrierDto {
+    fn from(c: CarrierStatus) -> Self {
+        let version_text = match c.ver {
+            Some((a, b)) if a != 0 || b != 0 => format!("{a:#06x} / {b:#06x}"),
+            Some(_) => "Not read (0)".into(),
+            None => "N/A".into(),
+        };
+        Self {
+            kind: c.kind(),
+            kind_name: c.kind_name().to_string(),
+            ready: c.ready(),
+            comm_error: c.comm_error(),
+            not_initialised: c.not_initialised(),
+            version_known: c.version_known(),
+            version_text,
+            describe: c.describe(),
+            all_zero: c.all_zero(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnitIdDto {
+    pub serial: u32,
+    pub serial_hex: String,
+    pub ship_date: String,
+    pub set_date: String,
+    pub start_date: String,
+    pub opt_mag: f64,
+    pub led_cur: [u16; 7],
+    pub error_count: usize,
+    pub gray_pix_counts: [usize; 3],
+    pub has_nega_ffpf: bool,
+    pub has_posi_ffpf: bool,
+    pub scan_ope_time: [u32; 4],
+    pub summary_lines: Vec<String>,
+}
+
+impl From<&IdFile> for UnitIdDto {
+    fn from(f: &IdFile) -> Self {
+        let g0 = f.gray_pix.first().map(|v| v.len()).unwrap_or(0);
+        let g1 = f.gray_pix.get(1).map(|v| v.len()).unwrap_or(0);
+        let g2 = f.gray_pix.get(2).map(|v| v.len()).unwrap_or(0);
+        Self {
+            serial: f.serial,
+            serial_hex: format!("{:#010x}", f.serial),
+            ship_date: f.ship_date.show(),
+            set_date: f.set_date.show(),
+            start_date: f.start_date.show(),
+            opt_mag: f.opt_mag as f64 / 1000.0,
+            led_cur: f.led_cur,
+            error_count: f.error_log.len(),
+            gray_pix_counts: [g0, g1, g2],
+            has_nega_ffpf: f.nega.is_some(),
+            has_posi_ffpf: f.posi.is_some(),
+            scan_ope_time: f.scan_ope_time,
+            summary_lines: f.describe(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameDto {
+    pub frame: u32,
+    pub state: String,
+    pub state_label: String,
+    pub has_image: bool,
+    pub width: usize,
+    pub height: usize,
+    pub has_ir: bool,
+    pub adjust: AdjustDto,
+    pub metrics: AdjustMetricsDto,
+    pub outputs: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedFileDto {
+    pub frame: u32,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotDto {
+    pub version: String,
+    pub config: ConfigDto,
+    pub connected: bool,
+    pub busy: bool,
+    pub phase: Phase,
+    pub status: String,
+    pub status_kind: StatusKind,
+    pub usb_speed: Option<String>,
+    pub stage: String,
+    pub handshake_steps: Vec<StepResultDto>,
+    pub carrier: Option<CarrierDto>,
+    pub carrier_link_error: bool,
+    pub film_detected: Option<String>,
+    pub unit_id: Option<UnitIdDto>,
+    pub watch_lines: Vec<String>,
+    pub prescanned_count: usize,
+    pub confirmed_count: usize,
+    pub done_count: usize,
+    pub waiting_for: Option<u32>,
+    pub scanning: Option<u32>,
+    pub frames: Vec<FrameDto>,
+    pub saved_files: Vec<SavedFileDto>,
+    pub log_path: Option<String>,
+    pub log_total: usize,
+}
+
+pub struct FrameSlotData {
+    pub img: Option<Frame10>,
+    pub adjust: Adjust,
+    pub state: FrameState,
+    pub outputs: Vec<String>,
+    pub error: Option<String>,
+}
+
+pub struct BridgeInner {
+    pub backend: BackendKind,
+    pub mock_scenario: MockScenario,
+    pub mock_fine_ms: u64,
+    pub allow_hw: bool,
+    pub start_app: bool,
+    pub cfg: QuickScanConfig,
+    pub payload_file: Option<String>,
+    pub busy: bool,
+    pub connected: bool,
+    pub phase: Phase,
+    pub status: String,
+    pub status_kind: StatusKind,
+    pub usb_speed: Option<String>,
+    pub stage: Stage,
+    pub handshake_steps: Vec<StepResultDto>,
+    pub carrier: Option<CarrierDto>,
+    pub carrier_link_error: bool,
+    pub film_detected: Option<String>,
+    pub unit_id: Option<UnitIdDto>,
+    pub watch_lines: Vec<String>,
+    pub shared: Option<Shared>,
+    pub waiting_for: Option<u32>,
+    pub scanning: Option<u32>,
+    pub frames: Vec<FrameSlotData>,
+    pub saved_files: Vec<SavedFileDto>,
+}
+
+pub struct AppState {
+    pub dev: Arc<Mutex<Option<Dev>>>,
+    pub log: CaptureLog,
+    pub inner: Arc<Mutex<BridgeInner>>,
+}
+
+fn log_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("sp500-logs")))
+        .unwrap_or_else(|| PathBuf::from("sp500-logs"))
+}
+
+fn default_out() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join("Pictures").join("SP500"))
+        .unwrap_or_else(|| PathBuf::from("scans"))
+}
+
+pub fn carrier_code(c: Carrier) -> &'static str {
+    match c {
+        Carrier::Strip135 => "Strip135",
+        Carrier::Mount135 => "Mount135",
+        Carrier::Aps240 => "Aps240",
+    }
+}
+pub fn parse_carrier(s: &str) -> Carrier {
+    match s {
+        "Mount135" => Carrier::Mount135,
+        "Aps240" => Carrier::Aps240,
+        _ => Carrier::Strip135,
+    }
+}
+
+pub fn film_code(f: FilmType) -> &'static str {
+    match f {
+        FilmType::ColorNeg => "ColorNeg",
+        FilmType::ColorPos => "ColorPos",
+        FilmType::BwNeg => "BwNeg",
+    }
+}
+pub fn parse_film(s: &str) -> FilmType {
+    match s {
+        "ColorPos" => FilmType::ColorPos,
+        "BwNeg" => FilmType::BwNeg,
+        _ => FilmType::ColorNeg,
+    }
+}
+
+pub fn resolution_code(r: Resolution) -> &'static str {
+    match r {
+        Resolution::Mode0 => "Mode0",
+        Resolution::Mode1 => "Mode1",
+        Resolution::Mode2 => "Mode2",
+        Resolution::Mode3 => "Mode3",
+    }
+}
+pub fn parse_resolution(s: &str) -> Resolution {
+    match s {
+        "Mode0" => Resolution::Mode0,
+        "Mode2" => Resolution::Mode2,
+        "Mode3" => Resolution::Mode3,
+        _ => Resolution::Mode1,
+    }
+}
+
+pub fn format_code(f: Format) -> &'static str {
+    match f {
+        Format::Jpeg => "Jpeg",
+        Format::Tiff16 => "Tiff16",
+        Format::Png => "Png",
+    }
+}
+pub fn parse_format(s: &str) -> Format {
+    match s {
+        "Tiff16" => Format::Tiff16,
+        "Png" => Format::Png,
+        _ => Format::Jpeg,
+    }
+}
+
+pub fn prescan_kind_code(k: PrescanKind) -> &'static str {
+    match k {
+        PrescanKind::FirstThenNormal => "FirstThenNormal",
+        PrescanKind::AllNormal => "AllNormal",
+        PrescanKind::AllFast => "AllFast",
+    }
+}
+pub fn parse_prescan_kind(s: &str) -> PrescanKind {
+    match s {
+        "AllNormal" => PrescanKind::AllNormal,
+        "AllFast" => PrescanKind::AllFast,
+        _ => PrescanKind::FirstThenNormal,
+    }
+}
+
+fn state_slug(s: FrameState) -> &'static str {
+    match s {
+        FrameState::Pending => "pending",
+        FrameState::Prescanned => "prescanned",
+        FrameState::Adjusting => "adjusting",
+        FrameState::Queued => "queued",
+        FrameState::Scanning => "scanning",
+        FrameState::Done => "done",
+        FrameState::Failed => "failed",
+    }
+}
+
+fn stage_label(s: Stage) -> &'static str {
+    match s {
+        Stage::Application => "Application",
+        Stage::Loader => "Loader",
+        Stage::Unknown => "Unknown",
+    }
+}
+
+fn classify_output(path: &PathBuf) -> &'static str {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name.ends_with(".json") {
+        "sidecar"
+    } else if name.ends_with("_raw.tif") {
+        "raw"
+    } else if name.ends_with(".bin") {
+        "bin"
+    } else {
+        "image"
+    }
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let log = CaptureLog::create(&log_dir(), "desktop").unwrap_or_else(|_| CaptureLog::memory());
+        let mut cfg = QuickScanConfig {
+            out_dir: default_out(),
+            ..Default::default()
+        };
+        if let Some(o) = std::env::var_os("SP500_GUI_OUT") {
+            cfg.out_dir = PathBuf::from(o);
+        }
+        let backend = if std::env::var("SP500_GUI_BACKEND")
+            .map(|v| v == "usb")
+            .unwrap_or(false)
+        {
+            BackendKind::Usb
+        } else {
+            BackendKind::Mock
+        };
+        let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2400);
+
+        let inner = BridgeInner {
+            backend,
+            mock_scenario: MockScenario::AppNormal,
+            mock_fine_ms,
+            allow_hw: false,
+            start_app: false,
+            cfg,
+            payload_file: None,
+            busy: false,
+            connected: false,
+            phase: Phase::Idle,
+            status: "Ready to connect".into(),
+            status_kind: StatusKind::Info,
+            usb_speed: None,
+            stage: Stage::Unknown,
+            handshake_steps: vec![],
+            carrier: None,
+            carrier_link_error: false,
+            film_detected: None,
+            unit_id: None,
+            watch_lines: vec![],
+            shared: None,
+            waiting_for: None,
+            scanning: None,
+            frames: vec![],
+            saved_files: vec![],
+        };
+
+        Self {
+            dev: Arc::new(Mutex::new(None)),
+            log,
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    pub fn snapshot(&self) -> SnapshotDto {
+        let g = self.inner.lock().unwrap();
+        let config = ConfigDto {
+            backend: g.backend,
+            mock_scenario: g.mock_scenario,
+            mock_fine_ms: g.mock_fine_ms,
+            start_app: g.start_app,
+            allow_hw: g.allow_hw,
+            prescan_force: g.cfg.prescan_force,
+            carrier_init: g.cfg.carrier_init,
+            carrier: carrier_code(g.cfg.carrier).into(),
+            film: film_code(g.cfg.film).into(),
+            resolution: resolution_code(g.cfg.resolution).into(),
+            format: format_code(g.cfg.format).into(),
+            prescan_kind: prescan_kind_code(g.cfg.prescan_kind).into(),
+            jpeg_quality: g.cfg.jpeg_quality,
+            also_raw: g.cfg.also_raw,
+            roll: g.cfg.roll.clone(),
+            frames: g.cfg.frames,
+            eject_at_end: g.cfg.eject_at_end,
+            out_dir: g.cfg.out_dir.display().to_string(),
+            afc_feed_full: g.cfg.afc_feed.0,
+            afc_feed_half: g.cfg.afc_feed.1,
+            payload_file: g.payload_file.clone(),
+            payload_count: g.cfg.payloads.len(),
+        };
+
+        // IMPORTANT: Never lock `g.shared` (sh.0) here!
+        // `scanflow::fine_worker` invokes the event callback while holding `sh.0`
+        // (e.g. `Event::Waiting`), so reading mirrored state from `BridgeInner`
+        // guarantees zero re-entrant or AB/BA mutex deadlocks.
+        let waiting_for = g.waiting_for;
+        let scanning = g.scanning;
+
+        let mut frames = Vec::with_capacity(g.frames.len());
+        let mut prescanned_count = 0usize;
+        let mut confirmed_count = 0usize;
+        let mut done_count = 0usize;
+
+        for (idx, slot) in g.frames.iter().enumerate() {
+            let st = slot.state;
+            if slot.img.is_some() {
+                prescanned_count += 1;
+            }
+            if matches!(st, FrameState::Queued | FrameState::Scanning | FrameState::Done) {
+                confirmed_count += 1;
+            }
+            if st == FrameState::Done {
+                done_count += 1;
+            }
+            let (width, height, has_ir) = slot
+                .img
+                .as_ref()
+                .map(|i| (i.w, i.h, i.ir.is_some()))
+                .unwrap_or((0, 0, false));
+            frames.push(FrameDto {
+                frame: idx as u32 + 1,
+                state: state_slug(st).into(),
+                state_label: st.label().into(),
+                has_image: slot.img.is_some(),
+                width,
+                height,
+                has_ir,
+                adjust: slot.adjust.into(),
+                metrics: slot.adjust.into(),
+                outputs: slot.outputs.clone(),
+                error: slot.error.clone(),
+            });
+        }
+
+        SnapshotDto {
+            version: env!("CARGO_PKG_VERSION").into(),
+            config,
+            connected: g.connected,
+            busy: g.busy,
+            phase: g.phase,
+            status: g.status.clone(),
+            status_kind: g.status_kind,
+            usb_speed: g.usb_speed.clone(),
+            stage: stage_label(g.stage).into(),
+            handshake_steps: g.handshake_steps.clone(),
+            carrier: g.carrier.clone(),
+            carrier_link_error: g.carrier_link_error,
+            film_detected: g.film_detected.clone(),
+            unit_id: g.unit_id.clone(),
+            watch_lines: g.watch_lines.clone(),
+            prescanned_count,
+            confirmed_count,
+            done_count,
+            waiting_for,
+            scanning,
+            frames,
+            saved_files: g.saved_files.clone(),
+            log_path: self.log.path().map(|p| p.display().to_string()),
+            log_total: self.log.lines().len(),
+        }
+    }
+
+    pub fn emit_snapshot(&self, app: &AppHandle) {
+        let snap = self.snapshot();
+        let _ = app.emit("sp500:snapshot", snap);
+    }
+
+    pub fn extract_telemetry_from_scanner(inner: &mut BridgeInner, s: &Dev) {
+        inner.stage = s.c.evidence().stage();
+        // Inspect state_history for latest carrier block, link errors, and film indications
+        for e in &s.c.state_history {
+            match e.ec {
+                ec::IND_STATE if e.payload.len() >= 0x44 => {
+                    if let Some(c) = CarrierStatus::decode(&e.payload[4..0x20]) {
+                        if c.comm_error() {
+                            inner.carrier_link_error = true;
+                        }
+                        if c.ready() {
+                            inner.carrier_link_error = false;
+                        }
+                        inner.carrier = Some(c.into());
+                    }
+                }
+                0x7493 => {
+                    if let Some(c) = e.payload.get(4..0x14).and_then(CarrierStatus::decode) {
+                        if c.comm_error() {
+                            inner.carrier_link_error = true;
+                        }
+                        if c.ready() {
+                            inner.carrier_link_error = false;
+                        }
+                        inner.carrier = Some(c.into());
+                    }
+                }
+                ec::IND_FILM_135 | ec::IND_FILM_240 => {
+                    inner.film_detected = Some(ec::name(e.ec).to_string());
+                }
+                ec::IND_MSG_DISPLAY => {
+                    if let Some(m) = MsgDisplay::decode(&e.payload) {
+                        if m.msg == 0x14b4 {
+                            inner.carrier_link_error = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Inspect uploaded unit ID file (Luke_U_idfile.bin) if present
+        for u in &s.c.uploads {
+            if let Ok(id) = IdFile::decode(&u.bytes) {
+                inner.unit_id = Some(UnitIdDto::from(&id));
+            }
+        }
+    }
+
+    pub fn apply_readiness(inner: &mut BridgeInner, rd: &Readiness) {
+        if let Some(c) = rd.carrier {
+            inner.carrier = Some(c.into());
+        }
+        inner.carrier_link_error = rd.carrier_link_error;
+        if let Some(f) = rd.film {
+            inner.film_detected = Some(ec::name(f).to_string());
+        }
+    }
+
+    pub fn spawn_connect(&self, app: AppHandle, auto_demo: bool) {
+        let (backend, mock_scenario, mock_fine_ms, start_app) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy {
+                return;
+            }
+            g.busy = true;
+            g.connected = false;
+            g.handshake_steps.clear();
+            g.carrier = None;
+            g.carrier_link_error = false;
+            g.film_detected = None;
+            g.unit_id = None;
+            g.watch_lines.clear();
+            g.usb_speed = None;
+            g.stage = Stage::Unknown;
+            g.status = match g.backend {
+                BackendKind::Mock => "Connecting to simulated SP500 scanner…".into(),
+                BackendKind::Usb => "Opening SP500 over WinUSB (04CB:6121)…".into(),
+            };
+            g.status_kind = StatusKind::Info;
+            (g.backend, g.mock_scenario, g.mock_fine_ms, g.start_app)
+        };
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let state_for_auto = Self {
+            dev: dev.clone(),
+            log: log.clone(),
+            inner: inner.clone(),
+        };
+
+        *dev.lock().unwrap() = None;
+
+        std::thread::spawn(move || {
+            let open_res: Result<(Box<dyn Transport + Send>, String), String> = match backend {
+                BackendKind::Mock => {
+                    let mut m = match mock_scenario {
+                        MockScenario::AppNormal => {
+                            mock::MockScanner::app().with_upload_demo().with_fine_delay(mock_fine_ms)
+                        }
+                        MockScenario::LoaderStage => {
+                            mock::MockScanner::loader().with_upload_demo().with_fine_delay(mock_fine_ms)
+                        }
+                        MockScenario::CarrierLinkError => {
+                            let mut m = mock::MockScanner::app()
+                                .with_upload_demo()
+                                .with_fine_delay(mock_fine_ms);
+                            m.carrier_link_error = true;
+                            m
+                        }
+                    };
+                    if mock_scenario == MockScenario::LoaderStage {
+                        m.fine_delay_ms = mock_fine_ms;
+                    }
+                    log.note(format!(
+                        "Desktop GUI backend: MOCK ({mock_scenario:?}, fine scan {mock_fine_ms} ms)"
+                    ));
+                    Ok((
+                        Box::new(Logged::new(m, log.clone())),
+                        "Simulated USB 2.0 High-Speed (480 Mbps)".into(),
+                    ))
+                }
+                BackendKind::Usb => usb::UsbScanner::open(&usb::OpenOptions::default(), log.clone())
+                    .map(|(s, r)| {
+                        log.note(format!("Desktop GUI: opened USB, speed {}", r.speed));
+                        (
+                            Box::new(s) as Box<dyn Transport + Send>,
+                            format!("{}", r.speed),
+                        )
+                    })
+                    .map_err(|e| format!("{e:?}")),
+            };
+
+            let mut should_auto_scan = false;
+            match open_res {
+                Ok((t, speed)) => {
+                    {
+                        let mut g = inner.lock().unwrap();
+                        g.usb_speed = Some(speed);
+                    }
+                    let allow_boot = start_app
+                        && (backend == BackendKind::Usb || mock_scenario == MockScenario::LoaderStage);
+                    let pol = Policy {
+                        allow_boot,
+                        ..Policy::read_only()
+                    };
+                    let mut s = Scanner::new(EdbClient::with(t, pol, log.clone()));
+                    let o = ProbeOptions {
+                        listen_ms: 900,
+                        allow_hw: false,
+                        prescan: false,
+                        start_app: pol.allow_boot,
+                        ..Default::default()
+                    };
+                    let mut res = handshake::run(&mut s, &o, &mut |r| {
+                        log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
+                        let mut g = inner.lock().unwrap();
+                        g.handshake_steps.push(StepResultDto::from(r));
+                        g.status = format!("{}: {}", r.id, r.title);
+                        drop(g);
+                        let _ = app.emit("sp500:step", StepResultDto::from(r));
+                    });
+
+                    // Real USB reconnect after 0x1077 loader -> application jump
+                    if backend == BackendKind::Usb
+                        && res.iter().any(|r| r.id == "S5c" && r.outcome == Outcome::Partial)
+                    {
+                        drop(s);
+                        {
+                            let mut g = inner.lock().unwrap();
+                            g.status = "Starting scanner application; waiting for USB re-enumeration (up to 60 s)…".into();
+                            g.status_kind = StatusKind::Warn;
+                        }
+                        state_for_auto.emit_snapshot(&app);
+                        log.note("Desktop GUI: reconnect after 0x1077");
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let mut t2 = None;
+                        for _ in 0..60 {
+                            if let Ok((t, _)) =
+                                usb::UsbScanner::open(&usb::OpenOptions::default(), log.clone())
+                            {
+                                t2 = Some(Box::new(t) as Box<dyn Transport + Send>);
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
+                        let Some(t2) = t2 else {
+                            let mut g = inner.lock().unwrap();
+                            g.busy = false;
+                            g.connected = false;
+                            g.status = "Scanner did not reappear on USB within 60 s after starting the application".into();
+                            g.status_kind = StatusKind::Error;
+                            drop(g);
+                            state_for_auto.emit_snapshot(&app);
+                            return;
+                        };
+                        s = Scanner::new(EdbClient::with(t2, Policy::read_only(), log.clone()));
+                        res = handshake::run(
+                            &mut s,
+                            &ProbeOptions {
+                                start_app: false,
+                                ..o.clone()
+                            },
+                            &mut |r| {
+                                log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
+                                let mut g = inner.lock().unwrap();
+                                g.handshake_steps.push(StepResultDto::from(r));
+                            },
+                        );
+                    }
+
+                    let ok = res.iter().any(|r| r.id == "S6" && r.outcome == Outcome::Ok);
+                    let summary = res
+                        .iter()
+                        .map(|r| format!("{}:{}", r.id, r.outcome.tag()))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let stage = s.c.evidence().stage();
+                    {
+                        let mut g = inner.lock().unwrap();
+                        Self::extract_telemetry_from_scanner(&mut g, &s);
+                        if ok {
+                            g.connected = true;
+                            g.status = format!("Connected — Application ready ({summary})");
+                            g.status_kind = StatusKind::Ok;
+                            should_auto_scan = auto_demo;
+                        } else if stage == Stage::Loader {
+                            g.connected = false;
+                            g.status = format!(
+                                "Scanner is in Loader stage. Arm “Start scanner application on Connect” in Safety controls and reconnect ({summary})"
+                            );
+                            g.status_kind = StatusKind::Warn;
+                        } else if stage == Stage::Unknown {
+                            g.connected = false;
+                            g.status = format!(
+                                "Scanner stage unknown (no announcement or loader reply). Power-cycle scanner and reconnect ({summary})"
+                            );
+                            g.status_kind = StatusKind::Warn;
+                        } else {
+                            g.connected = false;
+                            g.status = format!(
+                                "Opened link, but S6 status query failed ({summary}). Inspect Capture Log."
+                            );
+                            g.status_kind = StatusKind::Error;
+                        }
+                        g.busy = false;
+                    }
+                    *dev.lock().unwrap() = Some(s);
+                }
+                Err(e) => {
+                    let mut g = inner.lock().unwrap();
+                    g.busy = false;
+                    g.connected = false;
+                    g.status = format!("Connect failed: {e}");
+                    g.status_kind = StatusKind::Error;
+                }
+            }
+            state_for_auto.emit_snapshot(&app);
+            if should_auto_scan {
+                state_for_auto.spawn_start_roll(app, true);
+            }
+        });
+    }
+
+    pub fn spawn_start_roll(&self, app: AppHandle, auto_demo: bool) {
+        let (cfg, allow, sh) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy || !g.connected {
+                return;
+            }
+            let allow = g.allow_hw || g.backend == BackendKind::Mock;
+            if !allow {
+                g.status = "Hardware commands are locked. Arm “Allow hardware commands” in Safety before scanning.".into();
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            let mut cfg = g.cfg.clone();
+            if g.backend == BackendKind::Mock {
+                cfg.settle_ms = 350;
+                cfg.film_wait_ms = 1200;
+            }
+            let sh = scanflow::new_pipeline(cfg.frames);
+            g.shared = Some(sh.clone());
+            g.waiting_for = None;
+            g.scanning = None;
+            g.frames = (0..cfg.frames)
+                .map(|_| FrameSlotData {
+                    img: None,
+                    adjust: Adjust::default(),
+                    state: FrameState::Pending,
+                    outputs: vec![],
+                    error: None,
+                })
+                .collect();
+            g.saved_files.clear();
+            g.phase = Phase::Prescanning;
+            g.busy = true;
+            g.status = format!("Starting roll “{}” ({} frames)…", cfg.roll, cfg.frames);
+            g.status_kind = StatusKind::Info;
+            (cfg, allow, sh)
+        };
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let state_ref = Self {
+            dev: dev.clone(),
+            log: log.clone(),
+            inner: inner.clone(),
+        };
+
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            match guard.as_mut() {
+                None => {
+                    let mut g = inner.lock().unwrap();
+                    g.phase = Phase::Finished;
+                    g.status = "Stopped: scanner not connected".into();
+                    g.status_kind = StatusKind::Error;
+                }
+                Some(s) => {
+                    s.c.policy.allow_hw = allow;
+                    let mut handle_event = |e: Event| {
+                        let mut frame_ready: Option<u32> = None;
+                        let mut auto_demo_frames: Option<u32> = None;
+                        {
+                            let mut g = inner.lock().unwrap();
+                            match e {
+                                Event::Step(msg) => {
+                                    g.status = msg;
+                                    g.status_kind = StatusKind::Info;
+                                }
+                                Event::Warn(msg) => {
+                                    log.note(format!("WARNING {msg}"));
+                                    g.status = format!("Warning: {msg}");
+                                    g.status_kind = StatusKind::Warn;
+                                }
+                                Event::Prescan { frame, img } => {
+                                    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+                                        slot.img = Some(img);
+                                        slot.state = FrameState::Prescanned;
+                                    }
+                                    frame_ready = Some(frame);
+                                }
+                                Event::PrescanDone { frames } => {
+                                    g.phase = Phase::Adjusting;
+                                    for slot in &mut g.frames {
+                                        if slot.state == FrameState::Pending {
+                                            slot.state = FrameState::Prescanned;
+                                        }
+                                    }
+                                    g.status = format!(
+                                        "Prescan complete ({frames} frames). Adjust in reverse order (F{frames:02} → F01) and press Enter to confirm."
+                                    );
+                                    g.status_kind = StatusKind::Ok;
+                                    if auto_demo && frames >= 3 {
+                                        auto_demo_frames = Some(frames);
+                                    }
+                                }
+                                Event::Waiting { frame } => {
+                                    g.waiting_for = Some(frame);
+                                    g.status = format!(
+                                        "Scanner waiting for Frame F{frame:02} — confirm with Enter"
+                                    );
+                                    g.status_kind = StatusKind::Warn;
+                                }
+                                Event::FineStart { frame } => {
+                                    if g.waiting_for == Some(frame) {
+                                        g.waiting_for = None;
+                                    }
+                                    g.scanning = Some(frame);
+                                    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+                                        slot.state = FrameState::Scanning;
+                                    }
+                                    g.status = format!("Fine scanning Frame F{frame:02}…");
+                                    g.status_kind = StatusKind::Info;
+                                }
+                                Event::Saved { frame, path } => {
+                                    let path_str = path.display().to_string();
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let kind = classify_output(&path).to_string();
+                                    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+                                        slot.outputs.push(path_str.clone());
+                                    }
+                                    g.saved_files.push(SavedFileDto {
+                                        frame,
+                                        path: path_str,
+                                        name,
+                                        kind,
+                                    });
+                                }
+                                Event::FrameDone { frame } => {
+                                    if g.scanning == Some(frame) {
+                                        g.scanning = None;
+                                    }
+                                    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+                                        slot.state = FrameState::Done;
+                                    }
+                                    g.status = format!("Frame F{frame:02} fine scan written");
+                                    g.status_kind = StatusKind::Ok;
+                                }
+                                Event::Done { saved } => {
+                                    g.waiting_for = None;
+                                    g.scanning = None;
+                                    g.phase = Phase::Finished;
+                                    g.status = format!(
+                                        "Roll complete — {saved} frame(s) written to {}",
+                                        cfg.out_dir.display()
+                                    );
+                                    g.status_kind = StatusKind::Ok;
+                                }
+                                Event::Failed(msg) => {
+                                    g.waiting_for = None;
+                                    if let Some(f) = g.scanning.take() {
+                                        if let Some(slot) = g.frames.get_mut(f as usize - 1) {
+                                            slot.state = FrameState::Failed;
+                                            slot.error = Some(msg.clone());
+                                        }
+                                    }
+                                    g.phase = Phase::Finished;
+                                    g.status = format!("Stopped: {msg}");
+                                    g.status_kind = StatusKind::Error;
+                                }
+                            }
+                        }
+                        // Perform auto-demo confirms outside `inner` lock so `inner` and `sh.0` never nest.
+                        if let Some(n) = auto_demo_frames {
+                            let demo_adj = Adjust::new(3, -2, 1, 2);
+                            scanflow::confirm(&sh, n, Adjust::default());
+                            scanflow::confirm(&sh, n - 1, Adjust::default());
+                            scanflow::mark_adjusting(&sh, n - 2, demo_adj);
+                            let mut g = inner.lock().unwrap();
+                            if let Some(slot) = g.frames.get_mut(n as usize - 1) {
+                                slot.state = FrameState::Queued;
+                            }
+                            if let Some(slot) = g.frames.get_mut(n as usize - 2) {
+                                slot.state = FrameState::Queued;
+                            }
+                            if let Some(slot) = g.frames.get_mut(n as usize - 3) {
+                                slot.adjust = demo_adj;
+                                slot.state = FrameState::Adjusting;
+                            }
+                        }
+                        if let Some(f) = frame_ready {
+                            let _ = app.emit("sp500:prescan-frame", f);
+                        }
+                        state_ref.emit_snapshot(&app);
+                    };
+
+                    let res = scanflow::prescan_roll(s, &cfg, &sh, &mut handle_event);
+                    // Pull fresh telemetry (Unit ID file uploaded during INITIALIZE + carrier state)
+                    {
+                        let mut g = inner.lock().unwrap();
+                        Self::extract_telemetry_from_scanner(&mut g, s);
+                    }
+                    state_ref.emit_snapshot(&app);
+
+                    let res = res.and_then(|_| scanflow::fine_worker(s, &cfg, &sh, &mut handle_event));
+                    if let Err(e) = res {
+                        log.err(format!("scan stopped: {e:?}"));
+                        handle_event(Event::Failed(format!("{e:?}")));
+                    }
+                    s.c.policy.allow_hw = false;
+                }
+            }
+            {
+                let mut g = inner.lock().unwrap();
+                if matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
+                    g.phase = Phase::Finished;
+                }
+                g.busy = false;
+            }
+            state_ref.emit_snapshot(&app);
+        });
+    }
+
+    pub fn spawn_watch(&self, app: AppHandle, duration_ms: u32) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy || !g.connected {
+                return;
+            }
+            g.busy = true;
+            g.status = format!(
+                "Read-only diagnostic watch ({:.1} s)…",
+                duration_ms as f32 / 1000.0
+            );
+            g.status_kind = StatusKind::Info;
+        }
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let state_ref = Self {
+            dev: dev.clone(),
+            log: log.clone(),
+            inner: inner.clone(),
+        };
+
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            if let Some(s) = guard.as_mut() {
+                match s.watch(duration_ms) {
+                    Ok((lines, rd)) => {
+                        let mut g = inner.lock().unwrap();
+                        Self::apply_readiness(&mut g, &rd);
+                        Self::extract_telemetry_from_scanner(&mut g, s);
+                        g.watch_lines = lines;
+                        g.status = format!("Diagnostic watch complete: {}", rd.summary());
+                        g.status_kind = if rd.carrier_link_error {
+                            StatusKind::Error
+                        } else if rd.ready_for_prescan() {
+                            StatusKind::Ok
+                        } else {
+                            StatusKind::Warn
+                        };
+                    }
+                    Err(e) => {
+                        let mut g = inner.lock().unwrap();
+                        g.status = format!("Diagnostic watch error: {e:?}");
+                        g.status_kind = StatusKind::Error;
+                    }
+                }
+            }
+            {
+                let mut g = inner.lock().unwrap();
+                g.busy = false;
+            }
+            state_ref.emit_snapshot(&app);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Regression test: `scanflow::fine_worker` invokes the event callback while holding `sh.0`
+    /// (`Event::Waiting`). Calling `AppState::snapshot()` inside the event callback and
+    /// confirming frames from another thread must never deadlock.
+    #[test]
+    fn snapshot_inside_waiting_callback_never_deadlocks() {
+        let state = AppState::new();
+        let out_dir = std::env::temp_dir().join(format!(
+            "sp500-desktop-deadlock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let cfg = QuickScanConfig {
+            out_dir: out_dir.clone(),
+            frames: 3,
+            settle_ms: 50,
+            film_wait_ms: 200,
+            ..Default::default()
+        };
+        let sh = scanflow::new_pipeline(cfg.frames);
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg = cfg.clone();
+            g.shared = Some(sh.clone());
+            g.frames = (0..cfg.frames)
+                .map(|_| FrameSlotData {
+                    img: None,
+                    adjust: Adjust::default(),
+                    state: FrameState::Pending,
+                    outputs: vec![],
+                    error: None,
+                })
+                .collect();
+        }
+
+        let inner = state.inner.clone();
+        let log = state.log.clone();
+        let sh_worker = sh.clone();
+        let worker = std::thread::spawn(move || {
+            let mock = mock::MockScanner::app().with_upload_demo().with_fine_delay(10);
+            let mut scanner = Scanner::new(EdbClient::with(
+                Box::new(mock) as Box<dyn Transport + Send>,
+                Policy { allow_hw: true, ..Policy::read_only() },
+                log.clone(),
+            ));
+            let snap_state = AppState {
+                dev: Arc::new(Mutex::new(None)),
+                log: log.clone(),
+                inner: inner.clone(),
+            };
+            let mut emit = |e: Event| {
+                {
+                    let mut g = inner.lock().unwrap();
+                    match e {
+                        Event::Prescan { frame, img } => {
+                            if let Some(s) = g.frames.get_mut(frame as usize - 1) {
+                                s.img = Some(img);
+                                s.state = FrameState::Prescanned;
+                            }
+                        }
+                        Event::PrescanDone { .. } => {
+                            g.phase = Phase::Adjusting;
+                        }
+                        Event::Waiting { frame } => {
+                            g.waiting_for = Some(frame);
+                        }
+                        Event::FineStart { frame } => {
+                            g.waiting_for = None;
+                            g.scanning = Some(frame);
+                            if let Some(s) = g.frames.get_mut(frame as usize - 1) {
+                                s.state = FrameState::Scanning;
+                            }
+                        }
+                        Event::FrameDone { frame } => {
+                            g.scanning = None;
+                            if let Some(s) = g.frames.get_mut(frame as usize - 1) {
+                                s.state = FrameState::Done;
+                            }
+                        }
+                        Event::Done { .. } => {
+                            g.phase = Phase::Finished;
+                        }
+                        _ => {}
+                    }
+                }
+                // This used to deadlock re-entrantly when called from `Event::Waiting`!
+                let _ = snap_state.snapshot();
+            };
+            scanflow::prescan_roll(&mut scanner, &cfg, &sh_worker, &mut emit).unwrap();
+            scanflow::fine_worker(&mut scanner, &cfg, &sh_worker, &mut emit).unwrap()
+        });
+
+        // Wait until worker reaches `Waiting { frame: 3 }`
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = state.snapshot();
+            if snap.waiting_for == Some(3) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for Event::Waiting");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Confirm all frames outside `inner` lock; worker should complete cleanly
+        assert_eq!(scanflow::confirm_all(&sh), 3);
+        let saved = worker.join().expect("worker panicked");
+        assert_eq!(saved, 3);
+        let final_snap = state.snapshot();
+        assert_eq!(final_snap.phase, Phase::Finished);
+        assert_eq!(final_snap.done_count, 3);
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+}

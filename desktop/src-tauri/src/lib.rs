@@ -1,0 +1,46 @@
+pub mod bridge;
+pub mod commands;
+pub mod imaging;
+
+use bridge::AppState;
+use tauri::Manager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let state = AppState::new();
+    let auto = std::env::var_os("SP500_GUI_AUTOSCAN").is_some();
+
+    tauri::Builder::default()
+        .manage(state)
+        .setup(move |app| {
+            if auto {
+                let handle = app.handle().clone();
+                let st = app.state::<AppState>();
+                st.spawn_connect(handle, true);
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_snapshot,
+            commands::update_config,
+            commands::connect_scanner,
+            commands::disconnect_scanner,
+            commands::start_roll,
+            commands::cancel_roll,
+            commands::reset_roll,
+            commands::watch_scanner,
+            commands::set_frame_adjust,
+            commands::apply_adjust_to_remaining,
+            commands::confirm_frame,
+            commands::confirm_all_remaining,
+            commands::render_frame_buffer,
+            commands::get_logs,
+            commands::pick_output_folder,
+            commands::pick_payload_file,
+            commands::clear_payload_file,
+            commands::open_folder,
+            commands::get_backend_options,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running sp500-desktop");
+}

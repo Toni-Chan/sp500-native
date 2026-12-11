@@ -1,0 +1,89 @@
+/**
+ * Thin Tauri 2 IPC & Event bridge (`withGlobalTauri: true`) + zero-copy binary
+ * RGBA8 + 256-bin histogram decoder matching `src-tauri/src/imaging.rs`.
+ */
+
+const HEADER_BYTES = 24;
+const HIST_BYTES = 4 * 256 * 4;
+
+export function hasTauri() {
+  return Boolean(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+}
+
+export async function invoke(cmd, args = {}) {
+  if (!hasTauri()) {
+    throw new Error("Tauri runtime not detected");
+  }
+  return window.__TAURI__.core.invoke(cmd, args);
+}
+
+export async function listen(eventName, handler) {
+  if (!hasTauri() || !window.__TAURI__.event) return () => {};
+  return window.__TAURI__.event.listen(eventName, (ev) => handler(ev.payload));
+}
+
+/**
+ * Decode binary frame buffer returned by `render_frame_buffer`.
+ * Returns `{ width, height, hasIr, isNeutral, isBw, clipShadow, clipHighlight, hist, imageData }`.
+ */
+export function parseFrameBinary(raw) {
+  const buf = raw instanceof ArrayBuffer
+    ? raw
+    : raw?.buffer instanceof ArrayBuffer
+      ? raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)
+      : new Uint8Array(raw).buffer;
+
+  const dv = new DataView(buf);
+  const width = dv.getUint32(0, true);
+  const height = dv.getUint32(4, true);
+  const flags = dv.getUint32(8, true);
+  const clipShadow = dv.getUint32(12, true);
+  const clipHighlight = dv.getUint32(16, true);
+
+  const histAll = new Uint32Array(buf, HEADER_BYTES, 4 * 256);
+  const hist = {
+    r: histAll.subarray(0, 256),
+    g: histAll.subarray(256, 512),
+    b: histAll.subarray(512, 768),
+    y: histAll.subarray(768, 1024),
+  };
+
+  const pixelBytes = new Uint8ClampedArray(buf, HEADER_BYTES + HIST_BYTES, width * height * 4);
+  const imageData = new ImageData(new Uint8ClampedArray(pixelBytes), width, height);
+
+  return {
+    width,
+    height,
+    hasIr: Boolean(flags & 1),
+    isNeutral: Boolean(flags & 2),
+    isBw: Boolean(flags & 4),
+    clipShadow,
+    clipHighlight,
+    hist,
+    imageData,
+  };
+}
+
+export const api = {
+  getSnapshot: () => invoke("get_snapshot"),
+  updateConfig: (cfg) => invoke("update_config", { cfg }),
+  connect: () => invoke("connect_scanner"),
+  disconnect: () => invoke("disconnect_scanner"),
+  startRoll: () => invoke("start_roll"),
+  cancelRoll: () => invoke("cancel_roll"),
+  resetRoll: () => invoke("reset_roll"),
+  watchScanner: (durationMs = 5000) => invoke("watch_scanner", { durationMs }),
+  setFrameAdjust: (frame, adjust) => invoke("set_frame_adjust", { frame, adjust }),
+  applyAdjustToRemaining: (adjust) => invoke("apply_adjust_to_remaining", { adjust }),
+  confirmFrame: (frame) => invoke("confirm_frame", { frame }),
+  confirmAllRemaining: () => invoke("confirm_all_remaining"),
+  renderFrame: async (frame, adjust = null, neutral = false) => {
+    const raw = await invoke("render_frame_buffer", { frame, adjust, neutral });
+    return parseFrameBinary(raw);
+  },
+  getLogs: (limit = 400) => invoke("get_logs", { limit }),
+  pickOutputFolder: () => invoke("pick_output_folder"),
+  pickPayloadFile: () => invoke("pick_payload_file"),
+  clearPayloadFile: () => invoke("clear_payload_file"),
+  openFolder: (path) => invoke("open_folder", { path }),
+};

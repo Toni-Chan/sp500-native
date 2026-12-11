@@ -1,0 +1,145 @@
+/**
+ * Frontier MS01-style 6-Up Light Table contact sheet view (paginated in reverse scan order).
+ */
+
+function formatAdjShort(a) {
+  const parts = [];
+  if (a.c) parts.push(`C${a.c > 0 ? "+" : ""}${a.c}`);
+  if (a.m) parts.push(`M${a.m > 0 ? "+" : ""}${a.m}`);
+  if (a.y) parts.push(`Y${a.y > 0 ? "+" : ""}${a.y}`);
+  if (a.d) parts.push(`D${a.d > 0 ? "+" : ""}${a.d}`);
+  return parts.join(" ");
+}
+
+export function renderContactSheet({
+  gridEl,
+  rangeEl,
+  pageLabelEl,
+  prevBtn,
+  nextBtn,
+  frames,
+  selectedFrame,
+  waitingFor,
+  page,
+  thumbCache,
+  onSelect,
+  onOpenLoupe,
+  onConfirm,
+}) {
+  // Reverse scan order: highest frame first (N..1)
+  const ordered = [...frames].reverse();
+  const pageSize = 6;
+  const totalPages = Math.max(1, Math.ceil(ordered.length / pageSize));
+  const clampedPage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = ordered.slice(clampedPage * pageSize, (clampedPage + 1) * pageSize);
+
+  if (slice.length > 0) {
+    const hi = slice[0].frame;
+    const lo = slice[slice.length - 1].frame;
+    rangeEl.textContent = `Light Table — Frames F${String(hi).padStart(2, "0")} → F${String(lo).padStart(2, "0")} (reverse scan order)`;
+  } else {
+    rangeEl.textContent = "Light Table — No frames";
+  }
+  pageLabelEl.textContent = `${clampedPage + 1} / ${totalPages}`;
+  prevBtn.disabled = clampedPage <= 0;
+  nextBtn.disabled = clampedPage >= totalPages - 1;
+
+  gridEl.innerHTML = "";
+  for (const f of slice) {
+    const tile = document.createElement("div");
+    tile.className = "contact-tile";
+    if (f.frame === selectedFrame) tile.classList.add("selected");
+    if (waitingFor === f.frame) tile.classList.add("waiting");
+
+    const media = document.createElement("div");
+    media.className = "contact-tile-media";
+    const cached = thumbCache.get(f.frame)?.data;
+    if (cached) {
+      const c = document.createElement("canvas");
+      c.width = cached.width;
+      c.height = cached.height;
+      c.getContext("2d").putImageData(cached.imageData, 0, 0);
+      media.appendChild(c);
+    } else {
+      const ph = document.createElement("span");
+      ph.className = "thumb-placeholder";
+      ph.textContent = f.has_image ? "Rendering…" : `F${String(f.frame).padStart(2, "0")} pending`;
+      media.appendChild(ph);
+    }
+
+    const adjStr = formatAdjShort(f.adjust);
+    if (adjStr) {
+      const tag = document.createElement("span");
+      tag.className = "thumb-adj-tag";
+      tag.textContent = adjStr;
+      media.appendChild(tag);
+    }
+    if (waitingFor === f.frame) {
+      const wt = document.createElement("span");
+      wt.className = "thumb-wait-tag";
+      wt.textContent = "WAITING";
+      media.appendChild(wt);
+    }
+
+    const foot = document.createElement("div");
+    foot.className = "contact-tile-foot";
+    const fLbl = document.createElement("span");
+    fLbl.className = "mono";
+    fLbl.style.fontWeight = "700";
+    fLbl.textContent = `F${String(f.frame).padStart(2, "0")}`;
+    const stLbl = document.createElement("span");
+    stLbl.className = `pill pill-${stateTone(f.state)}`;
+    stLbl.textContent = shortState(f.state);
+    foot.append(fLbl, stLbl);
+
+    tile.append(media, foot);
+
+    const editable = f.state === "prescanned" || f.state === "adjusting";
+    if (editable) {
+      const qBtn = document.createElement("button");
+      qBtn.type = "button";
+      qBtn.className = "btn btn-primary btn-xs contact-quick-confirm";
+      qBtn.textContent = "Confirm ↵";
+      qBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onConfirm(f.frame);
+      });
+      tile.appendChild(qBtn);
+    }
+
+    tile.addEventListener("click", () => onSelect(f.frame));
+    tile.addEventListener("dblclick", () => onOpenLoupe(f.frame));
+    gridEl.appendChild(tile);
+  }
+  return clampedPage;
+}
+
+export function stateTone(state) {
+  switch (state) {
+    case "done":
+    case "scanning":
+      return "emerald";
+    case "queued":
+    case "adjusting":
+      return "amber";
+    case "prescanned":
+      return "sky";
+    case "failed":
+      return "crimson";
+    default:
+      return "muted";
+  }
+}
+
+export function shortState(state) {
+  switch (state) {
+    case "pending": return "Pending";
+    case "prescanned": return "Ready";
+    case "adjusting": return "Adjusting";
+    case "queued": return "Queued";
+    case "scanning": return "Scanning";
+    case "done": return "Done";
+    case "failed": return "Failed";
+    default: return state;
+  }
+}

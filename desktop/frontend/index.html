@@ -1,0 +1,774 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SP500 Native — Frontier Film Scanner</title>
+  <link rel="stylesheet" href="styles/tokens.css" />
+  <link rel="stylesheet" href="styles/layout.css" />
+  <link rel="stylesheet" href="styles/components.css" />
+</head>
+<body data-surround="gray18">
+  <div id="app" class="app-shell">
+    <!-- ==================== TOP COMMAND BAR ==================== -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <div class="brand" title="Fujifilm Frontier SP500 Clean-Room Native Host">
+          <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="21" height="21" rx="5" fill="#181c23" stroke="#2d3442" stroke-width="1.2"/>
+            <rect x="4.5" y="5.5" width="15" height="9.5" rx="1.4" fill="none" stroke="#10c97e" stroke-width="1.7"/>
+            <rect x="5" y="17.5" width="4" height="2" rx="0.6" fill="#22d3ee"/>
+            <rect x="10" y="17.5" width="4" height="2" rx="0.6" fill="#e879f9"/>
+            <rect x="15" y="17.5" width="4" height="2" rx="0.6" fill="#facc15"/>
+          </svg>
+          <span class="brand-name">SP500</span>
+          <span class="brand-sub">NATIVE</span>
+          <span id="app-version" class="pill pill-muted mono">v0.2.6</span>
+        </div>
+
+        <div class="divider-v" aria-hidden="true"></div>
+
+        <div class="segmented" role="radiogroup" aria-label="Scanner Backend">
+          <button type="button" class="seg-btn" data-backend="mock" aria-checked="true">Mock</button>
+          <button type="button" class="seg-btn" data-backend="usb" aria-checked="false">WinUSB</button>
+        </div>
+
+        <button type="button" id="btn-mock-opts" class="icon-btn" popovertarget="mock-popover" title="Simulated scanner options" aria-label="Simulated scanner options">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+
+        <button type="button" id="btn-connect" class="btn btn-connect">
+          <span id="conn-led" class="led led-off" aria-hidden="true"></span>
+          <span id="btn-connect-label">Connect</span>
+        </button>
+
+        <button type="button" id="btn-safety" class="btn btn-safety" popovertarget="safety-popover" title="Hardware safety gates and boot options">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span id="safety-badge-text">Read-Only</span>
+        </button>
+      </div>
+
+      <!-- 4-Stage Workflow Stepper -->
+      <nav class="stepper" aria-label="Scan workflow progress">
+        <div class="step" data-step="connect">
+          <span class="step-num">1</span>
+          <span class="step-label">Connect</span>
+        </div>
+        <span class="step-arrow" aria-hidden="true">›</span>
+        <div class="step" data-step="prescan">
+          <span class="step-num">2</span>
+          <span class="step-label">Prescan</span>
+        </div>
+        <span class="step-arrow" aria-hidden="true">›</span>
+        <div class="step" data-step="adjust">
+          <span class="step-num">3</span>
+          <span class="step-label">Adjust &amp; Scan</span>
+        </div>
+        <span class="step-arrow" aria-hidden="true">›</span>
+        <div class="step" data-step="done">
+          <span class="step-num">4</span>
+          <span class="step-label">Complete</span>
+        </div>
+      </nav>
+
+      <div class="topbar-right">
+        <button type="button" id="btn-toggle-sidebar" class="icon-btn active" title="Toggle Roll Setup Panel ([)" aria-label="Toggle Roll Setup Panel">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+        <button type="button" id="btn-toggle-drawer" class="icon-btn" title="Toggle Capture Log &amp; Hardware Diagnostics (`)" aria-label="Toggle Diagnostics Drawer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="15" x2="21" y2="15"/></svg>
+        </button>
+        <button type="button" id="btn-shortcuts" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+          <span class="mono" style="font-size: 13px; font-weight: 700;">?</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Native Popover: Hardware Safety Controls -->
+    <div id="safety-popover" popover="auto" class="popover-panel">
+      <div class="popover-head">
+        <strong>Hardware Safety Gates</strong>
+        <span class="pill pill-muted">Default read-only</span>
+      </div>
+      <p class="popover-desc">
+        Commands that energise the lamp, move the film carrier, or start the application are blocked unless explicitly armed below.
+      </p>
+      <label class="toggle-row">
+        <span class="toggle-copy">
+          <strong>Start application on Connect (0x1077)</strong>
+          <small>Boots scanner from Loader stage; USB re-enumerates (~15–60 s).</small>
+        </span>
+        <input type="checkbox" id="chk-start-app" class="switch" />
+      </label>
+      <label class="toggle-row toggle-row-warn">
+        <span class="toggle-copy">
+          <strong>Allow hardware commands</strong>
+          <small>Enables PWRON, carrier init, lamp, prescan, fine scan, and eject.</small>
+        </span>
+        <input type="checkbox" id="chk-allow-hw" class="switch switch-warn" />
+      </label>
+      <label class="toggle-row">
+        <span class="toggle-copy">
+          <strong>Force prescan without carrier/film report</strong>
+          <small>Overrides preflight wait (still refused on carrier link error 0x14b4).</small>
+        </span>
+        <input type="checkbox" id="chk-prescan-force" class="switch switch-danger" />
+      </label>
+    </div>
+
+    <!-- Native Popover: Mock Simulator Options -->
+    <div id="mock-popover" popover="auto" class="popover-panel">
+      <div class="popover-head">
+        <strong>Simulator Options</strong>
+        <span class="pill pill-emerald">Mock</span>
+      </div>
+      <div class="field">
+        <label for="sel-mock-scenario">Hardware Scenario</label>
+        <select id="sel-mock-scenario">
+          <option value="app_normal">Normal Application + Unit ID Upload</option>
+          <option value="loader_stage">Loader Stage (requires 0x1077 boot)</option>
+          <option value="carrier_link_error">Carrier Link Error (0x14b4 fault)</option>
+        </select>
+      </div>
+      <div class="field">
+        <div class="field-head">
+          <label for="rng-mock-fine">Simulated Fine-Scan Delay</label>
+          <span id="lbl-mock-fine" class="mono muted">2400 ms</span>
+        </div>
+        <input type="range" id="rng-mock-fine" min="0" max="6000" step="200" value="2400" />
+      </div>
+    </div>
+
+    <!-- ==================== MAIN 3-COLUMN WORKBENCH ==================== -->
+    <main class="workbench">
+      <!-- LEFT SIDEBAR: Job Config & Hardware Status -->
+      <aside id="sidebar" class="sidebar" aria-label="Roll setup and scanner control">
+        <div class="sidebar-scroll">
+          <!-- Roll & Film Section -->
+          <section class="panel-section" id="sec-job">
+            <div class="section-title">
+              <span>Roll &amp; Film</span>
+              <span id="job-lock-badge" class="pill pill-muted hidden">Locked</span>
+            </div>
+
+            <div class="field">
+              <label for="inp-roll">Roll Name</label>
+              <input type="text" id="inp-roll" value="roll" placeholder="e.g. portra400_tokyo" spellcheck="false" />
+              <div id="lbl-filename-preview" class="field-hint mono">roll_YYYYMMDD_F01.jpg + .json</div>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label for="inp-frames">Frames on Roll</label>
+                <div class="quick-chips">
+                  <button type="button" class="chip" data-frames="6">6</button>
+                  <button type="button" class="chip" data-frames="12">12</button>
+                  <button type="button" class="chip" data-frames="24">24</button>
+                  <button type="button" class="chip" data-frames="36">36</button>
+                </div>
+              </div>
+              <input type="number" id="inp-frames" min="1" max="40" value="6" class="mono" />
+            </div>
+
+            <div class="field">
+              <label>Film Type</label>
+              <div class="segmented segmented-full" id="grp-film" role="radiogroup" aria-label="Film type">
+                <button type="button" class="seg-btn" data-film="ColorNeg" aria-checked="true">C-41 Neg</button>
+                <button type="button" class="seg-btn" data-film="ColorPos" aria-checked="false">Slide</button>
+                <button type="button" class="seg-btn" data-film="BwNeg" aria-checked="false">B&amp;W</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="sel-carrier">Film Carrier</label>
+              <select id="sel-carrier">
+                <option value="Strip135">135 Strip / Roll (NC)</option>
+                <option value="Mount135">135 Mounted Slides (SC)</option>
+                <option value="Aps240">240 / APS (IX)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="sel-resolution">Fine-Scan Mode</label>
+              <select id="sel-resolution">
+                <option value="Mode0">Mode 0 — Base (0x0400)</option>
+                <option value="Mode1" selected>Mode 1 — Standard (0x0800)</option>
+                <option value="Mode2">Mode 2 — High (0x1000)</option>
+                <option value="Mode3">Mode 3 — Maximum (0x2000)</option>
+              </select>
+            </div>
+          </section>
+
+          <!-- Output Section -->
+          <section class="panel-section">
+            <div class="section-title"><span>Output &amp; Archive</span></div>
+
+            <div class="field">
+              <label>Rendered Format</label>
+              <div class="segmented segmented-full" id="grp-format" role="radiogroup" aria-label="Output format">
+                <button type="button" class="seg-btn" data-format="Jpeg" aria-checked="true">JPEG</button>
+                <button type="button" class="seg-btn" data-format="Tiff16" aria-checked="false">TIFF 16</button>
+                <button type="button" class="seg-btn" data-format="Png" aria-checked="false">PNG</button>
+              </div>
+            </div>
+
+            <div class="field" id="row-jpeg-quality">
+              <div class="field-head">
+                <label for="rng-jpeg-quality">JPEG Quality</label>
+                <span id="lbl-jpeg-quality" class="mono muted">92%</span>
+              </div>
+              <input type="range" id="rng-jpeg-quality" min="50" max="100" step="1" value="92" />
+            </div>
+
+            <label class="toggle-row compact">
+              <span class="toggle-copy">
+                <strong>Save 16-bit raw TIFF</strong>
+                <small>Unscaled 10-bit scanner codes</small>
+              </span>
+              <input type="checkbox" id="chk-also-raw" class="switch" />
+            </label>
+
+            <label class="toggle-row compact">
+              <span class="toggle-copy">
+                <strong>Eject film when done</strong>
+                <small>Sends FILMEJECT after F01</small>
+              </span>
+              <input type="checkbox" id="chk-eject" class="switch" />
+            </label>
+
+            <div class="field">
+              <label for="inp-out-dir">Output Folder</label>
+              <div class="path-row">
+                <input type="text" id="inp-out-dir" class="mono" spellcheck="false" />
+                <button type="button" id="btn-browse-out" class="btn btn-subtle btn-sm" title="Choose output folder">Browse</button>
+                <button type="button" id="btn-open-out" class="icon-btn" title="Open output folder in Explorer / Finder" aria-label="Open output folder">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Advanced Protocol Section -->
+          <details class="panel-details">
+            <summary>Advanced Protocol &amp; Carrier</summary>
+            <div class="details-body">
+              <div class="field">
+                <label for="sel-prescan-kind">Prescan Sequence</label>
+                <select id="sel-prescan-kind">
+                  <option value="FirstThenNormal">Fast F01 (0x3112), then Normal</option>
+                  <option value="AllNormal">Normal (0x310c) all frames</option>
+                  <option value="AllFast">Fast (0x3112) all frames</option>
+                </select>
+              </div>
+
+              <label class="toggle-row compact">
+                <span class="toggle-copy">
+                  <strong>Carrier power-on (0x3493)</strong>
+                  <small>Zero version table + AFC feed</small>
+                </span>
+                <input type="checkbox" id="chk-carrier-init" class="switch" checked />
+              </label>
+
+              <div class="field-pair">
+                <div class="field">
+                  <label for="inp-afc-full">AFC Full</label>
+                  <input type="number" id="inp-afc-full" min="3600" max="4000" value="3810" class="mono" />
+                </div>
+                <div class="field">
+                  <label for="inp-afc-half">AFC Half</label>
+                  <input type="number" id="inp-afc-half" min="1900" max="2000" value="1940" class="mono" />
+                </div>
+              </div>
+
+              <div class="field">
+                <label>XP Captured Payloads</label>
+                <div class="path-row">
+                  <button type="button" id="btn-load-payload" class="btn btn-subtle btn-sm" style="flex:1;">Load Payload File…</button>
+                  <button type="button" id="btn-clear-payload" class="icon-btn hidden" title="Clear payload file" aria-label="Clear payload file">×</button>
+                </div>
+                <div id="lbl-payload-status" class="field-hint">Using clean-room defaults</div>
+              </div>
+            </div>
+          </details>
+
+          <!-- Extensible Scanner Settings Staging (pending backend USB probing) -->
+          <details class="panel-details">
+            <summary>Scanner Settings <span class="pill pill-muted" style="margin-left:auto;margin-right:6px;">Pending USB</span></summary>
+            <div class="details-body">
+              <p class="field-hint" style="white-space:normal;line-height:1.45;">
+                Additional SP500 hardware panels will activate here once the USB protocol agent confirms their wire payloads:
+              </p>
+              <div class="pending-settings-list">
+                <div class="pending-item">
+                  <span>Light Source &amp; LED Currents</span>
+                  <span class="mono muted">Unit ID / R·G·B·IR</span>
+                </div>
+                <div class="pending-item">
+                  <span>ScannerCorrect Calibration</span>
+                  <span class="mono muted">0x311a dark/white</span>
+                </div>
+                <div class="pending-item">
+                  <span>Carrier Gate &amp; Frame Crop</span>
+                  <span class="mono muted">NC / SC / IX masks</span>
+                </div>
+                <div class="pending-item">
+                  <span>IR Dust &amp; Chidori Demosaic</span>
+                  <span class="mono muted">4-plane honeycomb</span>
+                </div>
+                <div class="pending-item">
+                  <span>Film Channels &amp; Base Density</span>
+                  <span class="mono muted">0xb114 / spektrafilm</span>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <!-- Compact Hardware Health Summary Card -->
+          <section class="hw-card" id="hw-summary-card">
+            <div class="hw-card-head">
+              <span class="section-title-inline">Hardware Telemetry</span>
+              <button type="button" id="btn-hw-details" class="link-btn">Inspect →</button>
+            </div>
+            <div class="hw-grid">
+              <div class="hw-kv">
+                <span class="hw-k">Stage</span>
+                <span id="hw-stage" class="hw-v mono">Unknown</span>
+              </div>
+              <div class="hw-kv">
+                <span class="hw-k">Carrier</span>
+                <span id="hw-carrier" class="hw-v">Not reported</span>
+              </div>
+              <div class="hw-kv">
+                <span class="hw-k">Unit Serial</span>
+                <span id="hw-serial" class="hw-v mono">—</span>
+              </div>
+              <div class="hw-kv">
+                <span class="hw-k">Film</span>
+                <span id="hw-film" class="hw-v">—</span>
+              </div>
+            </div>
+            <button type="button" id="btn-watch" class="btn btn-subtle btn-sm btn-full" disabled title="Listen read-only for carrier, film, and state indications">
+              Read-Only Watch (5 s)
+            </button>
+          </section>
+        </div>
+
+        <!-- Sticky Action Footer -->
+        <div class="sidebar-footer">
+          <div id="readiness-hints" class="readiness-hints"></div>
+          <button type="button" id="btn-start-roll" class="btn btn-primary btn-cta" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <span id="btn-start-roll-label">Prescan Roll</span>
+          </button>
+          <div id="active-roll-actions" class="action-row hidden">
+            <button type="button" id="btn-accept-all" class="btn btn-subtle btn-sm" style="flex:1;">Accept Remaining</button>
+            <button type="button" id="btn-cancel-roll" class="btn btn-danger btn-sm">Cancel</button>
+          </div>
+          <button type="button" id="btn-new-roll" class="btn btn-subtle btn-full hidden">Prepare Next Roll</button>
+        </div>
+      </aside>
+
+      <!-- CENTER STAGE: Darkroom Loupe / 6-Up Light Table + Filmstrip -->
+      <section class="stage" aria-label="Darkroom image preview and filmstrip">
+        <!-- Stage Toolbar -->
+        <div class="stage-toolbar">
+          <div class="toolbar-group">
+            <div class="segmented" role="radiogroup" aria-label="View mode">
+              <button type="button" class="seg-btn" data-view="loupe" aria-checked="true" title="Single frame Loupe (L)">Loupe</button>
+              <button type="button" class="seg-btn" data-view="contact" aria-checked="false" title="Frontier 6-Up Light Table (G)">6-Up Table</button>
+            </div>
+
+            <div class="divider-v" aria-hidden="true"></div>
+
+            <button type="button" id="btn-before-after" class="tool-btn" title="Hold Space or click (\) to view unadjusted neutral positive">
+              Before / After
+            </button>
+            <button type="button" id="btn-split-view" class="tool-btn" title="Draggable vertical Before / After split curtain (S)">
+              Split
+            </button>
+            <button type="button" id="btn-clipping" class="tool-btn" title="Highlight &amp; shadow clipping warning overlay (X)">
+              Clip
+            </button>
+          </div>
+
+          <div class="toolbar-group">
+            <div class="segmented segmented-sm" id="grp-zoom" role="radiogroup" aria-label="Zoom level">
+              <button type="button" class="seg-btn" data-zoom="fit" aria-checked="true">Fit</button>
+              <button type="button" class="seg-btn" data-zoom="1" aria-checked="false">100%</button>
+              <button type="button" class="seg-btn" data-zoom="2" aria-checked="false">200%</button>
+            </div>
+
+            <button type="button" id="btn-rotate-ccw" class="icon-btn" title="Rotate preview 90° CCW ([)" aria-label="Rotate preview counter-clockwise">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+            </button>
+            <button type="button" id="btn-rotate-cw" class="icon-btn" title="Rotate preview 90° CW (])" aria-label="Rotate preview clockwise">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+
+            <div class="divider-v" aria-hidden="true"></div>
+
+            <div class="surround-picker" role="radiogroup" aria-label="Viewing surround">
+              <button type="button" class="swatch swatch-gray18 active" data-surround="gray18" title="Calibrated 18% neutral gray background (default)"></button>
+              <button type="button" class="swatch swatch-darkroom" data-surround="darkroom" title="Darkroom charcoal background (#1c1e24)"></button>
+              <button type="button" class="swatch swatch-obsidian" data-surround="obsidian" title="Obsidian black background (#0a0b0e)"></button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Worker Status Banner (Scanning / Waiting / Fault) -->
+        <div id="worker-banner" class="worker-banner hidden" role="status">
+          <div class="worker-banner-left">
+            <span id="worker-banner-dot" class="led"></span>
+            <span id="worker-banner-text"></span>
+          </div>
+          <div id="worker-banner-actions" class="worker-banner-actions"></div>
+        </div>
+
+        <!-- Main Darkroom Viewport -->
+        <div class="viewport-wrap" id="viewport-wrap">
+          <!-- Empty / Welcome State -->
+          <div id="empty-stage" class="empty-stage">
+            <div class="empty-card">
+              <div class="empty-emblem" aria-hidden="true">
+                <svg width="52" height="52" viewBox="0 0 48 48">
+                  <rect x="4" y="8" width="40" height="32" rx="4" fill="#14171d" stroke="#2c3340" stroke-width="1.5"/>
+                  <rect x="11" y="13" width="26" height="17" rx="1.5" fill="#0d1015" stroke="#10c97e" stroke-width="1.5"/>
+                  <circle cx="15" cy="10.5" r="1" fill="#4b5563"/><circle cx="20" cy="10.5" r="1" fill="#4b5563"/>
+                  <circle cx="24" cy="10.5" r="1" fill="#4b5563"/><circle cx="28" cy="10.5" r="1" fill="#4b5563"/>
+                  <circle cx="33" cy="10.5" r="1" fill="#4b5563"/>
+                  <rect x="12" y="33.5" width="7" height="2.5" rx="1" fill="#22d3ee"/>
+                  <rect x="20.5" y="33.5" width="7" height="2.5" rx="1" fill="#e879f9"/>
+                  <rect x="29" y="33.5" width="7" height="2.5" rx="1" fill="#facc15"/>
+                </svg>
+              </div>
+              <h2>Fujifilm Frontier SP500 Workstation</h2>
+              <p class="empty-lead">
+                Native clean-room host with Frontier’s real per-roll workflow: forward prescan, reverse-order C/M/Y/D optical grading, and pipelined background fine scanning.
+              </p>
+              <div class="empty-steps">
+                <div class="empty-step">
+                  <span class="empty-step-num">01</span>
+                  <div>
+                    <strong>Connect Scanner</strong>
+                    <span>Test safely with Simulated Mock or connect SP500 over WinUSB.</span>
+                  </div>
+                </div>
+                <div class="empty-step">
+                  <span class="empty-step-num">02</span>
+                  <div>
+                    <strong>Prescan Forward (F01 → F0N)</strong>
+                    <span>Frames stream into the 35mm filmstrip and 6-Up Light Table live.</span>
+                  </div>
+                </div>
+                <div class="empty-step">
+                  <span class="empty-step-num">03</span>
+                  <div>
+                    <strong>Grade &amp; Confirm (F0N → F01)</strong>
+                    <span>Use legacy keypad 4/7 C, 5/8 M, 6/9 Y, 3/1 D, and Enter to queue fine scans.</span>
+                  </div>
+                </div>
+              </div>
+              <div class="empty-actions">
+                <button type="button" id="btn-empty-connect" class="btn btn-primary">Connect Simulated Scanner</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Single-Frame Loupe View -->
+          <div id="loupe-view" class="loupe-view hidden">
+            <div class="loupe-canvas-host" id="loupe-canvas-host">
+              <canvas id="loupe-canvas"></canvas>
+              <div id="split-handle" class="split-handle hidden" role="slider" aria-label="Before and after split position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+                <div class="split-line"></div>
+                <div class="split-knob" aria-hidden="true">↔</div>
+                <span class="split-tag split-tag-left">BEFORE</span>
+                <span class="split-tag split-tag-right">AFTER</span>
+              </div>
+              <div id="before-badge" class="hud-pill hud-top-left hidden">BEFORE (NEUTRAL)</div>
+              <div id="loupe-status-pill" class="hud-pill hud-top-right"></div>
+              <div id="loupe-meta-pill" class="hud-pill hud-bottom-left mono"></div>
+            </div>
+          </div>
+
+          <!-- Frontier 6-Up Light Table View -->
+          <div id="contact-view" class="contact-view hidden">
+            <div class="contact-bar">
+              <span id="contact-range" class="mono muted">Light Table</span>
+              <div class="contact-pager">
+                <button type="button" id="btn-page-prev" class="btn btn-subtle btn-sm">‹ Prev 6</button>
+                <span id="contact-page-label" class="mono muted">1 / 1</span>
+                <button type="button" id="btn-page-next" class="btn btn-subtle btn-sm">Next 6 ›</button>
+              </div>
+            </div>
+            <div id="contact-grid" class="contact-grid"></div>
+          </div>
+        </div>
+
+        <!-- Bottom Reverse-Order Filmstrip Dock -->
+        <div class="filmstrip-dock" id="filmstrip-dock">
+          <div class="filmstrip-head">
+            <div class="filmstrip-head-left">
+              <span class="filmstrip-title">FILMSTRIP</span>
+              <span id="filmstrip-order" class="mono muted">Scan order: reverse (highest frame first)</span>
+            </div>
+            <div class="filmstrip-head-right">
+              <span id="filmstrip-counts" class="mono muted">No roll active</span>
+              <div class="mini-progress" aria-label="Fine scan progress">
+                <div id="mini-progress-bar" class="mini-progress-bar" style="width: 0%"></div>
+              </div>
+            </div>
+          </div>
+          <div class="filmstrip-rail" id="filmstrip-rail" role="listbox" aria-label="Roll frames"></div>
+        </div>
+      </section>
+
+      <!-- RIGHT INSPECTOR: Histogram, C/M/Y/D Grading & Frontier Keypad -->
+      <aside class="inspector" aria-label="Frame color and density grading">
+        <div class="inspector-scroll">
+          <!-- Selected Frame Header -->
+          <div class="inspector-head">
+            <div class="frame-title-block">
+              <span class="frame-eyebrow">SELECTED FRAME</span>
+              <div class="frame-num-row">
+                <span id="insp-frame-num" class="frame-num mono">—</span>
+                <span id="insp-frame-of" class="frame-of mono muted"></span>
+              </div>
+            </div>
+            <span id="insp-frame-state" class="pill pill-muted">Idle</span>
+          </div>
+
+          <div id="insp-lock-notice" class="lock-notice hidden">
+            Confirmed &amp; locked for fine scan. Select an unconfirmed frame to adjust.
+          </div>
+
+          <!-- Live RGB + Luminance Histogram -->
+          <section class="hist-card">
+            <div class="hist-head">
+              <span class="section-title-inline">RGB Density Histogram</span>
+              <div class="clip-pills mono">
+                <span id="clip-shadow-pill" class="clip-pill" title="Pixels clipped at shadow black (0)">S 0.0%</span>
+                <span id="clip-highlight-pill" class="clip-pill" title="Pixels clipped at highlight white (255)">H 0.0%</span>
+              </div>
+            </div>
+            <canvas id="hist-canvas" class="hist-canvas" width="280" height="96"></canvas>
+          </section>
+
+          <!-- Optical C/M/Y/D Bipolar Grading Sliders -->
+          <section class="grading-card" id="grading-card">
+            <div class="section-title">
+              <span>Frontier DCMY Balance</span>
+              <button type="button" id="btn-reset-frame" class="link-btn" title="Reset frame C/M/Y/D to 0 (R)">Reset (R)</button>
+            </div>
+
+            <div class="cmyd-rows" id="cmyd-rows">
+              <!-- Cyan -->
+              <div class="cmyd-row" data-chan="c">
+                <button type="button" class="chan-badge chan-c" data-reset-chan="c" title="Click to reset Cyan to 0">C</button>
+                <button type="button" class="step-btn" data-bump="c,-1" aria-label="Decrease Cyan">−</button>
+                <div class="bipolar-track track-c" data-track="c" role="slider" aria-label="Cyan adjustment" aria-valuemin="-10" aria-valuemax="10" aria-valuenow="0" tabindex="0">
+                  <div class="track-zero"></div>
+                  <div class="track-fill"></div>
+                  <div class="track-thumb"></div>
+                </div>
+                <button type="button" class="step-btn" data-bump="c,1" aria-label="Increase Cyan">+</button>
+                <span class="chan-val mono" data-val="c">0</span>
+              </div>
+
+              <!-- Magenta -->
+              <div class="cmyd-row" data-chan="m">
+                <button type="button" class="chan-badge chan-m" data-reset-chan="m" title="Click to reset Magenta to 0">M</button>
+                <button type="button" class="step-btn" data-bump="m,-1" aria-label="Decrease Magenta">−</button>
+                <div class="bipolar-track track-m" data-track="m" role="slider" aria-label="Magenta adjustment" aria-valuemin="-10" aria-valuemax="10" aria-valuenow="0" tabindex="0">
+                  <div class="track-zero"></div>
+                  <div class="track-fill"></div>
+                  <div class="track-thumb"></div>
+                </div>
+                <button type="button" class="step-btn" data-bump="m,1" aria-label="Increase Magenta">+</button>
+                <span class="chan-val mono" data-val="m">0</span>
+              </div>
+
+              <!-- Yellow -->
+              <div class="cmyd-row" data-chan="y">
+                <button type="button" class="chan-badge chan-y" data-reset-chan="y" title="Click to reset Yellow to 0">Y</button>
+                <button type="button" class="step-btn" data-bump="y,-1" aria-label="Decrease Yellow">−</button>
+                <div class="bipolar-track track-y" data-track="y" role="slider" aria-label="Yellow adjustment" aria-valuemin="-10" aria-valuemax="10" aria-valuenow="0" tabindex="0">
+                  <div class="track-zero"></div>
+                  <div class="track-fill"></div>
+                  <div class="track-thumb"></div>
+                </div>
+                <button type="button" class="step-btn" data-bump="y,1" aria-label="Increase Yellow">+</button>
+                <span class="chan-val mono" data-val="y">0</span>
+              </div>
+
+              <!-- Density -->
+              <div class="cmyd-row" data-chan="d">
+                <button type="button" class="chan-badge chan-d" data-reset-chan="d" title="Click to reset Density to 0 (Key 2)">D</button>
+                <button type="button" class="step-btn" data-bump="d,-1" aria-label="Decrease Density">−</button>
+                <div class="bipolar-track track-d" data-track="d" role="slider" aria-label="Density adjustment" aria-valuemin="-10" aria-valuemax="10" aria-valuenow="0" tabindex="0">
+                  <div class="track-zero"></div>
+                  <div class="track-fill"></div>
+                  <div class="track-thumb"></div>
+                </div>
+                <button type="button" class="step-btn" data-bump="d,1" aria-label="Increase Density">+</button>
+                <span class="chan-val mono" data-val="d">0</span>
+              </div>
+            </div>
+
+            <!-- Optical Density Delta Strip -->
+            <div class="density-readout mono" id="density-readout" title="Host-side DCMY offset: 1 CMY click = 0.0364 D, 1 D click = 0.0682 D">
+              <span class="dr-lbl">ΔD</span>
+              <span class="dr-r" id="dr-r">R +0.000</span>
+              <span class="dr-g" id="dr-g">G +0.000</span>
+              <span class="dr-b" id="dr-b">B +0.000</span>
+            </div>
+
+            <!-- Copy / Paste / Sync Batch Actions -->
+            <div class="batch-strip">
+              <button type="button" id="btn-copy-adj" class="btn btn-subtle btn-xs" title="Copy frame adjustment (Ctrl/Cmd+C)">Copy</button>
+              <button type="button" id="btn-paste-adj" class="btn btn-subtle btn-xs" disabled title="Paste copied adjustment (Ctrl/Cmd+V)">Paste</button>
+              <button type="button" id="btn-apply-remaining" class="btn btn-subtle btn-xs" title="Apply this frame's C/M/Y/D to all unconfirmed frames">Apply Rest</button>
+            </div>
+            <div id="clipboard-hint" class="clipboard-hint mono hidden"></div>
+          </section>
+
+          <!-- Interactive Tactile Frontier Keypad (keyctrltbl.csv) -->
+          <section class="keypad-card" id="keypad-card">
+            <div class="section-title">
+              <span>Frontier Keypad</span>
+              <span class="muted mono" style="font-size: 10px;">keyctrltbl.csv</span>
+            </div>
+            <div class="keypad-grid">
+              <button type="button" class="keycap key-c" data-key="7" data-bump="c,-1"><span class="k-num">7</span><span class="k-lbl">−C</span></button>
+              <button type="button" class="keycap key-m" data-key="8" data-bump="m,-1"><span class="k-num">8</span><span class="k-lbl">−M</span></button>
+              <button type="button" class="keycap key-y" data-key="9" data-bump="y,-1"><span class="k-num">9</span><span class="k-lbl">−Y</span></button>
+
+              <button type="button" class="keycap key-c" data-key="4" data-bump="c,1"><span class="k-num">4</span><span class="k-lbl">+C</span></button>
+              <button type="button" class="keycap key-m" data-key="5" data-bump="m,1"><span class="k-num">5</span><span class="k-lbl">+M</span></button>
+              <button type="button" class="keycap key-y" data-key="6" data-bump="y,1"><span class="k-num">6</span><span class="k-lbl">+Y</span></button>
+
+              <button type="button" class="keycap key-d" data-key="1" data-bump="d,-1"><span class="k-num">1</span><span class="k-lbl">−D</span></button>
+              <button type="button" class="keycap key-n" data-key="2" data-reset-chan="d"><span class="k-num">2</span><span class="k-lbl">N (D=0)</span></button>
+              <button type="button" class="keycap key-d" data-key="3" data-bump="d,1"><span class="k-num">3</span><span class="k-lbl">+D</span></button>
+            </div>
+
+            <button type="button" id="btn-confirm-frame" class="btn btn-primary btn-confirm" disabled>
+              <span>Confirm &amp; Next</span>
+              <kbd>Enter ↵</kbd>
+            </button>
+          </section>
+
+          <p class="inspector-footnote">
+            Host-side DCMY correction (+0.036 D/CMY, +0.068 D/D). Raw 16-bit TIFF stays unmodified.
+          </p>
+        </div>
+      </aside>
+    </main>
+
+    <!-- ==================== COLLAPSIBLE BOTTOM DIAGNOSTICS DRAWER ==================== -->
+    <footer id="drawer" class="drawer collapsed" aria-label="Status, capture log, and diagnostics">
+      <div class="drawer-bar" id="drawer-bar">
+        <div class="drawer-status">
+          <span id="status-led" class="led led-info"></span>
+          <span id="status-text" class="status-text">Ready to connect</span>
+        </div>
+        <div class="drawer-tabs" role="tablist">
+          <button type="button" class="drawer-tab" role="tab" data-tab="log" aria-selected="true">
+            Capture Log <span id="tab-log-count" class="tab-count mono">0</span>
+          </button>
+          <button type="button" class="drawer-tab" role="tab" data-tab="hardware" aria-selected="false">
+            Hardware &amp; Unit ID
+          </button>
+          <button type="button" class="drawer-tab" role="tab" data-tab="outputs" aria-selected="false">
+            Saved Files <span id="tab-out-count" class="tab-count mono">0</span>
+          </button>
+          <button type="button" id="btn-drawer-chevron" class="icon-btn" title="Expand or collapse drawer" aria-label="Expand or collapse drawer">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="drawer-body">
+        <!-- Tab 1: Capture Log -->
+        <div class="drawer-pane active" data-pane="log">
+          <div class="drawer-toolbar">
+            <div class="segmented segmented-sm" id="grp-log-filter">
+              <button type="button" class="seg-btn" data-filter="all" aria-checked="true">All</button>
+              <button type="button" class="seg-btn" data-filter="notes" aria-checked="false">Notes &amp; Errors</button>
+              <button type="button" class="seg-btn" data-filter="decode" aria-checked="false">Decoded EDB</button>
+              <button type="button" class="seg-btn" data-filter="hex" aria-checked="false">Raw USB</button>
+            </div>
+            <input type="search" id="inp-log-search" class="log-search" placeholder="Filter log…" />
+            <span id="lbl-log-path" class="log-path mono muted"></span>
+            <button type="button" id="btn-open-log-dir" class="btn btn-subtle btn-xs">Open Log Dir</button>
+          </div>
+          <div id="log-stream" class="log-stream mono"></div>
+        </div>
+
+        <!-- Tab 2: Hardware & Unit ID -->
+        <div class="drawer-pane" data-pane="hardware">
+          <div class="hw-drawer-cols">
+            <div class="hw-col">
+              <div class="hw-col-head">
+                <strong>Bring-Up Handshake (S3–S6)</strong>
+                <span id="hw-usb-speed" class="mono muted"></span>
+              </div>
+              <div id="handshake-list" class="handshake-list">
+                <div class="empty-mini">Connect to run S3–S6 protocol handshake.</div>
+              </div>
+            </div>
+            <div class="hw-col">
+              <div class="hw-col-head">
+                <strong>Carrier &amp; Unit ID File (Luke_U_idfile.bin)</strong>
+              </div>
+              <div id="unit-id-body" class="unit-id-body">
+                <div class="empty-mini">Unit ID calibration uploads during INITIALIZE (0x3128).</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Saved Outputs -->
+        <div class="drawer-pane" data-pane="outputs">
+          <div class="drawer-toolbar">
+            <span id="outputs-summary" class="muted">No files written yet.</span>
+            <button type="button" id="btn-outputs-open-dir" class="btn btn-subtle btn-xs">Open Output Folder</button>
+          </div>
+          <div id="outputs-list" class="outputs-list mono"></div>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Native Dialog: Keyboard Shortcuts -->
+  <dialog id="shortcuts-dialog" class="modal-dialog" closedby="any">
+    <div class="modal-head">
+      <h3>Frontier Operator Shortcuts</h3>
+      <button type="button" id="btn-close-shortcuts" class="icon-btn" aria-label="Close">×</button>
+    </div>
+    <div class="shortcuts-grid">
+      <div class="shortcut-group">
+        <h4>Legacy Frontier Keypad</h4>
+        <div class="sc-row"><span>Cyan + / −</span><span><kbd>4</kbd> / <kbd>7</kbd></span></div>
+        <div class="sc-row"><span>Magenta + / −</span><span><kbd>5</kbd> / <kbd>8</kbd></span></div>
+        <div class="sc-row"><span>Yellow + / −</span><span><kbd>6</kbd> / <kbd>9</kbd></span></div>
+        <div class="sc-row"><span>Density + / −</span><span><kbd>3</kbd> / <kbd>1</kbd></span></div>
+        <div class="sc-row"><span>Density Neutral (D = 0)</span><span><kbd>2</kbd></span></div>
+        <div class="sc-row"><span>Confirm Frame &amp; Next</span><span><kbd>Enter</kbd></span></div>
+      </div>
+      <div class="shortcut-group">
+        <h4>Navigation &amp; Darkroom</h4>
+        <div class="sc-row"><span>Previous / Next Frame</span><span><kbd>←</kbd> / <kbd>→</kbd></span></div>
+        <div class="sc-row"><span>Loupe / 6-Up Light Table</span><span><kbd>L</kbd> / <kbd>G</kbd></span></div>
+        <div class="sc-row"><span>Hold Before / After</span><span><kbd>Space</kbd> or <kbd>\</kbd></span></div>
+        <div class="sc-row"><span>Toggle Split Curtain</span><span><kbd>S</kbd></span></div>
+        <div class="sc-row"><span>Clipping Overlay</span><span><kbd>X</kbd></span></div>
+        <div class="sc-row"><span>Copy / Paste / Reset</span><span><kbd>⌘/Ctrl+C</kbd> <kbd>V</kbd> <kbd>R</kbd></span></div>
+        <div class="sc-row"><span>Jump to Waiting Frame</span><span><kbd>W</kbd></span></div>
+        <div class="sc-row"><span>Toggle Diagnostics Drawer</span><span><kbd>`</kbd></span></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
