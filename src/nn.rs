@@ -43,6 +43,7 @@ pub fn name(o: u16) -> &'static str {
         oid::LOADER_LOAD => "loader_load", oid::LOADER_BOOT => "loader_boot", oid::CXX_LOAD => "Cxx_load",
         oid::USB_GWAY => "UsbGway", oid::ADAM12 => "adam12", oid::EVE => "eve", oid::PINGSERV => "pingserv",
         oid::TRCSERV => "trcserv", oid::RTCSRV => "rtcsrv", oid::TESTTSK => "TestTsk",
+        0x3800 => "Ez2Pc2App object? role UNKNOWN",
         _ => "?",
     }
 }

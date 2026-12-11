@@ -56,6 +56,22 @@ Tags: [CODE] / [DATA] / [ESTIMATE]. Earlier VM findings live in `/workspace/fron
 
 Still open: where in the firmware the 12 → 10 bit reduction happens (DSP output stage vs GSGB packing) [ESTIMATE], and whether a DTM block is exactly the SCcore input buffer (H5).
 
+## 2c. Unit ID file and factory input profiles (0.2.5)
+
+Source: the ID file the scanner uploads during INITIALIZE (layout: docs/UNIT_IDFILE.md), compared with the per-unit files of three other SP500 units and the generic profiles. No unit values are given here.
+
+| # | Finding | Evidence | Implication for spektrafilm |
+|---|---|---|---|
+| F15 | **The factory calibration travels with the scanner.** Every unit carries its own LED drive codes (R, G, B, IR, plus 3 UNKNOWN values), a CCD defect map, OFD voltage, optical magnification, and two colour profiles (negative, reversal). The PC only copies them. | [CODE] ScanMain CScnCnFileCtrlBoard; [DATA] 4 units | An "SP500" model needs a small **unit layer**: per-channel light balance `k_c` (LED codes differ by tens of percent between units, G the most) and the 3×3 input matrix. Everything downstream (log LUT, 10-bit transport, hub, look) is shared. |
+| F16 | **Input profile chain:** scanner 12-bit output → `INPUT_1DLUT_1` (per-channel polynomial) → `INPUT_MTX` (3 × [3 linear + constant + 6 second-order]) → `INPUT_1DLUT_2` (per-channel polynomial) → hub. DDEP = HDEP = 12. | [DATA] FFPF structure; [CODE] stage names in the DiLab chain | The matrix acts on the 12-bit **log / density codes** (F10: 512 codes/D at the hub input), not on linear light. In spektrafilm, apply it **in density space** after the scanner log stage, like a masking matrix. Do not apply it to linear RGB. |
+| F17 | **Negative profile:** LUT_1 is the identity. The matrix is purely linear and near-identity, its row sums are > 1, and it has a consistent positive leakage of channel 0 into channel 2. LUT_2 is a fixed diagonal gain (ch0 > ch1 > 1 > ch2) that is the same on every unit and in the generic profile. Only the 3×3 matrix is calibrated per unit. | [DATA] 4 units + generic | Model the negative path as `D_hub = G · M_unit · D_scan`, with `G` a global constant (gamma equalisation between the dye layers) and `M_unit` a per-unit crosstalk matrix. Because the row sums are > 1, the result is not neutral-preserving; the hub's gray balance re-neutralises it, so the simulation must too. |
+| F18 | **Reversal profile:** LUT_1 is ×3 on all channels (fixed). The matrix has non-zero **constant offsets** (code units) and small **second-order terms**. LUT_2 is **cubic** with offsets of a few codes. All of these are calibrated per unit. | [DATA] | Slides need a **non-linear** scanner model: density-dependent crosstalk (unwanted dye absorptions and flare grow with density) plus an offset. A single 3×3 matrix will not reproduce the Frontier's slide colour. The ×3 means the reversal hub works on a 3× expanded density scale compared with the negative path [ESTIMATE]. |
+| F19 | The two profiles target **different hub spaces**: negative → `DippA`, reversal → `StatusM`. | [DATA] HUBC tags | Negative and reversal are separate calibrations, not one scanner model with a switch. Keep two parameter sets. |
+| F20 | **B&W uses the negative profile.** ScanMain saves the negative profile a second time as the B&W input profile. | [CODE] "BW storage data save" | B&W film goes through the same per-unit colour matrix before the mono conversion. Channel crosstalk therefore slightly affects B&W tonality. |
+| F21 | Unit-to-unit spread of the matrices: single elements differ by a few hundredths (more for reversal). Most of the spread is in the **third row** (the channel-2 output). | [DATA] 4 units | Use the mean matrix for a generic "SP500". Expose the third-row terms as the main unit-variation parameters. The channel order is still R, G, B [ESTIMATE] (H: confirm with one prescan of a known red patch). |
+| F22 | Each unit has a factory **defect pixel map** of several hundred pixels in three classes. It is applied before the user sees the image. | [CODE] size/lists; [ESTIMATE] use | Simulated output should be defect-free. No pixel-defect model is needed. |
+| F23 | Optical magnification is stored per unit (0.58× class, within the 0.581–0.587 spec). | [DATA] | Film-plane sampling differs by at most ±0.5 % between units. This can be ignored. |
+
 ## 3. Proposed spektrafilm "SP500 scanner" model (to fit once hardware data exists)
 
 ```
@@ -67,6 +83,7 @@ code  = clamp(round(-1024·log10(n_c) + 4623.21), 0, 4095)                 [CODE
 → >>2 to 10-bit (256 codes/D, Nm mode)                                   [ESTIMATE location; CODE 10-bit]
 → 3×10-bit packed, 4 planes (IR + 3 colour) over USB                    [CODE SCcore]
 → honeycomb assembly (doChidori) → PreFine LUT ×2 → 12-bit hub 512/D   [CODE]
+→ INPUT_1DLUT_1 → INPUT_MTX(unit) → INPUT_1DLUT_2 (density domain)      [DATA F16–F18]
 → Frontier PC pipeline (already modelled)                                [CODE]
 ```
 

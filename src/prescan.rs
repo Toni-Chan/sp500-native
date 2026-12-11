@@ -1,0 +1,91 @@
+//! Prescan completion indications 0xb10e (PRESCAN_COMPLETION, 0x188 bytes) and 0xb115
+//! (FIRST_PRESCAN_COMPLETION, 0x1b4 bytes) and the CMM "tag areas" inside them that tell the host which
+//! firmware memory block holds the image, so it can be read with DTM.
+//!
+//! Layout [CODE fw: the b10e and b115 builders (sedb calls at lines ~4586 / ~4940 of the decompiled
+//! ppc_gsgb.c), Gsgb_SetTagArea_Sp 0x6ea68]:
+//! ```text
+//! +0x00 u16 src  +0x02 u16 dst(0x3101)
+//! +0x04 u32 status   0 = OK, 1 = a CMM tag lookup failed (fw also sends error 0x3206)
+//! +0x08 u32          DAT_0034d344 (UNKNOWN)
+//! +0x0c u32 frame    koma index; 0xffffffff / 0xfffffffe for the special slots 98 / 99
+//! +0x10 tag area A   7 x u32 (koma +0x168)
+//! +0x2c tag area B   7 x u32 (koma +0x170)
+//! +0x4c 280 bytes    copy of koma +0x42 (opaque)
+//! +0x164 u16, +0x168 u32, +0x16c u32, +0x170 u32 (1/2/3 from koma +0xc)
+//! b10e: +0x174..+0x180 four u32, +0x184 u16
+//! b115: +0x174 tag area C (koma +0x174), +0x190 tag area D (koma +0x178), +0x1ac u32, +0x1b0 u16
+//! ```
+//! Tag area = `{tag, blk+0xc, blk+4, blk+8, hdr+0x68, hdr+0x64, hdr+0x60}` where `blk` is the CMM block
+//! descriptor. `blk+4` is the **block size** that the DTM read handler checks the request against
+//! [CODE fw GDTM_DataReadReqFunc 0x49a38]; `blk+0xc` is very probably the block count (the per-block
+//! addresses follow it at blk+0x10+4*i) [ESTIMATE]. A zero tag means "no block".
+//! Which area holds the visible image (A?) and what C/D hold is [ESTIMATE]/UNKNOWN.
+//! Image geometry (x, y, dummy columns, planes) is **not** in the tag area; the firmware image header
+//! has it at +8/+0xc but that header is not sent here [CODE Gsgb_GetGazoArea]. UNKNOWN on the host side.
+
+use crate::ec;
+
+fn be32(p: &[u8], o: usize) -> Option<u32> { p.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]])) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TagArea { pub tag: u32, pub nblocks: u32, pub size: u32, pub w3: u32, pub h68: u32, pub h64: u32, pub h60: u32 }
+impl TagArea {
+    pub fn decode(p: &[u8], o: usize) -> Option<Self> {
+        Some(Self { tag: be32(p, o)?, nblocks: be32(p, o + 4)?, size: be32(p, o + 8)?, w3: be32(p, o + 12)?, h68: be32(p, o + 16)?, h64: be32(p, o + 20)?, h60: be32(p, o + 24)? })
+    }
+    pub fn present(&self) -> bool { self.tag != 0 && self.size != 0 }
+    /// Sanity limits before asking the scanner for it: at most 16 blocks of at most 256 MiB.
+    pub fn plausible(&self) -> bool { self.present() && self.size <= 256 << 20 && self.nblocks.max(1) <= 16 }
+    pub fn describe(&self) -> String {
+        if !self.present() { return format!("empty (tag {:#x}, size {})", self.tag, self.size); }
+        format!("tag {:#010x}, size {} bytes (blk+4) [CODE], blocks {} (blk+0xc) [ESTIMATE], w3 {:#x}, hdr60/64/68 {:#x}/{:#x}/{:#x}",
+            self.tag, self.size, self.nblocks, self.w3, self.h60, self.h64, self.h68)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion { pub ec: u16, pub status: u32, pub w08: u32, pub frame: i32, pub areas: Vec<(&'static str, TagArea)>, pub mode_170: u32 }
+
+impl Completion {
+    pub fn decode(ec_: u16, p: &[u8]) -> Option<Self> {
+        let offs: &[(&'static str, usize)] = match ec_ {
+            ec::IND_PRESCAN_COMPLETION => &[("A", 0x10), ("B", 0x2c)],
+            ec::IND_FIRST_PRESCAN_COMPLETION => &[("A", 0x10), ("B", 0x2c), ("C", 0x174), ("D", 0x190)],
+            _ => return None,
+        };
+        let mut areas = vec![];
+        for (n, o) in offs { areas.push((*n, TagArea::decode(p, *o).unwrap_or_default())); }
+        Some(Self { ec: ec_, status: be32(p, 4)?, w08: be32(p, 8)?, frame: be32(p, 0xc)? as i32, areas, mode_170: be32(p, 0x170).unwrap_or(0) })
+    }
+    /// The block to pull as the prescan image: area A if present, else the first present area [ESTIMATE].
+    pub fn image_area(&self) -> Option<TagArea> { self.areas.iter().map(|a| a.1).find(|a| a.plausible()) }
+    pub fn describe(&self) -> String {
+        let mut s = format!("{} status {} ({}), frame {}, w08 {:#x}, +0x170 = {}", ec::name(self.ec), self.status,
+            if self.status == 0 { "OK" } else { "a firmware memory-block lookup failed" }, self.frame, self.w08, self.mode_170);
+        for (n, a) in &self.areas { s += &format!("; area {n}: {}", a.describe()); }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decodes_tag_areas() {
+        let mut p = vec![0u8; 0x1b4];
+        p[0..4].copy_from_slice(&[0x32, 0x01, 0x31, 0x01]);
+        p[0xc..0x10].copy_from_slice(&1u32.to_be_bytes());
+        p[0x10..0x14].copy_from_slice(&0x0200_0005u32.to_be_bytes());
+        p[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+        p[0x18..0x1c].copy_from_slice(&123_456u32.to_be_bytes());
+        let c = Completion::decode(ec::IND_FIRST_PRESCAN_COMPLETION, &p).unwrap();
+        assert_eq!(c.areas.len(), 4);
+        assert_eq!(c.image_area().unwrap().size, 123_456);
+        assert_eq!(c.frame, 1);
+        assert!(c.describe().contains("area A: tag 0x02000005"));
+        assert!(Completion::decode(ec::IND_PRESCAN_COMPLETION, &p[..0x188]).unwrap().areas.len() == 2);
+        p[0x18..0x1c].copy_from_slice(&0u32.to_be_bytes());
+        assert!(Completion::decode(ec::IND_FIRST_PRESCAN_COMPLETION, &p).unwrap().image_area().is_none());
+    }
+}

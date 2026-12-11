@@ -6,10 +6,12 @@ use crate::edb::{self, Edb};
 use crate::lch::{self, LchHeader, LchType};
 use crate::packed::{self, Frame10, PackInfo};
 use crate::transport::{Pipe, Transport};
-use crate::{dtm, ec, ids, scanflow::geom, Error, Result};
+use crate::{dtm, ec, ids, scanflow::{geom, pgeom}, Error, Result};
 use std::collections::{HashMap, VecDeque};
 
 pub struct MockScanner {
+    /// Send a FILM_135 indication after INITIALIZE (default true; false = carrier/film never reported).
+    pub film_on_init: bool,
     msg_in: VecDeque<Vec<u8>>,
     data_in: VecDeque<Vec<u8>>,
     seq: [u8; 4],
@@ -41,6 +43,14 @@ pub struct MockScanner {
     /// unsolicited any more (0.2.1 hardware runs) [DATA]. It still answers route resolves and requests.
     pub silent: bool,
     scanner_seq: u8,
+    /// Firmware-like INITIALIZE: the scanner first asks the host to fetch this file (0x3128 UPLOAD, as
+    /// on the 0.2.3 hardware run) and answers 0x7102 only after the host's 0x7128 reply. `(name, data)`.
+    pub upload: Option<(String, Vec<u8>)>,
+    pending_init: Option<(u16, String, u32)>,
+    /// 0x7128 replies received: (status, file name, tag) [MOCK bookkeeping for tests].
+    pub upload_replies: Vec<(u32, String, u32)>,
+    /// Test hook: never send the DTM data block of the upload (host must answer status 1).
+    pub upload_withhold_data: bool,
 }
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
@@ -62,7 +72,8 @@ impl MockScanner {
                prescan: PackInfo { xsize: 303, ysize: 200, dummy: 3, planes: 4 }, frames_on_strip: 6,
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
-               loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0 }
+               loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, film_on_init: true }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -99,6 +110,18 @@ impl MockScanner {
         for _ in 0..4 { m.router_resolve(crate::nn::pc::RTCSRV); }
         m
     }
+
+    /// Behave like the 0.2.3 hardware: INITIALIZE makes the scanner upload a (synthetic, MOCK) 7112-byte
+    /// `Luke_U_idfile.bin`, which the host must fetch and acknowledge.
+    pub fn with_upload_demo(mut self) -> Self {
+        // synthetic layout-correct file (made-up serial 3100001 = 00 2f 4d 61, see idfile::synthetic)
+        self.upload = Some(("Luke_U_idfile.bin".into(), crate::idfile::synthetic()));
+        self
+    }
+    /// True once any prescan request reached the mock.
+    pub fn prescan_order_nonempty(&self) -> bool { !self.prescan_order.is_empty() }
+    /// Test hook: put a raw lch frame on the scanner->host message pipe.
+    pub fn inject_msg(&mut self, frame: Vec<u8>) { self.msg_in.push_back(frame); }
 
     fn queue(&mut self, lch_i: u8, payload: Vec<u8>) {
         let seq = if lch_i == 0 { let q = self.scanner_seq; self.scanner_seq = q.wrapping_add(1); q } else { self.seq[lch_i as usize] };
@@ -171,6 +194,15 @@ impl MockScanner {
         }
     }
 
+    /// Prescan completion: frame at +0x0c and tag area A at +0x10 {tag, nblocks, size} as the firmware
+    /// builds it [CODE layout]; geometry at the MOCK-DEFINED `pgeom` offsets.
+    fn put_prescan_area(p: &mut [u8], pi: PackInfo, tag: u32, size: u32, frame: u32) {
+        for (off, v) in [(0x0c, frame), (0x10, tag), (0x14, 1), (0x18, size),
+                         (pgeom::XSIZE, pi.xsize as u32), (pgeom::YSIZE, pi.ysize as u32), (pgeom::DUMMY, pi.dummy as u32), (pgeom::PLANES, pi.planes as u32)] {
+            p[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+
     fn handle_edb(&mut self, e: Edb) {
         self.log.push(format!("<- {} len={}", ec::name(e.ec), e.payload.len()));
         let resp = edb::response_ec;
@@ -218,12 +250,42 @@ impl MockScanner {
             ec::RUNNINGLOG => self.reply(&e, resp(e.ec), 0xb0, |p| { p[4..8].copy_from_slice(&1u32.to_be_bytes()); p[8..16].copy_from_slice(b"MOCKLOG\0"); }),
             ec::PWRON => {
                 self.powered = true;
-                self.reply(&e, resp(e.ec), 0x4c, |_| {});
+                let id4: [u8; 4] = self.upload.as_ref().map(|u| [u.1[0], u.1[1], u.1[2], u.1[3]]).unwrap_or([0; 4]);
+                self.reply(&e, resp(e.ec), 0x4c, |p| {
+                    p[8..12].copy_from_slice(&id4); // PWRON reply carries the first 4 bytes of the ID file [CODE]
+                    for i in 0..7 { p[0x14 + 8 * i..0x14 + 8 * i + 7].copy_from_slice(b"0000000"); }
+                });
                 self.reply(&e, ec::IND_STATE, 0x44, |_| {});
+            }
+            ec::INITIALIZE if self.upload.is_some() => {
+                // hardware 0.2.3 order: IND_STATE, then the UPLOAD request; the reply waits for 0x7128 [DATA]
+                let (name, data) = self.upload.clone().unwrap();
+                let tag = 0x0100_0001u32;
+                self.blocks.insert(tag, data.clone());
+                self.reply(&e, ec::IND_STATE, 0x44, |p| p[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes()));
+                let mut p = vec![0x32, 0x01, 0x31, 0x01];
+                let mut n = name.as_bytes().to_vec(); n.resize(32, 0); p.extend(n);
+                for w in [tag, data.len() as u32, data.len() as u32, 1, 0, 0] { p.extend(w.to_be_bytes()); }
+                self.send_edb(Edb::new(ids::oid::GMB_MAIN, e.sid, ec::UPLOAD, p));
+                self.pending_init = Some((e.sid, name, tag));
+            }
+            0x7128 => { // host's answer to our UPLOAD: {src, dst, status, name[32], tag}
+                let st = u32::from_be_bytes(e.payload.get(4..8).and_then(|s| s.try_into().ok()).unwrap_or([9; 4]));
+                let nm = e.payload.get(8..40).map(|b| String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(32)]).to_string()).unwrap_or_default();
+                let tag = u32::from_be_bytes(e.payload.get(0x28..0x2c).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
+                self.upload_replies.push((st, nm.clone(), tag));
+                if let Some((sid, name, t)) = self.pending_init.take() {
+                    let good = st == 0 && nm == name && tag == t && e.payload.len() == 0x2c;
+                    let mut p = ids::oid::GMB_MAIN.to_be_bytes().to_vec();
+                    p.extend_from_slice(&sid.to_be_bytes());
+                    p.extend_from_slice(&(if good { 0u32 } else { 1u32 }).to_be_bytes());
+                    self.send_edb(Edb::new(ids::oid::GMB_MAIN, sid, 0x7102, p));
+                    if good && self.film_on_init { self.send_edb(Edb::new(ids::oid::GMB_MAIN, sid, ec::IND_FILM_135, vec![0x32, 0x01, 0x31, 0x01, 0, 0, 0, 0])); }
+                }
             }
             ec::INITIALIZE => {
                 self.reply(&e, resp(e.ec), 8, |_| {});
-                self.reply(&e, ec::IND_FILM_135, 8, |_| {});
+                if self.film_on_init { self.reply(&e, ec::IND_FILM_135, 8, |_| {}); }
             }
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION => {
                 let frame = u32::from_be_bytes(e.payload.get(4..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
@@ -234,7 +296,8 @@ impl MockScanner {
                 let pi = self.prescan;
                 let tag = self.stage_block(pi, frame);
                 let ind = if e.ec == ec::PRESCAN_EXECUTION { (ec::IND_PRESCAN_COMPLETION, 0x188) } else { (ec::IND_FIRST_PRESCAN_COMPLETION, 0x1b4) };
-                self.reply(&e, ind.0, ind.1, |p| Self::put_geom(p, pi, tag, frame));
+                let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
+                self.reply(&e, ind.0, ind.1, |p| Self::put_prescan_area(p, pi, tag, size, frame));
             }
             ec::FINESCAN_EXECUTION => {
                 let rd = |o: usize| u32::from_be_bytes(e.payload.get(o..o + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
@@ -260,6 +323,7 @@ impl MockScanner {
         self.log.push(format!("<- DTM {w:x?}"));
         match w.first().copied() {
             Some(4) if w.len() >= 8 => { // read request: tag at word 4
+                if self.upload_withhold_data && w[4] == 0x0100_0001 { return; }
                 if let Some(b) = self.blocks.get(&w[4]).cloned() { self.queue(ids::lch_index::DTM_DATA_LOW, b); }
             }
             Some(6) if w.len() >= 5 => { // release: reply type 5 "read done"

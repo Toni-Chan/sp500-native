@@ -73,6 +73,9 @@ impl OrderedReplay {
         for x in parse_capture(text) {
             if x.ep != 0x84 && x.ep != 0x03 { continue; }
             let Ok(h) = LchHeader::decode(&x.data) else { continue };
+            // only the EDB channel (lch 0) is scripted; recorded DTM traffic (lch 1-3) is served by
+            // `DtmServer` instead (it would otherwise shift the script by the intercepted host writes)
+            if h.lch != 0 { continue; }
             let is_ack = !matches!(h.kind, LchType::Inline | LchType::LargeAnnounce);
             if x.out && x.ep == 0x03 { if !is_ack { script.push((true, x.data.clone())); } }
             else if !x.out && x.ep == 0x84 && !is_ack { script.push((false, x.data.clone())); }
@@ -168,4 +171,66 @@ pub fn analyse(text: &str) -> Analysis {
         a.scanner_edbs.push((x.t, e));
     }
     a
+}
+
+/// Wraps another transport (typically `OrderedReplay`) and plays the *scanner's DTM side* for host
+/// messages on lch 1: a type-4 read request for a known tag is answered with that blob on lch 2
+/// (announce + data), a type-6 release with type 5. Host lch-1 messages are acked here and **not**
+/// forwarded, so the recorded script position of the inner replay is untouched. Used to test the
+/// UPLOAD servicing against the recorded 0.2.3 hardware log: the log has no DTM traffic (the 0.2.3
+/// host never fetched the block), so the blob is supplied by the test. [TEST FIXTURE, not hardware data]
+pub struct DtmServer<T: Transport> {
+    pub inner: T,
+    blobs: BTreeMap<u32, Vec<u8>>,
+    msg_q: VecDeque<Vec<u8>>,
+    data_q: VecDeque<Vec<u8>>,
+    seq: [u8; 4],
+    /// Control words of every host DTM message (type 4 / 6 ...), for assertions.
+    pub dtm_seen: Vec<Vec<u32>>,
+}
+impl<T: Transport> DtmServer<T> {
+    pub fn new(inner: T) -> Self { Self { inner, blobs: BTreeMap::new(), msg_q: VecDeque::new(), data_q: VecDeque::new(), seq: [0; 4], dtm_seen: vec![] } }
+    pub fn with_blob(mut self, tag: u32, data: Vec<u8>) -> Self { self.blobs.insert(tag, data); self }
+    fn queue(&mut self, lch_i: u8, payload: Vec<u8>) {
+        let seq = self.seq[lch_i as usize]; self.seq[lch_i as usize] = seq.wrapping_add(1);
+        if payload.len() <= lch::MAX_INLINE {
+            let mut m = LchHeader { lch: lch_i, kind: LchType::Inline, seq, len: payload.len() as u32 }.encode().to_vec();
+            m.extend_from_slice(&payload);
+            self.msg_q.push_back(m);
+        } else {
+            self.msg_q.push_back(LchHeader { lch: lch_i, kind: LchType::LargeAnnounce, seq, len: payload.len() as u32 }.encode().to_vec());
+            for c in payload.chunks(lch::LARGE_CHUNK) { self.data_q.push_back(c.to_vec()); }
+        }
+    }
+}
+impl<T: Transport> Transport for DtmServer<T> {
+    fn write(&mut self, pipe: Pipe, data: &[u8], t: u32) -> Result<usize> {
+        if pipe == Pipe::MsgOut {
+            if let Ok(h) = LchHeader::decode(data) {
+                if h.lch == 1 && h.kind == LchType::Inline {
+                    self.msg_q.push_back(lch::ack_for(&h, h.len).to_vec());
+                    let w = crate::dtm::decode(&data[lch::HEADER_LEN..]);
+                    self.dtm_seen.push(w.clone());
+                    match w.first().copied() {
+                        Some(4) if w.len() >= 10 => { if let Some(b) = self.blobs.get(&w[4]).cloned() { self.queue(2, b); } }
+                        Some(6) if w.len() >= 5 => self.queue(1, crate::dtm::encode(&[5, w[1], 0, 4, w[4]])),
+                        _ => {}
+                    }
+                    return Ok(data.len());
+                }
+            }
+        }
+        self.inner.write(pipe, data, t)
+    }
+    fn read(&mut self, pipe: Pipe, max: usize, t: u32) -> Result<Vec<u8>> {
+        match pipe {
+            Pipe::MsgIn => { if let Some(m) = self.msg_q.pop_front() { return Ok(m); } self.inner.read(pipe, max, t) }
+            Pipe::DataIn => {
+                let mut b = self.data_q.pop_front().ok_or(Error::Timeout)?;
+                if b.len() > max { let rest = b.split_off(max); self.data_q.push_front(rest); }
+                Ok(b)
+            }
+            _ => self.inner.read(pipe, max, t),
+        }
+    }
 }

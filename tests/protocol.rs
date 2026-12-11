@@ -79,10 +79,12 @@ fn swap_is_involution() {
 
 #[test]
 fn dtm_words() {
-    let r = dtm::read_req(7, 0x1234, 1, 2, 0, 3);
+    let r = dtm::read_req(7, 0x1234, 0x1bc8, 1, 0, 2);
     assert_eq!(r.len(), 0x28);
     let w = dtm::decode(&r);
-    assert_eq!(w[0], 4); assert_eq!(w[3], 0x18); assert_eq!(w[7], 1); assert_eq!(w[8], 2);
+    assert_eq!(w[0], 4); assert_eq!(w[3], 0x18); assert_eq!(w[4], 0x1234); assert_eq!(w[5], 0x1bc8); assert_eq!(w[6], 1); assert_eq!(w[7], 1); assert_eq!(w[8], 2); assert_eq!(w[9], 2);
+    let rl = dtm::decode(&dtm::release_req(7, 0x1234, 1, 0));
+    assert_eq!(rl, vec![6, 7, 0, 0x10, 0x1234, 1, 1, 2]);
     assert_eq!(dtm::expected_len(5), Some(0x14));
 }
 
@@ -109,10 +111,14 @@ fn mock_end_to_end() {
     assert_eq!(r.ec, 0x710c);
     let ind = c.recv().unwrap();
     assert_eq!(ind.ec, ec::IND_PRESCAN_COMPLETION);
-    let (pi, tag) = scanflow::geom_from(&ind.payload).unwrap();
+    let pi = scanflow::pgeom_from(&ind.payload).unwrap();
     assert_eq!((pi.xsize, pi.dummy, pi.planes), (303, 3, 4));
+    // tag area A of the completion [CODE layout]: tag, nblocks, size
+    let comp = sp500_core::prescan::Completion::decode(ind.ec, &ind.payload).unwrap();
+    let a = comp.image_area().unwrap();
+    assert_eq!(a.size as usize, pi.total_bytes());
     let mut s = scanflow::Scanner::new(c);
-    let blk = s.pull_block(tag, 1000).unwrap();
+    let blk = s.pull_tagged(a.tag, a.size, a.nblocks, 0, 1000).unwrap();
     assert_eq!(blk.len(), pi.total_bytes()); // > 0x1000: exercises the large-message path
     let f = packed::unpack(&blk, &pi, true).unwrap();
     assert!(f.rgb.iter().all(|&v| v <= 0x3ff));
@@ -191,7 +197,7 @@ fn quick_scan_on_mock_writes_files() {
     let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new()));
     for fmt in [scanflow::Format::Jpeg, scanflow::Format::Png, scanflow::Format::Tiff16] {
         let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 1, format: fmt, also_raw: fmt == scanflow::Format::Tiff16,
-                                              resolution: scanflow::Resolution::Mode0, roll: "t".into(), ..Default::default() };
+                                              resolution: scanflow::Resolution::Mode0, roll: "t".into(), settle_ms: 200, film_wait_ms: 2000, ..Default::default() };
         let n = scanflow::quick_scan(&mut s, &cfg, &mut |_| {}).unwrap();
         assert_eq!(n, 1);
     }
@@ -210,7 +216,7 @@ fn roll_order_prescan_forward_then_fine_reverse() {
     let d = std::env::temp_dir().join(format!("sp500-ord-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new()));
-    let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 5, resolution: scanflow::Resolution::Mode0, roll: "r".into(), ..Default::default() };
+    let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 5, resolution: scanflow::Resolution::Mode0, roll: "r".into(), settle_ms: 200, film_wait_ms: 2000, ..Default::default() };
     let mut events = vec![];
     let n = scanflow::quick_scan(&mut s, &cfg, &mut |e| events.push(e)).unwrap();
     assert_eq!(n, 5);
@@ -232,7 +238,7 @@ fn pipeline_scans_while_operator_still_adjusting() {
     use std::sync::mpsc::channel;
     let d = std::env::temp_dir().join(format!("sp500-pipe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 4, resolution: scanflow::Resolution::Mode0, roll: "p".into(), ..Default::default() };
+    let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 4, resolution: scanflow::Resolution::Mode0, roll: "p".into(), settle_ms: 200, film_wait_ms: 2000, ..Default::default() };
     let sh = scanflow::new_pipeline(4);
     let (tx, rx) = channel();
     let (sh2, cfg2) = (sh.clone(), cfg.clone());
@@ -314,4 +320,67 @@ fn tiff_and_json() {
     assert!(v.len() >= 4 * 3 * 6);
     let j = calib::Calibration { unit_serial: "x\"y".into(), ..Default::default() }.to_json();
     assert!(j.contains("\\\"") && j.contains("sp500-native/calib/v0"));
+}
+
+// ---------------------------------------------------------------- scanner-initiated UPLOAD (0.2.4)
+
+fn idfile_like() -> Vec<u8> {
+    sp500_core::idfile::synthetic()
+}
+
+#[test]
+fn mock_initialize_waits_for_upload_and_host_services_it() {
+    let dir = std::env::temp_dir().join(format!("sp500-mock-upload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blob = idfile_like();
+    let mut m = mock::MockScanner::app();
+    m.upload = Some(("Luke_U_idfile.bin".into(), blob.clone()));
+    let mut s = scanflow::Scanner::new(session::EdbClient::new(m));
+    s.c.upload_dir = Some(dir.clone());
+    s.power_on().unwrap();
+    let r = s.initialize(None).expect("INITIALIZE succeeds once the upload is serviced");
+    assert_eq!(r.ec, 0x7102);
+    assert_eq!(u32::from_be_bytes(r.payload[4..8].try_into().unwrap()), 0);
+    assert_eq!(s.c.uploads.len(), 1);
+    assert_eq!(s.c.uploads[0].status, 0);
+    assert_eq!(std::fs::read(s.c.uploads[0].saved.as_ref().unwrap()).unwrap(), blob);
+    assert_eq!(s.c.link.t.upload_replies, vec![(0, "Luke_U_idfile.bin".to_string(), 0x0100_0001)]);
+    assert!(s.c.log.lines().iter().any(|l| l.contains("same bytes (consistent)")));
+    // IND_STATE arrived first and stayed in the inbox
+    assert!(s.c.inbox.iter().any(|e| e.ec == ec::IND_STATE));
+    // a second run does not overwrite the first file
+    let p2 = sp500_core::upload::save(&dir, "Luke_U_idfile.bin", b"x").unwrap();
+    assert!(p2.to_string_lossy().ends_with("upload-Luke_U_idfile.bin.1"), "{p2:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_upload_failure_is_reported_to_the_scanner_and_to_the_caller() {
+    let mut m = mock::MockScanner::app();
+    m.upload = Some(("Luke_U_idfile.bin".into(), idfile_like()));
+    m.upload_withhold_data = true; // the scanner never sends the block
+    let mut c = session::EdbClient::new(m);
+    c.upload_timeout_ms = 150;
+    let mut s = scanflow::Scanner::new(c);
+    s.power_on().unwrap();
+    let r = s.initialize(None);
+    assert_eq!(r.unwrap_err(), Error::Device(1), "INITIALIZE status 1 is an error for callers");
+    assert_eq!(s.c.link.t.upload_replies.len(), 1);
+    assert_eq!(s.c.link.t.upload_replies[0].0, 1, "host answered 0x7128 with status 1 (error)");
+    assert!(s.c.uploads[0].error.is_some() && s.c.uploads[0].saved.is_none());
+}
+
+#[test]
+fn unknown_scanner_request_is_logged_loudly_not_answered() {
+    let mut c = session::EdbClient::new(mock::MockScanner::app());
+    // inject a scanner-initiated request the host does not know (ec 0x3199 from 0x3201)
+    let e = sp500_core::edb::Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, 0x3199, vec![1, 2, 3, 4]);
+    let enc = e.encode().unwrap();
+    let mut m = sp500_core::lch::LchHeader { lch: 0, kind: sp500_core::lch::LchType::Inline, seq: 0x40, len: enc.len() as u32 }.encode().to_vec();
+    m.extend_from_slice(&enc);
+    c.link.t.inject_msg(m);
+    let got = c.recv_timeout(300).unwrap();
+    assert_eq!(got.ec, 0x3199, "delivered to the caller, not swallowed");
+    assert_eq!(c.unhandled_requests, vec![(0x3201, 0x3101, 0x3199)]);
+    assert!(c.log.lines().iter().any(|l| l.contains("!!! UNHANDLED scanner-initiated request 3201->3101 ec=3199")));
 }

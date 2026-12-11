@@ -35,6 +35,8 @@ struct FrameView { img: Option<Frame10>, tex: Option<egui::TextureHandle>, adjus
 struct App {
     backend: Backend,
     allow_hw: bool,
+    /// Connect: start the scanner application if it is in its loader stage (same as `sp500-probe probe --start-app`).
+    start_app: bool,
     cfg: QuickScanConfig,
     out_dir_text: String,
     dev: Arc<Mutex<Option<Dev>>>,
@@ -76,13 +78,13 @@ impl App {
         let mut cfg = QuickScanConfig { out_dir: default_out(), ..Default::default() };
         if let Some(o) = std::env::var_os("SP500_GUI_OUT") { cfg.out_dir = PathBuf::from(o); }
         let backend = if std::env::var("SP500_GUI_BACKEND").map(|v| v == "usb").unwrap_or(false) { Backend::Usb } else { Backend::Mock };
-        Self { backend, allow_hw: false, out_dir_text: cfg.out_dir.display().to_string(), cfg, dev: Arc::new(Mutex::new(None)), log, tx, rx,
+        Self { backend, allow_hw: false, start_app: false, out_dir_text: cfg.out_dir.display().to_string(), cfg, dev: Arc::new(Mutex::new(None)), log, tx, rx,
                busy: false, connected: false, status: "Not connected".into(), phase: Phase::Idle, shared: None, views: vec![], selected: 1,
                saved: vec![], show_log: true, auto: false }
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
-        let (tx, log, dev, backend, ctx) = (self.tx.clone(), self.log.clone(), self.dev.clone(), self.backend, ctx.clone());
+        let (tx, log, dev, backend, ctx, start_app) = (self.tx.clone(), self.log.clone(), self.dev.clone(), self.backend, ctx.clone(), self.start_app);
         *dev.lock().unwrap() = None;
         self.connected = false;
         std::thread::spawn(move || {
@@ -92,23 +94,39 @@ impl App {
                     // The real fine scan is slow; the simulator imitates that (SP500_MOCK_FINE_MS, default 3000).
                     let ms = std::env::var("SP500_MOCK_FINE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
                     log.note(format!("GUI backend: MOCK (fine scan takes {ms} ms)"));
-                    Ok(Box::new(Logged::new(mock::MockScanner::app().with_fine_delay(ms), log.clone())))
+                    Ok(Box::new(Logged::new(mock::MockScanner::app().with_upload_demo().with_fine_delay(ms), log.clone())))
                 }
                 Backend::Usb => usb::UsbScanner::open(&usb::OpenOptions::default(), log.clone()).map(|(s, r)| {
                     log.note(format!("GUI: opened USB, speed {}", r.speed)); Box::new(s) as Box<dyn Transport + Send> }).map_err(|e| format!("{e:?}")),
             };
             match t {
                 Ok(t) => {
-                    let mut s = Scanner::new(EdbClient::with(t, Policy::read_only(), log.clone()));
-                    let res = handshake::run(&mut s, &ProbeOptions { listen_ms: 1000, allow_hw: false, prescan: false, ..Default::default() }, &mut |r| {
-                        log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title)); });
+                    let pol = Policy { allow_boot: start_app && backend == Backend::Usb, ..Policy::read_only() };
+                    let mut s = Scanner::new(EdbClient::with(t, pol, log.clone()));
+                    let o = ProbeOptions { listen_ms: 1000, allow_hw: false, prescan: false, start_app: pol.allow_boot, ..Default::default() };
+                    let mut res = handshake::run(&mut s, &o, &mut |r| { log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title)); });
+                    // Same as sp500-probe: after 0x1077 the scanner re-enumerates; reopen and run the read-only steps again.
+                    if res.iter().any(|r| r.id == "S5c" && r.outcome == handshake::Outcome::Partial) {
+                        drop(s);
+                        let _ = tx.send(Msg::ConnectFailed("Starting the scanner application; reconnecting (up to 60 s)...".into()));
+                        log.note("GUI: reconnect after 0x1077");
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let mut t2 = None;
+                        for _ in 0..60 {
+                            if let Ok((t, _)) = usb::UsbScanner::open(&usb::OpenOptions::default(), log.clone()) { t2 = Some(Box::new(t) as Box<dyn Transport + Send>); break; }
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
+                        let Some(t2) = t2 else { let _ = tx.send(Msg::ConnectFailed("Scanner did not come back on USB within 60 s after starting the application".into())); let _ = tx.send(Msg::Busy(false)); ctx.request_repaint(); return; };
+                        s = Scanner::new(EdbClient::with(t2, Policy::read_only(), log.clone()));
+                        res = handshake::run(&mut s, &ProbeOptions { start_app: false, ..o.clone() }, &mut |r| { log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title)); });
+                    }
                     let ok = res.iter().any(|r| r.id == "S6" && r.outcome == handshake::Outcome::Ok);
                     let summary = res.iter().map(|r| format!("{}:{}", r.id, r.outcome.tag())).collect::<Vec<_>>().join(" ");
                     let stage = s.c.evidence().stage();
                     let loader = stage == sp500_core::nn::Stage::Loader;
                     *dev.lock().unwrap() = Some(s);
                     let _ = tx.send(if ok { Msg::Connected(format!("Connected ({summary})")) }
-                        else if loader { Msg::ConnectFailed(format!("Scanner is in its loader stage (application not started). Run `sp500-probe probe --start-app` once, then Connect again ({summary})")) }
+                        else if loader { Msg::ConnectFailed(format!("Scanner is in its loader stage (application not started). Tick \"Start scanner application on Connect\" (or run `sp500-probe probe --start-app`), then Connect again ({summary})")) }
                         else if stage == sp500_core::nn::Stage::Unknown { Msg::ConnectFailed(format!("Scanner stage unknown (no object announcement in this session and no loader reply). Power-cycle the scanner and Connect again, or run `sp500-probe probe` ({summary})")) }
                         else { Msg::ConnectFailed(format!("Opened, but status query failed ({summary}); see log")) });
                 }
@@ -122,7 +140,8 @@ impl App {
     /// Phase 1 (prescan the roll forward), then hand over to the fine-scan worker (phases 2+3).
     fn start_roll(&mut self, ctx: &egui::Context) {
         self.cfg.out_dir = PathBuf::from(self.out_dir_text.trim());
-        let cfg = self.cfg.clone();
+        let mut cfg = self.cfg.clone();
+        if self.backend == Backend::Mock { cfg.settle_ms = 500; cfg.film_wait_ms = 2000; }
         let sh = scanflow::new_pipeline(cfg.frames);
         self.shared = Some(sh.clone());
         self.views = (0..cfg.frames).map(|_| FrameView { img: None, tex: None, adjust: Adjust::default() }).collect();
@@ -272,7 +291,11 @@ impl eframe::App for App {
                     ui.radio_value(&mut self.backend, Backend::Usb, "SP500 via WinUSB");
                     if ui.button("Connect").clicked() { self.connect(&ctx); }
                 });
-                if self.backend == Backend::Usb { ui.checkbox(&mut self.allow_hw, "Allow hardware commands (carrier, lamp, scan)"); }
+                if self.backend == Backend::Usb {
+                    ui.checkbox(&mut self.start_app, "Start scanner application on Connect (if in loader stage)");
+                    ui.checkbox(&mut self.allow_hw, "Allow hardware commands (carrier, lamp, scan)");
+                    ui.checkbox(&mut self.cfg.prescan_force, "Prescan even if no carrier/film is reported (not recommended)");
+                }
             });
             ui.label(RichText::new(&self.status).strong());
         });

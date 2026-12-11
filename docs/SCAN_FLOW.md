@@ -86,3 +86,14 @@ The simulator (`mock.rs`) models a carrier: prescan walks forward, a fine scan o
 - DTM pull order (type 4 → data → type 6 → type 5) [ESTIMATE]. Data pushed without a request is accepted too.
 - Whether the firmware really needs the whole roll prescanned before the first fine scan, and what happens if FINESCAN is sent for frame N−1 while N is still scanning (the queue is designed for it [ESTIMATE]; the tool sends one request at a time and waits for the reply, which is the safe subset).
 - Mode-bit → output-size mapping; honeycomb interpolation (rows are kept raw).
+
+## Preflight and image retrieval (0.2.5)
+
+- Before the first prescan, `prescan_preflight` watches the scanner read-only:
+  - settle 8 s, then up to 30 s for film;
+  - it refuses to prescan unless the carrier has reported (non-zero carrier block in 0xb105) or a film indication (0xb11e/0xb11f) arrived.
+  - `--prescan-force` / the GUI tick box overrides.
+  - The probe (S8, one frame) and the GUI / `scan` (whole roll) share this gate and the same INITIALIZE path, including the ID-file upload servicing.
+- Prescan completions (0xb10e/0xb115) name the image block in a tag area. The host reads exactly `blk+4` bytes per block over DTM (PROTOCOL.md §3.11).
+- The image geometry is not in the message. Frames are saved raw until the block header layout is known (`--geom` decodes them).
+- If no completion arrives in time, the host sends PRESCAN_CANCEL (0x310d) or FIRST_PRESCAN_CANCEL (0x3113).

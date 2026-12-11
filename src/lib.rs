@@ -29,6 +29,9 @@ pub mod scanflow;
 pub mod nn;
 pub mod replay;
 pub mod status;
+pub mod upload;
+pub mod idfile;
+pub mod prescan;
 #[cfg(feature = "usb")]
 pub mod usb;
 #[cfg(feature = "export")]

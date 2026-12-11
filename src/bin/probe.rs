@@ -20,6 +20,9 @@ USAGE:
   sp500-probe probe  [opts]            step-by-step handshake: listen, routing, firmware stage,
                                        loader version query, read-only status
   sp500-probe decode <capture.log>     analyse a capture log offline (opens no USB device)
+  sp500-probe idfile <upload-Luke_U_idfile.bin> [--compare <other.bin>]
+                                       decode the unit ID file the scanner uploads during INITIALIZE
+                                       (offline; the file is unit-specific - do not publish it)
   sp500-probe scan   [opts] --allow-hw quick scan: prescan roll forward, then fine scan N..1 (moves hardware)
 
 OPTIONS:
@@ -28,7 +31,13 @@ OPTIONS:
                         0x3031 to start the application firmware (what the legacy software does),
                         then reconnect. No carrier/lamp command is sent by this step.
   --allow-hw            allow commands that move/energise hardware (PWRON, INITIALIZE, scans)
-  --prescan             (probe) also run FIRST_PRESCAN + image pull (needs --allow-hw)
+  --prescan             (probe) after INITIALIZE, if the scanner reports a carrier status or a film
+                        indication, prescan frame 1 and pull the image over DTM (needs --allow-hw)
+  --prescan-force       prescan even if no carrier/film report was seen (not recommended)
+  --settle <sec>        after INITIALIZE listen this long, read-only (default 8)
+  --film-wait <sec>     then wait up to this long for a carrier/film report (default 30)
+  --init-from-idfile <f> INITIALIZE parameters as ScanMain builds them from a saved ID file of THIS
+                        unit (operation-time counters + SetDate echoed). Default: all zero (0.2.4 behaviour)
   --dry-run             log the EDBs that would be sent, send nothing (after link-up steps)
   --payload-file <f>    payloads captured from XP: lines '<ec hex> <payload hex>'
   --log-dir <dir>       capture log folder (default: sp500-logs next to the exe)
@@ -50,12 +59,14 @@ OPTIONS:
 
 struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<PathBuf>, start_app: bool, listen: Option<u32>, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
-              quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind }
+              quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
+              compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf> }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
-                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal };
+                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal,
+                       compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -66,6 +77,11 @@ fn parse() -> Result<Args, String> {
             "--allow-hw" => a.allow_hw = true,
             "--prescan" => a.prescan = true,
             "--dry-run" => a.dry_run = true,
+            "--prescan-force" => a.prescan_force = true,
+            "--settle" => a.settle = val("--settle")?.parse().map_err(|_| "bad --settle")?,
+            "--film-wait" => a.film_wait = val("--film-wait")?.parse().map_err(|_| "bad --film-wait")?,
+            "--init-from-idfile" => a.init_from = Some(val("--init-from-idfile")?.into()),
+            "--compare" => a.compare = Some(val("--compare")?.into()),
             "--payload-file" => a.payload_file = Some(val("--payload-file")?.into()),
             "--log-dir" => a.log_dir = Some(val("--log-dir")?.into()),
             "--allow-full-speed" => a.allow_fs = true,
@@ -105,7 +121,7 @@ fn open(a: &Args, log: &CaptureLog) -> Result<Box<dyn Transport + Send>, String>
     if a.mock {
         log.note("backend: MOCK (simulated scanner, no USB)");
         println!("[OK     ] S0-S2 mock backend (no USB)");
-        let m = if a.mock_silent { mock::MockScanner::loader_silent() } else if a.mock_loader { mock::MockScanner::loader() } else { mock::MockScanner::app() };
+        let m = if a.mock_silent { mock::MockScanner::loader_silent() } else if a.mock_loader { mock::MockScanner::loader() } else { mock::MockScanner::app().with_upload_demo() };
         return Ok(Box::new(Logged::new(m, log.clone())));
     }
     let opts = usb::OpenOptions { allow_full_speed: a.allow_fs, poll_interrupt: !a.no_int, index: a.index };
@@ -147,6 +163,30 @@ fn main() {
         for l in an.summary() { println!("{l}"); }
         return;
     }
+    if a.cmd == "idfile" {
+        let Some(f) = &a.file else { eprintln!("idfile needs a file path"); std::process::exit(2); };
+        let load = |p: &PathBuf| -> sp500_core::idfile::IdFile {
+            let b = std::fs::read(p).unwrap_or_else(|e| { eprintln!("cannot read {}: {e}", p.display()); std::process::exit(1); });
+            sp500_core::idfile::IdFile::decode(&b).unwrap_or_else(|e| { eprintln!("{}: {e}", p.display()); std::process::exit(1); })
+        };
+        let x = load(f);
+        println!("Unit ID file {} (layout: docs/UNIT_IDFILE.md; unit-specific data - do not publish)", f.display());
+        for l in x.describe() { println!("{l}"); }
+        if let Some(c) = &a.compare {
+            let y = load(c);
+            let d = x.compare(&y);
+            println!("\n=== compare with {} ===", c.display());
+            if d.is_empty() { println!("identical field by field"); } else { for l in d { println!("{l}"); } }
+        }
+        return;
+    }
+    let init_params = match &a.init_from {
+        None => None,
+        Some(p) => match std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| sp500_core::idfile::IdFile::decode(&b)) {
+            Ok(f) => Some(f),
+            Err(e) => { eprintln!("--init-from-idfile {}: {e}", p.display()); std::process::exit(2); }
+        },
+    };
     let dir = a.log_dir.clone().unwrap_or_else(default_log_dir);
     let log = match CaptureLog::create(&dir, &a.cmd) { Ok(l) => l, Err(e) => { eprintln!("cannot create log in {}: {e}", dir.display()); std::process::exit(1); } };
     log.set_echo(!a.quiet);
@@ -174,11 +214,21 @@ fn main() {
         }
     }
     let _ = &mut client;
+    if let Some(f) = &init_params {
+        let mut p = vec![0x31, 0x01, 0x32, 0x01];
+        p.extend_from_slice(&f.initialize_params());
+        log.note(format!("INITIALIZE parameters from ID file of unit {} (ScanMain-style echo): {}", f.serial, capture::hex(&p)));
+        payloads.insert(sp500_core::ec::INITIALIZE, p);
+    }
+    let scan_cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
+                                     roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),
+                                     settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force, ..Default::default() };
+    let init_serial = init_params.as_ref().map(|f| f.serial);
     let mut s = Scanner::new(client);
     match a.cmd.as_str() {
         "probe" => {
             if a.prescan && !a.allow_hw { println!("note: --prescan ignored without --allow-hw"); }
-            let o = ProbeOptions { listen_ms: a.listen.unwrap_or(3) * 1000, allow_hw: a.allow_hw, prescan: a.prescan, start_app: a.start_app, ..Default::default() };
+            let o = ProbeOptions { listen_ms: a.listen.unwrap_or(3) * 1000, allow_hw: a.allow_hw, prescan: a.prescan, start_app: a.start_app, scan: scan_cfg.clone(), ..Default::default() };
             println!("--- probe steps (nothing that moves hardware is sent{}{}) ---", if a.allow_hw { " except S7/S8, --allow-hw given" } else { "" },
                      if a.start_app { "; --start-app: S5c may start the application firmware" } else { "" });
             let mut res = handshake::run(&mut s, &o, &mut |r| handshake::print_step(r));
@@ -226,12 +276,22 @@ fn main() {
             let note: Vec<String> = res.iter().enumerate().map(|(i, r)| format!("{}={}{}", r.id, r.outcome.tag(),
                 if reconnected { if i < first_len { "(before)" } else { "(after)" } } else { "" })).collect();
             log.note(format!("summary: {}", note.join(" | ")));
+            for u in &s.c.uploads {
+                match &u.saved {
+                    Some(p) => println!("scanner UPLOAD '{}' ({} bytes, reply status {}) saved to: {}\n  (unit-specific data - keep it, do not publish or commit it; the capture log also holds a hex dump)", u.name, u.bytes.len(), u.status, p.display()),
+                    None => println!("scanner UPLOAD '{}' was NOT stored (reply status {}, {})", u.name, u.status, u.error.clone().unwrap_or_default()),
+                }
+            }
+            if let (Some(want), Some(id4)) = (init_serial, s.c.unit_id4) {
+                let got = sp500_core::idfile::serial_from_pwron_id4(id4);
+                if got != want { println!("WARNING: --init-from-idfile is from unit {want} but this scanner reports {got}"); }
+            }
+            for (sid, _, e) in &s.c.unhandled_requests { println!("WARNING: scanner request {sid:04x} ec {e:04x} {} was not answered (see capture log)", sp500_core::ec::name(*e)); }
             drop(s); finish(&log, failed.is_none());
         }
         "scan" => {
             if !policy.allow_hw { eprintln!("scan moves the film carrier and lamp: re-run with --allow-hw"); finish(&log, false); }
-            let cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
-                                        roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads, ..Default::default() };
+            let cfg = scan_cfg.clone();
             match s.link_up() { Ok(true) => println!("link-up: scanner announced 0x3201"),
                 Ok(false) => { println!("link-up: gmb_main 0x3201 not announced: {}", handshake::stage_text(sp500_core::nn::stage(&s.c.remote_oids)));
                                println!("run `sp500-probe probe --start-app` first"); drop(s); finish(&log, false); }

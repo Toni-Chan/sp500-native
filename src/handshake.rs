@@ -29,8 +29,14 @@ pub struct ProbeOptions {
     pub stage_wait_ms: u32,
     /// After an S6 reply, listen this long for following indications (0xb129). [DATA 0.2.2: ~1 ms later]
     pub followup_ms: u32,
+    /// Scan settings used by S7b (INITIALIZE payload override) and S8 (prescan kind, preflight timing,
+    /// --prescan-force, --geom). Same struct as the GUI / `scan` path so both behave the same.
+    pub scan: crate::scanflow::QuickScanConfig,
+    /// Where S8 saves the raw prescan block (default: next to the capture log).
+    pub out_dir: Option<std::path::PathBuf>,
 }
-impl Default for ProbeOptions { fn default() -> Self { Self { listen_ms: 3000, allow_hw: false, prescan: false, start_app: false, app_wait_ms: 15000, query_timeout_ms: 6000, stage_wait_ms: 2500, followup_ms: 500 } } }
+impl Default for ProbeOptions { fn default() -> Self { Self { listen_ms: 3000, allow_hw: false, prescan: false, start_app: false, app_wait_ms: 15000, query_timeout_ms: 6000, stage_wait_ms: 2500, followup_ms: 500,
+    scan: Default::default(), out_dir: None } } }
 
 /// Detail text for the scanner stage.
 pub fn stage_text(st: crate::nn::Stage) -> &'static str {
@@ -250,27 +256,80 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
                           detail: "not sent: needs --allow-hw".into() }, &mut out);
         return finish(out, on_step);
     }
-    let r = match s.power_on() {
-        Ok(resp) => StepResult { id: "S7a", title: "PWRON 0x3101", confidence: "medium [CODE ec/len; ESTIMATE payload = oids only]", outcome: Outcome::Ok,
-            detail: format!("reply len={} payload={}\ndecode: {}\n{}", resp.payload.len(), short(&resp.payload), crate::status::power_reply("PWRON", &resp.payload).unwrap_or_default(), summarize_inbox(&mut s.c)) },
+    let status_of = |resp: &crate::edb::Edb| crate::status::RespHead::decode(&resp.payload).map(|h| h.status);
+    let r = match s.power_on_raw() {
+        Ok(resp) => {
+            let st = status_of(&resp);
+            StepResult { id: "S7a", title: "PWRON 0x3101", confidence: "medium-high [CODE ec/len/layout; DATA 0.2.3: status 0 after ~5.5 s]",
+                outcome: if st == Some(0) { Outcome::Ok } else { Outcome::Failed },
+                detail: format!("reply len={} payload={}\ndecode: {}\n{}", resp.payload.len(), short(&resp.payload), crate::status::power_reply("PWRON", &resp.payload).unwrap_or_default(), summarize_inbox(&mut s.c)) }
+        }
         Err(e) => StepResult { id: "S7a", title: "PWRON 0x3101", confidence: "medium", outcome: Outcome::Failed, detail: format!("{e:?}\n{}", summarize_inbox(&mut s.c)) },
     };
     let ok = r.outcome == Outcome::Ok; push(r, &mut out);
     if ok {
-        let r = match s.initialize(None) {
-            Ok(resp) => StepResult { id: "S7b", title: "INITIALIZE 0x3102", confidence: "medium-low [ESTIMATE zero payload]", outcome: Outcome::Ok,
-                detail: format!("reply len={} payload={}\ndecode: {}\n{}", resp.payload.len(), short(&resp.payload), crate::status::power_reply("INITIALIZE", &resp.payload).unwrap_or_default(), summarize_inbox(&mut s.c)) },
+        let r = match s.initialize_raw(Some(&o.scan)) {
+            Ok(resp) => {
+                let _ = s.c.listen(o.followup_ms); // indications that follow the reply (b105, b129)
+                let st = status_of(&resp);
+                let mut detail = format!("reply len={} payload={}\ndecode: {}\n", resp.payload.len(), short(&resp.payload), crate::status::power_reply("INITIALIZE", &resp.payload).unwrap_or_default());
+                for u in &s.c.uploads {
+                    detail += &format!("scanner UPLOAD serviced: '{}' {} bytes, reply status {}{}{}\n", u.name, u.bytes.len(), u.status,
+                        u.saved.as_ref().map(|p| format!(", saved to {}", p.display())).unwrap_or_default(),
+                        u.error.as_ref().map(|e| format!(", error {e}")).unwrap_or_default());
+                }
+                for (sid, _did, ec_) in &s.c.unhandled_requests { detail += &format!("UNHANDLED scanner request {sid:04x} ec {ec_:04x} {} (not answered)\n", ec::name(*ec_)); }
+                if s.c.uploads.is_empty() && s.c.unhandled_requests.is_empty() { detail += "no scanner-initiated request was seen during INITIALIZE\n"; }
+                if st != Some(0) { detail += "INITIALIZE FAILED: status is not 0. On the 0.2.3 run this meant the scanner's file UPLOAD (0x3128) was not answered within its 15 s timer.\n"; }
+                detail += &summarize_inbox(&mut s.c);
+                StepResult { id: "S7b", title: "INITIALIZE 0x3102", confidence: "medium [CODE; DATA 0.2.3: needs the host to service UPLOAD 0x3128]",
+                    outcome: if st == Some(0) { Outcome::Ok } else { Outcome::Failed }, detail }
+            }
             Err(e) => StepResult { id: "S7b", title: "INITIALIZE 0x3102", confidence: "medium-low", outcome: Outcome::Failed, detail: format!("{e:?}\n{}", summarize_inbox(&mut s.c)) },
         };
         let ok2 = r.outcome == Outcome::Ok; push(r, &mut out);
-        if ok2 && o.prescan {
-            let cfg = crate::scanflow::QuickScanConfig::default();
-            let r = match s.prescan(&cfg, 1, true).and_then(|ind| s.fetch(&ind, &cfg, 60_000).map(|b| (ind, b))) {
-                Ok((ind, b)) => StepResult { id: "S8", title: "FIRST_PRESCAN 0x3112 + DTM pull", confidence: "low [ESTIMATE payload]", outcome: Outcome::Ok,
-                    detail: format!("indication {} len={}; block {} bytes, geometry {:?}", ec::name(ind.ec), ind.payload.len(), b.bytes.len(), b.geom) },
-                Err(e) => StepResult { id: "S8", title: "FIRST_PRESCAN 0x3112", confidence: "low", outcome: Outcome::Failed, detail: format!("{e:?}\n{}", summarize_inbox(&mut s.c)) },
-            };
-            push(r, &mut out);
+        if ok2 {
+            // S7c: read-only observation after INITIALIZE (state / film / messages), also the S8 preflight.
+            let mut cfg = o.scan.clone();
+            if !o.prescan { cfg.film_wait_ms = 0; }
+            let rd = s.observe_readiness(&cfg);
+            let ready = matches!(&rd, Ok(r) if r.ready_for_prescan()) || (o.scan.prescan_force && rd.is_ok());
+            let mut detail = String::new();
+            match &rd {
+                Ok(r) => { detail += &format!("{}\n", r.summary()); for n in &r.notes { detail += &format!("{n}\n"); } }
+                Err(e) => detail += &format!("{e:?}\n"),
+            }
+            if o.prescan && !ready { detail += "S8 preconditions NOT met: no carrier status and no film indication. Check carrier attached / film loaded (README_HARDWARE_TEST S8); --prescan-force overrides.\n"; }
+            if o.scan.prescan_force { detail += "--prescan-force given: S8 runs even without a carrier/film report\n"; }
+            detail += &summarize_inbox(&mut s.c);
+            push(StepResult { id: "S7c", title: "after INITIALIZE: watch state / carrier / film (read-only)", confidence: "medium [CODE b105/b11e layouts]",
+                outcome: if rd.is_err() { Outcome::Failed } else if ready || !o.prescan { Outcome::Ok } else { Outcome::Partial }, detail }, &mut out);
+            if !o.prescan {
+                push(StepResult { id: "S8", title: "prescan", confidence: "n/a", outcome: Outcome::Skipped, detail: "not sent: needs --prescan (see README_HARDWARE_TEST S8)".into() }, &mut out);
+            } else if !ready {
+                push(StepResult { id: "S8", title: "prescan", confidence: "n/a", outcome: Outcome::Skipped,
+                    detail: "not sent: after INITIALIZE the scanner reported neither a carrier status nor a film indication (see S7c)".into() }, &mut out);
+            } else {
+                let fast = o.scan.prescan_kind.fast_for(1);
+                let title = if fast { "FIRST_PRESCAN 0x3112 frame 1 + DTM image pull" } else { "PRESCAN 0x310c frame 1 + DTM image pull" };
+                let r = match s.prescan(&o.scan, 1, fast) {
+                    Ok(ind) => {
+                        let comp = crate::prescan::Completion::decode(ind.ec, &ind.payload).map(|c| c.describe()).unwrap_or_else(|| format!("{} len {}", ec::name(ind.ec), ind.payload.len()));
+                        match s.fetch(&ind, &o.scan, 60_000) {
+                            Ok(b) => {
+                                let dir = o.out_dir.clone().or_else(|| s.c.log.path().and_then(|p| p.parent().map(|d| d.to_path_buf()))).unwrap_or_else(|| ".".into());
+                                let saved = crate::upload::save(&dir, &format!("prescan_F01_tag{:08x}.bin", b.tag), &b.bytes).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("not saved: {e}"));
+                                StepResult { id: "S8", title, confidence: "low [CODE tag area; ESTIMATE payload]", outcome: Outcome::Ok,
+                                    detail: format!("{comp}\nblock {} bytes saved as {saved}; geometry {:?}\n{}", b.bytes.len(), b.geom, summarize_inbox(&mut s.c)) }
+                            }
+                            Err(e) => StepResult { id: "S8", title, confidence: "low", outcome: Outcome::Partial,
+                                detail: format!("prescan completed but the image pull failed: {e:?}\n{comp}\n{}", summarize_inbox(&mut s.c)) },
+                        }
+                    }
+                    Err(e) => StepResult { id: "S8", title, confidence: "low", outcome: Outcome::Failed, detail: format!("{e:?}\n{}", summarize_inbox(&mut s.c)) },
+                };
+                push(r, &mut out);
+            }
         }
     }
     finish(out, on_step)

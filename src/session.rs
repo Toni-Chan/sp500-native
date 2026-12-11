@@ -4,7 +4,7 @@ use crate::edb::{self, Edb};
 use crate::lch::{self, LchHeader, LchType, Wire};
 use crate::safety::Policy;
 use crate::transport::{Pipe, Transport};
-use crate::{ec, ids, Error, Result};
+use crate::{dtm, ec, ids, Error, Result};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -120,7 +120,26 @@ pub struct EdbClient<T: Transport> {
     pub loader_query: crate::nn::LoaderQuery,
     /// Scanner lch sequence number of the first scanner message seen (continues across host sessions) [DATA].
     pub scanner_seq: Option<u8>,
+    /// Directory for files the scanner uploads (0x3128). Default: the directory of the capture log.
+    pub upload_dir: Option<std::path::PathBuf>,
+    /// Files received through scanner-initiated UPLOADs: (scanner file name, bytes, saved path, reply status).
+    pub uploads: Vec<UploadRecord>,
+    /// Scanner-initiated requests we could not service (loudly logged, delivered to the inbox).
+    pub unhandled_requests: Vec<(u16, u16, u16)>,
+    /// State-relevant indications (0xb105, 0xb11e/0xb11f, 0xb129/0xb12a) in arrival order, kept even after
+    /// `inbox` is drained, so the post-INITIALIZE readiness check sees everything. Capped at 64.
+    pub state_history: Vec<Edb>,
+    /// First 4 bytes of the PWRON reply +8 (= the unit serial): equals the first 4 bytes
+    /// of the ID file [CODE fw Gsgb_SendSpRes_PWRON]; used as a cross-check of the upload.
+    pub unit_id4: Option<[u8; 4]>,
+    /// How long to wait for the DTM data block of a scanner UPLOAD (the firmware's own timer is 15 s).
+    pub upload_timeout_ms: u32,
+    dtm_txid: u32,
 }
+
+#[derive(Debug, Clone)]
+pub struct UploadRecord { pub name: String, pub bytes: Vec<u8>, pub saved: Option<std::path::PathBuf>, pub status: u32, pub error: Option<String> }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoaderOutcome { Info(crate::nn::LoaderInfo), NoRoute, NoAnswer }
 
@@ -128,7 +147,8 @@ impl<T: Transport> EdbClient<T> {
     pub fn new(t: T) -> Self { Self::with(t, Policy { allow_hw: true, dry_run: false, allow_boot: true }, CaptureLog::memory()) }
     pub fn with(t: T, policy: Policy, log: CaptureLog) -> Self {
         Self { link: LchLink::new(t), inbox: VecDeque::new(), sid: ids::oid::PC_SCANMAIN, policy, log,
-               remote_oids: vec![], local_oids: vec![ids::oid::PC_SCANMAIN], send_errors: vec![], unanswered_resolves: Default::default(), loader_query: Default::default(), scanner_seq: None }
+               remote_oids: vec![], local_oids: vec![ids::oid::PC_SCANMAIN], send_errors: vec![], unanswered_resolves: Default::default(), loader_query: Default::default(), scanner_seq: None,
+               upload_dir: None, uploads: vec![], unhandled_requests: vec![], state_history: vec![], unit_id4: None, upload_timeout_ms: 12_000, dtm_txid: 1 }
     }
 
     fn raw_send(&mut self, e: Edb) -> Result<()> {
@@ -182,7 +202,7 @@ impl<T: Transport> EdbClient<T> {
                         let n = self.unanswered_resolves.entry(o).or_insert(0);
                         *n += 1;
                         if *n == 1 || *n % 10 == 0 {
-                            let why = if o == crate::nn::pc::RTCSRV { "PC RTC master; the scanner's rtcsrv slave polls for it to sync its clock. Not provided by sp500-native (harmless)" }
+                            let why = if o == 0x3800 { "0x3800 is a PC-side object id: the constant is the message source id built inside Ez2Pc2App.exe (a separate Fujifilm PC process), so it is probably that helper's object; the scanner asks for it during PWRON (4x, 1 s apart on the 0.2.3 run) and PWRON still returned status 0, so it is not required to power on. Not provided by sp500-native [CODE constant; role UNKNOWN]" } else if o == crate::nn::pc::RTCSRV { "PC RTC master; the scanner's rtcsrv slave polls for it to sync its clock. Not provided by sp500-native (harmless)" }
                                       else if (0x1000..0x2000).contains(&o) { "a legacy PC-side object we do not implement" } else { "not a host object" };
                             self.log.note(format!("scanner asks route for {o:04x} ({}) x{n}: not answered - {why}", crate::nn::name(o)));
                         }
@@ -215,8 +235,103 @@ impl<T: Transport> EdbClient<T> {
             let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
             if left == 0 { return Err(Error::Timeout); }
             let e = Edb::decode(&self.link.recv_timeout(ids::lch_index::EDB, left)?)?;
-            if !self.infra(&e)? { return Ok(e); }
+            if self.infra(&e)? { continue; }
+            if self.service(&e)? { continue; }
+            if matches!(e.ec, 0xb105 | 0xb11e | 0xb11f | 0xb129 | 0xb12a) {
+                if self.state_history.len() >= 64 { self.state_history.remove(0); }
+                self.state_history.push(e.clone());
+            }
+            return Ok(e);
         }
+    }
+
+    /// Next DTM transaction id (shared by every DTM user so ids never collide).
+    pub fn next_dtm_tx(&mut self) -> u32 { let t = self.dtm_txid; self.dtm_txid = self.dtm_txid.wrapping_add(1); t }
+
+    /// Read one block through DTM and release it: type 4 on lch 1 -> block on lch 2 -> type 6 -> type 5.
+    /// Message layouts [CODE] Ez2DtmApp FUN_00401d40 + fw GDTM_DataReadReqFunc/EvtFunc; the sequence has
+    /// **not** been verified on hardware. A missing/odd type-5 answer is logged, not fatal, once the data arrived.
+    pub fn dtm_read_block(&mut self, tag: u32, size: u32, nblocks: u32, flag: u32, timeout_ms: u32) -> Result<Vec<u8>> {
+        let tx = self.next_dtm_tx();
+        self.log.note(format!("DTM read request: tx {tx} tag {tag:#010x} size {size:#x} blocks {nblocks} flag {flag} -> lch1; data expected on lch2"));
+        self.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, size, nblocks, 0, flag))?;
+        let data = self.link.recv_timeout(ids::lch_index::DTM_DATA_LOW, timeout_ms)?;
+        self.log.note(format!("DTM data block received on lch2: {} bytes (requested {size})", data.len()));
+        self.link.send(ids::lch_index::DTM_CTRL, &dtm::release_req(tx, tag, nblocks, 0))?;
+        match self.link.recv_timeout(ids::lch_index::DTM_CTRL, 3000) {
+            Ok(b) => {
+                let w = dtm::decode(&b);
+                let ok = w.first() == Some(&5) && w.get(1) == Some(&tx) && w.get(2) == Some(&0);
+                self.log.note(format!("DTM release answer words {w:x?}: {}", if ok { "type 5, same tx, status 0 = OK" } else { "NOT the expected {5, tx, 0, ..}" }));
+            }
+            Err(Error::Timeout) => self.log.note("DTM: no type-5 answer after the release within 3 s (data was received)"),
+            Err(e) => return Err(e),
+        }
+        Ok(data)
+    }
+
+    /// Scanner-initiated requests. Returns true if consumed.
+    /// * 0x3128 UPLOAD: fetch the block through DTM, save it, answer 0x7128 (see `upload.rs`).
+    /// * any other request from a scanner application object: log loudly, remember it, and leave it in
+    ///   the inbox. No generic "not supported" reply is sent: no such reply exists for arbitrary ECs [CODE],
+    ///   and an invented reply could confuse the firmware state machine.
+    fn service(&mut self, e: &Edb) -> Result<bool> {
+        if e.ec == ec::UPLOAD && e.sid == ids::oid::GMB_MAIN {
+            self.handle_upload(e)?;
+            return Ok(true);
+        }
+        if e.ec & 0xc000 == 0 && (0x3000..0x4000).contains(&e.sid) && e.did == self.sid {
+            self.log.err(format!("!!! UNHANDLED scanner-initiated request {:04x}->{:04x} ec={:04x} {} len={} payload {}  (not answered; the scanner may be waiting for a reply)",
+                e.sid, e.did, e.ec, ec::name(e.ec), e.payload.len(), crate::capture::hex(&e.payload)));
+            self.unhandled_requests.push((e.sid, e.did, e.ec));
+        }
+        Ok(false)
+    }
+
+    fn handle_upload(&mut self, e: &Edb) -> Result<()> {
+        use crate::upload::{self, UploadReq};
+        let Some(rq) = UploadReq::decode(&e.payload) else {
+            self.log.err(format!("!!! UPLOAD request too short ({} bytes, need {}): {}", e.payload.len(), upload::REQ_LEN, crate::capture::hex(&e.payload)));
+            self.unhandled_requests.push((e.sid, e.did, e.ec));
+            return Ok(());
+        };
+        self.log.note(format!("*** {}", rq.describe()));
+        if self.policy.dry_run {
+            self.log.note("DRY-RUN: not fetching or answering the UPLOAD request");
+            return Ok(());
+        }
+        let mut rec = UploadRecord { name: rq.filename.clone(), bytes: vec![], saved: None, status: 1, error: None };
+        let timeout = self.upload_timeout_ms;
+        match self.dtm_read_block(rq.tag, rq.size, rq.count.max(1), 1, timeout) {
+            Ok(b) => {
+                if b.len() != rq.size as usize { self.log.note(format!("WARNING: received {} bytes, announced {}", b.len(), rq.size)); }
+                if b.is_empty() { rec.error = Some("empty block".into()); } else { rec.status = 0; rec.bytes = b; }
+            }
+            Err(err) => { rec.error = Some(format!("{err:?}")); self.log.err(format!("UPLOAD: DTM read failed: {err:?}")); }
+        }
+        if rec.status == 0 {
+            let dir = self.upload_dir.clone().or_else(|| self.log.path().and_then(|p| p.parent().map(|d| d.to_path_buf())));
+            match dir {
+                Some(d) => match upload::save(&d, &rq.filename, &rec.bytes) {
+                    Ok(p) => { self.log.note(format!("UPLOAD saved {} bytes to {} (unit-specific data: do not commit or share)", rec.bytes.len(), p.display())); rec.saved = Some(p); }
+                    Err(err) => { self.log.err(format!("UPLOAD: could not save file: {err}")); rec.error = Some(format!("save failed: {err}")); rec.status = 1; }
+                },
+                None => self.log.note("UPLOAD: no log directory configured; file kept in memory only"),
+            }
+            for l in upload::idfile_summary(&rec.bytes) { self.log.note(format!("UPLOAD file summary: {l}")); }
+            if let (Some(id4), true) = (self.unit_id4, rec.bytes.len() >= 4) {
+                let same = rec.bytes[..4] == id4;
+                self.log.note(format!("UPLOAD cross-check: file starts with {} and the PWRON reply carried {}: {}",
+                    crate::capture::hex(&rec.bytes[..4]), crate::capture::hex(&id4), if same { "same bytes (consistent)" } else { "DIFFERENT" }));
+            }
+            self.log.note(format!("UPLOAD hex dump of {} ({} bytes):", rq.filename, rec.bytes.len()));
+            for l in upload::hexdump(&rec.bytes) { self.log.note(format!("UPLOAD-HEX {l}")); }
+        }
+        let reply = rq.reply(rec.status);
+        self.log.note(format!("answering: {}", upload::describe_reply(&reply).unwrap_or_default()));
+        self.send(e.sid, edb::response_ec(ec::UPLOAD), reply)?;
+        self.uploads.push(rec);
+        Ok(())
     }
     pub fn recv(&mut self) -> Result<Edb> { self.recv_timeout(self.link.msg_timeout_ms) }
 

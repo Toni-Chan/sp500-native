@@ -44,3 +44,4 @@ fw_ppc*
 sp500-logs/
 scans/
 *.log
+upload-*

@@ -1,0 +1,8 @@
+# Example for `sp500-probe --payload-file payloads_example.txt` (re-created in 0.2.4; the original example file
+# of the 0.2.3 package was lost when the release folder was rebuilt - it only illustrated the format).
+# One request payload per line: <ec hex> <payload hex bytes>. '#' starts a comment.
+# The payload must be the complete EDB payload exactly as captured from the XP software on the wire
+# (it starts with src oid 0x3101 and dst oid 0x3201). Values below are NOT captured data.
+#
+# INITIALIZE 0x3102 (0x24 bytes): oids + 32 parameter bytes (ScanMain fills them from PintOffset and a control-board file)
+3102  3101 3201  00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000

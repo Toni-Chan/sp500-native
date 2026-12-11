@@ -366,3 +366,179 @@ fn hw_0_2_2_ordered_replay_keeps_replies_for_their_requests() {
     let sent2 = host_edbs(&s2.c.link.t.written);
     assert!(!sent2.iter().any(|e| matches!(e.ec, ec::LDR_1077 | ec::PWRON | ec::INITIALIZE)), "read-only after reconnect");
 }
+
+// ---------------------------------------------------------------- 0.2.3 run: PWRON ok, INITIALIZE failed (UPLOAD never answered)
+
+/// The 4 id bytes (= unit serial) the unit put in its PWRON reply in a recorded log. Read from the log at
+/// test time so that no unit value is stored in this repository.
+fn pwron_id4(text: &str) -> [u8; 4] {
+    let a = replay::analyse(text);
+    let r = a.scanner_edbs.iter().find(|(_, e)| e.ec == 0x7101).map(|(_, e)| e.clone()).expect("0x7101 in log");
+    [r.payload[8], r.payload[9], r.payload[10], r.payload[11]]
+}
+fn hex4(b: [u8; 4]) -> String { b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ") }
+
+/// Synthetic stand-in for the unit ID file (layout-correct, made-up values) carrying the id bytes the
+/// unit put in its PWRON reply. The real file is unit-specific data and is never stored in this repository.
+fn fake_idfile(text: &str) -> Vec<u8> {
+    let mut v = sp500_core::idfile::synthetic();
+    v[..4].copy_from_slice(&pwron_id4(text));
+    v
+}
+
+#[test]
+fn hw_0_2_3_log_decodes_pwron_state_upload_and_failure() {
+    let Some(text) = data("hw_run_0.2.3_allowhw.log") else { eprintln!("skipped"); return; };
+    let a = replay::analyse(&text);
+    let j = a.lines.join("\n");
+    // PWRON reply: id bytes + seven zero version strings (layout fixed in 0.2.4: strings start at +0x14)
+    assert!(j.contains(&format!("unit id bytes (= start of the ID file) {}", hex4(pwron_id4(&text)))), "{j}");
+    assert!(j.contains("version numbers [0000000, 0000000, 0000000, 0000000, 0000000, 0000000, 0000000]"), "{j}");
+    // IND_STATE
+    assert!(j.contains("gmb state 1 = after PWRON") && j.contains("carrier block all zero"), "{j}");
+    // scanner-initiated UPLOAD
+    let up = a.scanner_edbs.iter().find(|(_, e)| e.ec == ec::UPLOAD).map(|(_, e)| e.clone()).expect("3128 in log");
+    let rq = sp500_core::upload::UploadReq::decode(&up.payload).unwrap();
+    assert_eq!((rq.filename.as_str(), rq.tag, rq.size, rq.size2, rq.count), ("Luke_U_idfile.bin", 0x0100_0001, 0x1bc8, 0x1bc8, 1));
+    assert!(j.contains("scanner wants the host to fetch file 'Luke_U_idfile.bin'"), "{j}");
+    // the failure: message 0x3210 and INITIALIZE status 1
+    assert!(j.contains("id 3210 - 0x3210 = seen on the 0.2.3 hardware run"), "{j}");
+    assert!(j.contains("INITIALIZE reply 3201->3101: status 1 = INITIALIZE FAILED"), "{j}");
+}
+
+#[test]
+fn hw_0_2_3_ordered_replay_host_services_the_upload() {
+    let Some(text) = data("hw_run_0.2.3_allowhw.log") else { eprintln!("skipped"); return; };
+    let dir = std::env::temp_dir().join(format!("sp500-upload-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blob = fake_idfile(&text);
+    let t = replay::DtmServer::new(replay::OrderedReplay::from_log(&text)).with_blob(0x0100_0001, blob.clone());
+    let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(t, pol, CaptureLog::memory()));
+    s.c.upload_dir = Some(dir.clone());
+    let o = ProbeOptions { listen_ms: 100, stage_wait_ms: 300, query_timeout_ms: 300, app_wait_ms: 300, allow_hw: true, followup_ms: 50, ..Default::default() };
+    let r = handshake::run(&mut s, &o, &mut |_| {});
+    let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+    // S7a OK; S7b is FAILED because the recorded 0x7102 says status 1 (history cannot change), and it says why
+    assert!(got.contains(&("S7a", Ok)), "{got:?}");
+    assert!(got.contains(&("S7b", Failed)), "INITIALIZE status 1 must be FAILED: {got:?}");
+    let s7b = r.iter().find(|x| x.id == "S7b").unwrap();
+    assert!(s7b.detail.contains("scanner UPLOAD serviced: 'Luke_U_idfile.bin' 7112 bytes, reply status 0"), "{}", s7b.detail);
+    assert!(s7b.detail.contains("INITIALIZE FAILED"), "{}", s7b.detail);
+    // the file was fetched through DTM exactly as ScanMain/Ez2DtmApp lay it out, and saved
+    let dtm_seen = &s.c.link.t.dtm_seen;
+    assert_eq!(dtm_seen.len(), 2, "{dtm_seen:x?}");
+    assert_eq!(dtm_seen[0][0], 4);
+    assert_eq!(&dtm_seen[0][2..], &[0, 0x18, 0x0100_0001, 0x1bc8, 1, 1, 2, 1]);
+    assert_eq!(dtm_seen[1][0], 6);
+    assert_eq!(&dtm_seen[1][2..], &[0, 0x10, 0x0100_0001, 1, 1, 2]);
+    assert_eq!(dtm_seen[0][1], dtm_seen[1][1], "same transaction id");
+    assert_eq!(s.c.uploads.len(), 1);
+    let saved = s.c.uploads[0].saved.clone().expect("saved");
+    assert!(saved.ends_with("upload-Luke_U_idfile.bin"), "{saved:?}");
+    assert_eq!(std::fs::read(&saved).unwrap(), blob);
+    // the host's 0x7128 reply: 44 bytes {3101, 3201, status 0, name[32], tag}
+    let sent = host_edbs(&s.c.link.t.inner.written);
+    let rep: Vec<_> = sent.iter().filter(|e| e.ec == 0x7128).collect();
+    assert_eq!(rep.len(), 1, "exactly one 0x7128 reply");
+    let p = &rep[0].payload;
+    assert_eq!((rep[0].sid, rep[0].did, p.len()), (0x3101, 0x3201, 0x2c));
+    assert_eq!(&p[..8], &[0x31, 0x01, 0x32, 0x01, 0, 0, 0, 0]);
+    assert_eq!(&p[8..25], b"Luke_U_idfile.bin");
+    assert!(p[25..40].iter().all(|&b| b == 0));
+    assert_eq!(&p[0x28..], &[0x01, 0, 0, 0x01]);
+    // order: the reply was sent after the UPLOAD request arrived, i.e. after INITIALIZE
+    let pos = |ec_: u16| sent.iter().position(|e| e.ec == ec_).unwrap();
+    assert!(pos(ec::INITIALIZE) < pos(0x7128));
+    // cross-check against the PWRON reply id bytes was logged as consistent
+    let log = s.c.log.lines().join("\n");
+    assert!(log.contains("same bytes (consistent)"), "{log}");
+    assert!(log.contains(&format!("UPLOAD-HEX 0000: {}", hex4(pwron_id4(&text)))), "hex dump in log");
+    assert!(s.c.unhandled_requests.is_empty(), "{:?}", s.c.unhandled_requests);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- 0.2.4 run: UPLOAD serviced, INITIALIZE OK
+
+fn fast_opts(prescan: bool) -> ProbeOptions {
+    let scan = scanflow::QuickScanConfig { settle_ms: 300, film_wait_ms: 300, ..Default::default() };
+    ProbeOptions { listen_ms: 100, stage_wait_ms: 300, query_timeout_ms: 300, app_wait_ms: 300, allow_hw: true, followup_ms: 50, prescan, scan, ..Default::default() }
+}
+
+#[test]
+fn hw_0_2_4_log_decodes_successful_initialize() {
+    let Some(text) = data("hw_run_0.2.4_b.log") else { eprintln!("skipped"); return; };
+    let a = replay::analyse(&text);
+    let j = a.lines.join("\n");
+    assert!(j.contains("PWRON reply 3201->3101: status 0 = OK"), "{j}");
+    assert!(j.contains("scanner wants the host to fetch file 'Luke_U_idfile.bin'"), "{j}");
+    assert!(j.contains("INITIALIZE reply 3201->3101: status 0 = OK"), "{j}");
+    // the host's DTM read and release are in the log, and the scanner's type 5 answer had status 0
+    assert!(text.contains("DTM words [4, 1, 0, 18, 1000001, 1bc8]"), "host DTM read recorded");
+    assert!(text.contains("DTM release answer words [5, 1, 0, 4, 2]: type 5, same tx, status 0 = OK"), "scanner type 5 status 0 recorded");
+    // the scanner never reported its carrier during this run [DATA]
+    assert!(j.contains("carrier block all zero"), "{j}");
+    // no film indication in this run
+    assert!(!a.scanner_edbs.iter().any(|(_, e)| e.ec == ec::IND_FILM_135 || e.ec == ec::IND_FILM_240));
+}
+
+#[test]
+fn hw_0_2_4_ordered_replay_initialize_ok_then_s8_gated() {
+    let Some(text) = data("hw_run_0.2.4_b.log") else { eprintln!("skipped"); return; };
+    for prescan in [false, true] {
+        let dir = std::env::temp_dir().join(format!("sp500-024-{}-{prescan}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = replay::DtmServer::new(replay::OrderedReplay::from_log(&text)).with_blob(0x0100_0001, fake_idfile(&text));
+        let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
+        let mut s = scanflow::Scanner::new(session::EdbClient::with(t, pol, CaptureLog::memory()));
+        s.c.upload_dir = Some(dir.clone());
+        let r = handshake::run(&mut s, &fast_opts(prescan), &mut |_| {});
+        let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+        assert!(got.contains(&("S7a", Ok)) && got.contains(&("S7b", Ok)), "{got:?}\n{}", r.iter().map(|x| format!("{} {}", x.id, x.detail)).collect::<Vec<_>>().join("\n"));
+        // S7c observes: no carrier report and no film -> with --prescan the step is PARTIAL and S8 is not sent
+        let s7c = r.iter().find(|x| x.id == "S7c").expect("S7c");
+        assert!(s7c.detail.contains("has not reported"), "{}", s7c.detail);
+        assert_eq!(s7c.outcome, if prescan { Partial } else { Ok });
+        let s8 = r.iter().find(|x| x.id == "S8").expect("S8");
+        assert_eq!(s8.outcome, Skipped, "{}", s8.detail);
+        let sent = host_edbs(&s.c.link.t.inner.written);
+        assert!(!sent.iter().any(|e| e.ec == ec::FIRST_PRESCAN_EXECUTION || e.ec == ec::PRESCAN_EXECUTION), "no prescan request may be sent");
+        // the saved upload decodes with the ID-file decoder (synthetic values)
+        let f = sp500_core::idfile::IdFile::decode(&std::fs::read(s.c.uploads[0].saved.as_ref().unwrap()).unwrap()).unwrap();
+        assert_eq!(f.serial.to_be_bytes(), pwron_id4(&text));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn mock_probe_prescan_pulls_the_block_named_in_the_tag_area() {
+    let dir = std::env::temp_dir().join(format!("sp500-mock-s8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(mock::MockScanner::app().with_upload_demo(), pol, CaptureLog::memory()));
+    s.c.upload_dir = Some(dir.clone());
+    let mut o = fast_opts(true);
+    o.out_dir = Some(dir.clone());
+    let r = handshake::run(&mut s, &o, &mut |_| {});
+    let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+    assert!(got.contains(&("S7b", Ok)) && got.contains(&("S7c", Ok)), "{got:?}");
+    let s8 = r.iter().find(|x| x.id == "S8").expect("S8");
+    assert_eq!(s8.outcome, Ok, "{}", s8.detail);
+    assert!(s8.detail.contains("area A: tag"), "{}", s8.detail);
+    let saved: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("upload-prescan_F01")).collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // same scanner without any carrier/film report: S8 is skipped, nothing is sent
+    let mut m = mock::MockScanner::app().with_upload_demo();
+    m.film_on_init = false;
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(m, pol, CaptureLog::memory()));
+    s.c.upload_dir = Some(dir.clone());
+    let r = handshake::run(&mut s, &fast_opts(true), &mut |_| {});
+    assert_eq!(r.iter().find(|x| x.id == "S8").unwrap().outcome, Skipped);
+    assert!(!s.c.link.t.prescan_order_nonempty());
+    // and the scan path refuses as well
+    let cfg = scanflow::QuickScanConfig { settle_ms: 100, film_wait_ms: 100, ..Default::default() };
+    match s.prescan_preflight(&cfg) { Err(Error::Refused(m)) => assert!(m.contains("not prescanning"), "{m}"), x => panic!("{x:?}") }
+    let _ = std::fs::remove_dir_all(&dir);
+}

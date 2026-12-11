@@ -38,6 +38,15 @@ pub mod geom {
     pub const FRAME: usize = 0x20;
 }
 
+/// MOCK-DEFINED image geometry inside the 280 opaque bytes of 0xb10e / 0xb115 (+0x4c..). The tag area
+/// (tag / size) of those indications is [CODE], see `prescan.rs`; the geometry position is not.
+pub mod pgeom {
+    pub const XSIZE: usize = 0x4c;
+    pub const YSIZE: usize = 0x50;
+    pub const DUMMY: usize = 0x54;
+    pub const PLANES: usize = 0x58;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilmType { ColorNeg, ColorPos, BwNeg }
 impl FilmType {
@@ -101,12 +110,18 @@ pub struct QuickScanConfig {
     pub geom_override: Option<PackInfo>,
     /// Payloads captured from the XP software: ec -> full payload (see `load_payload_file`).
     pub payloads: HashMap<u16, Vec<u8>>,
+    /// After INITIALIZE OK: listen this long (read-only) for state / film / message indications.
+    pub settle_ms: u32,
+    /// Then wait up to this long for a film indication (0xb11e / 0xb11f) or a carrier status report.
+    pub film_wait_ms: u32,
+    /// Prescan even if neither a film indication nor a carrier report was seen (default false).
+    pub prescan_force: bool,
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
         Self { carrier: Carrier::Strip135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, format: Format::Jpeg,
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
-               eject_at_end: false, geom_override: None, payloads: HashMap::new() }
+               eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false }
     }
 }
 
@@ -228,16 +243,44 @@ pub struct Block { pub bytes: Vec<u8>, pub geom: Option<PackInfo>, pub tag: u32 
 
 fn rd32(p: &[u8], o: usize) -> u32 { p.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]])).unwrap_or(0) }
 
+fn plausible_geom(pi: PackInfo) -> bool { pi.xsize > pi.dummy && pi.xsize % 3 == 0 && pi.xsize < 20000 && pi.ysize > 0 && pi.ysize < 20000 && (pi.planes == 3 || pi.planes == 4) }
+
+/// Geometry + tag at the MOCK-DEFINED `geom` offsets (fine-scan replies of the mock).
 pub fn geom_from(p: &[u8]) -> Option<(PackInfo, u32)> {
     let pi = PackInfo { xsize: rd32(p, geom::XSIZE) as usize, ysize: rd32(p, geom::YSIZE) as usize, dummy: rd32(p, geom::DUMMY) as usize, planes: rd32(p, geom::PLANES) as usize };
-    let ok = pi.xsize > pi.dummy && pi.xsize % 3 == 0 && pi.xsize < 20000 && pi.ysize > 0 && pi.ysize < 20000 && (pi.planes == 3 || pi.planes == 4);
-    ok.then_some((pi, rd32(p, geom::TAG)))
+    plausible_geom(pi).then_some((pi, rd32(p, geom::TAG)))
+}
+/// Geometry at the MOCK-DEFINED `pgeom` offsets of a prescan completion.
+pub fn pgeom_from(p: &[u8]) -> Option<PackInfo> {
+    let pi = PackInfo { xsize: rd32(p, pgeom::XSIZE) as usize, ysize: rd32(p, pgeom::YSIZE) as usize, dummy: rd32(p, pgeom::DUMMY) as usize, planes: rd32(p, pgeom::PLANES) as usize };
+    plausible_geom(pi).then_some(pi)
 }
 
-pub struct Scanner<T: Transport> { pub c: EdbClient<T>, txid: u32, pub film_seen: Option<u16> }
+/// What the scanner reported after INITIALIZE (read-only observation, see `Scanner::settle`).
+#[derive(Debug, Clone, Default)]
+pub struct Readiness {
+    /// gmb root state of the last 0xb105 (+0x38), if any arrived.
+    pub gmb_state: Option<u32>,
+    /// The carrier block of the last 0xb105 was not all zero.
+    pub carrier_reported: bool,
+    /// Film indication seen (0xb11e 135 / 0xb11f 240).
+    pub film: Option<u16>,
+    /// Decoded 0xb105 / 0xb129 / film lines, in order.
+    pub notes: Vec<String>,
+}
+impl Readiness {
+    pub fn ready_for_prescan(&self) -> bool { self.film.is_some() || self.carrier_reported }
+    pub fn summary(&self) -> String {
+        format!("gmb state {}; carrier {}; film {}", self.gmb_state.map(|s| s.to_string()).unwrap_or_else(|| "not reported".into()),
+            if self.carrier_reported { "reported a status" } else { "has not reported (carrier block all zero / no 0xb105)" },
+            self.film.map(|e| ec::name(e).to_string()).unwrap_or_else(|| "no film indication".into()))
+    }
+}
+
+pub struct Scanner<T: Transport> { pub c: EdbClient<T>, pub film_seen: Option<u16> }
 
 impl<T: Transport> Scanner<T> {
-    pub fn new(c: EdbClient<T>) -> Self { Self { c, txid: 1, film_seen: None } }
+    pub fn new(c: EdbClient<T>) -> Self { Self { c, film_seen: None } }
     fn o() -> (u16, u16) { (ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN) }
 
     fn payload(&self, cfg: Option<&QuickScanConfig>, ec_: u16, len: usize) -> Vec<u8> {
@@ -249,7 +292,10 @@ impl<T: Transport> Scanner<T> {
     fn req(&mut self, ec_: u16, payload: Vec<u8>, timeout_ms: u32) -> Result<Edb> {
         let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec_, payload, timeout_ms)?;
         let st = rd32(&r.payload, 4);
-        if st != 0 { self.c.log.note(format!("{} returned result {st:#x} (meaning UNKNOWN; 0 assumed OK [ESTIMATE])", ec::name(r.ec))); }
+        if st != 0 {
+            let why = if r.ec == 0x7102 { "INITIALIZE FAILED (hardware 0.2.3: the scanner's UPLOAD 0x3128 was not answered in time)" } else { "meaning UNKNOWN; non-zero is treated as an error" };
+            self.c.log.note(format!("{} returned result {st:#x}: {why}", ec::name(r.ec)));
+        }
         Ok(r)
     }
 
@@ -260,8 +306,20 @@ impl<T: Transport> Scanner<T> {
         let _ = self.c.listen(1500)?;
         Ok(self.c.remote_oids.contains(&ids::oid::GMB_MAIN))
     }
-    pub fn power_on(&mut self) -> Result<Edb> { let p = self.payload(None, ec::PWRON, 4); self.req(ec::PWRON, p, 60_000) }
-    pub fn initialize(&mut self, cfg: Option<&QuickScanConfig>) -> Result<Edb> { let p = self.payload(cfg, ec::INITIALIZE, 0x24); self.req(ec::INITIALIZE, p, 60_000) }
+    /// PWRON; returns the reply whatever its status (callers decode it). While waiting, scanner-initiated
+    /// requests (0x3128 UPLOAD) are serviced by the session.
+    pub fn power_on_raw(&mut self) -> Result<Edb> {
+        let p = self.payload(None, ec::PWRON, 4);
+        let r = self.req(ec::PWRON, p, 60_000)?;
+        if r.payload.len() >= 12 { self.c.unit_id4 = Some([r.payload[8], r.payload[9], r.payload[10], r.payload[11]]); }
+        Ok(r)
+    }
+    pub fn initialize_raw(&mut self, cfg: Option<&QuickScanConfig>) -> Result<Edb> { let p = self.payload(cfg, ec::INITIALIZE, 0x24); self.req(ec::INITIALIZE, p, 60_000) }
+    /// PWRON; a non-zero status is an error (`Error::Device(status)`) [0 = OK: CODE; hardware 0.2.3: PWRON 0].
+    pub fn power_on(&mut self) -> Result<Edb> { let r = self.power_on_raw()?; Self::ok_status(r) }
+    /// INITIALIZE; status 1 = failed (hardware 0.2.3: the scanner's UPLOAD was not serviced) -> `Error::Device(1)`.
+    pub fn initialize(&mut self, cfg: Option<&QuickScanConfig>) -> Result<Edb> { let r = self.initialize_raw(cfg)?; Self::ok_status(r) }
+    fn ok_status(r: Edb) -> Result<Edb> { match rd32(&r.payload, 4) { 0 => Ok(r), st => Err(Error::Device(st)) } }
 
     /// Wait for a film indication (0xb11e 135 / 0xb11f 240). Returns the ec seen.
     pub fn wait_film(&mut self, ms: u32) -> Result<Option<u16>> {
@@ -278,11 +336,79 @@ impl<T: Transport> Scanner<T> {
 
     /// Prescan one frame; returns the completion indication (0xb10e / 0xb115).
     pub fn prescan(&mut self, cfg: &QuickScanConfig, frame: u32, fast: bool) -> Result<Edb> {
-        let (ec_, len, ind) = if fast { (ec::FIRST_PRESCAN_EXECUTION, 0xd4, ec::IND_FIRST_PRESCAN_COMPLETION) } else { (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION) };
+        let (ec_, len, ind, cancel) = if fast { (ec::FIRST_PRESCAN_EXECUTION, 0xd4, ec::IND_FIRST_PRESCAN_COMPLETION, ec::FIRST_PRESCAN_CANCEL) } else { (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, ec::PRESCAN_CANCEL) };
         let mut p = self.payload(Some(cfg), ec_, len);
-        if !cfg.payloads.contains_key(&ec_) && p.len() >= 8 { p[4..8].copy_from_slice(&frame.to_be_bytes()); } // MOCK-DEFINED frame field
-        self.req(ec_, p, 120_000)?;
-        self.wait_ec(ind, 120_000)
+        if !cfg.payloads.contains_key(&ec_) && p.len() >= 8 { p[4..8].copy_from_slice(&frame.to_be_bytes()); } // PRESCAN +0x04 = cond[0] (frame/job id) [ESTIMATE]
+        let r = self.req(ec_, p, 120_000)?;
+        let st = rd32(&r.payload, 4);
+        if st != 0 {
+            // error-responder reply (status 1, a 0xb129 0x3201 message follows): the request was not accepted in this state
+            self.c.log.note(format!("{} refused with status {st}: no prescan was started (nothing to cancel)", ec::name(ec_)));
+            return Err(Error::Device(st));
+        }
+        match self.wait_ec(ind, 120_000) {
+            Ok(e) => Ok(e),
+            Err(e) => {
+                // Safe abort: ask the firmware to cancel the running prescan [CODE ec; effect ESTIMATE].
+                self.c.log.note(format!("no {} within 120 s ({e:?}): sending {} to stop the prescan", ec::name(ind), ec::name(cancel)));
+                let cp = self.payload(None, cancel, 4);
+                match self.c.request_timeout(ids::oid::GMB_MAIN, cancel, cp, 10_000) {
+                    Ok(r) => self.c.log.note(format!("{} reply status {}", ec::name(cancel), rd32(&r.payload, 4))),
+                    Err(e2) => self.c.log.note(format!("{} failed: {e2:?}", ec::name(cancel))),
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Read-only: after INITIALIZE, collect state (0xb105), message (0xb129/0xb12a) and film (0xb11e/0xb11f)
+    /// indications for `ms`. Scanner requests (UPLOAD) keep being serviced by the session meanwhile.
+    pub fn settle(&mut self, ms: u32) -> Result<Readiness> {
+        let mut rd = Readiness::default();
+        let _ = self.c.listen(ms);
+        let evs: Vec<Edb> = self.c.state_history.clone();
+        for e in &evs { Self::note_readiness(&mut rd, e); }
+        if rd.film.is_some() { self.film_seen = rd.film; }
+        Ok(rd)
+    }
+    fn note_readiness(rd: &mut Readiness, e: &Edb) {
+        match e.ec {
+            ec::IND_STATE if e.payload.len() >= 0x44 => {
+                rd.gmb_state = Some(rd32(&e.payload, 0x38));
+                rd.carrier_reported = e.payload[4..0x20].iter().any(|&b| b != 0);
+                rd.notes.push(crate::status::ind_state(&e.payload).unwrap_or_default());
+            }
+            ec::IND_FILM_135 | ec::IND_FILM_240 => { rd.film = Some(e.ec); rd.notes.push(format!("{} payload {}", ec::name(e.ec), crate::capture::hex(&e.payload))); }
+            ec::IND_MSG_DISPLAY | ec::IND_MSG_CLEAR => rd.notes.push(crate::status::MsgDisplay::decode(&e.payload).map(|m| format!("{} {}", ec::name(e.ec), m.describe())).unwrap_or_default()),
+            _ => {}
+        }
+    }
+
+    /// The conservative gate before the first prescan: settle, then wait for film / carrier, and refuse
+    /// unless `cfg.prescan_force`. Nothing is sent.
+    pub fn prescan_preflight(&mut self, cfg: &QuickScanConfig) -> Result<Readiness> {
+        let rd = self.observe_readiness(cfg)?;
+        if !rd.ready_for_prescan() && !cfg.prescan_force {
+            return Err(Error::Refused(format!("not prescanning: {}. Check that the film carrier is attached and film is loaded (see README_HARDWARE_TEST S8); \
+                override with --prescan-force only if the carrier is known to be ready", rd.summary())));
+        }
+        Ok(rd)
+    }
+
+    /// Settle for `cfg.settle_ms`, then wait up to `cfg.film_wait_ms` for film / carrier. Read-only.
+    pub fn observe_readiness(&mut self, cfg: &QuickScanConfig) -> Result<Readiness> {
+        let mut rd = self.settle(cfg.settle_ms)?;
+        if !rd.ready_for_prescan() && cfg.film_wait_ms > 0 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(cfg.film_wait_ms as u64);
+            while !rd.ready_for_prescan() {
+                let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+                if left == 0 { break; }
+                match self.c.recv_timeout(left.min(250)) { Ok(e) => { Self::note_readiness(&mut rd, &e); self.c.inbox.push_back(e); }, Err(Error::Timeout) => {}, Err(e) => return Err(e) }
+            }
+            if rd.film.is_some() { self.film_seen = rd.film; }
+        }
+        self.c.log.note(format!("after INITIALIZE: {}", rd.summary()));
+        Ok(rd)
     }
 
     /// Fine scan one frame; returns the FINESCAN response (0x7110).
@@ -312,24 +438,54 @@ impl<T: Transport> Scanner<T> {
     /// Pull one image block through DTM. Message shapes follow Ez2DtmApp [CODE]; the values
     /// (tag, block index, channel 2) and the order type4 -> data -> type6 -> type5 are [ESTIMATE].
     /// Data already pushed on lch 2/3 without a request is accepted too.
-    pub fn pull_block(&mut self, tag: u32, timeout_ms: u32) -> Result<Vec<u8>> {
+    pub fn pull_block(&mut self, tag: u32, timeout_ms: u32) -> Result<Vec<u8>> { self.pull_block_sized(tag, 0, timeout_ms) }
+
+    /// `size` = block size in bytes: the firmware sends exactly that many bytes (and refuses a request
+    /// larger than its CMM block) [CODE fw GDTM_DataReadReqFunc]. 0 = unknown (images: [ESTIMATE]).
+    pub fn pull_block_sized(&mut self, tag: u32, size: u32, timeout_ms: u32) -> Result<Vec<u8>> {
         // Data that may already be waiting (unsolicited push).
         for ch in [ids::lch_index::DTM_DATA_LOW, ids::lch_index::DTM_DATA_HIGH] {
             if let Some(b) = self.c.link.take_pending(ch) { return Ok(b); }
         }
         let _ready = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 2000).ok(); // type 1 "ready", optional
-        let tx = self.txid; self.txid += 1;
-        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, 0, 0, 0, 0))?;
+        let tx = self.c.next_dtm_tx();
+        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, size, 1, 0, 1))?;
         let b = self.c.link.recv_timeout(ids::lch_index::DTM_DATA_LOW, timeout_ms)?;
-        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::encode(&[dtm::DtmType::PcRelease as u32, tx, 0, 0x10, tag, 0, 1, 2]))?;
+        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::release_req(tx, tag, 1, 0))?;
         let _ = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 2000); // type 5, optional
         Ok(b)
     }
 
+    /// Read block `block` of `nblocks` of CMM block `tag` (`size` bytes each) and release it.
+    pub fn pull_tagged(&mut self, tag: u32, size: u32, nblocks: u32, block: u32, timeout_ms: u32) -> Result<Vec<u8>> {
+        let _ready = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 500).ok(); // optional type 1
+        let tx = self.c.next_dtm_tx();
+        self.c.log.note(format!("DTM read: tx {tx} tag {tag:#010x} size {size} block {}/{nblocks}", block + 1));
+        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, size, nblocks, block, 1))?;
+        let b = self.c.link.recv_timeout(ids::lch_index::DTM_DATA_LOW, timeout_ms)?;
+        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::release_req(tx, tag, nblocks, block))?;
+        let _ = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 2000); // type 5
+        if b.len() as u32 != size { self.c.log.note(format!("DTM block: got {} bytes, requested {size}", b.len())); }
+        Ok(b)
+    }
+
+    /// Fetch the image belonging to a completion indication / scan reply.
+    /// 0xb10e / 0xb115: tag + size from the [CODE] tag area (see `prescan.rs`), all blocks.
+    /// Other replies: the MOCK-DEFINED `geom` offsets (size from the geometry) [ESTIMATE].
     pub fn fetch(&mut self, info: &Edb, cfg: &QuickScanConfig, timeout_ms: u32) -> Result<Block> {
+        if let Some(c) = crate::prescan::Completion::decode(info.ec, &info.payload) {
+            self.c.log.note(format!("prescan completion: {}", c.describe()));
+            let Some(a) = c.image_area() else { return Err(Error::Refused(format!("no image block announced: {}", c.describe()))); };
+            let n = a.nblocks.max(1);
+            let mut bytes = vec![];
+            for i in 0..n { bytes.extend(self.pull_tagged(a.tag, a.size, n, i, timeout_ms)?); }
+            let geom = cfg.geom_override.or(pgeom_from(&info.payload)).filter(|pi| bytes.len() >= pi.total_bytes());
+            return Ok(Block { bytes, geom, tag: a.tag });
+        }
         let g = geom_from(&info.payload);
         let tag = g.map(|x| x.1).unwrap_or(0);
-        let bytes = self.pull_block(tag, timeout_ms)?;
+        let size = g.map(|x| x.0.total_bytes() as u32).unwrap_or(0); // [ESTIMATE] block size = packed frame size
+        let bytes = self.pull_block_sized(tag, size, timeout_ms)?;
         let geom = cfg.geom_override.or(g.map(|x| x.0)).filter(|pi| bytes.len() >= pi.total_bytes());
         Ok(Block { bytes, geom, tag })
     }
@@ -356,10 +512,11 @@ pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh:
     s.power_on()?;
     emit(Event::Step("Initialize (INITIALIZE)".into()));
     s.initialize(Some(cfg))?;
-    match s.wait_film(5000)? {
-        Some(e) => emit(Event::Step(format!("Film detected ({})", ec::name(e)))),
-        None => emit(Event::Warn("No film indication seen within 5 s; continuing".into())),
-    }
+    emit(Event::Step(format!("Waiting for the scanner to report carrier / film (up to {} s)", (cfg.settle_ms + cfg.film_wait_ms) / 1000)));
+    let rd = s.prescan_preflight(cfg)?;
+    match rd.film { Some(e) => emit(Event::Step(format!("Film detected ({})", ec::name(e)))),
+                    None if rd.carrier_reported => emit(Event::Step("Carrier reported a status (no film indication yet)".into())),
+                    None => emit(Event::Warn("No film or carrier report; prescanning anyway because prescan_force is set".into())) }
     for frame in 1..=cfg.frames {
         if sh.0.lock().unwrap().cancel { emit(Event::Warn("Cancelled during prescan".into())); return Ok(()); }
         emit(Event::Step(format!("Prescan frame {frame}/{} (forward)", cfg.frames)));

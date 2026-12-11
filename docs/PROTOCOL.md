@@ -418,6 +418,153 @@ possible carrier homing cannot drag film; keep hands clear of the carrier. Abort
 after S5b (S5c/S6/S7 skipped). Use `probe --start-app` first (read-only otherwise), then
 `probe --allow-hw` once the scanner is in the APPLICATION stage.
 
+### 3.10 Hardware run of sp500-probe 0.2.3 (`probe --listen 5 --allow-hw`, Dec 2026) and the scanner's UPLOAD request [DATA + CODE]
+
+Observed on hardware [DATA] (log `tests/data/hw_run_0.2.3_allowhw.log`, not committed):
+
+| t (s) | Dir | Message | Notes |
+|---|---|---|---|
+| 9.574 | P→S | PWRON 0x3101 | 4-byte payload |
+| 9.6–12.7 | S→P | 0x9020 resolves for 0x1021 (many) and **0x3800 (4×, 1 s apart)** | not answered; PWRON still succeeded |
+| 15.042 | S→P | 0x7101 PWRON_RES, 76 B, **status 0** | after ~5.5 s |
+| 15.057 | P→S | INITIALIZE 0x3102 (36 B, zeros) | |
+| 20.651 | S→P | 0xb105 IND_STATE | gmb state 1, carrier block all zero, sk0 block `3301 3201 0001 0003 0 0 0001 0001 0 0 0 0` |
+| **37.727** | S→P | **0x3128 UPLOAD** 3201→3101 "Luke_U_idfile.bin" | **unanswered** |
+| 52.737 | S→P | 0xb129 message **0x3210** (exactly 15.0 s later), 0xb105, then **0x7102 status 1** | INITIALIZE failed |
+
+**Meaning [CODE unless marked].** The scanner firmware (`Gsgb_SendSpReq_UPLOAD` 0x770e8, called from the INITIALIZE action
+once its carrier / scan-engine sub-requests answered; the request came ~17 s after INITIALIZE [ESTIMATE: that is how long
+those sub-requests took]) asks the host to **fetch the unit's own ID file** and acknowledge it. Without the acknowledgement a
+15 s timer expires, the scanner reports 0xb129 0x3210 and answers INITIALIZE with status 1. The scanner then stays in gmb
+state 1 (both IND_STATE frames say 1). The 0.2.3 host simply ignored the request. 0.2.4 services it (below).
+
+**0x3128 UPLOAD request (S→P, 0x3c = 60 bytes)** [CODE fw 0x770e8; DATA layout confirmed]:
+
+| Offset | Size | Field | Observed |
+|---|---|---|---|
+| +0 | u16 | src (gmb_main) | 0x3201 |
+| +2 | u16 | dst (ScanMain) | 0x3101 |
+| +4 | char[32] | file name, NUL padded | `Luke_U_idfile.bin` |
+| +0x24 | u32 | CMM block descriptor word 0: **tag** | 0x01000001 |
+| +0x28 | u32 | word 1: size in bytes | 0x1bc8 = 7112 |
+| +0x2c | u32 | word 2 | 0x1bc8 |
+| +0x30 | u32 | word 3: block count | 1 |
+| +0x34, +0x38 | u32 | 0 | 0, 0 |
+
+The file data is **not** in this message. The firmware copied its own 0x1bc8-byte copy of the ID file (firmware global
+`DAT_0031bfe4 = 0x1bc8`) into a CMM block and passes the block descriptor. ScanMain (`CScnEvsUpDlListUpGm`, state machine
+`FUN_00450a70`) then:
+
+1. sends a DTM read job to Ez2DtmApp (`FUN_0044d770`; local message 0x48 bytes, copies tag, size, count, memory name),
+2. Ez2DtmApp (`FUN_00401bd0` / `FUN_00401d40`) performs, per block: **type 4 on lch 1** `{4, tx, 0, 0x18, tag, size, nblocks, 1, 2, flag}`
+   → reads `size` bytes from the data lch (**lch 2**, 180 s timeout) → **type 6 on lch 1** `{6, tx, 0, 0x10, tag, nblocks, 1, 2}`
+   → expects **type 5** `{5, tx, 0, ...}` from the scanner (fw `GDTM_DataReadReqFunc` 0x49a38 / `GDTM_DataReadEvtFunc` 0x49c40;
+   word 5 is the size the firmware compares with the block size, word 7 the 1-based block number, word 8 the data lch, 2 = low;
+   `flag` is 1 or 2, meaning UNKNOWN, 1 is sent),
+3. writes the file under the configured "LoadFilePath" (`FUN_0044e1e0`),
+4. replies **0x7128**, then (if the name is `Luke_U_idfile.bin`) hands the file to `CScnCnFileCtrlBoard`
+   (`FUN_00461f50`, `FUN_004620b0`), which accepts exactly 0x1bc8 bytes, byte-swaps big-endian fields (u32 at +0, +0x14, …;
+   u16 at +4, +0x18, … and 100 × 8-byte records at +0x38), validates them and writes per-unit tables to disk. What the fields
+   mean is UNKNOWN. The same class family also handles `SK1CTB23_IDFILE_U.BIN`, `SK2CLE23_IDFILE_U.BIN`, `SK3CPZ23_IDFILE_U.BIN`
+   and `SK4CCD23_IDFILE_U.BIN`; the file is also *downloaded* back in `CScnEvsUpDlListDlGm/DlPc` flows (ULEnd/DLEnd events, 0x3129–0x312c
+   codes) [CODE strings; flows not traced]. Nothing is known about whether the INITIALIZE parameter block (0x24 bytes from
+   `PintOffset` + a control-board file) is derived from it [ESTIMATE: likely].
+
+**0x7128 reply (P→S, 0x2c = 44 bytes)** [CODE ScanMain `FUN_0044dd90`]: `u16 0x3101 | u16 0x3201 | u32 status | char[32] file name (echo) | u32 tag`
+(status 0 = file stored; the firmware compares 17 name bytes and passes the status to its state machine).
+Sent by 0.2.4 after the block arrived and was saved.
+
+**Confidence.** 0x3128 layout: high (decoded, matches the 60-byte frame). 0x7128 layout: high [CODE]; whether the firmware wants
+exactly this echo of the name and the tag: medium-high. The DTM sequence (type 4 → data on lch 2 → type 6 → type 5): medium-high [CODE of both
+ends agree] but **never seen on hardware**; DTM data on lch 2 could still reveal framing surprises (large-message announce on lch 2, as
+the scanner uses the lch layer for it). If the block does not arrive in 12 s the host answers 0x7128 with status 1.
+
+**Other messages in this run.**
+- **0x7101 PWRON reply** [CODE fw 0x71168, offsets fixed in 0.2.4]: +0 src, +2 dst, +4 u32 status, **+8 four bytes = the first 4 bytes of the unit's
+  ID file** (= the unit serial, big-endian u32; value not recorded here, see docs/UNIT_IDFILE.md), +0xc u16 `ScanSS_Version` (0), then seven 8-byte `%07d` strings at +0x14, +0x1c, +0x24, +0x2c, +0x34, +0x3c, +0x44
+  (all `0000000`: sub-system version numbers not reported yet) [ESTIMATE meaning]. 0.2.3 mis-placed the strings; the decode is fixed.
+- **0xb105 IND_STATE** (0x44 bytes) [CODE fw 0x714d8]: +4 0x1c bytes carrier (CyMain) status block (**all zero** here), +0x20 0x18 bytes sk0 SKSTS block
+  (`3301 3201 0001 0003 …`), +0x38 u32 gmb root state (1), +0x3c/+0x40 two more state words (0). The carrier block being all zero in both frames means
+  CyMain had not reported a state; whether the carrier moved is UNKNOWN (the user heard nothing).
+- **0xb129 message 0x3210**: not one of the firmware's literal error codes (0x3201/05/06/08/09); the timing (15.0 s after the UPLOAD request) makes it the
+  upload/INITIALIZE timeout [ESTIMATE].
+- **0x3800** (resolved 4×, unanswered): not in the host oid table or the scanner's object list. In the PC software the constant 0x3800 is the source id of
+  messages built inside `Ez2Pc2App.exe` (a separate Fujifilm PC process; destination 0x3c01), so it is probably that helper's object [CODE constant, role UNKNOWN].
+  Harmless: PWRON returned 0.
+- **LED**. `Gsgb_SendSk_Led_STATE(index, state)` → sk0 `0xb38b {src,dst,c,a}` (fw 0x774f8). Seven priority slots (`LedLevel[7]`), the highest wins:
+  state 0 → off (a = 0), state 2 → (c=0, a=1), state 1 → (c=1, a=1), state 5 → (c=1, a=2), state 6 → (c=0, a=2). PWRON reply builder: `Led_STATE(1,0)`;
+  INITIALIZE start: `Led_STATE(0,2)` (colour/pattern 1 steady on); INITIALIZE reply builder: `Led_STATE(0,0)` (clear). So the front-panel/scan indicator changes at PWRON and
+  again at the INITIALIZE reply even when it failed. Which colour is "red" and what it meant before PWRON is UNKNOWN; "dark after the run" is consistent with
+  `Led_STATE(.,0)` having cleared every slot [ESTIMATE]. It is not a fault indication by itself.
+
+### 3.11 Hardware run of sp500-probe 0.2.4 (INITIALIZE OK) and the S8 prescan plan [DATA + CODE]
+
+**Runs (Dec 2026):**
+- `probe --start-app --listen 5`: the application started.
+- `probe --allow-hw`: S3–S7b all OK.
+
+Timeline of the second run [DATA], seconds from start:
+
+| t | dir | message |
+|---|---|---|
+| 9.56 | P→S | PWRON 0x3101 |
+| 9.66–12.69 | S→P | 0x9020 resolve for **0x3800**, four times about 1 s apart, **only during PWRON** (not answered; harmless) |
+| 15.03 | S→P | 0x7101 status 0; +8 = first 4 bytes of the ID file (the unit serial) |
+| 15.04 | P→S | INITIALIZE 0x3102 (32 zero parameter bytes) |
+| 20.63 | S→P | 0xb105: gmb state 1, carrier block all zero, sk0 block `3301 3201 0001 0003 0 0 0001 0001 0 0 0 0` |
+| 37.85 | S→P | **0x3128 UPLOAD** `Luke_U_idfile.bin`, 22.8 s after INITIALIZE |
+| 37.86 | P↔S | DTM type 4 → 7112 bytes on lch 2 → type 6 → type 5 status 0 (≈ 8 ms in total) |
+| 37.89 | P→S | 0x7128 status 0 |
+| 37.89 | S→P | 0xb105 (unchanged: state 1, carrier zero), then **0x7102 status 0** |
+
+Conclusions:
+- INITIALIZE completes as soon as the upload is acknowledged.
+- The carrier block of 0xb105 stayed zero throughout. Neither 0xb11e nor 0xb11f arrived, so the carrier had not reported a status or film by the end of INITIALIZE.
+- The firmware's only *request* to the PC is 0x3128 UPLOAD [CODE: the 0x3101-addressed `sedb` calls in the gmb firmware are the 0x71xx replies, the indications b105/b10e/b114/b115/b11e/b11f/b129/b12a, and 0x3128].
+- The firmware accepts only the name `Luke_U_idfile.bin` in 0x7128 (it compares 17 bytes; any other name gives result 8) [CODE fw 0x6b4xx].
+- So during a prescan no further UPLOAD/DOWNLOAD requests are expected from gmb. 0x3124/0x3125 (ScanMain's swap table) would come from the carrier or sk0, if ever. The session logs any unknown request loudly and does not answer it.
+
+**ID file:** decoded in docs/UNIT_IDFILE.md. INITIALIZE's 32 parameter bytes are `u32 A, u32 B, u32 ope[4], u32 flag, date`:
+- the firmware passes them to the scan engine (SK INIT 0x3302);
+- ScanMain echoes the unit's operation counters and setup date [CODE FUN_00463f90].
+
+The zero payload worked. After it the unit's counters were intact, but its SetDate reads zero, which may or may not come from the zero payload [ESTIMATE]. `--init-from-idfile <saved upload>` sends the ScanMain-style echo instead (opt-in).
+
+**Prescan completion and the image block [CODE]:**
+- 0xb10e and 0xb115 carry CMM **tag areas** of 7 u32, `{tag, blk+0xc, blk+4 = block size, blk+8, hdr+0x68, hdr+0x64, hdr+0x60}`:
+  - area A at +0x10 and area B at +0x2c;
+  - b115 adds area C at +0x174 and area D at +0x190;
+  - status at +4 (1 = tag lookup failed), frame at +0xc (−1/−2 = slots 98/99).
+- The DTM read must ask for exactly `blk+4` bytes; the firmware refuses a larger request (error 0x20130008) and sends nothing for size 0.
+- `blk+0xc` is very probably the number of blocks [ESTIMATE].
+- Image blocks are allocated as `ceil(x/3)*4*y*planes` bytes for the 3×10-bit packed modes [CODE Gsgb_GetGazoArea], which matches the SCcore input format.
+- The geometry (x, y) is in the firmware's block header, **not** in the indication. On the host it is still UNKNOWN: blocks are saved raw and decoded later with `--geom`.
+- 0x7110 (FINESCAN reply, 0x4c bytes) carries no tag area [CODE]. How the fine-scan image is announced is still open.
+
+**S8 plan (prescan of one frame):**
+
+1. Preconditions (operator):
+   - S7 passed on this power cycle.
+   - The **135 strip carrier (NC)** is attached and latched.
+   - A short negative strip (2–6 frames, emulsion side as the SP500 manual shows) is inserted until the carrier takes it.
+   - Hands clear. Stay at the machine.
+   - Know the abort: Ctrl+C, then the scanner's power switch. The carrier's eject button returns the film.
+2. Read-only watch after INITIALIZE (S7c, always with `--allow-hw`):
+   - listen 8 s (`--settle`), then wait up to 30 s (`--film-wait`) for a carrier status in 0xb105 or a film indication 0xb11e/0xb11f;
+   - every 0xb105 / 0xb129 / film indication is decoded into the step detail.
+3. Gate: with `--prescan`, S8 is sent **only** if S7c saw a carrier status or a film indication. Otherwise S8 is SKIPPED with the reason. `--prescan-force` overrides; it is not recommended for the first try.
+4. Request: FIRST_PRESCAN 0x3112 for frame 1 (0xd4 bytes; oids, frame at +4 [ESTIMATE], the rest zero unless `--payload-file` gives a captured payload).
+   - Reply 0x7112 status ≠ 0 means the error responder answered (0xb129 0x3201 follows). Nothing started, so S8 FAILED with no cancel needed.
+5. Wait up to 120 s for 0xb115 (0xb114 FIRST_BASEDENSITY may come first). On timeout, FIRST_PRESCAN_CANCEL 0x3113 is sent to stop the job (safe abort [CODE ec; effect ESTIMATE]).
+6. Image: decode the tag areas, then pull area A (or the first plausible one) with DTM: type 4 `{tag, size=blk+4, nblocks, block+1, 2, 1}` → lch 2 data → type 6 → type 5. Save it as `sp500-logs/upload-prescan_F01_tag<tag>.bin`.
+7. No eject and no further frames. The carrier keeps the film; press the carrier's eject button, or run the GUI later.
+
+Physical expectations [ESTIMATE]:
+- During the watch, the carrier may pull the inserted film to its start position, and a 0xb11e (DX code) may arrive.
+- During the prescan, the film moves forward one frame window, the LEDs flash R/G/B/IR in sequence, and the CCD fan runs. Expect roughly 5–20 s.
+- Then 0xb115 arrives and the block pull takes well under a second.
+- If nothing moves and only b129 messages arrive, the payload was rejected. That is harmless; send the log.
+
 ## 4. Initialisation and firmware download
 
 ### 4.1 Observed host sequence (ScanMain / Ez2LoaderPc) [CODE]
@@ -500,9 +647,9 @@ The **maintenance object** (0x3102 → 0x3201) has these ECs [CODE]: 0x312c, 0x3
 | ec | Name | Len | Layout [CODE] | Notes |
 |---|---|---|---|---|
 | 0xb105 | STATE | 0x44 | u16×4, bytes 8–0x13, u16×17 @0x14, u32×3 @0x38 | state broadcast |
-| 0xb10e | **PRESCAN_COMPLETION** | 0x188 | u32×18 @4; **bytes 0x4c–0x163 (280 bytes, opaque)**; u16 u16 @0x164; u32×6 @0x168; u16 u16 @0x184 | per‑frame prescan result |
+| 0xb10e | **PRESCAN_COMPLETION** | 0x188 | u32×18 @4; **bytes 0x4c–0x163 (280 bytes, opaque)**; u16 u16 @0x164; u32×6 @0x168; u16 u16 @0x184 | per‑frame prescan result; +4 status, +0xc frame, tag areas A @0x10 / B @0x2c (§3.11) [CODE] |
 | 0xb114 | FIRST_BASEDENSITY | 0x2c | u32×10 @4 | film base density [ESTIMATE on meaning]; compare ScanMain `dwBaseDensityR/G/B` + `Src` |
-| 0xb115 | FIRST_PRESCAN_COMPLETION | 0x1b4 | like 0xb10e, plus u32×17 @0x168 | |
+| 0xb115 | FIRST_PRESCAN_COMPLETION | 0x1b4 | like 0xb10e, plus u32×17 @0x168 | tag areas A @0x10, B @0x2c, C @0x174, D @0x190 (§3.11) [CODE] |
 | 0xb11e | FILM_135 | 8 | u16×4 | DX/135 film detected [ESTIMATE] |
 | 0xb11f | FILM_240 | 0x18 | u16 u16 u32 u32 u16×6 | IX240 magnetic info [ESTIMATE] |
 | 0xb129 / 0xb12a | MESSAGE display / clear | 8 | u16×4 | |
@@ -567,9 +714,9 @@ The **maintenance object** (0x3102 → 0x3201) has these ECs [CODE]: 0x312c, 0x3
 | 1 | S→P | 0x14 | fw GDTM_DataWriteReqFunc: {1, id, 0, 4, channel} | ready to receive (PC→scanner write) |
 | 2 | P→S | 0x1c | {2, txid, 0, 0xc, tag, x, 2} | open / announce transfer |
 | 3 | S→P | 0x14 | fw GDTM_DataWriteEvtFunc: {3, id, status, 4, x} | write complete |
-| 4 | P→S | 0x28 | {4, txid, 0, 0x18, tag, a, b, block+1, 2, c} | read block request |
+| 4 | P→S | 0x28 | {4, txid, 0, 0x18, tag, **size**, **nblocks**, block+1, 2, flag} (fields identified in 0.2.4, see §3.10) | read block request |
 | 5 | S→P | 0x14 | the PC waits for it after type 6 | read complete |
-| 6 | P→S | 0x20 | {6, txid, 0, 0x10, tag, a, block+1, 2} | release / commit block |
+| 6 | P→S | 0x20 | {6, txid, 0, 0x10, tag, **nblocks**, block+1, 2} | release / commit block (fw frees the CMM block when nblocks == block+1) |
 | 7 | P→S | 0x1c | {7, txid, 0, 0xc, a, b, c} | query; reply type 8, result at +0x14 |
 | 8 | S→P | 0x14 | reply to 7 | |
 | 10, 12 | S→P | 0x10 | | UNKNOWN |
