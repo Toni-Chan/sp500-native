@@ -248,6 +248,17 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
     }
     if !any { return finish(out, on_step); }
 
+    out.extend(run_s7(s, o, on_step));
+    finish(out, on_step)
+}
+
+/// S7 (PWRON, S7a2 carrier power-on, INITIALIZE, S7c, S7w) and S8 of [`run`], for a session whose
+/// S6 already answered. Used by `controller::ScannerController::prepare`. Returns the S7/S8 steps.
+/// The caller is responsible for the S6 precondition; the gates inside (allow_hw, dry-run, carrier
+/// link error, readiness) are the same as in [`run`].
+pub fn run_s7<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, on_step: &mut dyn FnMut(&StepResult)) -> Vec<StepResult> {
+    let mut out: Vec<StepResult> = vec![];
+    let mut push = |r: StepResult, out: &mut Vec<StepResult>| { on_step(&r); out.push(r); };
     // S7 power on / initialize
     if o.allow_hw && s.c.policy.dry_run {
         push(StepResult { id: "S7", title: "PWRON + INITIALIZE (moves carrier, lamp/LED)", confidence: "medium", outcome: Outcome::Skipped,
@@ -381,8 +392,9 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
             }
         }
     }
-    finish(out, on_step)
+    out
 }
+
 
 fn finish(out: Vec<StepResult>, _on: &mut dyn FnMut(&StepResult)) -> Vec<StepResult> { out }
 

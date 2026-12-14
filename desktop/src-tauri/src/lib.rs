@@ -29,6 +29,7 @@ pub fn run() {
             commands::cancel_roll,
             commands::reset_roll,
             commands::watch_scanner,
+            commands::prepare_scanner,
             commands::set_frame_adjust,
             commands::apply_adjust_to_remaining,
             commands::confirm_frame,

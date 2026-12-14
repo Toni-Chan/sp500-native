@@ -7,7 +7,8 @@
 use crate::imaging::{AdjustDto, AdjustMetricsDto};
 use serde::{Deserialize, Serialize};
 use sp500_core::capture::{CaptureLog, Logged};
-use sp500_core::handshake::{self, Outcome, ProbeOptions, StepResult};
+use sp500_core::controller::{Arming, ScannerController};
+use sp500_core::handshake::{Outcome, ProbeOptions, StepResult};
 use sp500_core::idfile::IdFile;
 use sp500_core::nn::Stage;
 use sp500_core::packed::Frame10;
@@ -25,7 +26,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
-pub type Dev = Scanner<Box<dyn Transport + Send>>;
+pub type Link = Box<dyn Transport + Send>;
+pub type Dev = ScannerController<Link>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -559,7 +561,7 @@ impl AppState {
         let _ = app.emit("sp500:snapshot", snap);
     }
 
-    pub fn extract_telemetry_from_scanner(inner: &mut BridgeInner, s: &Dev) {
+    pub fn extract_telemetry_from_scanner(inner: &mut BridgeInner, s: &Scanner<Link>) {
         inner.stage = s.c.evidence().stage();
         // Inspect state_history for latest carrier block, link errors, and film indications
         for e in &s.c.state_history {
@@ -706,7 +708,8 @@ impl AppState {
                         allow_boot,
                         ..Policy::read_only()
                     };
-                    let mut s = Scanner::new(EdbClient::with(t, pol, log.clone()));
+                    let arming = Arming { allow_hw: false, start_app: pol.allow_boot };
+                    let mut s = ScannerController::new(Scanner::new(EdbClient::with(t, pol, log.clone())), arming);
                     let o = ProbeOptions {
                         listen_ms: 900,
                         allow_hw: false,
@@ -714,14 +717,14 @@ impl AppState {
                         start_app: pol.allow_boot,
                         ..Default::default()
                     };
-                    let mut res = handshake::run(&mut s, &o, &mut |r| {
+                    let mut res = s.connect(&o, &mut |r| {
                         log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
                         let mut g = inner.lock().unwrap();
                         g.handshake_steps.push(StepResultDto::from(r));
                         g.status = format!("{}: {}", r.id, r.title);
                         drop(g);
                         let _ = app.emit("sp500:step", StepResultDto::from(r));
-                    });
+                    }).steps;
 
                     // Real USB reconnect after 0x1077 loader -> application jump
                     if backend == BackendKind::Usb
@@ -756,9 +759,9 @@ impl AppState {
                             state_for_auto.emit_snapshot(&app);
                             return;
                         };
-                        s = Scanner::new(EdbClient::with(t2, Policy::read_only(), log.clone()));
-                        res = handshake::run(
-                            &mut s,
+                        s = ScannerController::new(Scanner::new(EdbClient::with(t2, Policy::read_only(), log.clone())), arming);
+                        let first_len = res.len();
+                        res.extend(s.connect(
                             &ProbeOptions {
                                 start_app: false,
                                 ..o.clone()
@@ -768,7 +771,14 @@ impl AppState {
                                 let mut g = inner.lock().unwrap();
                                 g.handshake_steps.push(StepResultDto::from(r));
                             },
-                        );
+                        ).steps);
+                        // same rule as the CLI: S5c confirmed OK once the application is up after the reconnect
+                        let second = res[first_len..].to_vec();
+                        ScannerController::<Link>::confirm_start_app(&mut res[..first_len], &second, s.scanner.c.remote_oids.contains(&sp500_core::ids::oid::GMB_MAIN));
+                        {
+                            let mut g = inner.lock().unwrap();
+                            g.handshake_steps = res.iter().map(StepResultDto::from).collect();
+                        }
                     }
 
                     let ok = res.iter().any(|r| r.id == "S6" && r.outcome == Outcome::Ok);
@@ -777,10 +787,10 @@ impl AppState {
                         .map(|r| format!("{}:{}", r.id, r.outcome.tag()))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let stage = s.c.evidence().stage();
+                    let stage = s.scanner.c.evidence().stage();
                     {
                         let mut g = inner.lock().unwrap();
-                        Self::extract_telemetry_from_scanner(&mut g, &s);
+                        Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
                         if ok {
                             g.connected = true;
                             g.status = format!("Connected — Application ready ({summary})");
@@ -884,7 +894,9 @@ impl AppState {
                     g.status_kind = StatusKind::Error;
                 }
                 Some(s) => {
-                    s.c.policy.allow_hw = allow;
+                    // arming follows the Safety switch (mock counts as armed, as before)
+                    s.arming.allow_hw = allow;
+                    s.scanner.c.policy.allow_hw = allow;
                     let mut handle_event = |e: Event| {
                         let mut frame_ready: Option<u32> = None;
                         let mut auto_demo_frames: Option<u32> = None;
@@ -1016,20 +1028,21 @@ impl AppState {
                         state_ref.emit_snapshot(&app);
                     };
 
-                    let res = scanflow::prescan_roll(s, &cfg, &sh, &mut handle_event);
+                    let res = s.prescan_roll(&cfg, &sh, &mut handle_event);
                     // Pull fresh telemetry (Unit ID file uploaded during INITIALIZE + carrier state)
                     {
                         let mut g = inner.lock().unwrap();
-                        Self::extract_telemetry_from_scanner(&mut g, s);
+                        Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
                     }
                     state_ref.emit_snapshot(&app);
 
-                    let res = res.and_then(|_| scanflow::fine_worker(s, &cfg, &sh, &mut handle_event));
+                    let res = res.and_then(|_| s.fine_worker(&cfg, &sh, &mut handle_event));
                     if let Err(e) = res {
                         log.err(format!("scan stopped: {e:?}"));
                         handle_event(Event::Failed(format!("{e:?}")));
                     }
-                    s.c.policy.allow_hw = false;
+                    s.scanner.c.policy.allow_hw = false;
+                    s.arming.allow_hw = false;
                 }
             }
             {
@@ -1037,6 +1050,118 @@ impl AppState {
                 if matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
                     g.phase = Phase::Finished;
                 }
+                g.busy = false;
+            }
+            state_ref.emit_snapshot(&app);
+        });
+    }
+
+    /// Power on + carrier power-on + INITIALIZE (S7a, S7a2, S7b, S7c) and then a read-only watch of
+    /// `watch_ms` (S7w), through `ScannerController::prepare`: the desktop equivalent of
+    /// `sp500-probe probe --listen 5 --allow-hw --watch N`. Needs the Safety switch "Allow hardware
+    /// commands" (mock counts as armed, like start_roll). Appends the S7 steps to `handshake_steps`.
+    pub fn spawn_prepare(&self, app: AppHandle, watch_ms: u32) {
+        let (cfg, allow) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy || !g.connected {
+                return;
+            }
+            let allow = g.allow_hw || g.backend == BackendKind::Mock;
+            if !allow {
+                g.status = "Hardware commands are locked. Arm “Allow hardware commands” in Safety before powering on.".into();
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            let mut cfg = g.cfg.clone();
+            if g.backend == BackendKind::Mock {
+                cfg.settle_ms = 350;
+                cfg.film_wait_ms = 1200;
+            }
+            g.busy = true;
+            g.status = "Power on + carrier power-on + initialize…".into();
+            g.status_kind = StatusKind::Info;
+            (cfg, allow)
+        };
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let state_ref = Self {
+            dev: dev.clone(),
+            log: log.clone(),
+            inner: inner.clone(),
+        };
+
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            match guard.as_mut() {
+                None => {
+                    let mut g = inner.lock().unwrap();
+                    g.status = "Stopped: scanner not connected".into();
+                    g.status_kind = StatusKind::Error;
+                }
+                Some(s) => {
+                    s.arming.allow_hw = allow;
+                    s.scanner.c.policy.allow_hw = allow;
+                    let o = ProbeOptions {
+                        allow_hw: true,
+                        prescan: false,
+                        scan: cfg,
+                        watch_ms,
+                        ..Default::default()
+                    };
+                    let rep = s.prepare(&o, &mut |r| {
+                        log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
+                        let mut g = inner.lock().unwrap();
+                        g.handshake_steps.push(StepResultDto::from(r));
+                        g.status = format!("{}: {}", r.id, r.title);
+                        drop(g);
+                        let _ = app.emit("sp500:step", StepResultDto::from(r));
+                    });
+                    s.scanner.c.policy.allow_hw = false;
+                    s.arming.allow_hw = false;
+                    let mut g = inner.lock().unwrap();
+                    Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                    if let Some(rd) = &rep.readiness {
+                        Self::apply_readiness(&mut g, rd);
+                    }
+                    if let Some(w) = rep.step("S7w") {
+                        g.watch_lines = w.detail.lines().map(|l| l.to_string()).collect();
+                    }
+                    let summary = rep
+                        .steps
+                        .iter()
+                        .map(|r| format!("{}:{}", r.id, r.outcome.tag()))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let link_err = rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error)
+                        || g.carrier_link_error;
+                    if link_err {
+                        g.status = format!("Carrier link error (0x14b4): switch the scanner off, re-seat the carrier until it latches, switch on, reconnect ({summary})");
+                        g.status_kind = StatusKind::Error;
+                    } else if !rep.initialized {
+                        let why = rep
+                            .steps
+                            .iter()
+                            .find(|r| r.outcome == Outcome::Skipped || r.outcome == Outcome::Failed)
+                            .map(|r| format!("{} {}", r.id, r.detail.lines().next().unwrap_or("")))
+                            .unwrap_or_default();
+                        g.status = format!("Not initialised: {why} ({summary})");
+                        g.status_kind = StatusKind::Warn;
+                    } else if rep.ready_for_prescan {
+                        g.status = format!("Initialised — carrier/film ready for prescan ({summary})");
+                        g.status_kind = StatusKind::Ok;
+                    } else {
+                        g.status = format!("Initialised — carrier not ready / no film reported yet ({summary})");
+                        g.status_kind = StatusKind::Warn;
+                    }
+                }
+            }
+            {
+                let mut g = inner.lock().unwrap();
                 g.busy = false;
             }
             state_ref.emit_snapshot(&app);
@@ -1074,7 +1199,7 @@ impl AppState {
                     Ok((lines, rd)) => {
                         let mut g = inner.lock().unwrap();
                         Self::apply_readiness(&mut g, &rd);
-                        Self::extract_telemetry_from_scanner(&mut g, s);
+                        Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
                         g.watch_lines = lines;
                         g.status = format!("Diagnostic watch complete: {}", rd.summary());
                         g.status_kind = if rd.carrier_link_error {

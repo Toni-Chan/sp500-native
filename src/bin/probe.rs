@@ -6,7 +6,7 @@ use sp500_core::safety::Policy;
 use sp500_core::scanflow::{self, Event, Format, FilmType, QuickScanConfig, Resolution, Scanner};
 use sp500_core::session::EdbClient;
 use sp500_core::transport::Transport;
-use sp500_core::{capture, ids, mock, packed, usb};
+use sp500_core::{capture, controller, ids, mock, packed, usb};
 use std::path::PathBuf;
 
 const HELP: &str = "sp500-probe - Fujifilm Frontier SP500 (USB 04CB:6121) bring-up tool
@@ -241,19 +241,20 @@ fn main() {
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
                                      carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, ..Default::default() };
     let init_serial = init_params.as_ref().map(|f| f.serial);
-    let mut s = Scanner::new(client);
+    let arming = controller::Arming { allow_hw: policy.allow_hw, start_app: policy.allow_boot };
+    let mut ctl = controller::ScannerController::new(Scanner::new(client), arming);
     match a.cmd.as_str() {
         "probe" => {
             if a.prescan && !a.allow_hw { println!("note: --prescan ignored without --allow-hw"); }
             let o = ProbeOptions { listen_ms: a.listen.unwrap_or(3) * 1000, allow_hw: a.allow_hw, prescan: a.prescan, start_app: a.start_app, scan: scan_cfg.clone(), watch_ms: a.watch * 1000, ..Default::default() };
             println!("--- probe steps (nothing that moves hardware is sent{}{}) ---", if a.allow_hw { " except S7/S8, --allow-hw given" } else { "" },
                      if a.start_app { "; --start-app: S5c may start the application firmware" } else { "" });
-            let mut res = handshake::run(&mut s, &o, &mut |r| handshake::print_step(r));
+            let mut res = ctl.probe(&o, &mut |r| handshake::print_step(r));
             let dropped = res.iter().any(|r| r.id == "S5c" && r.outcome == Outcome::Partial);
             let first_len = res.len();
             let mut reconnected = false;
             if dropped && !a.mock {
-                drop(s);
+                drop(ctl);
                 println!("\n--- reconnecting after application start (up to 60 s) ---");
                 log.note("reconnect after 0x1077");
                 std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -264,20 +265,14 @@ fn main() {
                 }
                 let Some(t2) = t2 else { println!("[FAILED ] scanner did not come back on USB within 60 s"); finish(&log, false); };
                 reconnected = true;
-                s = Scanner::new(EdbClient::with(t2, policy, log.clone()));
+                ctl = controller::ScannerController::new(Scanner::new(EdbClient::with(t2, policy, log.clone())), arming);
                 let o2 = ProbeOptions { start_app: false, ..o.clone() };
-                res.extend(handshake::run(&mut s, &o2, &mut |r| handshake::print_step(r)));
+                res.extend(ctl.probe(&o2, &mut |r| handshake::print_step(r)));
             }
             if reconnected {
                 // the application came up after re-enumeration: S5c (start application) succeeded [DATA 0.2.2]
-                let app_after = res[first_len..].iter().any(|r| r.id == "S5" && r.outcome == Outcome::Ok)
-                    || s.c.remote_oids.contains(&ids::oid::GMB_MAIN);
-                if app_after {
-                    for r in res[..first_len].iter_mut().filter(|r| r.id == "S5c" && r.outcome == Outcome::Partial) {
-                        r.outcome = Outcome::Ok;
-                        r.detail += "\n-> confirmed after reconnect: the application announced gmb_main 0x3201";
-                    }
-                }
+                let second = res[first_len..].to_vec();
+                controller::ScannerController::<Box<dyn Transport + Send>>::confirm_start_app(&mut res[..first_len], &second, ctl.scanner.c.remote_oids.contains(&ids::oid::GMB_MAIN));
             }
             println!("\n=== SUMMARY ===");
             let mut lines = vec![];
@@ -293,6 +288,7 @@ fn main() {
             let note: Vec<String> = res.iter().enumerate().map(|(i, r)| format!("{}={}{}", r.id, r.outcome.tag(),
                 if reconnected { if i < first_len { "(before)" } else { "(after)" } } else { "" })).collect();
             log.note(format!("summary: {}", note.join(" | ")));
+            let s = &ctl.scanner;
             for u in &s.c.uploads {
                 match &u.saved {
                     Some(p) => println!("scanner UPLOAD '{}' ({} bytes, reply status {}) saved to: {}\n  (unit-specific data - keep it, do not publish or commit it; the capture log also holds a hex dump)", u.name, u.bytes.len(), u.status, p.display()),
@@ -304,16 +300,17 @@ fn main() {
                 if got != want { println!("WARNING: --init-from-idfile is from unit {want} but this scanner reports {got}"); }
             }
             for (sid, _, e) in &s.c.unhandled_requests { println!("WARNING: scanner request {sid:04x} ec {e:04x} {} was not answered (see capture log)", sp500_core::ec::name(*e)); }
-            drop(s); finish(&log, failed.is_none());
+            drop(ctl); finish(&log, failed.is_none());
         }
         "scan" => {
             if !policy.allow_hw { eprintln!("scan moves the film carrier and lamp: re-run with --allow-hw"); finish(&log, false); }
             let cfg = scan_cfg.clone();
+            let s = &mut ctl.scanner;
             match s.link_up() { Ok(true) => println!("link-up: scanner announced 0x3201"),
                 Ok(false) => { println!("link-up: gmb_main 0x3201 not announced: {}", handshake::stage_text(sp500_core::nn::stage(&s.c.remote_oids)));
-                               println!("run `sp500-probe probe --start-app` first"); drop(s); finish(&log, false); }
+                               println!("run `sp500-probe probe --start-app` first"); drop(ctl); finish(&log, false); }
                 Err(e) => println!("link-up error {e:?}") }
-            let r = scanflow::quick_scan(&mut s, &cfg, &mut |e| match e {
+            let r = scanflow::quick_scan(s, &cfg, &mut |e| match e {
                 Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
                 Event::Prescan { frame, img } => println!("  frame {frame}: prescan {}x{}", img.w, img.h),
                 Event::PrescanDone { frames } => println!("  prescan of {frames} frame(s) done; all accepted as-is; fine scan now runs N..1"),
@@ -324,7 +321,7 @@ fn main() {
                 Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
             });
             if let Err(e) = &r { println!("scan stopped: {e:?}"); log.err(format!("scan stopped: {e:?}")); }
-            drop(s); finish(&log, r.is_ok());
+            drop(ctl); finish(&log, r.is_ok());
         }
         c => { eprintln!("unknown command {c}\n\n{HELP}"); std::process::exit(2); }
     }

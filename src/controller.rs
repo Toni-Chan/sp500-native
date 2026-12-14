@@ -1,0 +1,287 @@
+//! `ScannerController`: the one high-level API for a scanner session (0.2.7).
+//!
+//! Both front ends call it: `sp500-probe` (CLI) and the Tauri desktop bridge. Each public method is
+//! one explicit step, and every safety gate lives here, so the CLI and the UI cannot drift apart:
+//!
+//! | step | method | sends | gate |
+//! |---|---|---|---|
+//! | connect (S3..S6, optional S5c 0x1077) | [`ScannerController::connect`] | routing, read-only queries; 0x1077 only if `start_app` **and** the stage is LOADER | 0x1077 never at UNKNOWN stage (handshake S5c) |
+//! | power on + carrier init + initialize (S7a, S7a2, S7b, S7c, optional S7w) | [`ScannerController::prepare`] | PWRON, 0x3493 (zero version table), 0x3440, INITIALIZE | needs [`Arming::allow_hw`] and `policy.allow_hw` |
+//! | read-only watch (S7w) | [`ScannerController::watch`] | nothing | none (read-only) |
+//! | whole-roll prescan + reverse fine scan | [`ScannerController::prescan_roll`], [`ScannerController::fine_worker`] | scan ECs | allow_hw; readiness gate incl. carrier link error |
+//! | single-frame prescan (S8) | [`ScannerController::probe`] (= `handshake::run` with `prescan`) | 0x3112/0x310c | same |
+//! | eject | [`ScannerController::eject`] | FILMEJECT 0x3119 [ESTIMATE payload] | allow_hw, initialized, no link error |
+//!
+//! POFFCHK (0x3103) is only ever sent by S6, before PWRON. After PWRON the controller refuses a new
+//! connect handshake on the same session (`connect` returns a refusal step), and no method sends
+//! POFFCHK. Nothing here powers the scanner off.
+
+use crate::capture::CaptureLog;
+use crate::edb::Edb;
+use crate::handshake::{self, Outcome, ProbeOptions, StepResult};
+use crate::nn::Stage;
+use crate::safety::Policy;
+use crate::scanflow::{Event, QuickScanConfig, Readiness, Scanner, Shared};
+use crate::session::EdbClient;
+use crate::transport::Transport;
+use crate::{ec, ids, Error, Result};
+
+/// What the operator explicitly allowed for this session (the desktop "Safety" switches, the CLI
+/// `--allow-hw` / `--start-app` flags). Default: nothing (read-only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Arming {
+    /// Allow commands that move or energise hardware (PWRON, carrier power-on, INITIALIZE, scans, eject).
+    pub allow_hw: bool,
+    /// Allow 0x1077 (start the application firmware) when the scanner is in its LOADER stage.
+    pub start_app: bool,
+}
+
+/// Where the session is. Steps refuse to run out of order (e.g. prepare before connect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Link open, connect handshake not run yet.
+    Open,
+    /// Connect ran; the application (gmb_main 0x3201) did not answer S6 (loader stage, unknown stage, or S6 failed).
+    NotReady,
+    /// S6 answered: application running, nothing that moves hardware sent yet.
+    Connected,
+    /// PWRON was sent (successfully or not). From here on POFFCHK is never sent.
+    Powered,
+    /// INITIALIZE answered status 0.
+    Initialized,
+}
+
+/// Result of [`ScannerController::connect`].
+#[derive(Debug, Clone)]
+pub struct ConnectReport {
+    pub steps: Vec<StepResult>,
+    pub stage: Stage,
+    /// S6 answered: the application is running.
+    pub ready: bool,
+    /// S5c started the application and the USB link dropped (S5c PARTIAL): the caller must reopen the
+    /// device and call [`ScannerController::adopt_reconnected`] (CLI and desktop both do this).
+    pub needs_reconnect: bool,
+}
+
+/// Result of [`ScannerController::prepare`] (S7 without S8).
+#[derive(Debug, Clone)]
+pub struct PrepareReport {
+    pub steps: Vec<StepResult>,
+    /// INITIALIZE answered status 0.
+    pub initialized: bool,
+    /// S7c readiness (None if S7c did not run).
+    pub readiness: Option<Readiness>,
+    /// Readiness allows a prescan (ready carrier or film; never with a carrier link error).
+    pub ready_for_prescan: bool,
+}
+
+impl PrepareReport {
+    pub fn step(&self, id: &str) -> Option<&StepResult> { self.steps.iter().find(|r| r.id == id) }
+}
+
+pub struct ScannerController<T: Transport> {
+    pub scanner: Scanner<T>,
+    pub arming: Arming,
+    pub phase: Phase,
+    pub stage: Stage,
+    /// Steps of the last connect / probe run (for UIs that show the handshake).
+    pub last_steps: Vec<StepResult>,
+    pub readiness: Option<Readiness>,
+}
+
+fn skipped(id: &'static str, title: &'static str, why: String) -> StepResult {
+    StepResult { id, title, confidence: "n/a", outcome: Outcome::Skipped, detail: why }
+}
+
+impl<T: Transport> ScannerController<T> {
+    pub fn new(scanner: Scanner<T>, arming: Arming) -> Self {
+        Self { scanner, arming, phase: Phase::Open, stage: Stage::Unknown, last_steps: vec![], readiness: None }
+    }
+    pub fn from_transport(t: T, policy: Policy, log: CaptureLog, arming: Arming) -> Self {
+        Self::new(Scanner::new(EdbClient::with(t, policy, log)), arming)
+    }
+    pub fn log(&self) -> &CaptureLog { &self.scanner.c.log }
+    pub fn powered(&self) -> bool { matches!(self.phase, Phase::Powered | Phase::Initialized) }
+
+    /// The session policy that matches the arming: hardware commands only when armed.
+    fn hw_policy(&self) -> bool { self.arming.allow_hw && self.scanner.c.policy.allow_hw }
+
+    /// S3..S6 (read-only), plus S5c 0x1077 only if `start_app` is armed and the stage is LOADER.
+    /// Never sends PWRON. Refused (nothing sent) once PWRON was sent on this session, because S6 is
+    /// POFFCHK.
+    pub fn connect(&mut self, o: &ProbeOptions, on_step: &mut dyn FnMut(&StepResult)) -> ConnectReport {
+        if self.powered() {
+            let r = skipped("S3", "connect", "not run: the scanner was already powered on (PWRON) in this session; POFFCHK (S6) is never sent after PWRON. Disconnect and power-cycle the scanner instead.".into());
+            self.log().note(format!("CONTROLLER connect refused: {}", r.detail));
+            on_step(&r);
+            return ConnectReport { steps: vec![r], stage: self.stage, ready: false, needs_reconnect: false };
+        }
+        let mut o = o.clone();
+        o.allow_hw = false;
+        o.prescan = false;
+        o.start_app = o.start_app && self.arming.start_app;
+        self.log().note(format!("CONTROLLER connect (start_app armed: {})", o.start_app));
+        let steps = handshake::run(&mut self.scanner, &o, on_step);
+        let stage = self.scanner.c.evidence().stage();
+        let ready = steps.iter().any(|r| r.id == "S6" && r.outcome == Outcome::Ok);
+        let needs_reconnect = steps.iter().any(|r| r.id == "S5c" && r.outcome == Outcome::Partial);
+        self.stage = stage;
+        self.phase = if ready { Phase::Connected } else { Phase::NotReady };
+        self.last_steps = steps.clone();
+        ConnectReport { steps, stage, ready, needs_reconnect }
+    }
+
+    /// After the USB re-enumeration that follows 0x1077: continue on the new link with the same
+    /// session state (the new link starts in [`Phase::Open`]).
+    pub fn adopt_reconnected(&mut self, mut fresh: ScannerController<T>) {
+        fresh.arming = self.arming;
+        *self = fresh;
+    }
+
+    /// After a reconnect, S5c of the first run is confirmed OK when the application is up
+    /// (same rule as the 0.2.2+ CLI) [DATA 0.2.2].
+    pub fn confirm_start_app(first: &mut [StepResult], second: &[StepResult], gmb_seen: bool) -> bool {
+        let app_after = second.iter().any(|r| r.id == "S5" && r.outcome == Outcome::Ok) || gmb_seen;
+        if app_after {
+            for r in first.iter_mut().filter(|r| r.id == "S5c" && r.outcome == Outcome::Partial) {
+                r.outcome = Outcome::Ok;
+                r.detail += "\n-> confirmed after reconnect: the application announced gmb_main 0x3201";
+            }
+        }
+        app_after
+    }
+
+    /// S7 without S8: PWRON -> S7a2 carrier power-on (0x3493 zero table, 0x3440) -> INITIALIZE (UPLOAD
+    /// serviced) -> S7c readiness -> optional read-only S7w watch (`watch_ms`). This is exactly
+    /// `probe --allow-hw [--watch N]`. Needs `allow_hw` armed; otherwise the steps are reported SKIPPED
+    /// and nothing that moves hardware is sent.
+    pub fn prepare(&mut self, o: &ProbeOptions, on_step: &mut dyn FnMut(&StepResult)) -> PrepareReport {
+        let mut out = vec![];
+        if !matches!(self.phase, Phase::Connected) {
+            let why = match self.phase {
+                Phase::Powered | Phase::Initialized => "not sent: the scanner is already powered on in this session",
+                _ => "not sent: connect first (S6 must have answered)",
+            };
+            let r = skipped("S7", "PWRON + carrier power-on + INITIALIZE", why.into());
+            on_step(&r); out.push(r);
+            return PrepareReport { steps: out, initialized: false, readiness: None, ready_for_prescan: false };
+        }
+        if !self.arming.allow_hw {
+            let r = skipped("S7", "PWRON + carrier power-on + INITIALIZE (moves carrier, lamp/LED)", "not sent: hardware commands are not armed (CLI --allow-hw / desktop \"Allow hardware commands\")".into());
+            on_step(&r); out.push(r);
+            if o.watch_ms > 0 { out.push(self.watch_step(o.watch_ms, on_step)); }
+            return PrepareReport { steps: out, initialized: false, readiness: None, ready_for_prescan: false };
+        }
+        let mut o = o.clone();
+        o.allow_hw = true;
+        o.prescan = false;
+        self.scanner.c.policy.allow_hw = true;
+        self.phase = Phase::Powered; // PWRON may reach the scanner even if the reply is lost
+        self.log().note("CONTROLLER prepare: PWRON + carrier power-on + INITIALIZE (allow_hw armed)");
+        let steps = handshake::run_s7(&mut self.scanner, &o, on_step);
+        let initialized = steps.iter().any(|r| r.id == "S7b" && r.outcome == Outcome::Ok);
+        if initialized { self.phase = Phase::Initialized; }
+        let readiness = if steps.iter().any(|r| r.id == "S7c") { self.readiness_now() } else { None };
+        let ready_for_prescan = readiness.as_ref().map_or(false, |r| r.ready_for_prescan())
+            || (o.scan.prescan_force && readiness.as_ref().map_or(false, |r| !r.carrier_link_error));
+        self.readiness = readiness.clone();
+        PrepareReport { steps, initialized, readiness, ready_for_prescan }
+    }
+
+    /// Read-only watch: log every state / carrier / message / film indication for `ms`. Sends nothing.
+    pub fn watch(&mut self, ms: u32) -> Result<(Vec<String>, Readiness)> {
+        self.log().note(format!("CONTROLLER watch {} ms (read-only)", ms));
+        let r = self.scanner.watch(ms)?;
+        self.readiness = Some(r.1.clone());
+        Ok(r)
+    }
+
+    fn watch_step(&mut self, ms: u32, on_step: &mut dyn FnMut(&StepResult)) -> StepResult {
+        let r = match self.watch(ms) {
+            Ok((lines, _)) => StepResult { id: "S7w", title: "diagnostic watch (read-only, nothing sent)", confidence: "n/a", outcome: Outcome::Ok, detail: lines.join("\n") },
+            Err(e) => StepResult { id: "S7w", title: "diagnostic watch", confidence: "n/a", outcome: Outcome::Failed, detail: format!("{e:?}") },
+        };
+        on_step(&r);
+        r
+    }
+
+    /// Current readiness from the session's state history (nothing sent).
+    pub fn readiness_now(&self) -> Option<Readiness> {
+        let mut rd = Readiness::default();
+        for e in &self.scanner.c.state_history { Scanner::<T>::note_readiness(&mut rd, e); }
+        Some(rd)
+    }
+
+    /// The full `probe` sequence (S3..S8) on an existing session, for the CLI and for a desktop
+    /// "probe" action. Same gates as `handshake::run`; marks the session powered if S7a ran.
+    pub fn probe(&mut self, o: &ProbeOptions, on_step: &mut dyn FnMut(&StepResult)) -> Vec<StepResult> {
+        if self.powered() {
+            let r = skipped("S3", "probe", "not run: the scanner was already powered on (PWRON) in this session; the probe starts with POFFCHK (S6), which is never sent after PWRON".into());
+            on_step(&r);
+            return vec![r];
+        }
+        let mut o = o.clone();
+        o.start_app = o.start_app && self.arming.start_app;
+        if o.allow_hw && !self.arming.allow_hw { o.allow_hw = false; }
+        if o.allow_hw && !self.scanner.c.policy.dry_run { self.phase = Phase::Powered; }
+        let steps = handshake::run(&mut self.scanner, &o, on_step);
+        if steps.iter().any(|r| r.id == "S7b" && r.outcome == Outcome::Ok) { self.phase = Phase::Initialized; }
+        self.stage = self.scanner.c.evidence().stage();
+        self.last_steps = steps.clone();
+        self.readiness = self.readiness_now();
+        steps
+    }
+
+    fn require_hw(&self, what: &str) -> Result<()> {
+        if !self.hw_policy() { return Err(Error::Refused(format!("{what}: hardware commands are not armed (CLI --allow-hw / desktop \"Allow hardware commands\")"))); }
+        Ok(())
+    }
+
+    /// Whole-roll prescan (forward). If the session is not initialised yet, runs PWRON -> carrier
+    /// power-on -> INITIALIZE first (the 0.2.6 `prescan_roll` behaviour). If `prepare` already
+    /// initialised the scanner, it does **not** power on again: it re-checks readiness and prescans.
+    pub fn prescan_roll(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        self.require_hw("prescan")?;
+        if self.phase == Phase::Initialized {
+            self.log().note("CONTROLLER prescan_roll: already initialised by prepare; skipping PWRON / carrier power-on / INITIALIZE");
+            return crate::scanflow::prescan_roll_after_init(&mut self.scanner, cfg, sh, emit);
+        }
+        if self.powered() {
+            return Err(Error::Refused("prescan: PWRON was sent but INITIALIZE did not succeed in this session; power-cycle the scanner and connect again".into()));
+        }
+        if matches!(self.phase, Phase::NotReady) {
+            return Err(Error::Refused("prescan: the scanner application is not ready (connect / start app first)".into()));
+        }
+        self.phase = Phase::Powered;
+        let r = crate::scanflow::prescan_roll(&mut self.scanner, cfg, sh, emit);
+        if r.is_ok() { self.phase = Phase::Initialized; }
+        self.readiness = self.readiness_now();
+        r
+    }
+
+    /// Reverse-order fine scan of confirmed frames (after `prescan_roll`).
+    #[cfg(feature = "export")]
+    pub fn fine_worker(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<usize> {
+        self.require_hw("fine scan")?;
+        crate::scanflow::fine_worker(&mut self.scanner, cfg, sh, emit)
+    }
+
+    /// FILMEJECT 0x3119 (payload layout [ESTIMATE], never tried on hardware).
+    pub fn eject(&mut self) -> Result<Edb> {
+        self.require_hw("eject")?;
+        if self.phase != Phase::Initialized { return Err(Error::Refused("eject: the scanner is not initialised".into())); }
+        if self.readiness_now().map_or(false, |r| r.carrier_link_error) { return Err(Error::Refused("eject: carrier link error (0x14b4)".into())); }
+        self.log().note("CONTROLLER eject FILMEJECT 0x3119");
+        self.scanner.eject()
+    }
+
+    /// Stop a running roll: sets the pipeline cancel flag (checked between frames). Sends nothing and
+    /// never powers off; to stop motion at once use the scanner's power switch.
+    pub fn stop(sh: &Shared) { crate::scanflow::request_cancel(sh); }
+
+    /// Release the link (USB handle). Sends nothing.
+    pub fn disconnect(self) { drop(self.scanner); }
+}
+
+/// Convenience for front ends: is `ec` POFFCHK? (used by tests that assert it is never sent after PWRON)
+pub fn is_poffchk(e: &Edb) -> bool { e.ec == ec::POFFCHK && e.did == ids::oid::GMB_MAIN }

@@ -491,7 +491,7 @@ impl<T: Transport> Scanner<T> {
         if rd.film.is_some() { self.film_seen = rd.film; }
         Ok(rd)
     }
-    fn note_readiness(rd: &mut Readiness, e: &Edb) {
+    pub(crate) fn note_readiness(rd: &mut Readiness, e: &Edb) {
         match e.ec {
             ec::IND_STATE if e.payload.len() >= 0x44 => {
                 rd.gmb_state = Some(rd32(&e.payload, 0x38));
@@ -652,6 +652,34 @@ pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh:
     }
     emit(Event::Step("Initialize (INITIALIZE)".into()));
     s.initialize(Some(cfg))?;
+    emit(Event::Step(format!("Waiting for the scanner to report carrier / film (up to {} s)", (cfg.settle_ms + cfg.film_wait_ms) / 1000)));
+    let rd = s.prescan_preflight(cfg)?;
+    match rd.film { Some(e) => emit(Event::Step(format!("Film detected ({})", ec::name(e)))),
+                    None if rd.carrier.map_or(false, |c| c.ready()) => emit(Event::Step(format!("Carrier {} (no film indication yet)", rd.carrier_text()))),
+                    None => emit(Event::Warn("No film or carrier report; prescanning anyway because prescan_force is set".into())) }
+    for frame in 1..=cfg.frames {
+        if sh.0.lock().unwrap().cancel { emit(Event::Warn("Cancelled during prescan".into())); return Ok(()); }
+        emit(Event::Step(format!("Prescan frame {frame}/{} (forward)", cfg.frames)));
+        let ind = s.prescan(cfg, frame, cfg.prescan_kind.fast_for(frame))?;
+        let pre = s.fetch(&ind, cfg, 60_000)?;
+        match pre.geom.and_then(|pi| packed::unpack(&pre.bytes, &pi, true).ok()) {
+            Some(img) => emit(Event::Prescan { frame, img }),
+            None => emit(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len()))),
+        }
+        let (m, _) = &**sh;
+        m.lock().unwrap().frames[frame as usize - 1].state = FrameState::Prescanned;
+    }
+    let (m, cv) = &**sh;
+    m.lock().unwrap().prescan_done = true;
+    cv.notify_all();
+    emit(Event::PrescanDone { frames: cfg.frames });
+    Ok(())
+}
+
+/// The prescan part of [`prescan_roll`] for a scanner that `controller::ScannerController::prepare`
+/// already powered on, carrier-initialised and initialised: readiness gate, then frames 1..N forward.
+pub fn prescan_roll_after_init<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<()> {
+    emit(Event::Step(format!("Quick scan: {} / {} / {} -> {}", cfg.carrier.label(), cfg.film.label(), cfg.format.label(), cfg.out_dir.display())));
     emit(Event::Step(format!("Waiting for the scanner to report carrier / film (up to {} s)", (cfg.settle_ms + cfg.film_wait_ms) / 1000)));
     let rd = s.prescan_preflight(cfg)?;
     match rd.film { Some(e) => emit(Event::Step(format!("Film detected ({})", ec::name(e)))),

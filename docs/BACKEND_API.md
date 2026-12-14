@@ -1,0 +1,82 @@
+# Backend API for the desktop UI (0.2.7)
+
+This is the contract between the Tauri desktop app (`desktop/src-tauri/src/bridge.rs`, `commands.rs`) and the scanner backend (`src/**`).
+Labels: **[CODE]** = read from the firmware / ScanMain disassembly, **[DATA]** = seen in hardware logs or files, **[ESTIMATE]** = inferred, not yet confirmed on hardware.
+
+## 1. One session API: `sp500_core::controller::ScannerController`
+
+Since 0.2.7, `sp500-probe` (CLI) and the desktop bridge both drive the scanner through `ScannerController<T>` (`src/controller.rs`). The gates live there, so the two front ends cannot drift apart. The controller wraps `Scanner` (`pub scanner`) and adds a session `phase` and the operator's `Arming`.
+
+```rust
+pub struct Arming { pub allow_hw: bool, pub start_app: bool }   // default: both false (read-only)
+pub enum Phase { Open, NotReady, Connected, Powered, Initialized }
+```
+
+| UI action | Core call | CLI equivalent | Sends | Gate |
+|---|---|---|---|---|
+| Connect | `connect(&ProbeOptions, on_step) -> ConnectReport` | `probe --listen 5` | S3 listen, S4 route notify, S5 active resolves, S5b 0x1090, S6 POFFCHK/RUNNINGLOG (read-only) | always forces `allow_hw=false`; **refused once PWRON was sent in this session** (S6 is POFFCHK, never sent after PWRON) |
+| Connect with "Start scanner application" | same, `ProbeOptions.start_app = true` | `probe --start-app --listen 5` | + S5c 0x1077 → loader_boot | only if `Arming.start_app` **and** stage = LOADER; **never at UNKNOWN stage** [DATA 0.2.1] |
+| (after 0x1077 the USB link drops) | caller reopens USB, creates a new controller, `connect` again with `start_app=false`; then `ScannerController::confirm_start_app(&mut first, &second, gmb_seen)` | same code in `probe.rs` | – | – |
+| Power on + carrier init + initialize (+ watch) | `prepare(&ProbeOptions { scan, watch_ms, .. }, on_step) -> PrepareReport` | `probe --listen 5 --allow-hw [--watch N]` | S7a PWRON → S7a2 **0x3493 (all-zero version table)** → **0x3440 (3810/1940)** → S7b INITIALIZE (UPLOAD 0x3128 serviced) → S7c readiness → S7w watch | needs phase `Connected` and `Arming.allow_hw` (+ `policy.allow_hw`); S7a2 sends nothing to the carrier if 0x14b4 was seen [CODE/DATA §3.12] |
+| Read-only watch | `watch(ms) -> (Vec<String>, Readiness)` | `--watch N` (S7w) | nothing | none |
+| Start roll (prescan all frames forward) | `prescan_roll(&cfg, &sh, emit)` | `scan --allow-hw` (non-interactive) | if not initialised: PWRON → 0x3493 → 0x3440 → INITIALIZE; then readiness gate; then prescans 1..N | `Arming.allow_hw`; refuses on carrier link error **even with `prescan_force`**; refuses if PWRON was sent but INITIALIZE failed; **does not power on again if `prepare` already initialised** |
+| Fine scan (reverse order, as frames are confirmed) | `fine_worker(&cfg, &sh, emit)` (feature `export`) | part of `scan` | FINESCAN 0x3110 per confirmed frame | `Arming.allow_hw` |
+| Confirm / adjust frame | `scanflow::confirm`, `mark_adjusting`, `confirm_all` (pipeline `Shared`) | – | nothing | – |
+| Cancel roll | `ScannerController::stop(&sh)` (= `scanflow::request_cancel`) | Ctrl+C is not wired; the power switch stops motion | nothing; stops between frames | – |
+| Eject | `eject()` | – | FILMEJECT 0x3119 [ESTIMATE payload, never tried on hardware] | `Arming.allow_hw`, phase `Initialized`, no link error |
+| Disconnect | `disconnect()` (drops the link) | process exit | nothing | – |
+
+`ConnectReport { steps: Vec<StepResult>, stage, ready /* S6 OK */, needs_reconnect /* S5c PARTIAL */ }`
+`PrepareReport { steps, initialized /* S7b OK */, readiness: Option<Readiness>, ready_for_prescan }` with `step(id)`.
+
+### Step ids (same as the CLI summary)
+S3 passive listen · S4 route notify · S5 stage · S5b loader info · S5c start application · S6 POFFCHK/RUNNINGLOG · S7a PWRON · **S7a2 carrier power-on** · S7b INITIALIZE · S7c readiness · S7w watch · S8 single-frame prescan (only `probe --prescan`).
+`StepResult { id, title, confidence, outcome: OK|PARTIAL|FAILED|SKIPPED, detail }`; the desktop maps it to `StepResultDto`.
+
+### Readiness (`scanflow::Readiness`)
+- `carrier: Option<CarrierStatus>`: `kind()` 1 = 135 AFC, 2 = MFC, 0 = none; `not_initialised()`, `comm_error()`, `version_known()`, `ready()` [CODE, §3.12].
+- `carrier_link_error`: 0xb129 message **0x14b4** from CyMain or the link-error bits in the carrier block [CODE + DATA 0.2.5].
+- `ready_for_prescan()` = no link error and (film indication or carrier `ready()`).
+
+## 2. Safety gates (all enforced in the core)
+1. **Read-only by default.** `safety::Policy` classifies every outgoing EC; unknown ECs count as hardware. Connect never arms hardware. [CODE policy table]
+2. **allow-hw equivalence.** Desktop "Allow hardware commands" → `Arming.allow_hw` and `policy.allow_hw` for the duration of `prepare` / roll, then back to false. Mock counts as armed (as before 0.2.7).
+3. **Never POFFCHK after PWRON.** POFFCHK is only sent by S6. `connect` and `probe` refuse on a session whose phase is `Powered`/`Initialized`. Disconnect only closes USB.
+4. **Carrier link error** blocks 0x3493/0x3440 (S7a2 FAILED), the prescan (probe S8, roll, even forced) and eject.
+5. **0x1077** only when armed and the stage is LOADER.
+6. **No carrier firmware update:** 0x3493 carries an all-zero version table; a 0x3125 download request is logged, not answered [CODE §3.12].
+
+## 3. Desktop bridge changes in 0.2.7 (for the UI agent)
+All mechanical; no frontend change is required for the existing buttons.
+- `bridge.rs`: `pub type Dev` is now `ScannerController<Box<dyn Transport + Send>>` (was `Scanner<…>`).
+  - `spawn_connect` calls `ScannerController::connect` instead of `handshake::run`. It keeps the steps of both runs and applies `confirm_start_app` after the reconnect, as the CLI does. Before, S5c stayed PARTIAL in the desktop handshake list.
+  - `spawn_start_roll` sets `arming.allow_hw` and calls `ctl.prescan_roll` / `ctl.fine_worker`. If `prepare_scanner` ran first, the roll does not send PWRON / 0x3493 / INITIALIZE again.
+  - `spawn_watch` calls `ctl.watch`.
+  - **New** `spawn_prepare(app, watch_ms)`.
+- `commands.rs`:
+  - **New command `prepare_scanner(watch_ms: Option<u32>)`**. Default 60000, clamped to 0..600000. It runs power on + carrier power-on + INITIALIZE + readiness, then a read-only watch, and appends S7a/S7a2/S7b/S7c/S7w to `handshake_steps`. The watch lines go to `watch_lines`.
+  - `watch_scanner`: the upper clamp went from 30 s to 600 s, so `watch_scanner(60000)` works.
+- `lib.rs`: `prepare_scanner` registered in `generate_handler!`.
+
+### Suggested UI wiring (frontend, owned by the UI agent)
+- A button "Power on + carrier init (+ watch 60 s)" → `invoke("prepare_scanner", { watchMs: 60000 })`. Enable it when `connected && !busy`, and only after "Allow hardware commands" is armed.
+- "Read-Only Watch" → `invoke("watch_scanner", { durationMs: 60000 })` for the 60 s diagnostic.
+- The desktop equivalent of the CLI test `probe --start-app --listen 5`, then `probe --listen 5 --allow-hw --watch 60`:
+  1. Arm "Start scanner application on Connect", then Connect.
+  2. Arm "Allow hardware commands".
+  3. `prepare_scanner({watchMs: 60000})`.
+- Note: `prepare_scanner` and the watch require `connected` (S6 OK). After `prepare_scanner`, "Start roll" continues from the initialised scanner.
+
+## 4. Capture logs
+- The desktop writes `sp500-desktop-<UTC>Z.log` in `sp500-logs\` next to the desktop executable, in the same format as the CLI (`sp500-probe-<UTC>Z.log` / `sp500-scan-…`). The header line names the crate version. Decode offline with `sp500-probe decode <log>` [DATA format].
+- Controller actions add `NOTE CONTROLLER …` lines.
+- Uploaded unit files (`upload-*.bin`) are unit-specific: never commit or publish them.
+
+## 5. "Pending Hardware Setting Panels" — wire status
+| Panel | Status | Notes |
+|---|---|---|
+| 1. Light source & LED currents | **No host command known** | The scan LED is switched by INITIALIZE inside the firmware (LED_STATE 0xb38b to sk0) [CODE]. LED currents are per-unit factory values in the unit data [DATA]. There is no host LED-current command on the normal path; maintenance uses MNT ECs [ESTIMATE]. "Warm-up status" has no known indication. |
+| 2. ScannerCorrect calibration (0x311a) | **EC known, parameters UNKNOWN** | SCANNERCORRECT 0x311a, 8 bytes `u16 src, dst, a, b`; the meaning of a/b is UNKNOWN [CODE layout]. Never sent by this project. It would be a hardware command (allow_hw). |
+| 3. Carrier gate & frame crop | **Partly known** | Carrier type comes from the carrier block (§3.12) [CODE]. 135 AFC feed lengths = 0x3440 (full/half, 3810/1940) [CODE + DATA]. Mask / registration / advance-nudge commands: UNKNOWN. |
+| 4. IR dust removal & honeycomb | **Host-side only** | The image block has 4 planes (IR + 3) in the packed 10-bit format; honeycomb ("chidori") interpolation is done on the PC by SCcore.dll [CODE]. No scanner command is involved [ESTIMATE]. |
+| 5. Film channels & base density | **Indication known, layout partly** | 0xb114 FIRST_BASEDENSITY, 0x2c bytes, u32×10 @4, is the roll base density [ESTIMATE meaning]. Film-channel selection on the wire: UNKNOWN. spektrafilm presets are host-side. |

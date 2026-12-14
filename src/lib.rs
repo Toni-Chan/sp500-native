@@ -32,6 +32,7 @@ pub mod status;
 pub mod upload;
 pub mod idfile;
 pub mod prescan;
+pub mod controller;
 #[cfg(feature = "usb")]
 pub mod usb;
 #[cfg(feature = "export")]

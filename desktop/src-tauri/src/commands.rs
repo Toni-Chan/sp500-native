@@ -145,9 +145,18 @@ pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot
     Ok(snap)
 }
 
+/// Power on + carrier power-on + INITIALIZE, then a read-only watch (default 60 s).
+/// Same steps and gates as `sp500-probe probe --listen 5 --allow-hw --watch 60`.
+#[tauri::command]
+pub fn prepare_scanner(app: AppHandle, state: State<'_, AppState>, watch_ms: Option<u32>) {
+    let ms = watch_ms.unwrap_or(60_000).clamp(0, 600_000);
+    state.spawn_prepare(app, ms);
+}
+
 #[tauri::command]
 pub fn watch_scanner(app: AppHandle, state: State<'_, AppState>, duration_ms: Option<u32>) {
-    let ms = duration_ms.unwrap_or(5000).clamp(1000, 30_000);
+    // 0.2.7: upper bound raised from 30 s to 600 s so a 60 s watch (as in the CLI `--watch 60`) is possible
+    let ms = duration_ms.unwrap_or(5000).clamp(1000, 600_000);
     state.spawn_watch(app, ms);
 }
 

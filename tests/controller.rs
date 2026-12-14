@@ -1,0 +1,132 @@
+//! 0.2.7: the shared `ScannerController` used by the CLI and the desktop bridge. Mock scanner only.
+use sp500_core::capture::CaptureLog;
+use sp500_core::controller::{Arming, Phase, ScannerController};
+
+use sp500_core::handshake::{Outcome, ProbeOptions};
+
+use sp500_core::mock::MockScanner;
+use sp500_core::safety::Policy;
+use sp500_core::scanflow::{self, QuickScanConfig};
+use sp500_core::session::EdbClient;
+use sp500_core::ec;
+
+type Ctl = ScannerController<MockScanner>;
+
+fn ctl(m: MockScanner, arm: Arming) -> Ctl {
+    let pol = Policy { allow_hw: arm.allow_hw, allow_boot: arm.start_app, dry_run: false };
+    let mut c = EdbClient::with(m, pol, CaptureLog::memory());
+    c.upload_dir = Some(std::env::temp_dir().join(format!("sp500-ctl-{}", std::process::id())));
+    ScannerController::new(scanflow::Scanner::new(c), arm)
+}
+fn cfg() -> QuickScanConfig { QuickScanConfig { settle_ms: 100, film_wait_ms: 300, carrier_timeout_ms: 2000, ..Default::default() } }
+fn opts(watch_ms: u32) -> ProbeOptions { ProbeOptions { listen_ms: 50, stage_wait_ms: 200, query_timeout_ms: 500, app_wait_ms: 300, followup_ms: 50, scan: cfg(), watch_ms, ..Default::default() } }
+/// Host requests received by the mock, in order (replies from the mock start with "-> ").
+fn sent(c: &Ctl) -> Vec<u16> {
+    c.scanner.c.link.t.log.iter().filter_map(|l| l.strip_prefix("<- ")).filter_map(|l| l.strip_suffix(|_: char| false).or_else(|| l.rsplit_once(" len=").map(|x| x.0)))
+        .filter_map(|n| ALL.iter().find(|(name, _)| *name == n).map(|(_, e)| *e)).collect()
+}
+const ALL: &[(&str, u16)] = &[("PWRON", ec::PWRON), ("INITIALIZE", ec::INITIALIZE), ("POFFCHK", ec::POFFCHK), ("RUNNINGLOG", ec::RUNNINGLOG),
+    ("CY_VERSION_TABLE(carrier power-on)", ec::CY_VERSION_TABLE), ("CY_AFC_FEED(135 feed lengths)", ec::CY_AFC_FEED),
+    ("FIRST_PRESCAN_EXECUTION", ec::FIRST_PRESCAN_EXECUTION), ("PRESCAN_EXECUTION", ec::PRESCAN_EXECUTION), ("FILMEJECT", ec::FILMEJECT)];
+fn count(v: &[u16], e: u16) -> usize { v.iter().filter(|&&x| x == e).count() }
+fn connect(c: &mut Ctl) -> bool { c.connect(&opts(0), &mut |_| {}).ready }
+
+
+#[test]
+fn prepare_runs_the_full_s7_sequence_and_roll_does_not_power_on_twice() {
+    let mut c = ctl(MockScanner::app().with_upload_demo(), Arming { allow_hw: true, start_app: false });
+    assert!(connect(&mut c));
+    assert_eq!(c.phase, Phase::Connected);
+    let rep = c.prepare(&opts(100), &mut |_| {});
+    let ids: Vec<_> = rep.steps.iter().map(|r| (r.id, r.outcome)).collect();
+    assert!(rep.initialized, "{ids:?}");
+    assert!(ids.contains(&("S7a2", Outcome::Ok)), "{ids:?}");
+    assert!(ids.contains(&("S7w", Outcome::Ok)), "{ids:?}");
+    assert_eq!(c.phase, Phase::Initialized);
+    let v = sent(&c);
+    let pos = |e| v.iter().position(|&x| x == e).unwrap();
+    assert!(pos(ec::PWRON) < pos(ec::CY_VERSION_TABLE) && pos(ec::CY_VERSION_TABLE) < pos(ec::CY_AFC_FEED) && pos(ec::CY_AFC_FEED) < pos(ec::INITIALIZE), "{v:?}");
+    assert!(rep.readiness.as_ref().unwrap().carrier.unwrap().ready());
+
+    // start roll after prepare: no second PWRON / 0x3493 / INITIALIZE
+    let sh = scanflow::new_pipeline(2);
+    let mut c2cfg = cfg(); c2cfg.frames = 2;
+    c.prescan_roll(&c2cfg, &sh, &mut |_| {}).expect("prescan after prepare");
+    let v = sent(&c);
+    assert_eq!((count(&v, ec::PWRON), count(&v, ec::CY_VERSION_TABLE), count(&v, ec::INITIALIZE)), (1, 1, 1), "{v:?}");
+    assert!(count(&v, ec::FIRST_PRESCAN_EXECUTION) + count(&v, ec::PRESCAN_EXECUTION) >= 1);
+
+    // never POFFCHK after PWRON: a new connect / probe on this session is refused and sends nothing
+    let before = sent(&c);
+    let r = c.connect(&opts(0), &mut |_| {});
+    assert!(!r.ready && r.steps[0].outcome == Outcome::Skipped);
+    let r = c.probe(&ProbeOptions { allow_hw: true, ..opts(0) }, &mut |_| {});
+    assert_eq!(r[0].outcome, Outcome::Skipped);
+    assert_eq!(before, sent(&c));
+    let v = sent(&c);
+    let pw = v.iter().position(|&x| x == ec::PWRON).unwrap();
+    assert!(!v[pw..].contains(&ec::POFFCHK));
+}
+
+#[test]
+fn roll_without_prepare_still_runs_the_start_sequence_once() {
+    let mut c = ctl(MockScanner::app().with_upload_demo(), Arming { allow_hw: true, start_app: false });
+    assert!(connect(&mut c));
+    let sh = scanflow::new_pipeline(1);
+    let mut cf = cfg(); cf.frames = 1;
+    c.prescan_roll(&cf, &sh, &mut |_| {}).expect("roll");
+    let v = sent(&c);
+    assert_eq!((count(&v, ec::PWRON), count(&v, ec::CY_VERSION_TABLE), count(&v, ec::CY_AFC_FEED), count(&v, ec::INITIALIZE)), (1, 1, 1, 1), "{v:?}");
+}
+
+#[test]
+fn not_armed_means_nothing_moves() {
+    let mut c = ctl(MockScanner::app().with_upload_demo(), Arming::default());
+    assert!(connect(&mut c));
+    let rep = c.prepare(&opts(0), &mut |_| {});
+    assert!(!rep.initialized);
+    assert_eq!(rep.steps[0].outcome, Outcome::Skipped);
+    let sh = scanflow::new_pipeline(1);
+    assert!(c.prescan_roll(&cfg(), &sh, &mut |_| {}).is_err());
+    assert!(c.eject().is_err());
+    let v = sent(&c);
+    assert!(!v.iter().any(|&e| matches!(e, ec::PWRON | ec::INITIALIZE | ec::CY_VERSION_TABLE | ec::FILMEJECT)), "{v:?}");
+    assert_eq!(c.phase, Phase::Connected);
+}
+
+#[test]
+fn carrier_link_error_blocks_carrier_commands_prescan_and_eject() {
+    let mut m = MockScanner::app().with_upload_demo();
+    m.carrier_link_error = true;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: false });
+    assert!(connect(&mut c));
+    let mut o = opts(0); o.scan.prescan_force = true;
+    let rep = c.prepare(&o, &mut |_| {});
+    assert_eq!(rep.step("S7a2").unwrap().outcome, Outcome::Failed);
+    assert!(!rep.ready_for_prescan);
+    let (_, rd) = c.watch(100).unwrap();
+    assert!(rd.carrier_link_error);
+    let sh = scanflow::new_pipeline(1);
+    let mut cf = cfg(); cf.prescan_force = true;
+    if rep.initialized {
+        assert!(c.prescan_roll(&cf, &sh, &mut |_| {}).is_err(), "link error must refuse the prescan even with prescan_force");
+        assert!(c.eject().is_err());
+    }
+    let v = sent(&c);
+    assert!(c.scanner.c.link.t.carrier_requests.is_empty());
+    assert!(!v.iter().any(|&e| matches!(e, ec::FIRST_PRESCAN_EXECUTION | ec::PRESCAN_EXECUTION | ec::FILMEJECT)), "{v:?}");
+}
+
+#[test]
+fn start_app_only_when_armed_and_loader() {
+    // loader stage, start_app NOT armed: 0x1077 is not sent
+    let mut c = ctl(MockScanner::loader(), Arming::default());
+    let r = c.connect(&ProbeOptions { start_app: true, ..opts(0) }, &mut |_| {});
+    assert!(!r.ready);
+    assert_eq!(c.scanner.c.link.t.app_starts, 0);
+    // armed: 0x1077 starts the application (mock does not drop the link)
+    let mut c = ctl(MockScanner::loader(), Arming { allow_hw: false, start_app: true });
+    let r = c.connect(&ProbeOptions { start_app: true, ..opts(0) }, &mut |_| {});
+    assert_eq!(c.scanner.c.link.t.app_starts, 1, "{:?}", r.steps.iter().map(|s| (s.id, s.outcome)).collect::<Vec<_>>());
+}
+
