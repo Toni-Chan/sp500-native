@@ -88,3 +88,37 @@ All mechanical; no frontend change is required for the existing buttons.
 - The bridge's carrier snapshot takes the latest block in `state_history`. The masked 0x7493 comes before the 0xb105 blocks sent during INITIALIZE, so after `prepare` the snapshot shows the identified carrier. No bridge change was needed.
 - UPLOAD log summaries no longer report carrier data files (`CyA…Aj.dat`, `CyA…Err.dat`) as ID-file "MISMATCH".
 - Prescan: `prescan_roll` / `scan --allow-hw --prescan` is allowed once S7c reports the carrier ready. Film must be loaded for a meaningful prescan [ESTIMATE].
+
+## 7. 0.2.10: per-roll flow in the Fujifilm order
+
+Order: **prepare -> configure -> INSERT FILM (green light) -> intake prescan of the whole roll
+(automatic once the film is detected) -> reverse-order adjust + pipelined fine scans -> eject.**
+
+New `ScannerController` API (all hardware steps still need `allow_hw`; POFFCHK is never sent after PWRON):
+
+| Method | Sends | Notes |
+|---|---|---|
+| `prepare(&o, on_step)` | PWRON, 0x3493, 0x3440, INITIALIZE | unchanged. Run with NO film in the carrier. |
+| `configure(&cfg) -> ConfigureReport` | nothing | Records export / scan settings (host-side). Checks whether film is already reported; sets `film_before_insert`. Requires `Phase::Initialized`. |
+| `await_film_insert(timeout_ms, prompt) -> FilmInsertReport` | nothing | Calls `prompt("INSERT FILM NOW ...")` once, then waits read-only for 0xb11e / 0xb11f or film bits in the b105 carrier block. Refused if film was reported before the prompt, on a carrier link error, or if not configured. Timeout -> error, nothing prescanned. |
+| `intake_prescan(&cfg, &sh, emit)` | 0x3112 (frame 1), 0x310c (frames 2..N) | Refused unless film was detected in the insert slot (`RollStage::FilmIn`). Prescans forward 1..N and emits `Prescan { frame }` in order. |
+| `fine_worker(&cfg, &sh, emit)` | 0x3110 per frame | unchanged: N..1, waits for each frame to be confirmed (`confirm`), runs while the operator adjusts the next frame. |
+| `eject()` | 0x3119 | unchanged. |
+| `film_present_now()` | nothing | Current film report, if any. |
+| `roll_stage` | - | `Idle / Configured / WaitingForFilm / FilmIn / IntakePrescanned`. |
+
+The legacy `prescan_roll` (used by `sp500-probe scan`) is unchanged.
+
+CLI: `sp500-probe roll --allow-hw [--start-app] [--frames N] [--insert-timeout SEC] [--warmup SEC] [--eject] ...`
+runs the whole order. It prints `>>> INSERT FILM NOW ... <<<` and waits up to `--insert-timeout`
+(default 180 s). `--mock` simulates an operator who inserts the film 1.5 s after the prompt.
+
+Desktop bridge: `start_roll` now runs this order itself. If the scanner is not initialised it runs
+`prepare` (NO film), then `configure`, then shows "INSERT FILM NOW ..." in the status (status kind
+`warn`) and waits up to 180 s (20 s on the mock) for the film; the intake prescan starts by itself
+when the film is detected. If `prepare_scanner` already initialised the scanner, `start_roll` skips
+prepare. After the intake prescan the existing reverse-order adjust / confirm / fine-scan pipeline is
+unchanged. No new Tauri command and no frontend change; the UI agent may later add a dedicated
+"INSERT FILM" banner from the status text. The desktop mock inserts film 1.5 s after the prompt.
+A film loaded before the prompt ends the roll with an error telling the operator to remove it and
+power-cycle.

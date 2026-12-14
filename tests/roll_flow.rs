@@ -1,0 +1,183 @@
+//! 0.2.10: the per-roll flow in the Fujifilm order: prepare -> configure -> INSERT FILM -> film detected
+//! -> intake prescan (forward) -> reverse-order fine scans. Mock scanner only.
+use sp500_core::capture::CaptureLog;
+use sp500_core::controller::{Arming, RollStage, ScannerController};
+use sp500_core::ec;
+use sp500_core::handshake::ProbeOptions;
+use sp500_core::mock::MockScanner;
+use sp500_core::safety::Policy;
+use sp500_core::scanflow::{self, QuickScanConfig};
+use sp500_core::session::EdbClient;
+
+type Ctl = ScannerController<MockScanner>;
+
+fn ctl(m: MockScanner, allow: bool) -> Ctl {
+    let arm = Arming { allow_hw: allow, start_app: false };
+    let pol = Policy { allow_hw: allow, allow_boot: false, dry_run: false };
+    let mut c = EdbClient::with(m, pol, CaptureLog::memory());
+    c.upload_dir = Some(std::env::temp_dir().join(format!("sp500-roll-{}", std::process::id())));
+    ScannerController::new(scanflow::Scanner::new(c), arm)
+}
+fn cfg() -> QuickScanConfig { QuickScanConfig { settle_ms: 100, film_wait_ms: 300, carrier_timeout_ms: 2000, frames: 3, ..Default::default() } }
+fn opts() -> ProbeOptions { ProbeOptions { listen_ms: 50, stage_wait_ms: 200, query_timeout_ms: 500, app_wait_ms: 300, followup_ms: 50, scan: cfg(), ..Default::default() } }
+fn sent(c: &Ctl) -> Vec<String> { c.scanner.c.link.t.log.iter().filter(|l| l.starts_with("<- ")).cloned().collect() }
+fn n(c: &Ctl, name: &str) -> usize { sent(c).iter().filter(|l| l.starts_with(&format!("<- {name} "))).count() }
+fn prepared(m: MockScanner) -> Ctl {
+    let mut c = ctl(m, true);
+    assert!(c.connect(&opts(), &mut |_| {}).ready);
+    let r = c.prepare(&opts(), &mut |_| {});
+    assert!(r.initialized);
+    c
+}
+fn late_film() -> MockScanner {
+    let mut m = MockScanner::app().with_upload_demo();
+    m.film_on_init = false;
+    m.film_insert_after_prompt = Some(std::time::Duration::from_millis(400));
+    m
+}
+
+#[test]
+fn roll_flow_prompts_then_detects_film_then_intake_prescans_forward() {
+    let mut c = prepared(late_film());
+    let cr = c.configure(&cfg()).unwrap();
+    assert!(!cr.film_before_insert);
+    assert!(cr.sent.is_empty(), "configure sends nothing");
+    let before = sent(&c);
+    let sh = scanflow::new_pipeline(3);
+    // the intake prescan is refused before the film is in
+    assert!(c.intake_prescan(&cfg(), &sh, &mut |_| {}).is_err());
+    assert_eq!(before, sent(&c));
+    let mut prompts = vec![];
+    let r = c.await_film_insert(5000, &mut |m| prompts.push(m.to_string())).expect("film inserted after the prompt");
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].starts_with("INSERT FILM NOW"));
+    assert_eq!(c.roll_stage, RollStage::FilmIn, "{}", r.detected_by);
+    assert_eq!(before, sent(&c), "waiting for film is read-only");
+    c.intake_prescan(&cfg(), &sh, &mut |_| {}).expect("intake prescan");
+    assert_eq!(c.scanner.c.link.t.prescan_order, vec![1, 2, 3]);
+    assert_eq!(c.roll_stage, RollStage::IntakePrescanned);
+    let v = sent(&c);
+    let pw = v.iter().position(|l| l.starts_with("<- PWRON")).unwrap();
+    assert!(!v[pw..].iter().any(|l| l.contains("POFFCHK")));
+    assert_eq!(n(&c, "PWRON"), 1);
+}
+
+#[test]
+fn film_loaded_before_the_insert_slot_is_refused() {
+    // mock default: film indication right after INITIALIZE (= film loaded before power-on)
+    let mut c = prepared(MockScanner::app().with_upload_demo());
+    let cr = c.configure(&cfg()).unwrap();
+    assert!(cr.film_before_insert);
+    let mut prompted = false;
+    let e = c.await_film_insert(1000, &mut |_| prompted = true).unwrap_err();
+    assert!(format!("{e:?}").contains("already detected"), "{e:?}");
+    assert!(!prompted);
+    let sh = scanflow::new_pipeline(3);
+    assert!(c.intake_prescan(&cfg(), &sh, &mut |_| {}).is_err());
+    assert_eq!(n(&c, "FIRST_PRESCAN_EXECUTION") + n(&c, "PRESCAN_EXECUTION"), 0);
+}
+
+#[test]
+fn no_film_within_timeout_stops_without_prescan() {
+    let mut m = MockScanner::app().with_upload_demo();
+    m.film_on_init = false;
+    let mut c = prepared(m);
+    c.configure(&cfg()).unwrap();
+    let e = c.await_film_insert(600, &mut |_| {}).unwrap_err();
+    assert!(format!("{e:?}").contains("no film detected"), "{e:?}");
+    let sh = scanflow::new_pipeline(3);
+    assert!(c.intake_prescan(&cfg(), &sh, &mut |_| {}).is_err());
+    assert_eq!(n(&c, "FIRST_PRESCAN_EXECUTION") + n(&c, "PRESCAN_EXECUTION"), 0);
+}
+
+#[test]
+fn flow_steps_refuse_out_of_order_and_without_arming() {
+    let mut c = ctl(late_film(), true);
+    assert!(c.connect(&opts(), &mut |_| {}).ready);
+    assert!(c.configure(&cfg()).is_err(), "configure before prepare");
+    assert!(c.await_film_insert(100, &mut |_| {}).is_err());
+    let mut c = ctl(late_film(), false);
+    assert!(c.connect(&opts(), &mut |_| {}).ready);
+    let r = c.prepare(&opts(), &mut |_| {});
+    assert!(!r.initialized);
+    assert!(c.configure(&cfg()).is_err());
+    let sh = scanflow::new_pipeline(3);
+    assert!(c.intake_prescan(&cfg(), &sh, &mut |_| {}).is_err());
+    assert_eq!(n(&c, "PWRON"), 0);
+}
+
+#[test]
+fn carrier_link_error_stops_before_the_insert_prompt() {
+    let mut m = late_film();
+    m.carrier_link_error = true;
+    let mut c = ctl(m, true);
+    assert!(c.connect(&opts(), &mut |_| {}).ready);
+    let r = c.prepare(&opts(), &mut |_| {});
+    if r.initialized {
+        let _ = c.configure(&cfg());
+        let e = c.await_film_insert(500, &mut |_| {});
+        assert!(e.is_err());
+    }
+    assert_eq!(n(&c, "FIRST_PRESCAN_EXECUTION") + n(&c, "PRESCAN_EXECUTION"), 0);
+    let _ = ec::PWRON;
+}
+
+#[test]
+fn fine_scans_run_reverse_with_correct_frame_numbers() {
+    let mut c = prepared(late_film());
+    c.configure(&cfg()).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cfg(), &sh, &mut |_| {}).unwrap();
+    scanflow::confirm_all(&sh);
+    let dir = std::env::temp_dir().join(format!("sp500-roll-out-{}", std::process::id()));
+    let mut cf = cfg(); cf.out_dir = dir.clone(); cf.roll = "t".into();
+    let mut order = vec![];
+    let saved = c.fine_worker(&cf, &sh, &mut |e| if let scanflow::Event::FineStart { frame } = e { order.push(frame) }).unwrap();
+    assert_eq!(order, vec![3, 2, 1]);
+    assert_eq!(saved, 3);
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".jpg")).collect();
+    for f in ["F01", "F02", "F03"] { assert!(names.iter().any(|n| n.contains(f)), "{names:?}"); }
+}
+
+/// 0.2.9 prescan attempt (private log, git-ignored): carrier link error right after PWRON, so the
+/// roll flow stops at prepare and never reaches configure / INSERT FILM / intake prescan.
+#[test]
+fn hw_0_2_9_prescan_attempt_stops_at_carrier_power_on() {
+    use sp500_core::controller::Phase;
+    use sp500_core::replay;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hw_run_0.2.9_prescan_attempt.log");
+    let Ok(text) = std::fs::read_to_string(&p) else { eprintln!("skipped: private log not present"); return; };
+    let t = replay::DtmServer::new(replay::OrderedReplay::from_log(&text));
+    let pol = Policy { allow_hw: true, allow_boot: true, dry_run: false };
+    let mut c: ScannerController<replay::DtmServer<replay::OrderedReplay>> =
+        ScannerController::new(scanflow::Scanner::new(EdbClient::with(t, pol, CaptureLog::memory())), Arming { allow_hw: true, start_app: true });
+    c.scanner.c.upload_dir = Some(std::env::temp_dir().join(format!("sp500-029-{}", std::process::id())));
+    let o = opts();
+    let cr = c.connect(&ProbeOptions { start_app: true, ..o.clone() }, &mut |_| {});
+    if cr.needs_reconnect {
+        let after = text.find("Stall").map(|i| &text[i..]).unwrap_or(&text[..]);
+        let t2 = replay::DtmServer::new(replay::OrderedReplay::from_log(after));
+        let mut c2: ScannerController<replay::DtmServer<replay::OrderedReplay>> =
+            ScannerController::new(scanflow::Scanner::new(EdbClient::with(t2, pol, CaptureLog::memory())), Arming { allow_hw: true, start_app: false });
+        c2.scanner.c.upload_dir = c.scanner.c.upload_dir.clone();
+        let cr2 = c2.connect(&o, &mut |_| {});
+        c = c2;
+        eprintln!("reconnect ready={}", cr2.ready);
+    }
+    let pr = c.prepare(&ProbeOptions { allow_hw: true, scan: cfg(), ..o.clone() }, &mut |_| {});
+    eprintln!("connect ready={} reconnect={} phase={:?} steps={:?}", cr.ready, cr.needs_reconnect, c.phase,
+        pr.steps.iter().map(|s| (s.id, s.outcome)).collect::<Vec<_>>());
+    use sp500_core::handshake::Outcome;
+    assert_eq!(c.phase, Phase::Initialized);
+    assert_eq!(pr.step("S7a2").unwrap().outcome, Outcome::Failed);
+    assert_eq!(pr.step("S7c").unwrap().outcome, Outcome::Failed);
+    assert!(pr.readiness.as_ref().map_or(false, |r| r.carrier_link_error), "0.2.9 attempt ended with the carrier link error");
+    assert!(c.configure(&cfg()).is_err() || c.await_film_insert(300, &mut |_| {}).is_err());
+    let _ = c.configure(&cfg());
+    let mut prompted = false;
+    let _ = c.await_film_insert(300, &mut |_| prompted = true);
+    assert!(!prompted, "no INSERT FILM prompt after a failed prepare");
+    let sh = scanflow::new_pipeline(3);
+    assert!(c.intake_prescan(&cfg(), &sh, &mut |_| {}).is_err());
+}

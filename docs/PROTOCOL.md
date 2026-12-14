@@ -952,3 +952,42 @@ The file header is +0 u32 size, +4 u16 0x20, +6 u16 kind, +8 label (`Cy_Cmn_FilI
 - ScannerController, the CLI flow and the bridge needed no logic change: `prepare` decides from S7b and S7c, not from S7a2.
 
 **S8 readiness:** after this run the S7c gate is open: the carrier is ready and there is no link error. Nothing in the protocol blocks an S8 prescan. What remains untested on hardware is the prescan itself, and it needs film: no film indication was seen, because no film was loaded [DATA]. With no film, a prescan would have nothing to feed [ESTIMATE].
+
+### 3.15 0.2.9 prescan attempt, and the per-roll order (0.2.10)
+
+**The 0.2.9 attempt** (`probe --listen 5 --allow-hw --start-app`, no `--prescan`) [DATA]:
+loader stage, 0x1077 at 8.5 s, USB re-enumeration, application at 14.3 s, S6 at 20.3 s, PWRON at 21.3 s.
+At 25.4 s the scanner sent 0xb12a (clear 0x15ee, 0x15ed), 0xb105 with carrier block
+`0000 0000 0040 0000 0030 0000 ffff 000e` (type 0, "not initialised", link-error nibble 3, version 0)
+and 0xb129 0x14b4 (carrier serial link error). This is the 0.2.5 pattern, about 4 s after PWRON.
+S7a2 (0x3493 / 0x3440) was therefore **not sent** (FAILED). INITIALIZE still completed (S7b OK, only
+`Luke_U_idfile.bin` uploaded, no carrier files). S7c FAILED on the link error, S8 SKIPPED.
+The carrier never communicated, so the log has no film state: no 0xb11e / 0xb11f, and the carrier
+block carries no film bits. Whether film loaded before power-on caused the link error cannot be
+shown from this log [ESTIMATE]: 0.2.5 had the same error, 0.2.8 worked without film. Film before the
+insert slot, a carrier that is not latched, or a transient link fault are all possible.
+
+**The Fujifilm order** (owner description, pt131u): carrier ready, a wait of several minutes with an
+optional recalibration, tasks screen, scanning screen, output formats, scan settings, and only then
+"insert film" with the state light green. No film before that slot.
+
+**Static mapping of the steps after carrier ready** (labels: [CODE] read in the decompiled code,
+[DATA] seen in a log, [ESTIMATE] inferred):
+
+| Step | What the Fuji software does | Label |
+|---|---|---|
+| Warm-up / recalibration | Recalibration is SCANNERCORRECT 0x311a (CScnEvsCalibrate `FUN_00442b40`); its reply 0xf7e is handled by `FUN_00442810`. The several-minute wait is not traced to a specific message; sk0 has `pzrwarmup` responses, so lamp/LED warm-up is plausible. No host message was found that says "warm-up done"; our flow uses a read-only wait (`--warmup`) instead. | [CODE] 0x311a; [ESTIMATE] warm-up |
+| Output formats / scan settings | Export format, quality and file names are host-side. The resolution is carried in the scan requests themselves (mode bits 0x400..0x2000 of the fine-scan / prescan flags; FIRST_PRESCAN 0x3112 stores its flag words in `Gsgb_KenInf`, `Gsgb_RcvSpReq_FIRST_PRESCAN_EXECUTION` 0x7031c). CHANGE_MODE 0x312b (`FUN_0040dd10`) and WRT_MODE 0x3130 belong to mode switching / calibration, not to export settings. No scanner command that sets export modes before the prescan was found. | [CODE]; [ESTIMATE] "none needed" |
+| Green light / insert film | The state LED is driven inside the scanner: gmb sends 0xb38b to sk0 (`Gsgb_SendSk_Led_STATE` 0x774f8; level from the highest of 7 sources). The carrier forwards its own LED state (source 4, states `m0_8e3s*`). These are internal gmb/carrier/sk0 messages and never reach the PC, and no log contains them. The host therefore cannot observe "green"; it prompts the operator and waits for the film report. | [CODE] LED path; [ESTIMATE] colours |
+| Film insertion detected | Carrier status (STS) is decoded by `Gsgb_RcvCyInd_STS` 0x70cd0: for the 135 auto carrier, (block+6 & 0xf000) == 0x2000 is the film-loaded flag; a change of the high nibble of block+8 to 3 sends FLMIN 0xb383 to sk0. The carrier's film info FLM_INF135 makes gmb send FILM_135 0xb11e to the PC (`Gsgb_SendSpInd_FILM_135` 0x71a38; 240: 0xb11f). ScanMain computes a film status from the b105 carrier block (`FUN_0045e540`: 0 if (block+4 & 0xc000) == 0). | [CODE] |
+| Intake | `Gsgb_SendCyReq_LOD_FLM` 0x735d8 sends LOD_FLM 0x3407 gmb -> carrier (states `m0_2e3s0p`, `m0_3e0s0p`); reply `Gsgb_RcvCyRes_LOD_FLM`; `Gsgb_SendCyInd_STP_LOD` 0xb420 stops loading. Internal, not sent by the PC. | [CODE] |
+| Intake prescan (frame search) | The UI's PI search (`SCN_PI_SEARCH_REQ`, ScanMain CScnEvsHSearchPI `FUN_00414860`) sends 0xb138 first, then AF 0x3106 or FIRST_PRESCAN_EXECUTION 0x3112 (0xd4 bytes, `FUN_004169c0`). Later frames use PRESCAN_EXECUTION 0x310c. Completions: FIRST_PRESCAN_COMPLETION / PRESCAN_COMPLETION indications, then the image block over DTM. In state 3, after frame detection (DTC_FRM), gmb sends FLM_PRS 0x340b to the carrier (`m0_3e13s1p`). `Gsgb_SearchFilmEnd` 0x74cfc finds the end of the film in the frame table. `FUN_0044b3d0` posts internal event 0x310c when a status field changes to 2 (film-state change) [ESTIMATE on the exact trigger]. | [CODE] |
+| Eject | FILMEJECT 0x3119 -> gmb `Gsgb_SendCyReq_FLM_EJC`; FLMOUT 0xb383-family to sk0. | [CODE] sender |
+
+Our 0.2.10 flow follows the order: prepare -> configure (host-side, nothing sent) -> "INSERT FILM NOW"
+(read-only wait for 0xb11e / 0xb11f or the carrier block film bits) -> intake prescan of the roll
+forward with FIRST_PRESCAN_EXECUTION 0x3112 for frame 1 and PRESCAN_EXECUTION 0x310c for frames 2..N
+-> reverse-order fine scans N..1 as frames are confirmed -> eject. Whether the firmware starts
+LOD_FLM on its own when the film is inserted, or only when the first prescan request arrives, is not
+established [ESTIMATE]; the next hardware run's log (carrier motion and the timing of 0xb11e after
+insertion) will show it.

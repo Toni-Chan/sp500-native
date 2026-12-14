@@ -660,7 +660,11 @@ impl AppState {
                 BackendKind::Mock => {
                     let mut m = match mock_scenario {
                         MockScenario::AppNormal => {
-                            mock::MockScanner::app().with_upload_demo().with_fine_delay(mock_fine_ms)
+                            // 0.2.10: the mock operator inserts the film 1.5 s after "INSERT FILM NOW"
+                            let mut m = mock::MockScanner::app().with_upload_demo().with_fine_delay(mock_fine_ms);
+                            m.film_on_init = false;
+                            m.film_insert_after_prompt = Some(std::time::Duration::from_millis(1500));
+                            m
                         }
                         MockScenario::LoaderStage => {
                             mock::MockScanner::loader().with_upload_demo().with_fine_delay(mock_fine_ms)
@@ -873,6 +877,7 @@ impl AppState {
             g.status_kind = StatusKind::Info;
             (cfg, allow, sh)
         };
+        let insert_timeout_ms: u32 = if cfg.settle_ms < 1000 { 20_000 } else { 180_000 };
         self.emit_snapshot(&app);
 
         let dev = self.dev.clone();
@@ -1028,7 +1033,47 @@ impl AppState {
                         state_ref.emit_snapshot(&app);
                     };
 
-                    let res = s.prescan_roll(&cfg, &sh, &mut handle_event);
+                    // 0.2.10 per-roll order: prepare -> configure -> INSERT FILM -> (film detected) ->
+                    // intake prescan -> reverse-order fine scans. The intake prescan is never run before
+                    // the film was detected in the insert slot.
+                    let res = (|| -> sp500_core::Result<()> {
+                        use sp500_core::controller::{Phase as CtlPhase, RollStage};
+                        if s.roll_stage == RollStage::IntakePrescanned {
+                            // a previous roll finished its intake prescan: start a new roll from configure
+                            s.roll_stage = RollStage::Idle;
+                        }
+                        if s.roll_stage == RollStage::Idle {
+                            if s.phase != CtlPhase::Initialized {
+                                if s.phase != CtlPhase::Connected {
+                                    return Err(sp500_core::Error::Refused("start roll: the scanner is not connected / not ready".into()));
+                                }
+                                handle_event(Event::Step("Prepare: power on, carrier power-on, initialize (keep NO film in the carrier)".into()));
+                                let o = ProbeOptions { allow_hw: true, prescan: false, scan: cfg.clone(), ..Default::default() };
+                                let prep = s.prepare(&o, &mut |r| { log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title)); });
+                                if !prep.initialized {
+                                    return Err(sp500_core::Error::Refused("start roll: prepare did not finish (INITIALIZE)".into()));
+                                }
+                                if prep.readiness.as_ref().map_or(false, |r| r.carrier_link_error) {
+                                    return Err(sp500_core::Error::Refused("start roll: carrier link error (0x14b4). Switch off, re-seat the carrier, switch on with NO film".into()));
+                                }
+                            }
+                            let cr = s.configure(&cfg)?;
+                            handle_event(Event::Step(format!("Configured: {} (applied on the PC, nothing sent)", cr.settings.join(", "))));
+                        }
+                        if s.roll_stage != RollStage::FilmIn && s.roll_stage != RollStage::IntakePrescanned {
+                            let inner2 = inner.clone();
+                            let app2 = app.clone();
+                            let st2 = Self { dev: dev.clone(), log: log.clone(), inner: inner.clone() };
+                            s.await_film_insert(insert_timeout_ms, &mut |m| {
+                                let mut g = inner2.lock().unwrap();
+                                g.status = format!("{m}");
+                                g.status_kind = StatusKind::Warn;
+                                drop(g);
+                                st2.emit_snapshot(&app2);
+                            })?;
+                        }
+                        if s.roll_stage == RollStage::IntakePrescanned { Ok(()) } else { s.intake_prescan(&cfg, &sh, &mut handle_event) }
+                    })();
                     // Pull fresh telemetry (Unit ID file uploaded during INITIALIZE + carrier state)
                     {
                         let mut g = inner.lock().unwrap();

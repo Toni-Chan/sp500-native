@@ -167,6 +167,27 @@ impl CarrierStatus {
     }
     /// Carrier identified, link up, version read: what the Fujifilm start sequence ends with.
     pub fn ready(&self) -> bool { matches!(self.kind(), 1 | 2) && !self.comm_error() && !self.not_initialised() }
+    /// Film status as ScanMain computes it from the carrier block (b105 +4) [CODE ScanMain
+    /// FUN_0045e540]: 0 if (block+4 & 0xc000) == 0 ("no film"); else by carrier kind (block+4 & 0xf):
+    /// kind 1 -> low nibble of byte block+6 (1 -> 1, 2 -> 2, else 0); kind 2 -> 3; kind 3 -> 4.
+    /// Meaning of the non-zero values is not decoded [ESTIMATE: film present / loaded / fed].
+    pub fn film_status(&self) -> u16 {
+        let w = self.w[2];
+        if w & 0xc000 == 0 { return 0; }
+        match w & 0xf {
+            1 => match (self.w[3] >> 8) & 0xf { 1 => 1, 2 => 2, _ => 0 },
+            2 => 3,
+            3 => 4,
+            _ => 0,
+        }
+    }
+    /// The carrier block says film is present (film status != 0).
+    pub fn film_present(&self) -> bool { self.film_status() != 0 }
+    /// 135 auto carrier: the firmware's own "film loaded" flag, (block+6 & 0xf000) == 0x2000, stored in
+    /// Gsgb_KenInf+2 by Gsgb_RcvCyInd_STS [CODE fw 0x70cd0]. Only meaningful for carrier kind 1.
+    pub fn afc_film_loaded(&self) -> bool { self.kind() == 1 && self.w[3] & 0xf000 == 0x2000 }
+    /// Film in the carrier, by either decode (ScanMain film status or the firmware film-loaded flag).
+    pub fn film_in_carrier(&self) -> bool { self.film_present() || self.afc_film_loaded() }
     pub fn describe(&self) -> String {
         if self.all_zero() { return "all zero (carrier has not reported: CyMain sent no status yet)".into(); }
         let mut v = vec![format!("type {} = {}", self.kind(), self.kind_name())];

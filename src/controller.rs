@@ -87,6 +87,38 @@ pub struct ScannerController<T: Transport> {
     /// Steps of the last connect / probe run (for UIs that show the handshake).
     pub last_steps: Vec<StepResult>,
     pub readiness: Option<Readiness>,
+    /// Where the per-roll flow is (0.2.10): prepare -> configure -> INSERT FILM -> film detected ->
+    /// intake prescan -> reverse-order fine scans -> eject.
+    pub roll_stage: RollStage,
+    /// Film was reported (0xb11e/0xb11f, or film bits in the carrier block) before the insert slot was
+    /// opened. The original Fujifilm order has no film before "insert film", so the roll is refused.
+    pub film_before_insert: bool,
+    /// Settings recorded by `configure` (host-side: export format, resolution, film type ...).
+    pub roll_cfg: Option<QuickScanConfig>,
+}
+
+/// Stages of the per-roll flow (0.2.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollStage { Idle, Configured, WaitingForFilm, FilmIn, IntakePrescanned }
+
+/// Result of [`ScannerController::configure`].
+#[derive(Debug, Clone)]
+pub struct ConfigureReport {
+    /// Settings as they will be used for this roll.
+    pub settings: Vec<String>,
+    /// What was sent to the scanner for these settings (nothing, see `configure`).
+    pub sent: Vec<String>,
+    /// Film already reported before the insert slot (the roll will be refused).
+    pub film_before_insert: bool,
+}
+
+/// Result of [`ScannerController::await_film_insert`].
+#[derive(Debug, Clone)]
+pub struct FilmInsertReport {
+    /// What reported the film ("IND_FILM_135", "carrier block film status 1", ...).
+    pub detected_by: String,
+    /// Milliseconds from the start of the wait.
+    pub after_ms: u64,
 }
 
 fn skipped(id: &'static str, title: &'static str, why: String) -> StepResult {
@@ -95,7 +127,8 @@ fn skipped(id: &'static str, title: &'static str, why: String) -> StepResult {
 
 impl<T: Transport> ScannerController<T> {
     pub fn new(scanner: Scanner<T>, arming: Arming) -> Self {
-        Self { scanner, arming, phase: Phase::Open, stage: Stage::Unknown, last_steps: vec![], readiness: None }
+        Self { scanner, arming, phase: Phase::Open, stage: Stage::Unknown, last_steps: vec![], readiness: None, roll_stage: RollStage::Idle,
+               film_before_insert: false, roll_cfg: None }
     }
     pub fn from_transport(t: T, policy: Policy, log: CaptureLog, arming: Arming) -> Self {
         Self::new(Scanner::new(EdbClient::with(t, policy, log)), arming)
@@ -264,6 +297,105 @@ impl<T: Transport> ScannerController<T> {
     pub fn fine_worker(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<usize> {
         self.require_hw("fine scan")?;
         crate::scanflow::fine_worker(&mut self.scanner, cfg, sh, emit)
+    }
+
+    /// Film present right now, from the session's state history: a 0xb11e / 0xb11f film indication, or
+    /// the latest carrier block reporting film status != 0 [CODE ScanMain FUN_0045e540]. Nothing sent.
+    pub fn film_present_now(&self) -> Option<String> {
+        let mut latest: Option<&crate::edb::Edb> = None;
+        for e in &self.scanner.c.state_history {
+            if e.ec == ec::IND_FILM_135 || e.ec == ec::IND_FILM_240 { return Some(ec::name(e.ec).to_string()); }
+            if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 { latest = Some(e); }
+        }
+        let c = latest.and_then(|e| crate::status::CarrierStatus::decode(&e.payload[4..0x20]))?;
+        if c.film_in_carrier() { Some(format!("carrier block film status {}{}", c.film_status(), if c.afc_film_loaded() { " (firmware film-loaded flag)" } else { "" })) } else { None }
+    }
+
+    /// Step 2 of the per-roll flow: record the export / scan settings for this roll. The Fujifilm UI asks
+    /// for output formats and scan settings before "insert film"; in this software those settings are
+    /// applied host-side (output format, JPEG quality, resolution bits in the fine-scan request, file
+    /// names) and no scanner command that sets export modes or scan settings before the prescan has been
+    /// identified in ScanMain [ESTIMATE, see PROTOCOL.md 3.15], so **nothing is sent**. Read-only check
+    /// for film that is already in: if film is reported now, it was loaded before the insert slot.
+    pub fn configure(&mut self, cfg: &QuickScanConfig) -> Result<ConfigureReport> {
+        if self.phase != Phase::Initialized {
+            return Err(Error::Refused("configure: prepare the scanner first (power on, carrier power-on, INITIALIZE)".into()));
+        }
+        // drain anything already received, without sending
+        let _ = self.scanner.settle(0);
+        let film = self.film_present_now();
+        self.film_before_insert = film.is_some();
+        self.roll_cfg = Some(cfg.clone());
+        self.roll_stage = RollStage::Configured;
+        let settings = vec![
+            format!("carrier {}", cfg.carrier.label()), format!("film {}", cfg.film.label()),
+            format!("resolution {}", cfg.resolution.label()), format!("output {}", cfg.format.label()),
+            format!("JPEG quality {}", cfg.jpeg_quality), format!("also raw {}", cfg.also_raw),
+            format!("frames {}", cfg.frames), format!("roll {}", cfg.roll), format!("output folder {}", cfg.out_dir.display()),
+        ];
+        self.log().note(format!("CONTROLLER configure: {} ; nothing sent to the scanner (settings are host-side){}", settings.join(", "),
+            film.as_ref().map(|f| format!("; FILM ALREADY PRESENT before the insert slot ({f})")).unwrap_or_default()));
+        Ok(ConfigureReport { settings, sent: vec![], film_before_insert: self.film_before_insert })
+    }
+
+    /// Step 3: open the insert slot and wait (read-only, nothing sent) up to `timeout_ms` for the film.
+    /// `prompt` is called once with the text to show the operator ("INSERT FILM NOW ...").
+    /// Refused if film was already reported before this point (loaded too early), or on a carrier link error.
+    pub fn await_film_insert(&mut self, timeout_ms: u32, prompt: &mut dyn FnMut(&str)) -> Result<FilmInsertReport> {
+        if self.roll_stage != RollStage::Configured {
+            return Err(Error::Refused("waiting for film: configure the roll first (prepare -> configure -> INSERT FILM)".into()));
+        }
+        if let Some(rd) = self.readiness_now() {
+            if rd.carrier_link_error {
+                return Err(Error::Refused(format!("waiting for film: {}. Switch the scanner off, re-seat the carrier, switch on and start again", rd.summary())));
+            }
+        }
+        if let Some(f) = self.film_present_now() { self.film_before_insert = true; let _ = f; }
+        if self.film_before_insert {
+            self.log().note("CONTROLLER insert slot refused: film was already reported before INSERT FILM");
+            return Err(Error::Refused("film was already detected before the insert prompt. The Fujifilm order is: prepare, choose settings, then insert film on the green light; \
+                there must be no film before that. Remove the film, power-cycle the scanner and start again".into()));
+        }
+        *crate::mock::MOCK_INSERT_PROMPT.lock().unwrap() = Some(std::time::Instant::now()); // mock operator only
+        prompt("INSERT FILM NOW (insert the film into the carrier; the prescan runs while the film is taken in)");
+        self.log().note(format!("CONTROLLER INSERT FILM NOW: waiting up to {timeout_ms} ms for film (read-only)"));
+        self.roll_stage = RollStage::WaitingForFilm;
+        let t0 = std::time::Instant::now();
+        loop {
+            if let Some(by) = self.film_present_now() {
+                let after_ms = t0.elapsed().as_millis() as u64;
+                self.roll_stage = RollStage::FilmIn;
+                self.log().note(format!("CONTROLLER film detected by {by} after {after_ms} ms"));
+                return Ok(FilmInsertReport { detected_by: by, after_ms });
+            }
+            if t0.elapsed().as_millis() as u64 >= timeout_ms as u64 {
+                self.roll_stage = RollStage::Configured;
+                return Err(Error::Refused(format!("no film detected within {} s after INSERT FILM NOW; nothing was prescanned", timeout_ms / 1000)));
+            }
+            // read-only: receive indications; settle() drains the inbox into the state history
+            let _ = self.scanner.settle(200);
+            if let Some(rd) = self.readiness_now() {
+                if rd.carrier_link_error {
+                    self.roll_stage = RollStage::Configured;
+                    return Err(Error::Refused(format!("carrier link error while waiting for film: {}", rd.summary())));
+                }
+            }
+        }
+    }
+
+    /// Step 4: the intake prescan of the whole roll (frames 1..N forward). Only after film was detected
+    /// in the insert slot; never a manual prescan before the film is in.
+    pub fn intake_prescan(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        self.require_hw("intake prescan")?;
+        if self.roll_stage != RollStage::FilmIn {
+            return Err(Error::Refused(format!("intake prescan: no film was detected in the insert slot (roll stage {:?}); the prescan runs when the film is taken in, after INSERT FILM", self.roll_stage)));
+        }
+        self.log().note("CONTROLLER intake prescan: film in, prescanning the roll forward 1..N");
+        emit(Event::Step("Film detected: intake prescan of the roll (forward, frame 1 first)".into()));
+        let r = crate::scanflow::prescan_roll_after_init(&mut self.scanner, cfg, sh, emit);
+        if r.is_ok() { self.roll_stage = RollStage::IntakePrescanned; }
+        self.readiness = self.readiness_now();
+        r
     }
 
     /// FILMEJECT 0x3119 (payload layout [ESTIMATE], never tried on hardware).

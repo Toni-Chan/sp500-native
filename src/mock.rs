@@ -2,6 +2,10 @@
 //! DTM image blocks. Framing, ec numbers and lengths follow the reverse-engineered protocol.
 //! **Payload values and the image-geometry fields are MOCK-DEFINED** (see `scanflow::geom`):
 //! they let the host code run end to end, and are not claims about the real firmware.
+/// 0.2.10: set by the controller when it shows "INSERT FILM NOW"; mock scanners with
+/// `film_insert_after_prompt` insert the film that long afterwards. Mock only, no hardware effect.
+pub static MOCK_INSERT_PROMPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 use crate::edb::{self, Edb};
 use crate::lch::{self, LchHeader, LchType};
 use crate::packed::{self, Frame10, PackInfo};
@@ -19,6 +23,14 @@ pub struct MockScanner {
     pub carrier_block: Vec<u8>,
     /// 0x3493 / 0x3440 requests received (for tests).
     pub carrier_requests: Vec<(u16, Vec<u8>)>,
+    /// 0.2.10: the operator inserts film this long after INITIALIZE (mock of the insert slot): sends
+    /// IND_FILM_135 and sets the carrier block's film bits (block+4 |= 0xc000, byte block+6 low nibble 1).
+    pub film_insert_after: Option<std::time::Duration>,
+    init_at: Option<std::time::Instant>,
+    film_inserted: bool,
+    /// 0.2.10: mock operator inserts the film this long after the app shows "INSERT FILM NOW"
+    /// (signalled through [`MOCK_INSERT_PROMPT`]).
+    pub film_insert_after_prompt: Option<std::time::Duration>,
     msg_in: VecDeque<Vec<u8>>,
     data_in: VecDeque<Vec<u8>>,
     seq: [u8; 4],
@@ -81,7 +93,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![] }
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_insert_after_prompt: None }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -143,6 +155,22 @@ impl MockScanner {
         }
     }
 
+    fn mock_film_insert(&mut self) {
+        if let Some(d) = self.film_insert_after_prompt {
+            if self.init_at.is_none() { return; }
+            match *MOCK_INSERT_PROMPT.lock().unwrap() { Some(t) if t.elapsed() >= d => {}, _ => return }
+        } else {
+        let (Some(d), Some(t0)) = (self.film_insert_after, self.init_at) else { return };
+        if t0.elapsed() < d { return; }
+        }
+        if self.film_inserted { return; }
+        self.film_inserted = true;
+        if self.carrier_block.len() >= 7 { self.carrier_block[4] |= 0xc0; self.carrier_block[6] = (self.carrier_block[6] & 0xf0) | 1; }
+        let cb = self.carrier_block.clone();
+        let mut p = vec![0x32, 0x01, 0x31, 0x01, 0, 0, 0, 0]; p.extend(cb); p.resize(0x44, 0);
+        self.send_edb(Edb::new(ids::oid::GMB_MAIN, 0, ec::IND_STATE, p));
+        self.send_edb(Edb::new(ids::oid::GMB_MAIN, 0, ec::IND_FILM_135, vec![0x32, 0x01, 0x31, 0x01, 0, 0, 0, 0]));
+    }
     fn send_edb(&mut self, e: Edb) {
         self.log.push(format!("-> {} len={}", ec::name(e.ec), e.payload.len()));
         self.queue(ids::lch_index::EDB, e.encode().unwrap());
@@ -313,10 +341,12 @@ impl MockScanner {
                     p.extend_from_slice(&sid.to_be_bytes());
                     p.extend_from_slice(&(if good { 0u32 } else { 1u32 }).to_be_bytes());
                     self.send_edb(Edb::new(ids::oid::GMB_MAIN, sid, 0x7102, p));
+                    self.init_at.get_or_insert_with(std::time::Instant::now);
                     if good && self.film_on_init { self.send_edb(Edb::new(ids::oid::GMB_MAIN, sid, ec::IND_FILM_135, vec![0x32, 0x01, 0x31, 0x01, 0, 0, 0, 0])); }
                 }
             }
             ec::INITIALIZE => {
+                self.init_at = Some(std::time::Instant::now());
                 self.reply(&e, resp(e.ec), 8, |_| {});
                 if self.film_on_init { self.reply(&e, ec::IND_FILM_135, 8, |_| {}); }
             }
@@ -403,6 +433,7 @@ impl Transport for MockScanner {
         Ok(data.len())
     }
     fn read(&mut self, pipe: Pipe, max: usize, t: u32) -> Result<Vec<u8>> {
+        if pipe == Pipe::MsgIn { self.mock_film_insert(); }
         if pipe == Pipe::MsgIn && self.msg_in.is_empty() { std::thread::sleep(std::time::Duration::from_millis(t.min(5) as u64)); }
         let q = match pipe { Pipe::MsgIn => &mut self.msg_in, Pipe::DataIn => &mut self.data_in, _ => return Err(Error::Io("read from OUT pipe".into())) };
         let mut b = q.pop_front().ok_or(Error::Timeout)?;
