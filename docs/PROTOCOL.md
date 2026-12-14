@@ -991,3 +991,31 @@ forward with FIRST_PRESCAN_EXECUTION 0x3112 for frame 1 and PRESCAN_EXECUTION 0x
 LOD_FLM on its own when the film is inserted, or only when the first prescan request arrives, is not
 established [ESTIMATE]; the next hardware run's log (carrier motion and the timing of 0xb11e after
 insertion) will show it.
+
+### 3.16 Hardware run of 0.2.10 `roll` (no film): init stops at the carrier power-on again; 0.2.11 sends 0x3493 anyway [DATA + CODE]
+
+Run: `sp500-probe roll --listen 5 --allow-hw --start-app --warmup 180 --frames 3 --insert-timeout 180`, scanner in the loader stage, no film.
+
+| Step | 0.2.8 (worked) | 0.2.9 (failed) | 0.2.10 (failed) |
+|---|---|---|---|
+| stage at start | Application, no `--start-app` | loader, `--start-app` 0x1077 at 8.54 s, reconnect at 14.3 s | loader, `--start-app` 0x1077 at 8.55 s, reconnect at 14.3 s |
+| S6 POFFCHK / RUNNINGLOG | 8.55 / 9.06 | 20.30 / 20.82 | 20.29 / 20.80 |
+| PWRON sent | 9.571 | 21.338 | 21.314 |
+| during PWRON | no carrier message | 25.37: 0xb12a x2, 0xb105 `0040 … 0030`, 0xb129 **0x14b4** (+4.04 s) | 25.35: same (+4.04 s) |
+| PWRON reply 0x7101 | 15.039 (+5.47 s) | 26.807 (+5.47 s) | 26.783 (+5.47 s) |
+| 0x3493 | 16.550 (+1.51 s after reply) | **not sent** | **not sent** |
+| 0x3440 | 18.538 | not sent | not sent |
+| INITIALIZE | 18.575 | 28.319 | 28.292 |
+| INITIALIZE done | 46.27, carrier files uploaded, carrier type 1 ready | 51.18, only ID file | 50.92, only ID file |
+| S7c | carrier ready | link error | link error; warmup watch to 239 s, block unchanged |
+
+Findings:
+- The host messages are byte-identical across the three runs (PWRON `{3101,3201}`, INITIALIZE all-zero parameters) [DATA].
+- The git diff 36fdd01..059ffcc changes nothing in the PWRON -> 0x3493 path except the S7a2 result text/outcome for the pre-initialisation 0x7493 block [DATA git].
+- The only behavioural difference is that 0x14b4 arrived during PWRON in 0.2.9/0.2.10 and not in 0.2.8, and since 0.2.6 `carrier_power_on` refused to send 0x3493 once 0x14b4 had been seen [CODE].
+- The race hypothesis does not hold: 0x14b4 came ~1.4 s **before** the PWRON reply, and 0x3493 is only sent after that reply, so no host timing could put 0x3493 before 0x14b4 [DATA].
+- `--start-app` is not the cause by itself: 0.2.5 had the same 0x14b4 with the scanner already in the Application stage and no `--start-app` [DATA]. 0.2.3 / 0.2.4b (Application stage) showed no 0x14b4 [DATA]. Whether the carrier link comes up depends on the carrier / its power state, not on the host sequence [ESTIMATE].
+- Firmware: CyMain asks Rsc_Cy to power on (0x34f0, `Cy_Cmn_SipPwrOnReq`) when PWRON is forwarded; an error answer raises 0x14b4 (`Cy_Cmn_SipRcvResErr`, CmnFgComErr = 1) [CODE]. `CmnFgComErr` is cleared by `Cy_Cmn_CyaRemoveSet` (carrier removal) [CODE]. No host command that resets the carrier link was found [ESTIMATE].
+- ScanMain sends 0x3493 on PWRON OK (after an optional PWRON retry when the reply status is not 0) without checking 0x14b4 [CODE FUN_0043f030 / FUN_0043f220 / FUN_0043fa20].
+
+**0.2.11:** the carrier power-on (0x3493, then 0x3440) is sent after PWRON OK even if 0x14b4 was reported during PWRON, as ScanMain does. If the carrier answers 0x7493 and becomes ready during INITIALIZE, the roll continues; if it still reports the link error at S7c, the roll stops before configure / INSERT FILM as before. POFFCHK is never sent after PWRON. Whether 0x3493 recovers the 0x14b4 state is unknown until the next hardware run [ESTIMATE].
