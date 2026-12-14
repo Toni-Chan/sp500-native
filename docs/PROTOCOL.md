@@ -881,3 +881,34 @@ What this means on the host side:
 | Link‑up route handshake (0x1020/0x1021) | wire format [CODE]; no lch handshake [CODE]; host sequence §3.2a [ESTIMATE] (H2) |
 | Firmware download wire protocol | UNKNOWN; probably unnecessary (H6) |
 | Interrupt EP 0x85 | UNKNOWN (H3) |
+
+### 3.13 Wireshark/USBPcap captures of the Fujifilm software: import, and what the first capture shows [DATA]
+
+**Tool (0.2.8):** `sp500-probe decode-pcap <file.pcapng> [--device <addr>] [--pcap-out <capture.log>] [--timeline <file.txt>]`
+- Reads USBPcap pcapng (link type 249) or classic pcap, in pure Rust.
+- Converts the scanner's bulk/interrupt transfers to our capture-log format: OUT data from the URB submission, IN data from the completion.
+- Then runs the same analysis as `decode`.
+- Default device selection: every address whose device descriptor says 04CB:6121. This follows the scanner across the re-enumeration after 0x1077, when it gets a new address. `--device` restricts it to one address.
+- Captures of the Fujifilm software can contain unit data. Keep them, and the converted logs, out of the repo.
+
+**First capture (VM with USB passthrough, Dec 2026):**
+- 126 packets, all on bus 1, device address 17. Snaplen 65535, no truncated packets, every bulk payload complete.
+- Only message endpoints 0x03 OUT / 0x84 IN carry data. There is no traffic on the DTM endpoints 0x01/0x82.
+- The file holds only:
+  - enumeration at t = 0: descriptors, SET CONFIGURATION;
+  - nothing for 754 s;
+  - the loader-stage routing exchange.
+- Loader-stage exchange [DATA]:
+  - The scanner announces its 11 loader objects (0x9021, 0002→3053) and polls for the PC RTC master (0x9020 {1021}).
+  - The PC sends 0x9021 {3101}, then 0x9020 {ffff}, {3030}, {3201}. The scanner answers with its loader list and {3030}; nothing answers for 0x3201, so the stage is LOADER.
+  - About 2.5 s later: 0x1090 → 0x3030, answered by 0x5090 with mode 0.
+- The same PC sequence is repeated about 49 s later, after the pending reads on 0x84/0x85 were cancelled. The host lch sequence restarted at 0, which suggests the PC software reopened the device [ESTIMATE].
+- **No 0x1077, no PWRON, no carrier commands, no INITIALIZE** are in the file. The capture therefore confirms the routing/loader part of our sequence, but not the start-up sequence.
+
+Comparison with our sequence [DATA]: the PC side of the Fujifilm software sends exactly what our S4/S5/S5b send: 0x9021 {3101,0}, 0x9020 {ffff}, {3030}, {3201}, then 0x1090 3101→3030. Our 0.2.2 hardware run showed the same order (§3.8).
+
+**Capturing the start-up sequence:**
+- Start USBPcap before the VM connects the scanner.
+- Enable capture of newly connected devices, so the address after re-enumeration is recorded.
+- Save the whole capture as pcapng with all packets.
+- If trimming is needed, filter with `usb.device_address in {<old> <new>}`.

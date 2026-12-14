@@ -20,6 +20,11 @@ USAGE:
   sp500-probe probe  [opts]            step-by-step handshake: listen, routing, firmware stage,
                                        loader version query, read-only status
   sp500-probe decode <capture.log>     analyse a capture log offline (opens no USB device)
+  sp500-probe decode-pcap <file.pcapng> [--device <addr>] [--pcap-out <capture.log>] [--timeline <file.txt>]
+                                       convert a Wireshark/USBPcap capture (link type 249) of the scanner
+                                       into our capture-log format, then analyse it like `decode`.
+                                       --device picks one USB device address (default: every address
+                                       whose device descriptor says 04CB:6121, else all). Offline.
   sp500-probe idfile <upload-Luke_U_idfile.bin> [--compare <other.bin>]
                                        decode the unit ID file the scanner uploads during INITIALIZE
                                        (offline; the file is unit-specific - do not publish it)
@@ -98,6 +103,9 @@ fn parse() -> Result<Args, String> {
             "--film-wait" => a.film_wait = val("--film-wait")?.parse().map_err(|_| "bad --film-wait")?,
             "--init-from-idfile" => a.init_from = Some(val("--init-from-idfile")?.into()),
             "--compare" => a.compare = Some(val("--compare")?.into()),
+            // decode-pcap options: read again from std::env::args() by the decode-pcap command
+            "--device" | "--timeline" => { let _ = val("--device")?; }
+            "--pcap-out" => { let _ = val("--device")?; }
             "--payload-file" => a.payload_file = Some(val("--payload-file")?.into()),
             "--log-dir" => a.log_dir = Some(val("--log-dir")?.into()),
             "--allow-full-speed" => a.allow_fs = true,
@@ -176,6 +184,36 @@ fn main() {
         let an = sp500_core::replay::analyse(&text);
         for l in &an.lines { println!("{l}"); }
         println!("\n=== ANALYSIS ===");
+        for l in an.summary() { println!("{l}"); }
+        return;
+    }
+    if a.cmd == "decode-pcap" {
+        let args: Vec<String> = std::env::args().collect();
+        let opt = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1).cloned());
+        let Some(f) = &a.file else { eprintln!("decode-pcap needs a .pcapng/.pcap path"); std::process::exit(2); };
+        let bytes = match std::fs::read(f) { Ok(b) => b, Err(e) => { eprintln!("cannot read {}: {e}", f.display()); std::process::exit(1); } };
+        let cap = match sp500_core::pcapimport::parse(&bytes) { Ok(c) => c, Err(e) => { eprintln!("{}: {e}", f.display()); std::process::exit(1); } };
+        let dev = opt("--device").map(|d| d.trim_start_matches("0x").parse::<u16>().unwrap_or_else(|_| { eprintln!("bad --device"); std::process::exit(2) }));
+        let im = sp500_core::pcapimport::import(&cap, dev);
+        println!("packets {}  link type {:?}  snaplen {:?}  truncated packets {}", cap.packets, cap.linktypes, cap.snaplen, cap.truncated_packets);
+        for ((b, d), n) in &im.devices {
+            let (t0, t1) = im.dev_span[&(*b, *d)];
+            println!("  bus {b} device {d}: {n} records, +{:.3}..+{:.3} s{}", t0 - cap.records.first().map(|r| r.ts).unwrap_or(0.0), t1 - cap.records.first().map(|r| r.ts).unwrap_or(0.0),
+                im.dev_vidpid.get(&(*b, *d)).map(|(v, p)| format!("  VID {v:04x} PID {p:04x}")).unwrap_or_default());
+        }
+        println!("converted transfers: {}  endpoints: {}  control records skipped: {}  short payloads: {}  failed completions: {}", im.xfers.len(),
+            im.endpoints.iter().map(|(e, n)| format!("{e:02x}:{n}")).collect::<Vec<_>>().join(" "), im.control_records, im.short_payloads, im.cancelled);
+        let log = sp500_core::pcapimport::to_capture_log(&cap, &im, &f.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default());
+        let out = opt("--pcap-out").map(PathBuf::from).unwrap_or_else(|| { let mut p = f.clone(); p.set_extension("log"); p });
+        match std::fs::write(&out, &log) { Ok(()) => println!("capture log written to: {}  (keep it private if the capture holds unit data)", out.display()),
+            Err(e) => eprintln!("cannot write {}: {e}", out.display()) }
+        let tl = sp500_core::pcapimport::timeline(&im);
+        println!("\n=== TIMELINE ===");
+        for l in &tl { println!("{l}"); }
+        if let Some(t) = opt("--timeline") { let _ = std::fs::write(&t, tl.join("\n") + "\n"); }
+        println!("\n=== ANALYSIS ===");
+        let an = sp500_core::replay::analyse(&log);
+        for l in &an.lines { println!("{l}"); }
         for l in an.summary() { println!("{l}"); }
         return;
     }
