@@ -107,8 +107,11 @@ fn mock_end_to_end() {
     assert_eq!(r.ec, 0x7101);
     assert_eq!(r.payload.len(), 0x4c);
     assert_eq!(c.recv().unwrap().ec, ec::IND_STATE);
-    let r = c.request(g, ec::PRESCAN_EXECUTION, payload::Builder::new(o, g).pad_to(0x40).finish()).unwrap();
-    assert_eq!(r.ec, 0x710c);
+    // 0.2.13: FRAME_EXECUTION 0x311b first (root state 1 -> 2); a prescan before it is refused
+    let r = c.request(g, ec::FRAME_EXECUTION, payload::Builder::new(o, g).finish()).unwrap();
+    assert_eq!((r.ec, r.payload.len()), (0x711b, 0x1c));
+    // 0.2.13: one PRESCAN request walks the whole roll: one completion per frame, the reply 0x710c last
+    c.send(g, ec::PRESCAN_EXECUTION, payload::Builder::new(o, g).pad_to(0x40).finish()).unwrap();
     let ind = c.recv().unwrap();
     assert_eq!(ind.ec, ec::IND_PRESCAN_COMPLETION);
     let pi = scanflow::pgeom_from(&ind.payload).unwrap();
@@ -196,17 +199,17 @@ fn quick_scan_on_mock_writes_files() {
     let _ = std::fs::remove_dir_all(&d);
     let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new()));
     for fmt in [scanflow::Format::Jpeg, scanflow::Format::Png, scanflow::Format::Tiff16] {
-        let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 1, format: fmt, also_raw: fmt == scanflow::Format::Tiff16,
+        let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 3, format: fmt, also_raw: fmt == scanflow::Format::Tiff16,
                                               resolution: scanflow::Resolution::Mode0, roll: "t".into(), settle_ms: 200, film_wait_ms: 2000, ..Default::default() };
         let n = scanflow::quick_scan(&mut s, &cfg, &mut |_| {}).unwrap();
-        assert_eq!(n, 1);
+        assert_eq!(n, 3);
     }
     let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     assert!(names.iter().any(|n| n.ends_with(".jpg")));
     assert!(names.iter().any(|n| n.ends_with(".png")));
     assert!(names.iter().any(|n| n.ends_with("_raw.tif")));
-    assert_eq!(names.iter().filter(|n| n.ends_with(".json")).count(), 3); // sidecar per frame
-    assert_eq!(names.len(), 3 + 3 + 1);
+    assert_eq!(names.iter().filter(|n| n.ends_with(".json")).count(), 9); // sidecar per frame (3 frames x 3 runs)
+    assert_eq!(names.len(), 3 * (3 + 3 + 1));
     assert!(names.iter().any(|n| n.contains("_F01_3"))); // no overwrite across runs
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -215,7 +218,7 @@ fn quick_scan_on_mock_writes_files() {
 fn roll_order_prescan_forward_then_fine_reverse() {
     let d = std::env::temp_dir().join(format!("sp500-ord-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new()));
+    let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new().with_frames_on_strip(5)));
     let cfg = scanflow::QuickScanConfig { out_dir: d.clone(), frames: 5, resolution: scanflow::Resolution::Mode0, roll: "r".into(), settle_ms: 200, film_wait_ms: 2000, ..Default::default() };
     let mut events = vec![];
     let n = scanflow::quick_scan(&mut s, &cfg, &mut |e| events.push(e)).unwrap();
@@ -243,7 +246,7 @@ fn pipeline_scans_while_operator_still_adjusting() {
     let (tx, rx) = channel();
     let (sh2, cfg2) = (sh.clone(), cfg.clone());
     let h = std::thread::spawn(move || {
-        let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new().with_fine_delay(150)));
+        let mut s = scanflow::Scanner::new(session::EdbClient::new(mock::MockScanner::new().with_fine_delay(150).with_frames_on_strip(4)));
         scanflow::prescan_roll(&mut s, &cfg2, &sh2, &mut |e| { let _ = tx.send(e); }).unwrap();
         let r = scanflow::fine_worker(&mut s, &cfg2, &sh2, &mut |e| { let _ = tx.send(e); }).unwrap();
         (r, s.c.link.t.fine_order.clone(), s.c.link.t.order_violations)

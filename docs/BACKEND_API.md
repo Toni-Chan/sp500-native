@@ -141,3 +141,19 @@ before. No API change.
   - Core: `ScannerController::film_confirm_handle() -> Arc<FilmConfirm>`, then `FilmConfirm::confirm()`.
 - `await_film_insert_with(timeout_ms, prompt, force_on_timeout)`: with `force_on_timeout = true`, a timeout counts as film in. CLI: `--force-prescan-on-timeout`.
 - A timeout message now says that automatic eject is not done, because FILMEJECT 0x3119 has never been tried on hardware.
+
+## 10. 0.2.13: FRAME_EXECUTION 0x311b before the intake prescan
+
+- The intake prescan (`intake_prescan`, `prescan_roll`, probe `--prescan` S8) now sends **FRAME_EXECUTION 0x311b** first and waits up to
+  180 s for 0x711b. If 0x711b has a non-zero status, the prescan is not started and the error is `Device(status)`.
+- Why: in the 0.2.12 run, FIRST_PRESCAN 0x3112 was refused (status 1) because the firmware only handles prescans after 0x311b
+  (PROTOCOL 3.18).
+- No API, CLI or desktop change. No bridge changes in 0.2.13. Hardware moves stay behind `allow_hw`. Eject stays opt-in (`--eject`).
+
+## 11. 0.2.13: whole-roll prescan and calibration reporting
+
+- No bridge change is required. The prescan now runs until the scanner reports the end of the roll; `Event::Prescan`
+  arrives once per frame found (numbered 1..N) and `Event::PrescanDone { frames }` carries the number of frames found,
+  which may differ from the configured frame count. The desktop already creates frame slots from `Event::Prescan`.
+- A scanner calibration request is reported as `Event::Warn` text starting with "The scanner reports that a calibration
+  (white adjustment) is needed". Nothing is sent for it. `sp500-probe calibrate --allow-hw` runs it with the film out.

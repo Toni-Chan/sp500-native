@@ -382,7 +382,9 @@ pub fn run_s7<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOption
             } else {
                 let fast = o.scan.prescan_kind.fast_for(1);
                 let title = if fast { "FIRST_PRESCAN 0x3112 frame 1 + DTM image pull" } else { "PRESCAN 0x310c frame 1 + DTM image pull" };
-                let r = match s.prescan(&o.scan, 1, fast) {
+                // 0.2.13: FRAME_EXECUTION 0x311b first; in root state 1 (after INITIALIZE) the prescan is refused.
+                let fe = s.frame_execution();
+                let r = match fe.and_then(|_| s.prescan(&o.scan, 1, fast)) {
                     Ok(ind) => {
                         let comp = crate::prescan::Completion::decode(ind.ec, &ind.payload).map(|c| c.describe()).unwrap_or_else(|| format!("{} len {}", ec::name(ind.ec), ind.payload.len()));
                         match s.fetch(&ind, &o.scan, 60_000) {

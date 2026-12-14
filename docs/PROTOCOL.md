@@ -1052,3 +1052,107 @@ Film wait in the Fuji software [CODE]: after carrier ready, ScanMain only listen
 - `--force-prescan-on-timeout` treats a timeout as film in.
 - No automatic eject on timeout. FILMEJECT 0x3119 has a {src,dst}-only payload [CODE layouts], but it has never been tried on hardware.
 - The ordered replay skips a recorded S6 POFFCHK exchange when the new host does not send POFFCHK.
+
+### 3.18 Hardware run of 0.2.12 `roll`: film detected, FIRST_PRESCAN refused; FRAME_EXECUTION 0x311b is missing (0.2.13) [DATA + CODE]
+
+Run: `sp500-probe roll --listen 5 --allow-hw --start-app --warmup 180 --frames 3 --insert-timeout 180` (plus `--prescan`).
+The user reported: "got this, but the film haven't moved forward past first frame."
+
+- **Start-up:** the scanner was in the loader stage. 0x1077 started the application, the link dropped, and the probe reconnected.
+  S6 sent no POFFCHK. RUNNINGLOG 0x3104 was answered in ~0.4 ms with status 1, the normal "not handled before PWRON" answer [DATA].
+- **PWRON** was sent at 20.83 s and answered OK at 26.30 s, so it took **5.47 s**. That is a real power-on, as in the earlier good runs,
+  not the ~2 ms bogus acknowledgement of 0.2.11 [DATA]. Removing POFFCHK fixed the silence: the scanner kept reporting throughout.
+- The carrier power-on (0x3493 / 0x3440) and INITIALIZE succeeded. The carrier was ready at 66.3 s. The RTC route polls continued
+  (78, 140, 202 s), unlike 0.2.11.
+- **INSERT FILM NOW** at 246.3 s. At 249.74 s, 0xb105 reported `1201 1014 1210`. At 250.10 s it reported `1201 1014 3210`:
+  block+8 high nibble → 3. At 250.23 s the controller logged "film detected by carrier block+8 high nibble -> 3".
+  No 0xb11e/0xb11f arrived, and no operator confirmation was used [DATA]. So the 0.2.12 nibble detection works.
+- **Intake prescan:** FIRST_PRESCAN_EXECUTION 0x3112 (0xd4 bytes) was sent at 258.24 s. The reply 0x7112 had **status 1**, followed by
+  0xb129 0x3201 ("request not handled"). No 0xb138, 0x3106 or 0x310c was sent, and no image data came back [DATA].
+  The 0.2.5 prescan attempt was refused in exactly the same way [DATA].
+
+**Why** [CODE]:
+- After INITIALIZE the firmware root state machine is in state 1. Root event 0 in state 1 goes to sub-machine m0_2 (`m0e0s1p`).
+  m0_2 does not map 0x3112 or 0x310c, so it ignores them.
+- The reply comes from the error path: status 1 plus 0xb129 0x3201.
+- m0_2 state 0 maps **FRAME_EXECUTION 0x311b** to event 3. `m0_2e3s0p` sends LOD_FLM 0x3407 to the carrier and sets the root to **state 2**.
+- In root state 2, requests go to m0_3 (`m0e0s2p`). m0_3 maps 0x3112 to event 10 and 0x310c to event 9, both handled in its state 0.
+- The carrier's LOD_FLM reply 0x7407 (m0_3 event 12, `m0_3e12s1p`) produces the FRAME_EXECUTION reply 0x711b
+  (0x1c bytes, status at +4; `Gsgb_SendSpRes_FRAME_EXECUTION` 0x716a8).
+- ScanMain's frame search (`CScnEvsSearchFrame`, `FUN_0043c030` / `FUN_0043ca10`) sends 0x311b (payload {src, dst}) and waits up to 180 s
+  for the reply [CODE].
+
+**Conclusion** [ESTIMATE, strong]: the film was taken in by the carrier, but the prescan never started because 0x311b was never sent.
+So the film did not advance past the first frame.
+
+**Whole-roll sequence** (corrected later in 0.2.13, see 3.19) [CODE ScanMain + fw]:
+1. FRAME_EXECUTION 0x311b once, then wait for 0x711b. It loads the film (carrier LOD_FLM) and is not repeated per frame.
+2. One prescan request for the whole roll: PRESCAN_EXECUTION 0x310c (normal prescan). The firmware advances the film itself
+   (carrier NXT_PRS) and sends one completion indication 0xb10e per frame.
+3. End of roll: the last frame's completion carries the film-end flag 1; the reply 0x710c (status 0) follows.
+4. Fine scans FINESCAN 0x3110 in reverse order N..1.
+
+FRAME_DECISION 0x311d (m0_3 event 2 → carrier DTC_FRM) belongs to `ScnEvsDecideFrame`. Its exact place in the sequence is not traced [ESTIMATE].
+
+**0.2.13:** `Scanner::frame_execution()` sends 0x311b and requires 0x711b status 0. It is sent before the prescan loop in
+`prescan_roll_after_init`, in `prescan_roll`, and in probe S8. The mock models the root state: prescans before 0x311b are refused
+with status 1 plus 0xb129 0x3201.
+
+### 3.19 0.2.13: per-frame sequence after 0x311b, end of roll, reverse fine scans, and the calibration request [CODE + DATA]
+
+**Per frame** [CODE]:
+- There is no host loop of "0x311b, prescan, image, 0x311b". `CScnEvsSearchFrame` sends FRAME_EXECUTION 0x311b once
+  (event 0x457, `FUN_0043c030`) and waits up to 180 s for 0x711b. 0x311b makes gmb send carrier LOD_FLM and move the root
+  from state 1 to state 2 (`m0_2e3s0p`). In state 2 a further 0x311b only loads the film again (`m0_3e0s0p`).
+- The search PI then sends **one** prescan request: `CScnEvsHSearchPI::RequestFastPreScan2Gmb` (`FUN_004169c0`) sends
+  FIRST_PRESCAN_EXECUTION 0x3112; `CScnEvsNSearchPI::RequestPreScan2Gmb` (`FUN_0041d430`) sends PRESCAN_EXECUTION 0x310c.
+  Neither request carries a frame number.
+- 0x310c in root state 2 (`m0_3e9s0p`) starts the normal prescan and moves the root to state 3 (m0_4). 0x3112
+  (`m0_3e10s0p`) starts the fast prescan and moves the root to state 4 (m0_5).
+- **Film advance between frames** is done by the firmware, with carrier NXT_PRS: normal prescan `m0_4e12s1p` sends
+  NXT_PRS(1) unless the current frame is the film end; fast prescan `m0_5e14s1p` sends NXT_PRS(0) when
+  `Gsgb_SearchFilmEnd()` returns 100. The host sends nothing between frames.
+- Each frame is reported by one completion indication: 0xb10e (normal) or 0xb115 (fast). ScanMain maps them to internal
+  events 0x548 / 0x54a (`FUN_00401fd0`) and creates one PI object per frame (`FUN_0041aba0`, `FUN_00415a20`).
+
+**End of roll** [CODE]:
+- The firmware marks the last frame with koma +0xe == 1. That flag is copied into the completion: u32 at **0xb10e +0x180**
+  and **0xb115 +0x1ac**.
+- The prescan reply (0x710c / 0x7112, status 0) is sent only at the end (`m0_4e16s1p`, `m0_5e18s1p` / `m0_5e19s1p`,
+  `m0_5e7s1p`). ScanMain treats the reply (internal 0x51f / 0x524) as the end of the prescan pass and stores the frame count.
+- If the reply has a non-zero status and no frame was found, ScanMain requests auto rewind.
+
+**SearchFrame / DecideFrame** [CODE]: `CScnEvsSearchFrame::OnEvent` (`FUN_0043b910`) dispatches destination 0x1f to the
+search part (0x311b, and 0x311c FRAME_CANCEL) and 0x20 to `ScnEvsDecideFrame` (event 0x459 → FRAME_DECISION 0x311d →
+carrier DTC_FRM, `m0_3e2s0p`; reply 0x711d stores a position). The frame decision stores the film position
+(`FUN_0043cf30`). It is not part of the per-frame loop.
+
+**Reverse fine scans and return of the roll** [CODE]:
+- FINESCAN 0x3110 is handled in the normal-prescan state m0_4 (`m0_4e2s0p`: `Gsgb_Han_SearchFaineReq`, carrier RES_PRS
+  0x340a to the stored frame position). m0_5 (fast prescan) does not map 0x3110.
+- In the fast-prescan path the per-frame PI (`CScnEvsPIHi::RequestFineScan`, `FUN_00425aa0`) sends 0x3117. The firmware names
+  it FIRST_FINESCAN_EXECUTION but only stores tags and answers FIRST_PRESCAN_COMPLETION (`m0_5e2s0p`). Re-positioning to a
+  frame in m0_5 is done by FIRST_REPRESCAN 0x3116 (`m0_5e1s0p`, RES_PRS). How the fast path reaches the normal fine scan is
+  not fully traced [ESTIMATE].
+- After the frames are processed, the search PI objects request auto rewind (`DeletePiObject` "request auto rewind" →
+  event 0xf71 to `CScnEvsRewind`), which sends FILMEJECT 0x3119 (carrier FLM_EJC) and returns the root to state 1.
+  Whether the 135 AFC ejects the film or winds it back is not settled [ESTIMATE].
+
+**0.2.13 roll flow:** after 0x311b it sends one 0x310c (or 0x3112 with `--prescan-kind fast`), pulls each completion's
+image, numbers the frames 1..N in arrival order, stops at the film-end flag or the reply, and sizes the fine-scan pipeline
+to the N frames found (`--frames` no longer sets the count). On timeout or cancel it sends PRESCAN_CANCEL 0x310d /
+FIRST_PRESCAN_CANCEL 0x3113, never POFFCHK. `--prescan-kind fast` prints a warning because 0x3110 is not handled in m0_5.
+
+**Calibration ("white adjustment")** [CODE ScanMain + fw]:
+- The scanner reports the need through the sk0 status block inside 0xb105 IND_STATE. ScanMain `FUN_0044b3d0` computes
+  level 2 if u16 +0x2c == 2 or u16 +0x28 == 2, level 1 if both are 1, else 0. On a change to level 2 it reports message
+  0x310c and posts the calibration notice 0xf7f; `CScnEvsCalibrate` (`FUN_00442190`) then sends **SCANNERCORRECT 0x311a**
+  (8 bytes, u16 mode at +4, `FUN_00442b40`) unless the level is 2 in its own state, and waits up to 240 s for 0x711a.
+- Firmware: 0x311a is handled in root state 1 (`m0_2e2s0p`) and restarts the sk0 startup sequence (`Gsgb_SendSkReq_STARTUP`).
+- What makes sk0 set the words to 2 (frame count, roll count, time, temperature) was not found [UNKNOWN].
+- Film out: ScanMain's checks compare carrier kind and lower-mask kind; no explicit "film must be out" check was found
+  [ESTIMATE: unsettled]. The firmware may eject film after the correction (`m0_2e14s3p`).
+- Data: in the 0.2.4–0.2.12 hardware logs +0x2c and +0x28 stay 0001 / 0000 or become 0001; level 2 never appears [DATA].
+- 0.2.13 decodes the level from every 0xb105, reports "calibration (white adjustment) is needed" in the roll flow, never
+  runs it automatically, and adds `sp500-probe calibrate --allow-hw`, which sends 0x311a mode 1 only with --allow-hw and only
+  if the latest carrier status has none of the film bits (block+4 & 0xc000) set and no film indication came after it.

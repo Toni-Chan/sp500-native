@@ -28,6 +28,8 @@ USAGE:
   sp500-probe idfile <upload-Luke_U_idfile.bin> [--compare <other.bin>]
                                        decode the unit ID file the scanner uploads during INITIALIZE
                                        (offline; the file is unit-specific - do not publish it)
+  sp500-probe calibrate --allow-hw     scanner calibration / white adjustment (SCANNERCORRECT 0x311a,
+                                       mode 1). Refused unless --allow-hw and the carrier reports no film.
   sp500-probe scan   [opts] --allow-hw quick scan: prescan roll forward, then fine scan N..1 (moves hardware)
   sp500-probe roll   [opts] --allow-hw the per-roll flow in the Fujifilm order (moves hardware):
                                        connect -> prepare (PWRON, carrier power-on, INITIALIZE, readiness)
@@ -434,6 +436,40 @@ fn main() {
                 }
                 Err(e) => { println!("intake prescan stopped: {e:?}"); ok = false; }
             }
+            if ctl.scanner.calib_requested {
+                println!("\n*** The scanner reported that a calibration (white adjustment) is needed. ***");
+                println!("Take the film out of the carrier, then run:  sp500-probe calibrate --allow-hw");
+                println!("(the calibration is never started automatically)");
+            } else if let Some(c) = ctl.scanner.calibration_status() { println!("{}", c.describe()); }
+            drop(ctl); finish(&log, ok);
+        }
+        "calibrate" => {
+            // 0.2.13: scanner calibration (SCANNERCORRECT 0x311a). Only with --allow-hw and only when the
+            // carrier reports no film (checked inside scanner_correct).
+            if !policy.allow_hw { eprintln!("calibrate energises the lamp / scanner correction: re-run with --allow-hw"); finish(&log, false); }
+            let co = ProbeOptions { listen_ms: a.listen.unwrap_or(3) * 1000, start_app: a.start_app, ..Default::default() };
+            let mut res = ctl.connect(&co, &mut |r| handshake::print_step(r));
+            if res.needs_reconnect {
+                drop(ctl);
+                println!("\n--- reconnecting after application start (up to 60 s) ---");
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let mut t2 = None;
+                for _ in 0..60 { if let Ok(t) = open(&a, &log) { t2 = Some(t); break; } std::thread::sleep(std::time::Duration::from_secs(1)); }
+                let Some(t2) = t2 else { println!("[FAILED ] scanner did not come back on USB within 60 s"); finish(&log, false); };
+                ctl = controller::ScannerController::new(Scanner::new(EdbClient::with(t2, policy, log.clone())), arming);
+                res = ctl.connect(&ProbeOptions { start_app: false, ..co.clone() }, &mut |r| handshake::print_step(r));
+            }
+            if !res.ready { println!("stopped: the scanner application is not ready (run `sp500-probe probe --start-app` first)"); drop(ctl); finish(&log, false); }
+            println!("--- prepare: PWRON, carrier power-on, INITIALIZE (the film must be OUT) ---");
+            let prep = ctl.prepare(&ProbeOptions { allow_hw: true, scan: scan_cfg.clone(), ..Default::default() }, &mut |r| handshake::print_step(r));
+            if !prep.initialized { println!("stopped at prepare: INITIALIZE did not succeed"); drop(ctl); finish(&log, false); }
+            if let Some(rd) = &prep.readiness { println!("readiness: {}", rd.summary()); }
+            println!("--- calibration: SCANNERCORRECT 0x311a mode 1 (refused if the carrier reports film) ---");
+            let ok = match ctl.scanner.scanner_correct(1, policy.allow_hw) {
+                Ok(r) => { println!("calibration done: reply {:04x}", r.ec); true }
+                Err(e) => { println!("calibration not run: {e:?}"); false }
+            };
+            if let Some(c) = ctl.scanner.calibration_status() { println!("{}", c.describe()); }
             drop(ctl); finish(&log, ok);
         }
         "scan" => {

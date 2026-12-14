@@ -13,9 +13,14 @@
 //! +0x2c tag area B   7 x u32 (koma +0x170)
 //! +0x4c 280 bytes    copy of koma +0x42 (opaque)
 //! +0x164 u16, +0x168 u32, +0x16c u32, +0x170 u32 (1/2/3 from koma +0xc)
-//! b10e: +0x174..+0x180 four u32, +0x184 u16
-//! b115: +0x174 tag area C (koma +0x174), +0x190 tag area D (koma +0x178), +0x1ac u32, +0x1b0 u16
+//! b10e: +0x174..+0x17c three u32, **+0x180 u32 film-end flag** (koma +0xe), +0x184 u16
+//! b115: +0x174 tag area C (koma +0x174), +0x190 tag area D (koma +0x178), **+0x1ac u32 film-end flag**
+//!       (koma +0xe), +0x1b0 u16
 //! ```
+//! Film-end flag [CODE fw Gsgb_SendSpInd_PRESCAN_COMPLETION 0x71d6c / Gsgb_SendSpInd_FIRST_PRESCAN_COMPLETION
+//! 0x726b0: `lhz r0,0xe(koma)` -> payload +0x180 / +0x1ac]. The prescan state machines treat koma+0xe == 1
+//! as "end of film" and then answer the prescan request (0x710c / 0x7112) with status 0 instead of
+//! advancing to the next frame (`m0_4e16s1p`, `m0_4e8s1p`, `m0_5e7s1p`, `m0_5e18s1p`) [CODE].
 //! Tag area = `{tag, blk+0xc, blk+4, blk+8, hdr+0x68, hdr+0x64, hdr+0x60}` where `blk` is the CMM block
 //! descriptor. `blk+4` is the **block size** that the DTM read handler checks the request against
 //! [CODE fw GDTM_DataReadReqFunc 0x49a38]; `blk+0xc` is very probably the block count (the per-block
@@ -45,7 +50,9 @@ impl TagArea {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Completion { pub ec: u16, pub status: u32, pub w08: u32, pub frame: i32, pub areas: Vec<(&'static str, TagArea)>, pub mode_170: u32 }
+pub struct Completion { pub ec: u16, pub status: u32, pub w08: u32, pub frame: i32, pub areas: Vec<(&'static str, TagArea)>, pub mode_170: u32,
+    /// koma +0xe as sent at +0x180 (0xb10e) / +0x1ac (0xb115); 1 = end of film [CODE]. None if the payload is short.
+    pub film_end: Option<u32> }
 
 impl Completion {
     pub fn decode(ec_: u16, p: &[u8]) -> Option<Self> {
@@ -56,13 +63,17 @@ impl Completion {
         };
         let mut areas = vec![];
         for (n, o) in offs { areas.push((*n, TagArea::decode(p, *o).unwrap_or_default())); }
-        Some(Self { ec: ec_, status: be32(p, 4)?, w08: be32(p, 8)?, frame: be32(p, 0xc)? as i32, areas, mode_170: be32(p, 0x170).unwrap_or(0) })
+        Some(Self { ec: ec_, status: be32(p, 4)?, w08: be32(p, 8)?, frame: be32(p, 0xc)? as i32, areas, mode_170: be32(p, 0x170).unwrap_or(0),
+            film_end: be32(p, if ec_ == ec::IND_PRESCAN_COMPLETION { 0x180 } else { 0x1ac }) })
     }
+    /// This frame is the last one on the film (film-end flag 1) [CODE].
+    pub fn is_film_end(&self) -> bool { self.film_end == Some(1) }
     /// The block to pull as the prescan image: area A if present, else the first present area [ESTIMATE].
     pub fn image_area(&self) -> Option<TagArea> { self.areas.iter().map(|a| a.1).find(|a| a.plausible()) }
     pub fn describe(&self) -> String {
-        let mut s = format!("{} status {} ({}), frame {}, w08 {:#x}, +0x170 = {}", ec::name(self.ec), self.status,
-            if self.status == 0 { "OK" } else { "a firmware memory-block lookup failed" }, self.frame, self.w08, self.mode_170);
+        let mut s = format!("{} status {} ({}), frame {}, w08 {:#x}, +0x170 = {}, film-end flag {}", ec::name(self.ec), self.status,
+            if self.status == 0 { "OK" } else { "a firmware memory-block lookup failed" }, self.frame, self.w08, self.mode_170,
+            self.film_end.map(|f| format!("{f}{}", if f == 1 { " = END OF FILM" } else { "" })).unwrap_or_else(|| "?".into()));
         for (n, a) in &self.areas { s += &format!("; area {n}: {}", a.describe()); }
         s
     }
@@ -87,5 +98,25 @@ mod tests {
         assert!(Completion::decode(ec::IND_PRESCAN_COMPLETION, &p[..0x188]).unwrap().areas.len() == 2);
         p[0x18..0x1c].copy_from_slice(&0u32.to_be_bytes());
         assert!(Completion::decode(ec::IND_FIRST_PRESCAN_COMPLETION, &p).unwrap().image_area().is_none());
+    }
+}
+
+#[cfg(test)]
+mod film_end_tests {
+    use super::*;
+    #[test]
+    fn film_end_flag_offsets() {
+        let mut p = vec![0u8; 0x1b4];
+        p[0x1ac..0x1b0].copy_from_slice(&1u32.to_be_bytes());
+        let c = Completion::decode(ec::IND_FIRST_PRESCAN_COMPLETION, &p).unwrap();
+        assert!(c.is_film_end());
+        assert!(c.describe().contains("END OF FILM"));
+        let mut q = vec![0u8; 0x188];
+        q[0x180..0x184].copy_from_slice(&1u32.to_be_bytes());
+        assert!(Completion::decode(ec::IND_PRESCAN_COMPLETION, &q).unwrap().is_film_end());
+        q[0x180..0x184].copy_from_slice(&0u32.to_be_bytes());
+        assert!(!Completion::decode(ec::IND_PRESCAN_COMPLETION, &q).unwrap().is_film_end());
+        // truncated 0xb10e without the flag
+        assert_eq!(Completion::decode(ec::IND_PRESCAN_COMPLETION, &q[..0x180]).unwrap().film_end, None);
     }
 }

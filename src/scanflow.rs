@@ -283,6 +283,8 @@ pub struct Readiness {
     pub film: Option<u16>,
     /// Decoded 0xb105 / 0xb129 / film lines, in order.
     pub notes: Vec<String>,
+    /// Calibration ("white adjustment") request level from the last 0xb105 [CODE ScanMain FUN_0044b3d0].
+    pub calibration: Option<crate::status::CalibrationStatus>,
 }
 impl Readiness {
     /// Film indication, or a carrier that is identified, initialised and has no link error.
@@ -306,10 +308,12 @@ impl Readiness {
     }
 }
 
-pub struct Scanner<T: Transport> { pub c: EdbClient<T>, pub film_seen: Option<u16> }
+pub struct Scanner<T: Transport> { pub c: EdbClient<T>, pub film_seen: Option<u16>,
+    /// Last calibration level decoded from 0xb105, and whether level 2 (calibration requested) was seen.
+    pub calib_level: Option<u16>, others: std::collections::VecDeque<Edb>, pub calib_last: Option<crate::status::CalibrationStatus>, pub calib_requested: bool }
 
 impl<T: Transport> Scanner<T> {
-    pub fn new(c: EdbClient<T>) -> Self { Self { c, film_seen: None } }
+    pub fn new(c: EdbClient<T>) -> Self { Self { c, film_seen: None, calib_level: None, others: Default::default(), calib_last: None, calib_requested: false } }
     fn o() -> (u16, u16) { (ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN) }
 
     fn payload(&self, cfg: Option<&QuickScanConfig>, ec_: u16, len: usize) -> Vec<u8> {
@@ -485,6 +489,187 @@ impl<T: Transport> Scanner<T> {
         }
     }
 
+    /// 0.2.13: FRAME_EXECUTION 0x311b (payload {src, dst} only, 4 bytes [CODE layouts]) before the intake
+    /// prescan. After INITIALIZE the firmware root state machine is in state 1, which does not handle
+    /// FIRST_PRESCAN_EXECUTION 0x3112 / PRESCAN_EXECUTION 0x310c (refused, status 1, 0xb129 0x3201). 0x311b makes
+    /// gmb send LOD_FLM 0x3407 to the carrier and move the root to state 2, where the prescans are handled;
+    /// the reply 0x711b (0x1c bytes, status at +4) comes when the carrier answers [CODE fw m0_2e3s0p, m0_3e12s1p].
+    /// ScanMain's frame search (CScnEvsSearchFrame) sends 0x311b and waits up to 180 s for the reply [CODE].
+    pub fn frame_execution(&mut self) -> Result<Edb> {
+        let p = self.payload(None, ec::FRAME_EXECUTION, 4);
+        self.c.log.note("FRAME_EXECUTION 0x311b: load the film / enter the frame-search state (root state 1 -> 2)");
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::FRAME_EXECUTION, p, 180_000)?;
+        if r.ec != 0x711b { self.c.log.note(format!("FRAME_EXECUTION: unexpected reply ec {:04x}", r.ec)); }
+        let st = rd32(&r.payload, 4);
+        if st != 0 {
+            self.c.log.note(format!("FRAME_EXECUTION 0x711b status {st}: the film was not loaded into the frame-search state"));
+            return Err(Error::Device(st));
+        }
+        self.c.log.note(format!("FRAME_EXECUTION reply 0x711b OK ({} bytes)", r.payload.len()));
+        Ok(r)
+    }
+
+    /// 0.2.13: whole-roll prescan with ONE request, as the Fujifilm software does [CODE].
+    ///
+    /// After FRAME_EXECUTION 0x311b the firmware root is in state 2. One PRESCAN_EXECUTION 0x310c moves it
+    /// to state 3 (normal prescan, m0_4) [CODE fw m0_3e9s0p]; one FIRST_PRESCAN_EXECUTION 0x3112 moves it to
+    /// state 4 (fast prescan, m0_5) [CODE fw m0_3e10s0p]. In both cases the firmware prescans frame after
+    /// frame by itself, advancing the film with carrier NXT_PRS, and sends one completion indication per
+    /// frame (0xb10e normal / 0xb115 fast). The host does not send anything per frame and does not send
+    /// 0x311b again [CODE fw m0_4e12s1p / m0_5e14s1p; ScanMain CScnEvsHSearchPI / CScnEvsNSearchPI send one
+    /// request and collect the indications]. The end of the film is the film-end flag (koma +0xe == 1) in the
+    /// last frame's completion (0xb10e +0x180, 0xb115 +0x1ac); the request's reply (0x710c / 0x7112,
+    /// status 0) follows at the end [CODE].
+    ///
+    /// The normal prescan is used unless `fast` (prescan kind "fast"): FINESCAN 0x3110 is handled in the
+    /// normal-prescan state, not in the fast-prescan state [CODE fw m0_4 maps 0x3110, m0_5 does not].
+    /// Each completion's image is pulled before the next message is handled. Returns the completions in
+    /// arrival order with their images, numbered 1..N by the caller.
+    pub fn prescan_whole_roll(&mut self, cfg: &QuickScanConfig, fast: bool, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<Vec<(Edb, Block)>> {
+        let (req, len, ind, resp_, cancel) = if fast {
+            (ec::FIRST_PRESCAN_EXECUTION, 0xd4, ec::IND_FIRST_PRESCAN_COMPLETION, 0x7112u16, ec::FIRST_PRESCAN_CANCEL)
+        } else {
+            (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, 0x710cu16, ec::PRESCAN_CANCEL)
+        };
+        let p = self.payload(Some(cfg), req, len);
+        self.c.log.note(format!("{} {:#06x}: one request for the whole roll; the scanner advances the film itself and reports each frame", ec::name(req), req));
+        self.c.send(ids::oid::GMB_MAIN, req, p)?;
+        let mut out: Vec<(Edb, Block)> = vec![];
+        let mut reply_seen = false;
+        let mut end_seen = false;
+        // generous per-frame wait: a frame takes seconds on hardware [ESTIMATE]; the whole roll must finish
+        let per_frame = std::time::Duration::from_secs(if fast { 180 } else { 240 });
+        let mut deadline = std::time::Instant::now() + per_frame;
+        let stop = |s: &mut Self, why: String| {
+            s.c.log.note(format!("{why}: sending {} to stop the prescan (never POFFCHK)", ec::name(cancel)));
+            let cp = s.payload(None, cancel, 4);
+            match s.c.request_timeout(ids::oid::GMB_MAIN, cancel, cp, 10_000) {
+                Ok(r) => s.c.log.note(format!("{} reply status {}", ec::name(cancel), rd32(&r.payload, 4))),
+                Err(e2) => s.c.log.note(format!("{} failed: {e2:?}", ec::name(cancel))),
+            }
+        };
+        loop {
+            if sh.0.lock().unwrap().cancel {
+                stop(self, "cancelled by the operator during the prescan".into());
+                return Ok(out);
+            }
+            // messages already queued first
+            let e = if let Some(i) = self.c.inbox.iter().position(|e| e.ec == ind || e.ec == resp_ || e.ec == ec::IND_STATE) {
+                self.c.inbox.remove(i).unwrap()
+            } else {
+                match self.c.recv_timeout(250) {
+                    Ok(e) => e,
+                    Err(Error::Timeout) => {
+                        if std::time::Instant::now() > deadline {
+                            let why = format!("no prescan completion or reply for {} s ({} frame(s) received)", per_frame.as_secs(), out.len());
+                            if !reply_seen { stop(self, why.clone()); }
+                            if reply_seen && !out.is_empty() { break; }
+                            return Err(Error::Refused(format!("whole-roll prescan incomplete: {why}")));
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            if e.ec == ec::IND_STATE { self.note_calibration(&e, emit); continue; }
+            if e.ec == resp_ {
+                let st = rd32(&e.payload, 4);
+                self.c.log.note(format!("{} reply {:#06x} status {st} after {} frame(s)", ec::name(req), e.ec, out.len()));
+                if st != 0 {
+                    if out.is_empty() {
+                        self.c.log.note(format!("{} refused with status {st}: no prescan was started (nothing to cancel)", ec::name(req)));
+                        return Err(Error::Device(st));
+                    }
+                    emit(Event::Warn(format!("Prescan reply {:#06x} status {st} after {} frame(s)", e.ec, out.len())));
+                }
+                reply_seen = true;
+                // the reply comes at the end of the film [CODE]; give a late last completion a moment
+                if end_seen { break; }
+                deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                continue;
+            }
+            if e.ec == ind {
+                let c = crate::prescan::Completion::decode(e.ec, &e.payload);
+                let end = c.as_ref().map_or(false, |c| c.is_film_end());
+                let n = out.len() as u32 + 1;
+                emit(Event::Step(format!("Prescan frame {n} (forward, scanner-advanced){}", if end { ": film-end flag set" } else { "" })));
+                let blk = self.fetch(&e, cfg, 60_000)?;
+                out.push((e, blk));
+                deadline = std::time::Instant::now() + per_frame;
+                if end { end_seen = true; }
+                if end_seen && reply_seen { break; }
+                if out.len() >= 60 { stop(self, "60 frames received without an end-of-film indication".into()); break; }
+                continue;
+            }
+            self.c.log.note(format!("during the whole-roll prescan: {}", crate::status::describe_ec(e.ec, &e.payload)
+                .unwrap_or_else(|| format!("{} {:04x}->{:04x} len {}", ec::name(e.ec), e.sid, e.did, e.payload.len()))));
+            self.others.push_back(e);
+        }
+        // unrelated messages go back to the inbox for the later steps
+        while let Some(e) = self.others.pop_front() { self.c.inbox.push_back(e); }
+        if !end_seen {
+            emit(Event::Warn(format!("Prescan ended ({} reply) without a completion carrying the film-end flag; {} frame(s) received", if reply_seen { "final" } else { "no" }, out.len())));
+        }
+        Ok(out)
+    }
+
+    /// Decode the scanner's calibration ("white adjustment") request level from a 0xb105 indication and
+    /// report it. Level 2 = the scanner asks for a calibration [CODE ScanMain FUN_0044b3d0].
+    pub fn note_calibration(&mut self, e: &Edb, emit: &mut dyn FnMut(Event)) {
+        let Some(c) = crate::status::CalibrationStatus::from_ind_state(&e.payload) else { return };
+        let changed = self.calib_level != Some(c.level());
+        self.calib_level = Some(c.level());
+        self.calib_last = Some(c);
+        if c.requested() {
+            self.calib_requested = true;
+            if changed {
+                self.c.log.note(format!("{}: the scanner asks for a calibration (white adjustment)", c.describe()));
+                emit(Event::Warn(format!("The scanner reports that a calibration (white adjustment) is needed: {}. It is not run automatically.                     After the roll, take the film out and run the calibration only with --allow-hw.", c.describe())));
+            }
+        } else if changed {
+            self.c.log.note(c.describe());
+        }
+    }
+
+    /// Latest calibration status seen in 0xb105.
+    pub fn calibration_status(&self) -> Option<crate::status::CalibrationStatus> { self.calib_last }
+
+    /// 0.2.13: SCANNERCORRECT 0x311a (8 bytes, u16 mode at +4) [CODE ScanMain FUN_00442b40]. In firmware it is
+    /// handled only in root state 1 and restarts the sk0 startup sequence [CODE fw m0_2e2s0p]; the reply
+    /// 0x711a follows [CODE fw m0_2e14s1p]. ScanMain waits up to 240 s [CODE].
+    /// Refused unless `allow_hw`, and unless the last carrier status says no film is in the carrier: whether
+    /// the Fujifilm software requires the film out is not settled [ESTIMATE], so this driver requires it.
+    pub fn scanner_correct(&mut self, mode: u16, allow_hw: bool) -> Result<Edb> {
+        if !allow_hw { return Err(Error::Refused("calibration (SCANNERCORRECT 0x311a) needs --allow-hw".into())); }
+        // pick up status / film indications that arrived but were not read yet (e.g. after FILMEJECT)
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(1500) {
+            match self.c.recv_timeout(300) { Ok(e) => self.c.inbox.push_back(e), Err(_) => break }
+        }
+        let mut last: Option<Option<crate::status::CarrierStatus>> = None;
+        for e in &self.c.state_history {
+            if e.ec == ec::IND_FILM_135 || e.ec == ec::IND_FILM_240 { last = Some(None); } // film indication: film in
+            if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 { last = Some(crate::status::CarrierStatus::decode(&e.payload[4..0x20])); }
+        }
+        let last = last.flatten();
+        match last {
+            Some(c) if !c.film_maybe_in_carrier() => {}
+            Some(c) => return Err(Error::Refused(format!("calibration refused: the carrier still reports film ({}); take the film out first", c.describe()))),
+            None if last.is_some() => return Err(Error::Refused("calibration refused: the last film report is a film indication, so the film may still be in; take the film out first".into())),
+            None => return Err(Error::Refused("calibration refused: no carrier status seen, so film-out cannot be confirmed".into())),
+        }
+        let mut p = self.payload(None, ec::SCANNERCORRECT, 8);
+        p.resize(8, 0);
+        p[4..6].copy_from_slice(&mode.to_be_bytes());
+        self.c.log.note(format!("SCANNERCORRECT 0x311a mode {mode} (film out, --allow-hw)"));
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::SCANNERCORRECT, p, 240_000)?;
+        let st = rd32(&r.payload, 4);
+        self.c.log.note(format!("SCANNERCORRECT reply {:#06x} status {st}", r.ec));
+        if st != 0 { return Err(Error::Device(st)); }
+        self.calib_requested = false;
+        Ok(r)
+    }
+
     /// Read-only: after INITIALIZE, collect state (0xb105), message (0xb129/0xb12a) and film (0xb11e/0xb11f)
     /// indications for `ms`. Scanner requests (UPLOAD) keep being serviced by the session meanwhile.
     pub fn settle(&mut self, ms: u32) -> Result<Readiness> {
@@ -504,6 +689,10 @@ impl<T: Transport> Scanner<T> {
                 if rd.carrier.map_or(false, |c| c.comm_error()) { rd.carrier_link_error = true; }
                 if rd.carrier.map_or(false, |c| c.ready()) { rd.carrier_link_error = false; }
                 rd.notes.push(crate::status::ind_state(&e.payload).unwrap_or_default());
+                if let Some(c) = crate::status::CalibrationStatus::from_ind_state(&e.payload) {
+                    rd.calibration = Some(c);
+                    rd.notes.push(c.describe());
+                }
             }
             ec::IND_FILM_135 | ec::IND_FILM_240 => { rd.film = Some(e.ec); rd.notes.push(format!("{} payload {}", ec::name(e.ec), crate::capture::hex(&e.payload))); }
             ec::IND_MSG_DISPLAY | ec::IND_MSG_CLEAR => {
@@ -661,11 +850,46 @@ pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh:
     match rd.film { Some(e) => emit(Event::Step(format!("Film detected ({})", ec::name(e)))),
                     None if rd.carrier.map_or(false, |c| c.ready()) => emit(Event::Step(format!("Carrier {} (no film indication yet)", rd.carrier_text()))),
                     None => emit(Event::Warn("No film or carrier report; prescanning anyway because prescan_force is set".into())) }
-    for frame in 1..=cfg.frames {
-        if sh.0.lock().unwrap().cancel { emit(Event::Warn("Cancelled during prescan".into())); return Ok(()); }
-        emit(Event::Step(format!("Prescan frame {frame}/{} (forward)", cfg.frames)));
-        let ind = s.prescan(cfg, frame, cfg.prescan_kind.fast_for(frame))?;
-        let pre = s.fetch(&ind, cfg, 60_000)?;
+    // 0.2.13: report the scanner's calibration ("white adjustment") request level, if it reported one
+    if let Some(c) = rd.calibration {
+        if c.requested() { s.calib_requested = true; emit(Event::Warn(format!("The scanner reports that a calibration (white adjustment) is needed: {}. It is not run automatically; run it with the film out and --allow-hw.", c.describe()))); }
+        else { emit(Event::Step(c.describe())); }
+        s.calib_level = Some(c.level()); s.calib_last = Some(c);
+    }
+    // 0.2.13: FRAME_EXECUTION 0x311b first (see `frame_execution`); without it the firmware refuses the prescan
+    // (0.2.5 and 0.2.12 runs: 0x7112 status 1 + 0xb129 0x3201).
+    emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
+    s.frame_execution()?;
+    let found = whole_roll_pass(s, cfg, sh, emit)?;
+    let (m, cv) = &**sh;
+    m.lock().unwrap().prescan_done = true;
+    cv.notify_all();
+    emit(Event::PrescanDone { frames: found });
+    Ok(())
+}
+
+/// 0.2.13: one prescan request for the whole roll (see [`Scanner::prescan_whole_roll`]); emits `Prescan`
+/// for frames 1..N in the order the scanner reports them and sizes the pipeline to the N frames found.
+fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<u32> {
+    let fast = cfg.prescan_kind == PrescanKind::AllFast;
+    if fast {
+        emit(Event::Warn("Prescan kind 'fast' (0x3112): the firmware's fast-prescan state does not handle FINESCAN 0x3110, so the fine scans may be refused. Use the default or 'normal' prescan.".into()));
+    }
+    emit(Event::Step(format!("Whole-roll prescan: one {} request; the scanner advances the film frame by frame until the end of the film",
+        if fast { "FIRST_PRESCAN 0x3112" } else { "PRESCAN 0x310c" })));
+    let got = s.prescan_whole_roll(cfg, fast, sh, emit)?;
+    let found = got.len() as u32;
+    {
+        let (m, _) = &**sh;
+        let mut g = m.lock().unwrap();
+        // pipeline sized to the frames found; slots beyond them (if the UI pre-created some) are marked Done
+        while g.frames.len() < got.len() { g.frames.push(FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), outputs: vec![], error: None }); }
+        // slots the UI pre-created beyond the frames found are dropped, so the reverse fine scans start at
+        // the last frame actually found
+        if got.len() < g.frames.len() { g.frames.truncate(got.len()); }
+    }
+    for (i, (_ind, pre)) in got.into_iter().enumerate() {
+        let frame = i as u32 + 1;
         match pre.geom.and_then(|pi| packed::unpack(&pre.bytes, &pi, true).ok()) {
             Some(img) => emit(Event::Prescan { frame, img }),
             None => emit(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len()))),
@@ -673,11 +897,12 @@ pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh:
         let (m, _) = &**sh;
         m.lock().unwrap().frames[frame as usize - 1].state = FrameState::Prescanned;
     }
-    let (m, cv) = &**sh;
-    m.lock().unwrap().prescan_done = true;
-    cv.notify_all();
-    emit(Event::PrescanDone { frames: cfg.frames });
-    Ok(())
+    if found == 0 { emit(Event::Warn("No prescan frame was received".into())); }
+    else if found != cfg.frames { emit(Event::Step(format!("{found} frame(s) found on the roll (the configured frame count was {})", cfg.frames))); }
+    if s.calib_requested {
+        emit(Event::Warn("The scanner asked for a calibration (white adjustment) during this roll. Take the film out after the roll before any calibration; it is only run with --allow-hw.".into()));
+    }
+    Ok(found)
 }
 
 /// The prescan part of [`prescan_roll`] for a scanner that `controller::ScannerController::prepare`
@@ -689,22 +914,21 @@ pub fn prescan_roll_after_init<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScan
     match rd.film { Some(e) => emit(Event::Step(format!("Film detected ({})", ec::name(e)))),
                     None if rd.carrier.map_or(false, |c| c.ready()) => emit(Event::Step(format!("Carrier {} (no film indication yet)", rd.carrier_text()))),
                     None => emit(Event::Warn("No film or carrier report; prescanning anyway because prescan_force is set".into())) }
-    for frame in 1..=cfg.frames {
-        if sh.0.lock().unwrap().cancel { emit(Event::Warn("Cancelled during prescan".into())); return Ok(()); }
-        emit(Event::Step(format!("Prescan frame {frame}/{} (forward)", cfg.frames)));
-        let ind = s.prescan(cfg, frame, cfg.prescan_kind.fast_for(frame))?;
-        let pre = s.fetch(&ind, cfg, 60_000)?;
-        match pre.geom.and_then(|pi| packed::unpack(&pre.bytes, &pi, true).ok()) {
-            Some(img) => emit(Event::Prescan { frame, img }),
-            None => emit(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len()))),
-        }
-        let (m, _) = &**sh;
-        m.lock().unwrap().frames[frame as usize - 1].state = FrameState::Prescanned;
+    // 0.2.13: report the scanner's calibration ("white adjustment") request level, if it reported one
+    if let Some(c) = rd.calibration {
+        if c.requested() { s.calib_requested = true; emit(Event::Warn(format!("The scanner reports that a calibration (white adjustment) is needed: {}. It is not run automatically; run it with the film out and --allow-hw.", c.describe()))); }
+        else { emit(Event::Step(c.describe())); }
+        s.calib_level = Some(c.level()); s.calib_last = Some(c);
     }
+    // 0.2.13: FRAME_EXECUTION 0x311b first (see `frame_execution`); without it the firmware refuses the prescan
+    // (0.2.5 and 0.2.12 runs: 0x7112 status 1 + 0xb129 0x3201).
+    emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
+    s.frame_execution()?;
+    let found = whole_roll_pass(s, cfg, sh, emit)?;
     let (m, cv) = &**sh;
     m.lock().unwrap().prescan_done = true;
     cv.notify_all();
-    emit(Event::PrescanDone { frames: cfg.frames });
+    emit(Event::PrescanDone { frames: found });
     Ok(())
 }
 
@@ -718,7 +942,10 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     let date = export::local_date();
     let (m, cv) = &**sh;
     let mut saved = 0;
-    for frame in (1..=cfg.frames).rev() {
+    // 0.2.13: the frames found by the whole-roll prescan (pipeline length), last first
+    let n_frames = m.lock().unwrap().frames.len() as u32;
+    let _ = cfg;
+    for frame in (1..=n_frames).rev() {
         // wait until this frame is confirmed
         let mut announced = false;
         let adjust = {

@@ -28,9 +28,29 @@ pub struct MockScanner {
     pub film_insert_after: Option<std::time::Duration>,
     init_at: Option<std::time::Instant>,
     film_inserted: bool,
+    film_ejected: bool,
     /// 0.2.10: mock operator inserts the film this long after the app shows "INSERT FILM NOW"
     /// (signalled through [`MOCK_INSERT_PROMPT`]).
     pub film_insert_after_prompt: Option<std::time::Duration>,
+    /// 0.2.13: model of the firmware root state machine [CODE]: after INITIALIZE the root is in state 1,
+    /// where FRAME_EXECUTION 0x311b (-> carrier LOD_FLM 0x3407) moves it to state 2; prescans (0x3112 / 0x310c)
+    /// are only handled in state 2 and are refused with status 1 + 0xb129 0x3201 in state 1 (0.2.5 and 0.2.12 runs).
+    frame_loaded: bool,
+    /// FRAME_EXECUTION requests received, and whether each came while in state 1.
+    pub frame_executions: usize,
+    /// 0.2.13: one prescan request walks the whole roll (default true). False = legacy one-frame-per-request mock.
+    pub whole_roll_prescan: bool,
+    /// Prescan request codes received, in order (for tests).
+    pub prescan_requests: Vec<u16>,
+    /// MOCK: after a fast prescan the root stays in state 4, where FINESCAN 0x3110 is not handled [ESTIMATE].
+    pub fast_prescan_stays_in_root4: bool,
+    root_fast: bool,
+    /// FRAME_DECISION 0x311d requests received.
+    pub frame_decisions: usize,
+    /// SCANNERCORRECT 0x311a requests received: mode word at +4.
+    pub scanner_correct: Vec<u16>,
+    /// sk0 calibration words reported in 0xb105: (+0x2c, +0x28).
+    pub calib_words: (u16, u16),
     msg_in: VecDeque<Vec<u8>>,
     data_in: VecDeque<Vec<u8>>,
     seq: [u8; 4],
@@ -74,6 +94,9 @@ pub struct MockScanner {
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
 impl MockScanner {
+    /// MOCK: number of frames on the film strip for the whole-roll prescan.
+    pub fn with_frames_on_strip(mut self, n: u32) -> Self { self.frames_on_strip = n; self }
+
     /// Application stage: on link-up the router announces all hosted objects (as the fw router's
     /// full announce FUN_000c21d4 does) [CODE]. Use `new()` for a mock that announces nothing.
     pub fn app() -> Self { let mut m = Self::new(); let h = m.hosted(); m.announce(&h); m }
@@ -88,12 +111,12 @@ pub fn fine_geom(mode: u32) -> PackInfo {
 impl MockScanner {
     pub fn new() -> Self {
         Self { msg_in: VecDeque::new(), data_in: VecDeque::new(), seq: [0; 4], expect_large: None, log: vec![],
-               prescan: PackInfo { xsize: 303, ysize: 200, dummy: 3, planes: 4 }, frames_on_strip: 6,
+               prescan: PackInfo { xsize: 303, ysize: 200, dummy: 3, planes: 4 }, frames_on_strip: 3,
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_insert_after_prompt: None }
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, scanner_correct: vec![], calib_words: (1, 1) }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -163,7 +186,7 @@ impl MockScanner {
         let (Some(d), Some(t0)) = (self.film_insert_after, self.init_at) else { return };
         if t0.elapsed() < d { return; }
         }
-        if self.film_inserted { return; }
+        if self.film_inserted || self.film_ejected { return; }
         self.film_inserted = true;
         if self.carrier_block.len() >= 7 { self.carrier_block[4] |= 0xc0; self.carrier_block[6] = (self.carrier_block[6] & 0xf0) | 1; }
         let cb = self.carrier_block.clone();
@@ -171,7 +194,11 @@ impl MockScanner {
         self.send_edb(Edb::new(ids::oid::GMB_MAIN, 0, ec::IND_STATE, p));
         self.send_edb(Edb::new(ids::oid::GMB_MAIN, 0, ec::IND_FILM_135, vec![0x32, 0x01, 0x31, 0x01, 0, 0, 0, 0]));
     }
-    fn send_edb(&mut self, e: Edb) {
+    fn send_edb(&mut self, mut e: Edb) {
+        if e.ec == ec::IND_STATE && e.payload.len() >= 0x44 {
+            e.payload[0x2c..0x2e].copy_from_slice(&self.calib_words.0.to_be_bytes());
+            e.payload[0x28..0x2a].copy_from_slice(&self.calib_words.1.to_be_bytes());
+        }
         self.log.push(format!("-> {} len={}", ec::name(e.ec), e.payload.len()));
         self.queue(ids::lch_index::EDB, e.encode().unwrap());
     }
@@ -350,17 +377,62 @@ impl MockScanner {
                 self.reply(&e, resp(e.ec), 8, |_| {});
                 if self.film_on_init { self.reply(&e, ec::IND_FILM_135, 8, |_| {}); }
             }
+            ec::FRAME_EXECUTION => {
+                self.frame_executions += 1;
+                // root state 2 (m0_3e0s0p) also loads the film again [CODE]; modelled as OK
+                self.frame_loaded = true;
+                self.reply(&e, resp(e.ec), 0x1c, |_| {});
+            }
+            ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if !self.frame_loaded => {
+                self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[4..6].copy_from_slice(&0x3201u16.to_be_bytes()); p[6..8].copy_from_slice(&0x3201u16.to_be_bytes()); });
+            }
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION => {
+                // 0.2.13: whole-roll prescan [CODE fw]: one 0x3112 (fast prescan, root 4) or 0x310c (normal prescan,
+                // root 3) makes the firmware prescan frame after frame, advancing with carrier NXT_PRS, and send one
+                // completion indication (0xb115 / 0xb10e) per frame; the reply (0x7112 / 0x710c, status 0) comes only
+                // after the last frame, whose completion carries the film-end flag 1 (koma +0xe).
+                // MOCK: the roll has `frames_on_strip` frames unless `whole_roll_prescan` is false (legacy per-request mock).
                 let frame = u32::from_be_bytes(e.payload.get(4..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
-                self.prescan_order.push(frame);
-                self.carrier_pos = frame;
+                let fast = e.ec == ec::FIRST_PRESCAN_EXECUTION;
+                let ind = if fast { (ec::IND_FIRST_PRESCAN_COMPLETION, 0x1b4usize) } else { (ec::IND_PRESCAN_COMPLETION, 0x188usize) };
+                let end_off = if fast { 0x1ac } else { 0x180 };
+                if self.whole_roll_prescan {
+                    self.prescan_requests.push(e.ec);
+                    let n = self.frames_on_strip.max(1);
+                    let pi = self.prescan;
+                    if fast { self.reply(&e, ec::IND_FIRST_BASEDENSITY, 0x2c, |_| {}); }
+                    for f in 1..=n {
+                        self.prescan_order.push(f);
+                        self.carrier_pos = f;
+                        let tag = self.stage_block(pi, f);
+                        let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
+                        self.reply(&e, ind.0, ind.1, |p| { Self::put_prescan_area(p, pi, tag, size, f); if f == n { p[end_off..end_off + 4].copy_from_slice(&1u32.to_be_bytes()); } });
+                    }
+                    if fast && self.fast_prescan_stays_in_root4 { self.root_fast = true; }
+                    self.reply(&e, resp(e.ec), 0x14, |_| {});
+                } else {
+                    self.prescan_requests.push(e.ec);
+                    self.prescan_order.push(frame);
+                    self.carrier_pos = frame;
+                    self.reply(&e, resp(e.ec), 0x14, |_| {});
+                    if fast { self.reply(&e, ec::IND_FIRST_BASEDENSITY, 0x2c, |_| {}); }
+                    let pi = self.prescan;
+                    let tag = self.stage_block(pi, frame);
+                    let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
+                    self.reply(&e, ind.0, ind.1, |p| Self::put_prescan_area(p, pi, tag, size, frame));
+                }
+            }
+            ec::FINESCAN_EXECUTION if self.root_fast => {
+                // m0_5 (root 4, fast prescan) does not map FINESCAN 0x3110 [CODE fw m0_5if]: refused
+                self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+            }
+            ec::FRAME_DECISION => {
+                // m0_3 event 2 (FRAME_DECISION 0x311d) -> carrier DTC_FRM; ScanMain's ScnEvsDecideFrame sends it after the
+                // prescan pass [CODE]. MOCK: back to the normal prescan state where FINESCAN is handled.
+                self.frame_decisions += 1;
+                self.root_fast = false;
                 self.reply(&e, resp(e.ec), 0x14, |_| {});
-                if e.ec == ec::FIRST_PRESCAN_EXECUTION { self.reply(&e, ec::IND_FIRST_BASEDENSITY, 0x2c, |_| {}); }
-                let pi = self.prescan;
-                let tag = self.stage_block(pi, frame);
-                let ind = if e.ec == ec::PRESCAN_EXECUTION { (ec::IND_PRESCAN_COMPLETION, 0x188) } else { (ec::IND_FIRST_PRESCAN_COMPLETION, 0x1b4) };
-                let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
-                self.reply(&e, ind.0, ind.1, |p| Self::put_prescan_area(p, pi, tag, size, frame));
             }
             ec::FINESCAN_EXECUTION => {
                 let rd = |o: usize| u32::from_be_bytes(e.payload.get(o..o + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
@@ -375,7 +447,20 @@ impl MockScanner {
                 let tag = self.stage_block(pi, frame);
                 self.reply(&e, resp(e.ec), 0x4c, |p| Self::put_geom(p, pi, tag, frame));
             }
-            ec::FILMEJECT => self.reply(&e, resp(e.ec), 8, |_| {}),
+            ec::FILMEJECT => {
+                self.frame_loaded = false; self.root_fast = false;
+                self.film_ejected = true; // MOCK: the film stays out; the insert prompt does not re-insert it
+                if self.carrier_block.len() >= 7 { self.carrier_block[4] &= !0xc0; self.carrier_block[6] &= 0xf0; }
+                self.reply(&e, resp(e.ec), 8, |_| {});
+                let cb = self.carrier_block.clone();
+                self.reply(&e, ec::IND_STATE, 0x44, |p| p[4..0x20].copy_from_slice(&cb));
+            }
+            ec::SCANNERCORRECT => {
+                let mode = u16::from_be_bytes(e.payload.get(4..6).and_then(|s| s.try_into().ok()).unwrap_or([0; 2]));
+                self.scanner_correct.push(mode);
+                self.calib_words = (1, 1);
+                self.reply(&e, resp(e.ec), 8, |_| {});
+            }
             other if other & 0xc000 == 0 => self.reply(&e, resp(other), 8, |_| {}),
             _ => {}
         }

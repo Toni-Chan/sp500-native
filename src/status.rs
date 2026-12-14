@@ -188,6 +188,11 @@ impl CarrierStatus {
     pub fn afc_film_loaded(&self) -> bool { self.kind() == 1 && self.w[3] & 0xf000 == 0x2000 }
     /// Film in the carrier, by either decode (ScanMain film status or the firmware film-loaded flag).
     pub fn film_in_carrier(&self) -> bool { self.film_present() || self.afc_film_loaded() }
+    /// Conservative "film may be in the carrier", used to gate the calibration (SCANNERCORRECT):
+    /// ScanMain's "no film" test is (block+4 & 0xc000) == 0 [CODE ScanMain FUN_0045e540], so any of those
+    /// bits set counts as film in, whatever the carrier kind nibble says. 0.2.12 hardware block after the
+    /// film was loaded: `d000 0100` (bits set, kind nibble 0) [DATA].
+    pub fn film_maybe_in_carrier(&self) -> bool { self.w[2] & 0xc000 != 0 || self.afc_film_loaded() }
     pub fn describe(&self) -> String {
         if self.all_zero() { return "all zero (carrier has not reported: CyMain sent no status yet)".into(); }
         let mut v = vec![format!("type {} = {}", self.kind(), self.kind_name())];
@@ -268,5 +273,50 @@ mod carrier_tests {
         assert!(c.ready() && c.kind() == 1 && c.version_known());
         assert!(CarrierStatus::decode(&[0u8; 0x1c]).unwrap().all_zero());
         assert!(carrier_message(0x14b4).is_some());
+    }
+}
+
+/// Scanner calibration ("white adjustment") request level, as ScanMain derives it from the sk0 status
+/// block inside 0xb105 IND_STATE [CODE ScanMain FUN_0044b3d0]: with A = u16 at 0xb105 +0x2c and
+/// C = u16 at +0x28: level 2 if A == 2 or C == 2; level 1 if A == 1 and C == 1; else 0.
+/// When the level changes to 2, ScanMain reports message 0x310c and posts the calibration notice 0xf7f;
+/// `CScnEvsCalibrate` then sends SCANNERCORRECT 0x311a (if the level is not 2) [CODE FUN_00442190].
+/// The sk0 block is built by sk0 `sk0_f_main_send_imgsts_cmd` 0x9e18c as indication 0xb301, which gmb
+/// copies into 0xb105 +0x20 [CODE Gsgb_RcvSkInd_SKSTS 0x70fc4]. +0x26 (warm-up / LED state 3 -> 2 -> 0
+/// on the hardware runs) is not part of the level [DATA + CODE].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalibrationStatus { pub a_2c: u16, pub w_2a: u16, pub c_28: u16, pub w_26: u16 }
+impl CalibrationStatus {
+    pub fn from_ind_state(p: &[u8]) -> Option<Self> {
+        if p.len() < 0x44 { return None; }
+        Some(Self { a_2c: u16_at(p, 0x2c)?, w_2a: u16_at(p, 0x2a)?, c_28: u16_at(p, 0x28)?, w_26: u16_at(p, 0x26)? })
+    }
+    pub fn level(&self) -> u16 {
+        if self.a_2c == 2 || self.c_28 == 2 { 2 } else if self.a_2c == 1 && self.c_28 == 1 { 1 } else { 0 }
+    }
+    /// Level 2 = the scanner reports that a calibration is required (ScanMain message 0x310c).
+    pub fn requested(&self) -> bool { self.level() == 2 }
+    pub fn describe(&self) -> String {
+        format!("scanner calibration level {} (+0x2c = {}, +0x28 = {}, +0x2a = {}, +0x26 = {}){}", self.level(), self.a_2c, self.c_28, self.w_2a, self.w_26,
+            if self.requested() { ": CALIBRATION REQUESTED by the scanner" } else { "" })
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+    #[test]
+    fn calibration_level_from_b105() {
+        let mut p = vec![0u8; 0x44];
+        // 0.2.12 hardware run at 100.6 s: sk0 block 3301 3201 0001 0000 0001 0000 0001 0001 ... [DATA]
+        p[0x20..0x30].copy_from_slice(&[0x33, 0x01, 0x32, 0x01, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1]);
+        let c = CalibrationStatus::from_ind_state(&p).unwrap();
+        assert_eq!((c.a_2c, c.c_28, c.level()), (1, 1, 1));
+        assert!(!c.requested());
+        p[0x28] = 0; p[0x29] = 2;
+        assert!(CalibrationStatus::from_ind_state(&p).unwrap().requested());
+        p[0x28] = 0; p[0x29] = 0; p[0x2c] = 0; p[0x2d] = 2;
+        assert_eq!(CalibrationStatus::from_ind_state(&p).unwrap().level(), 2);
+        assert!(CalibrationStatus::from_ind_state(&p[..0x30]).is_none());
     }
 }

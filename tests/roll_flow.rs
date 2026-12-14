@@ -291,3 +291,145 @@ fn hw_0_2_11_roll_replay_sends_no_poffchk_and_confirm_unblocks_the_film_wait() {
     let _ = Phase::Initialized;
 }
 
+
+// ---------------------------------------------------------------- 0.2.13
+
+/// The intake prescan sends FRAME_EXECUTION 0x311b before the first prescan, and the mock (which refuses
+/// prescans in root state 1, as the 0.2.5 and 0.2.12 hardware runs did) accepts the prescans.
+#[test]
+fn intake_prescan_sends_frame_execution_before_the_first_prescan() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    c.configure(&cfg()).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).expect("film");
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cfg(), &sh, &mut |_| {}).expect("intake prescan");
+    let v = sent(&c);
+    let fe = v.iter().position(|l| l.starts_with("<- FRAME_EXECUTION ")).expect("FRAME_EXECUTION sent");
+    let ps = v.iter().position(|l| l.starts_with("<- FIRST_PRESCAN_EXECUTION ") || l.starts_with("<- PRESCAN_EXECUTION ")).expect("prescan sent");
+    assert!(fe < ps, "{v:?}");
+    assert_eq!(c.scanner.c.link.t.frame_executions, 1);
+    assert_eq!(c.scanner.c.link.t.prescan_order, vec![1, 2, 3]);
+    assert!(!v[pw_index(&v)..].iter().any(|l| l.starts_with("<- POFFCHK ")));
+}
+fn pw_index(v: &[String]) -> usize { v.iter().position(|l| l.starts_with("<- PWRON")).unwrap_or(0) }
+
+/// A prescan without FRAME_EXECUTION is refused by the mock with status 1 (model of the firmware).
+#[test]
+fn prescan_without_frame_execution_is_refused() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let e = c.scanner.prescan(&cfg(), 1, true).unwrap_err();
+    assert!(matches!(e, sp500_core::Error::Device(1)), "{e:?}");
+    c.scanner.frame_execution().expect("FRAME_EXECUTION");
+    c.scanner.prescan(&cfg(), 1, true).expect("prescan after FRAME_EXECUTION");
+}
+
+/// 0.2.12 roll run (private log, git-ignored): PWRON took ~5.5 s (real), film was detected by the carrier
+/// block+8 nibble, then FIRST_PRESCAN 0x3112 was refused (0x7112 status 1 + 0xb129 0x3201) because
+/// FRAME_EXECUTION 0x311b had not been sent. Replay of connect: no POFFCHK, RUNNINGLOG answered.
+#[test]
+fn hw_0_2_12_roll_log_shows_real_pwron_and_refused_first_prescan() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hw_run_0.2.12_roll.log");
+    let Ok(text) = std::fs::read_to_string(&p) else { eprintln!("skipped: private log not present"); return; };
+    assert!(!text.contains("ec=3103 POFFCHK"), "0.2.12 does not send POFFCHK");
+    assert!(text.contains("film detected by carrier block+8 high nibble -> 3"));
+    assert!(text.contains("FIRST_PRESCAN_EXECUTION refused with status 1"));
+    assert!(!text.contains("ec=311b"), "0.2.12 never sent FRAME_EXECUTION");
+    let t = |needle: &str| -> f64 {
+        let l = text.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}"));
+        l.trim_start_matches('+').split('\t').next().unwrap().parse().unwrap()
+    };
+    let dt = t("ec=7101 PWRON_RES") - t("ec=3101 PWRON");
+    assert!(dt > 4.0 && dt < 7.0, "PWRON took {dt} s");
+    let dt = t("RUNNINGLOG reply") - t("ec=3104 RUNNINGLOG");
+    assert!(dt < 1.0, "RUNNINGLOG answered in {dt} s");
+}
+
+/// 0.2.13: one prescan request walks the whole roll; the frame count comes from the film, not --frames.
+#[test]
+fn whole_roll_prescan_uses_one_request_and_finds_all_frames() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film().with_frames_on_strip(5));
+    let mut cf = cfg(); cf.frames = 3; // configured count differs from the 5 frames on the strip
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    let mut done = None;
+    let mut prescanned = vec![];
+    c.intake_prescan(&cf, &sh, &mut |e| match e {
+        scanflow::Event::PrescanDone { frames } => done = Some(frames),
+        scanflow::Event::Prescan { frame, .. } => prescanned.push(frame),
+        _ => {}
+    }).unwrap();
+    assert_eq!(c.scanner.c.link.t.prescan_requests, vec![ec::PRESCAN_EXECUTION], "one normal prescan request for the roll");
+    assert_eq!(n(&c, "FRAME_EXECUTION"), 1, "0x311b once, not per frame");
+    assert_eq!(c.scanner.c.link.t.prescan_order, vec![1, 2, 3, 4, 5]);
+    assert_eq!(prescanned, vec![1, 2, 3, 4, 5]);
+    assert_eq!(done, Some(5));
+    assert_eq!(sh.0.lock().unwrap().frames.len(), 5);
+    scanflow::confirm_all(&sh);
+    let dir = std::env::temp_dir().join(format!("sp500-roll-whole-{}", std::process::id()));
+    cf.out_dir = dir.clone(); cf.roll = "w".into();
+    let mut order = vec![];
+    let saved = c.fine_worker(&cf, &sh, &mut |e| if let scanflow::Event::FineStart { frame } = e { order.push(frame) }).unwrap();
+    assert_eq!(order, vec![5, 4, 3, 2, 1]);
+    assert_eq!(saved, 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 0.2.13: a strip shorter than the configured count leaves no extra pipeline slots, so the reverse fine
+/// scans start at the last frame found.
+#[test]
+fn short_strip_reverse_fine_scans_start_at_last_found_frame() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film().with_frames_on_strip(2));
+    let mut cf = cfg(); cf.frames = 4;
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(4);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).unwrap();
+    assert_eq!(sh.0.lock().unwrap().frames.len(), 2);
+    scanflow::confirm_all(&sh);
+    let dir = std::env::temp_dir().join(format!("sp500-roll-short-{}", std::process::id()));
+    cf.out_dir = dir.clone();
+    let mut order = vec![];
+    c.fine_worker(&cf, &sh, &mut |e| if let scanflow::Event::FineStart { frame } = e { order.push(frame) }).unwrap();
+    assert_eq!(order, vec![2, 1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 0.2.13: the scanner's calibration request (level 2 in 0xb105) is reported; SCANNERCORRECT is refused
+/// without --allow-hw and while the carrier reports film, and runs once the film is out.
+#[test]
+fn calibration_request_is_reported_and_runs_only_film_out_with_allow_hw() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut m = late_film();
+    m.calib_words = (1, 2); // sk0 word +0x28 = 2 -> level 2
+    let mut c = prepared(m);
+    c.configure(&cfg()).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    let mut warns = vec![];
+    c.intake_prescan(&cfg(), &sh, &mut |e| if let scanflow::Event::Warn(w) = e { warns.push(w) }).unwrap();
+    assert!(c.scanner.calib_requested);
+    assert!(warns.iter().any(|w| w.contains("calibration (white adjustment) is needed")), "{warns:?}");
+    assert_eq!(n(&c, "SCANNERCORRECT"), 0, "never automatic");
+    // film still in the carrier: refused even with --allow-hw
+    let r = c.scanner.scanner_correct(1, true);
+    assert!(r.is_err(), "film in: {r:?}");
+    assert_eq!(n(&c, "SCANNERCORRECT"), 0);
+    c.eject().unwrap();
+    // film out but no --allow-hw: refused
+    assert!(c.scanner.scanner_correct(1, false).is_err());
+    assert_eq!(n(&c, "SCANNERCORRECT"), 0);
+    c.scanner.scanner_correct(1, true).expect("film out and --allow-hw");
+    assert_eq!(c.scanner.c.link.t.scanner_correct, vec![1]);
+}
