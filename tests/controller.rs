@@ -102,6 +102,8 @@ fn carrier_link_error_blocks_carrier_commands_prescan_and_eject() {
     assert!(connect(&mut c));
     let mut o = opts(0); o.scan.prescan_force = true;
     let rep = c.prepare(&o, &mut |_| {});
+    // 0.2.11: 0x3493 is sent even after 0x14b4 (ScanMain does not check it); the mock carrier link stays
+    // down, so 0x3493 gets no reply and S7a2 fails on the timeout. Prescan / eject stay refused.
     assert_eq!(rep.step("S7a2").unwrap().outcome, Outcome::Failed);
     assert!(!rep.ready_for_prescan);
     let (_, rd) = c.watch(100).unwrap();
@@ -113,7 +115,7 @@ fn carrier_link_error_blocks_carrier_commands_prescan_and_eject() {
         assert!(c.eject().is_err());
     }
     let v = sent(&c);
-    assert!(c.scanner.c.link.t.carrier_requests.is_empty());
+    assert!(c.scanner.c.link.t.carrier_requests.iter().all(|(e, _)| *e == ec::CY_VERSION_TABLE), "only the 0x3493 recovery attempt; no 0x3440 without a 0x7493 reply");
     assert!(!v.iter().any(|&e| matches!(e, ec::FIRST_PRESCAN_EXECUTION | ec::PRESCAN_EXECUTION | ec::FILMEJECT)), "{v:?}");
 }
 

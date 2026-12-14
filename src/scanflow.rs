@@ -391,9 +391,13 @@ impl<T: Transport> Scanner<T> {
     /// carrier status. Refuses (sends nothing) if the carrier already reported a serial-link error.
     /// Returns the decoded carrier status from 0x7493 and whether 0x3440 was answered.
     pub fn carrier_power_on(&mut self, cfg: &QuickScanConfig) -> Result<(Option<crate::status::CarrierStatus>, Option<bool>)> {
+        // 0.2.11: a 0x14b4 during PWRON no longer stops the carrier power-on. ScanMain sends 0x3493 on
+        // PWRON OK without looking at 0x14b4 [CODE ScanMain FUN_0043f220 -> FUN_0043fa20]. The 0.2.9 and
+        // 0.2.10 runs reported 0x14b4 ~4 s after PWRON, before the PWRON reply, and 0.2.6..0.2.10 then
+        // skipped 0x3493 [DATA]. Whether 0x3493 clears that error is not known [ESTIMATE]; the reply and
+        // S7c show the result.
         if self.carrier_link_error_seen() {
-            return Err(Error::Refused("carrier power-on not sent: the scanner already reported a serial-link error with the film carrier (message 0x14b4) during PWRON. \
-                Switch the scanner off, re-seat the carrier until it latches, switch on and start again".into()));
+            self.c.log.note("carrier power-on: the scanner reported a carrier serial-link error (0x14b4) during PWRON; sending 0x3493 anyway, as ScanMain does (0.2.11 recovery attempt)");
         }
         let p = cfg.payloads.get(&ec::CY_VERSION_TABLE).cloned().unwrap_or_else(Self::cy_version_table_payload);
         self.c.log.note(format!("carrier power-on: {} (all-zero version table: no carrier firmware update can be triggered)", ec::name(ec::CY_VERSION_TABLE)));

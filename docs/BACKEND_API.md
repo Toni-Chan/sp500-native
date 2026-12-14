@@ -122,3 +122,11 @@ unchanged. No new Tauri command and no frontend change; the UI agent may later a
 "INSERT FILM" banner from the status text. The desktop mock inserts film 1.5 s after the prompt.
 A film loaded before the prompt ends the roll with an error telling the operator to remove it and
 power-cycle.
+
+## 8. 0.2.11: carrier power-on after a 0x14b4 during PWRON
+
+`prepare` (and `probe --allow-hw`) now sends the carrier power-on 0x3493 / 0x3440 after PWRON OK even
+when the scanner reported the carrier link error 0x14b4 during PWRON. Before, S7a2 was FAILED and
+0x3493 was skipped (0.2.9 and 0.2.10 hardware runs). S7a2 is FAILED only if 0x3493 gets no usable
+reply. If S7c still sees the link error, `roll` / desktop `start_roll` stop before configure, as
+before. No API change.
