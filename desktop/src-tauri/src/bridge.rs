@@ -309,6 +309,8 @@ pub struct AppState {
     pub dev: Arc<Mutex<Option<Dev>>>,
     pub log: CaptureLog,
     pub inner: Arc<Mutex<BridgeInner>>,
+    /// 0.2.12: operator confirmation that the film is in (used while waiting for film).
+    pub film_confirm: Arc<sp500_core::controller::FilmConfirm>,
 }
 
 fn log_dir() -> PathBuf {
@@ -496,6 +498,7 @@ impl AppState {
             dev: Arc::new(Mutex::new(None)),
             log,
             inner: Arc::new(Mutex::new(inner)),
+            film_confirm: Arc::new(Default::default()),
         }
     }
 
@@ -705,10 +708,12 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
+        let film_confirm = self.film_confirm.clone();
         let state_for_auto = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
+            film_confirm: film_confirm.clone(),
         };
 
         *dev.lock().unwrap() = None;
@@ -942,10 +947,12 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
+        let film_confirm = self.film_confirm.clone();
         let state_ref = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
+            film_confirm: film_confirm.clone(),
         };
 
         std::thread::spawn(move || {
@@ -1187,11 +1194,12 @@ impl AppState {
                         if s.roll_stage != RollStage::FilmIn && s.roll_stage != RollStage::IntakePrescanned {
                             let inner2 = inner.clone();
                             let app2 = app.clone();
-                            let st2 = Self { dev: dev.clone(), log: log.clone(), inner: inner.clone() };
+                            let st2 = Self { dev: dev.clone(), log: log.clone(), inner: inner.clone(), film_confirm: film_confirm.clone() };
+                            s.film_confirm = film_confirm.clone();
                             let fi = s.await_film_insert(insert_timeout_ms, &mut |m| {
                                 let mut g = inner2.lock().unwrap();
                                 g.roll_stage = RollStageDto::WaitingForFilm;
-                                g.insert_prompt = Some(m.to_string());
+                                g.insert_prompt = Some(format!("{m} — if the film has been taken in and the prescan does not start, confirm the film (confirm_film_loaded)"));
                                 g.status = format!("{m}");
                                 g.status_kind = StatusKind::Warn;
                                 drop(g);
@@ -1270,10 +1278,12 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
+        let film_confirm = self.film_confirm.clone();
         let state_ref = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
+            film_confirm: film_confirm.clone(),
         };
 
         std::thread::spawn(move || {
@@ -1384,10 +1394,12 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
+        let film_confirm = self.film_confirm.clone();
         let state_ref = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
+            film_confirm: film_confirm.clone(),
         };
 
         std::thread::spawn(move || {
@@ -1471,6 +1483,7 @@ mod tests {
                 dev: Arc::new(Mutex::new(None)),
                 log: log.clone(),
                 inner: inner.clone(),
+                film_confirm: Arc::new(Default::default()),
             };
             let mut emit = |e: Event| {
                 {

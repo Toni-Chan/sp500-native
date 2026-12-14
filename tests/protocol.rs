@@ -171,7 +171,7 @@ fn probe_steps_on_mock() {
     let r = handshake::run(&mut s, &handshake::ProbeOptions { listen_ms: 50, allow_hw: false, prescan: false, ..Default::default() }, &mut |_| {});
     let ids: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
     use handshake::Outcome::*;
-    assert_eq!(ids, vec![("S3", Ok), ("S4", Ok), ("S5", Ok), ("S6", Ok), ("S6", Ok), ("S7", Skipped)]);
+    assert_eq!(ids, vec![("S3", Ok), ("S4", Ok), ("S5", Ok), ("S6", Skipped), ("S6", Ok), ("S7", Skipped)]);
 }
 
 #[test]

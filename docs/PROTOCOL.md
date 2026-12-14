@@ -1019,3 +1019,36 @@ Findings:
 - ScanMain sends 0x3493 on PWRON OK (after an optional PWRON retry when the reply status is not 0) without checking 0x14b4 [CODE FUN_0043f030 / FUN_0043f220 / FUN_0043fa20].
 
 **0.2.11:** the carrier power-on (0x3493, then 0x3440) is sent after PWRON OK even if 0x14b4 was reported during PWRON, as ScanMain does. If the carrier answers 0x7493 and becomes ready during INITIALIZE, the roll continues; if it still reports the link error at S7c, the roll stops before configure / INSERT FILM as before. POFFCHK is never sent after PWRON. Whether 0x3493 recovers the 0x14b4 state is unknown until the next hardware run [ESTIMATE].
+
+### 3.17 Hardware run of 0.2.11 `roll`: nothing received after INSERT FILM; S6 POFFCHK powers off a powered scanner (0.2.12) [DATA + CODE]
+
+Run: `sp500-probe roll --listen 5 --allow-hw --start-app --warmup 180 --frames 3 --insert-timeout 180`. The carrier initialised, the roll
+reached "INSERT FILM NOW", the film was inserted and taken in automatically, and the green light came on. The intake prescan never started,
+and the wait timed out after 180 s.
+
+What the log shows [DATA]:
+- The scanner was already in the Application stage (no 0x1077, no reconnect).
+- 8.53 s: S6 sent POFFCHK 0x3103. The reply 0x7103 had **status 0** (+70 ms) and no 0xb129 followed. Every earlier run got status 1 plus 0xb129 0x3201.
+- 9.11 s: RUNNINGLOG 0x3104 was sent.
+- 15.11 s: PWRON was acknowledged in ~2 ms (earlier runs took ~5.5 s). The carrier files were uploaded, then 0xb105 reported carrier type 1.
+- 16.6 s: 0x3493 → 0x7493, then 0x3440 → OK. INITIALIZE → 0x7102 OK at 17.9 s.
+- Warm-up 0xb105 blocks: 36.8 s `1201 1004 0210`, 43.8 s `1201 1014 1210`, 44.2 s `1201 1014 3210`. The block+8 high nibble went 0 → 1 → 3. Neither film decode flags film: ScanMain film status is 0 because block+4 & 0xc000 = 0, and the firmware flag is not set because block+6 high nibble = 1.
+- 54.1 s: 0xb129 **0x3203**, then the RUNNINGLOG reply 0x7104 with status 1. That is 45.0 s after the request.
+- 58.8–61.8 s: the scanner polled for the RTC route (0x9020 {1021}). Nothing more arrived until USB closed at 386.8 s.
+- 206.4 s: configure (nothing sent), then "INSERT FILM NOW". **No** 0xb105, 0xb11e, 0xb11f, 0xb129 or any other scanner message arrived in the 180 s wait.
+
+Why [CODE]: POFFCHK is a power-off command once the scanner is powered. In root state 1 it goes to sub-machine m0_2. m0_2 state 0 sends Cy END 0x3403 and Sk END 0x330f. When both replies arrive it answers POFFCHK with status 0. Before PWRON (root state 0), POFFCHK goes to the error responder, which answers status 1 plus 0xb129 0x3201. ScanMain sends POFFCHK only in its shutdown path (`CScnEvsSSStartEnd`). 0x3203 is sent by `m0_9e4s1p` when the scan engine does not answer RUNLOG within the timeout.
+Interpretation [ESTIMATE, strong]: the scanner was still powered from the previous session. S6 POFFCHK ended the carrier and the scan engine. PWRON was then acknowledged without a real power-on. The scan engine did not answer RUNLOG, and after ~62 s the scanner stopped reporting. The carrier still took the film in locally, but nothing reached the PC, and the intake prescan needs the scan engine.
+
+Film wait in the Fuji software [CODE]: after carrier ready, ScanMain only listens. 0xb105 (carrier status) and 0xb11e/0xb11f (film indications) are unsolicited and are stored by `CScnEvsSuperviseStatus`. No host request that returns the carrier block was found. GET_RTSCAN 0x3109 returns real-time-scan tag data, not carrier status. The PC starts the intake prescan when the operator starts PI search: 0xb138 first (firmware `Gsgb_RcvSpInd_EjectMode` only stores the mode word), then AF 0x3106 or FIRST_PRESCAN_EXECUTION 0x3112, and PRESCAN_EXECUTION 0x310c for later frames.
+
+**0.2.12:**
+- S6 no longer sends POFFCHK. It reports POFFCHK as skipped and queries RUNNINGLOG only.
+- `await_film_insert` still sends nothing (no safe poll request exists). Film counts as in when any of these happens:
+  - a 0xb11e/0xb11f indication arrives;
+  - the carrier block film bits are set;
+  - the 135 carrier block+8 high nibble changes to 3 (the firmware's FLMIN condition);
+  - the operator confirms: Enter in the CLI, or the desktop command `confirm_film_loaded`.
+- `--force-prescan-on-timeout` treats a timeout as film in.
+- No automatic eject on timeout. FILMEJECT 0x3119 has a {src,dst}-only payload [CODE layouts], but it has never been tried on hardware.
+- The ordered replay skips a recorded S6 POFFCHK exchange when the new host does not send POFFCHK.

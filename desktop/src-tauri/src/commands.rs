@@ -108,6 +108,26 @@ pub fn disconnect_scanner(app: AppHandle, state: State<'_, AppState>) -> Result<
     Ok(snap)
 }
 
+/// 0.2.12: operator fallback while waiting for film. If the film has been taken in but the scanner
+/// did not report it, this lets the roll continue to the intake prescan. Sends nothing itself.
+/// Returns true if a film wait was in progress.
+#[tauri::command]
+pub fn confirm_film_loaded(app: AppHandle, state: State<'_, AppState>) -> bool {
+    let ok = state.film_confirm.confirm();
+    {
+        let mut g = state.inner.lock().unwrap();
+        if ok {
+            g.status = "Film confirmed by the operator — starting intake prescan…".into();
+            g.status_kind = StatusKind::Ok;
+            state.log.note("DESKTOP confirm_film_loaded: operator confirmed the film is in");
+        } else {
+            state.log.note("DESKTOP confirm_film_loaded ignored: not waiting for film");
+        }
+    }
+    state.emit_snapshot(&app);
+    ok
+}
+
 #[tauri::command]
 pub fn start_roll(app: AppHandle, state: State<'_, AppState>) {
     state.spawn_start_roll(app, false);

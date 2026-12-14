@@ -39,6 +39,10 @@ USAGE:
                                        if --eject. Switch the scanner on with NO film; insert only
                                        when prompted.
   --insert-timeout <sec> (roll) how long to wait for the film after INSERT FILM NOW (default 180)
+  (roll) while waiting, press Enter once the film has been taken in to start the intake prescan
+                                       even if the scanner did not report the film
+  --force-prescan-on-timeout (roll) if no film was reported and Enter was not pressed before
+                                       --insert-timeout, start the intake prescan anyway
   --warmup <sec>        (roll) read-only wait after readiness, like the Fujifilm warm-up (default 0;
                         or use --watch)
 
@@ -87,14 +91,14 @@ struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<Pa
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
               quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
-              no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32 }
+              no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
                        quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal,
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
-                       no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0 };
+                       no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -106,6 +110,7 @@ fn parse() -> Result<Args, String> {
             "--prescan" => a.prescan = true,
             "--dry-run" => a.dry_run = true,
             "--prescan-force" => a.prescan_force = true,
+            "--force-prescan-on-timeout" => a.force_timeout = true,
             "--no-carrier-init" => a.no_carrier_init = true,
             "--watch" => a.watch = val("--watch")?.parse().map_err(|_| "bad --watch")?,
             "--insert-timeout" => a.insert_timeout = val("--insert-timeout")?.parse().map_err(|_| "bad --insert-timeout")?,
@@ -391,7 +396,19 @@ fn main() {
             for x in &cr.settings { println!("  {x}"); }
             println!("  sent to the scanner: nothing (these settings are applied on the PC)");
             println!("\n==================================================");
-            let ins = ctl.await_film_insert(a.insert_timeout * 1000, &mut |m| { println!("  >>> {m} <<<"); println!("  waiting up to {} s ...", a.insert_timeout); let _ = std::io::stdout().flush(); });
+            {
+                // 0.2.12: operator confirmation. Enter on stdin while waiting = "the film is in".
+                let fc = ctl.film_confirm_handle();
+                std::thread::spawn(move || {
+                    use std::io::BufRead;
+                    let stdin = std::io::stdin();
+                    for line in stdin.lock().lines() {
+                        if line.is_err() { break; }
+                        if fc.confirm() { println!("  film confirmed by Enter"); let _ = std::io::Write::flush(&mut std::io::stdout()); }
+                    }
+                });
+            }
+            let ins = ctl.await_film_insert_with(a.insert_timeout * 1000, &mut |m| { println!("  >>> {m} <<<"); println!("  waiting up to {} s ... if the film is taken in but nothing happens, press Enter to start the intake prescan", a.insert_timeout); let _ = std::io::stdout().flush(); }, a.force_timeout);
             println!("==================================================\n");
             match ins {
                 Ok(r) => println!("film detected ({}) after {:.1} s", r.detected_by, r.after_ms as f64 / 1000.0),

@@ -22,7 +22,7 @@ pub struct ProbeOptions {
     pub start_app: bool,
     /// How long to wait for the application's route announcement after 0x1077 on the same link.
     pub app_wait_ms: u32,
-    /// Reply timeout for the read-only queries (0x1090, POFFCHK, RUNNINGLOG). Must exceed the
+    /// Reply timeout for the read-only queries (0x1090, RUNNINGLOG). Must exceed the
     /// router's ~4 s resolve/send-error cycle to see a 0x8020.
     pub query_timeout_ms: u32,
     /// How long S5 waits for answers to its active route resolves.
@@ -222,7 +222,14 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
         return finish(out, on_step);
     }
     let mut any = false;
-    for (ec_, name) in [(ec::POFFCHK, "POFFCHK 0x3103 (read-only)"), (ec::RUNNINGLOG, "RUNNINGLOG 0x3104 (read-only)")] {
+    // 0.2.12: POFFCHK 0x3103 is NOT sent any more. It is a power-off command once the scanner is powered
+    // [CODE firmware root state 1 -> m0_2: 0x3103 sends Cy END 0x3403 + Sk END 0x330f and answers 0x7103 status 0].
+    // In the 0.2.11 roll run (scanner still powered from the previous session) S6 POFFCHK got status 0, the
+    // scan engine was ended, PWRON was acknowledged in ~2 ms without a real power-on, RUNNINGLOG timed out
+    // (0xb129 0x3203) and the scanner reported nothing after the film was inserted [DATA 0.2.11].
+    push(StepResult { id: "S6", title: "status query POFFCHK 0x3103", confidence: "high [CODE]", outcome: Outcome::Skipped,
+        detail: "not sent (0.2.12): POFFCHK 0x3103 powers off an already powered scanner (ends the carrier and the scan engine, reply status 0) [CODE]. Only RUNNINGLOG 0x3104 is queried.".into() }, &mut out);
+    for (ec_, name) in [(ec::RUNNINGLOG, "RUNNINGLOG 0x3104 (read-only)")] {
         c.log.note(format!("S6 {name}"));
         let p = crate::payload::Builder::new(me, gmb).finish();
         let r = match c.request_timeout(gmb, ec_, p, o.query_timeout_ms) {

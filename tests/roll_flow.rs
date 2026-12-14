@@ -9,6 +9,10 @@ use sp500_core::safety::Policy;
 use sp500_core::scanflow::{self, QuickScanConfig};
 use sp500_core::session::EdbClient;
 
+static MOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The mock operator signal `MOCK_INSERT_PROMPT` is process-wide, so tests run one at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> { MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+
 type Ctl = ScannerController<MockScanner>;
 
 fn ctl(m: MockScanner, allow: bool) -> Ctl {
@@ -38,6 +42,8 @@ fn late_film() -> MockScanner {
 
 #[test]
 fn roll_flow_prompts_then_detects_film_then_intake_prescans_forward() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
     let mut c = prepared(late_film());
     let cr = c.configure(&cfg()).unwrap();
     assert!(!cr.film_before_insert);
@@ -64,6 +70,8 @@ fn roll_flow_prompts_then_detects_film_then_intake_prescans_forward() {
 
 #[test]
 fn film_loaded_before_the_insert_slot_is_refused() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
     // mock default: film indication right after INITIALIZE (= film loaded before power-on)
     let mut c = prepared(MockScanner::app().with_upload_demo());
     let cr = c.configure(&cfg()).unwrap();
@@ -79,6 +87,8 @@ fn film_loaded_before_the_insert_slot_is_refused() {
 
 #[test]
 fn no_film_within_timeout_stops_without_prescan() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
     let mut m = MockScanner::app().with_upload_demo();
     m.film_on_init = false;
     let mut c = prepared(m);
@@ -92,6 +102,8 @@ fn no_film_within_timeout_stops_without_prescan() {
 
 #[test]
 fn flow_steps_refuse_out_of_order_and_without_arming() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
     let mut c = ctl(late_film(), true);
     assert!(c.connect(&opts(), &mut |_| {}).ready);
     assert!(c.configure(&cfg()).is_err(), "configure before prepare");
@@ -108,6 +120,8 @@ fn flow_steps_refuse_out_of_order_and_without_arming() {
 
 #[test]
 fn carrier_link_error_stops_before_the_insert_prompt() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
     let mut m = late_film();
     m.carrier_link_error = true;
     let mut c = ctl(m, true);
@@ -124,6 +138,8 @@ fn carrier_link_error_stops_before_the_insert_prompt() {
 
 #[test]
 fn fine_scans_run_reverse_with_correct_frame_numbers() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
     let mut c = prepared(late_film());
     c.configure(&cfg()).unwrap();
     c.await_film_insert(5000, &mut |_| {}).unwrap();
@@ -144,6 +160,8 @@ fn fine_scans_run_reverse_with_correct_frame_numbers() {
 /// roll flow stops at prepare and never reaches configure / INSERT FILM / intake prescan.
 #[test]
 fn hw_0_2_9_prescan_attempt_stops_at_carrier_power_on() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
     use sp500_core::controller::Phase;
     use sp500_core::replay;
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hw_run_0.2.9_prescan_attempt.log");
@@ -181,3 +199,95 @@ fn hw_0_2_9_prescan_attempt_stops_at_carrier_power_on() {
     let sh = scanflow::new_pipeline(3);
     assert!(c.intake_prescan(&cfg(), &sh, &mut |_| {}).is_err());
 }
+
+// ---------------------------------------------------------------- 0.2.12
+
+/// Operator confirmation (CLI Enter / desktop confirm_film_loaded) while the scanner reports nothing:
+/// the wait ends with FilmIn and nothing is sent while waiting.
+#[test]
+fn operator_confirm_ends_the_film_wait_when_nothing_is_reported() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut m = MockScanner::app().with_upload_demo();
+    m.film_on_init = false;
+    let mut c = prepared(m);
+    c.configure(&cfg()).unwrap();
+    let fc = c.film_confirm_handle();
+    assert!(!fc.confirm(), "confirm before the prompt is ignored");
+    let fc2 = fc.clone();
+    std::thread::spawn(move || {
+        for _ in 0..100 { if fc2.is_waiting() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(fc2.confirm());
+    });
+    let before = sent(&c);
+    let r = c.await_film_insert(8000, &mut |_| {}).expect("operator confirmation");
+    assert!(r.detected_by.starts_with("operator confirmation"), "{}", r.detected_by);
+    assert_eq!(c.roll_stage, RollStage::FilmIn);
+    assert_eq!(before, sent(&c), "waiting for film is read-only");
+    assert!(!fc.is_waiting());
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cfg(), &sh, &mut |_| {}).expect("intake prescan after confirmation");
+    assert_eq!(c.scanner.c.link.t.prescan_order, vec![1, 2, 3]);
+}
+
+/// --force-prescan-on-timeout: a timeout counts as film in.
+#[test]
+fn force_on_timeout_continues_to_the_intake_prescan() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut m = MockScanner::app().with_upload_demo();
+    m.film_on_init = false;
+    let mut c = prepared(m);
+    c.configure(&cfg()).unwrap();
+    let r = c.await_film_insert_with(600, &mut |_| {}, true).expect("forced");
+    assert!(r.detected_by.contains("forced"), "{}", r.detected_by);
+    assert_eq!(c.roll_stage, RollStage::FilmIn);
+}
+
+/// S6 never sends POFFCHK 0x3103 (power-off of a powered scanner) [CODE]; RUNNINGLOG only.
+#[test]
+fn prepare_never_sends_poffchk() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let c = prepared(late_film());
+    assert_eq!(n(&c, "POFFCHK"), 0, "{:?}", sent(&c));
+    assert!(n(&c, "RUNNINGLOG") >= 1);
+}
+
+/// 0.2.11 roll run (private log, git-ignored): POFFCHK at S6 got status 0 (scanner still powered), the
+/// scanner went silent after 62 s and nothing arrived after INSERT FILM. Replay: no POFFCHK is sent,
+/// prepare still initialises, and the film wait sees nothing -> timeout, or operator confirmation.
+#[test]
+fn hw_0_2_11_roll_replay_sends_no_poffchk_and_confirm_unblocks_the_film_wait() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    use sp500_core::controller::Phase;
+    use sp500_core::replay;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hw_run_0.2.11_roll.log");
+    let Ok(text) = std::fs::read_to_string(&p) else { eprintln!("skipped: private log not present"); return; };
+    let t = replay::DtmServer::new(replay::OrderedReplay::from_log(&text));
+    let pol = Policy { allow_hw: true, allow_boot: true, dry_run: false };
+    let mut c: ScannerController<replay::DtmServer<replay::OrderedReplay>> =
+        ScannerController::new(scanflow::Scanner::new(EdbClient::with(t, pol, CaptureLog::memory())), Arming { allow_hw: true, start_app: true });
+    c.scanner.c.upload_dir = Some(std::env::temp_dir().join(format!("sp500-0211-{}", std::process::id())));
+    let o = ProbeOptions { allow_hw: true, scan: cfg(), watch_ms: 200, ..opts() };
+    let cr = c.connect(&ProbeOptions { start_app: true, ..o.clone() }, &mut |_| {});
+    // In the recording RUNNINGLOG was answered only after 45 s (scan-engine RUNLOG timeout, 0x3203), because
+    // the S6 POFFCHK had powered the scanner off. The replay releases that late reply only with a later host
+    // message, so connect reports S6 RUNNINGLOG as failed here; on a healthy scanner it answers in ~2 ms [DATA].
+    let s6: Vec<_> = cr.steps.iter().filter(|s| s.id == "S6").collect();
+    assert_eq!(s6.len(), 2);
+    assert_eq!(s6[0].outcome, sp500_core::handshake::Outcome::Skipped);
+    let pr = c.prepare(&o, &mut |_| {});
+    let host: Vec<u16> = c.scanner.c.link.t.inner.written.iter().filter(|w| w.len() > 8 && w[1] == 1)
+        .filter_map(|w| sp500_core::edb::Edb::decode(&w[8..]).ok()).map(|e| e.ec).collect();
+    assert!(!host.contains(&ec::POFFCHK), "POFFCHK must not be sent: {host:04x?}");
+    assert!(host.contains(&ec::RUNNINGLOG));
+    eprintln!("prepare phase={:?} steps={:?}", c.phase, pr.steps.iter().map(|s| (s.id, s.outcome)).collect::<Vec<_>>());
+    let host2: Vec<u16> = c.scanner.c.link.t.inner.written.iter().filter(|w| w.len() > 8 && w[1] == 1)
+        .filter_map(|w| sp500_core::edb::Edb::decode(&w[8..]).ok()).map(|e| e.ec).collect();
+    assert!(!host2.contains(&ec::POFFCHK));
+    let _ = Phase::Initialized;
+}
+

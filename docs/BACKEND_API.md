@@ -130,3 +130,14 @@ when the scanner reported the carrier link error 0x14b4 during PWRON. Before, S7
 0x3493 was skipped (0.2.9 and 0.2.10 hardware runs). S7a2 is FAILED only if 0x3493 gets no usable
 reply. If S7c still sees the link error, `roll` / desktop `start_roll` stop before configure, as
 before. No API change.
+
+## 9. 0.2.12: no POFFCHK at S6; operator confirmation while waiting for film
+
+- **S6** no longer sends POFFCHK 0x3103, because it powers off a scanner that is already powered (PROTOCOL 3.17). S6 now reports
+  `("S6", Skipped)` for POFFCHK and then the RUNNINGLOG result. `connect` is ready when RUNNINGLOG answers.
+- **Waiting for film** (`await_film_insert`) is still read-only. It also ends when the operator confirms the film is in:
+  - CLI: press Enter while waiting.
+  - Desktop: call the new Tauri command `confirm_film_loaded`. It returns `true` if a film wait was in progress. The frontend does not call it yet.
+  - Core: `ScannerController::film_confirm_handle() -> Arc<FilmConfirm>`, then `FilmConfirm::confirm()`.
+- `await_film_insert_with(timeout_ms, prompt, force_on_timeout)`: with `force_on_timeout = true`, a timeout counts as film in. CLI: `--force-prescan-on-timeout`.
+- A timeout message now says that automatic eject is not done, because FILMEJECT 0x3119 has never been tried on hardware.

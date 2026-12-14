@@ -95,6 +95,28 @@ pub struct ScannerController<T: Transport> {
     pub film_before_insert: bool,
     /// Settings recorded by `configure` (host-side: export format, resolution, film type ...).
     pub roll_cfg: Option<QuickScanConfig>,
+    /// Operator confirmation that the film is in (CLI: Enter; desktop: `confirm_film_loaded`). 0.2.12.
+    pub film_confirm: std::sync::Arc<FilmConfirm>,
+}
+
+/// Shared flag the operator sets when the film is in but the scanner has not reported it. 0.2.12.
+/// Set from outside the controller while `await_film_insert` is waiting (it is not behind the controller).
+#[derive(Debug, Default)]
+pub struct FilmConfirm {
+    confirmed: std::sync::atomic::AtomicBool,
+    waiting: std::sync::atomic::AtomicBool,
+}
+impl FilmConfirm {
+    /// Operator: the film is inserted. Returns true if a film wait was in progress (the flag is kept either way
+    /// only while waiting).
+    pub fn confirm(&self) -> bool {
+        use std::sync::atomic::Ordering::*;
+        let w = self.waiting.load(SeqCst);
+        if w { self.confirmed.store(true, SeqCst); }
+        w
+    }
+    pub fn is_waiting(&self) -> bool { self.waiting.load(std::sync::atomic::Ordering::SeqCst) }
+    fn take(&self) -> bool { self.confirmed.swap(false, std::sync::atomic::Ordering::SeqCst) }
 }
 
 /// Stages of the per-roll flow (0.2.10).
@@ -128,7 +150,7 @@ fn skipped(id: &'static str, title: &'static str, why: String) -> StepResult {
 impl<T: Transport> ScannerController<T> {
     pub fn new(scanner: Scanner<T>, arming: Arming) -> Self {
         Self { scanner, arming, phase: Phase::Open, stage: Stage::Unknown, last_steps: vec![], readiness: None, roll_stage: RollStage::Idle,
-               film_before_insert: false, roll_cfg: None }
+               film_before_insert: false, roll_cfg: None, film_confirm: std::sync::Arc::new(Default::default()) }
     }
     pub fn from_transport(t: T, policy: Policy, log: CaptureLog, arming: Arming) -> Self {
         Self::new(Scanner::new(EdbClient::with(t, policy, log)), arming)
@@ -338,10 +360,28 @@ impl<T: Transport> ScannerController<T> {
         Ok(ConfigureReport { settings, sent: vec![], film_before_insert: self.film_before_insert })
     }
 
+    /// A handle to the operator film confirmation (clone it before moving the controller to a worker thread).
+    pub fn film_confirm_handle(&self) -> std::sync::Arc<FilmConfirm> { self.film_confirm.clone() }
+
+    /// 135 auto carrier block+8 high nibble == 3: the carrier reports the film insertion (firmware sends FLMIN
+    /// to the scan engine when this nibble changes to 3) [CODE fw Gsgb_RcvCyInd_STS 0x70cd0]; seen in the 0.2.11
+    /// run at 44.2 s (0210 -> 1210 -> 3210) [DATA].
+    fn carrier_film_in_nibble(&self) -> bool {
+        let mut latest: Option<&Edb> = None;
+        for e in &self.scanner.c.state_history { if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 { latest = Some(e); } }
+        latest.and_then(|e| crate::status::CarrierStatus::decode(&e.payload[4..0x20])).map_or(false, |c| c.kind() == 1 && c.w[4] >> 12 == 3)
+    }
+
     /// Step 3: open the insert slot and wait (read-only, nothing sent) up to `timeout_ms` for the film.
     /// `prompt` is called once with the text to show the operator ("INSERT FILM NOW ...").
-    /// Refused if film was already reported before this point (loaded too early), or on a carrier link error.
     pub fn await_film_insert(&mut self, timeout_ms: u32, prompt: &mut dyn FnMut(&str)) -> Result<FilmInsertReport> {
+        self.await_film_insert_with(timeout_ms, prompt, false)
+    }
+
+    /// As [`Self::await_film_insert`]; with `force_on_timeout` a timeout is treated as an operator
+    /// confirmation (the intake prescan is then attempted) instead of an error. 0.2.12.
+    /// Refused if film was already reported before this point (loaded too early), or on a carrier link error.
+    pub fn await_film_insert_with(&mut self, timeout_ms: u32, prompt: &mut dyn FnMut(&str), force_on_timeout: bool) -> Result<FilmInsertReport> {
         if self.roll_stage != RollStage::Configured {
             return Err(Error::Refused("waiting for film: configure the roll first (prepare -> configure -> INSERT FILM)".into()));
         }
@@ -357,30 +397,53 @@ impl<T: Transport> ScannerController<T> {
                 there must be no film before that. Remove the film, power-cycle the scanner and start again".into()));
         }
         *crate::mock::MOCK_INSERT_PROMPT.lock().unwrap() = Some(std::time::Instant::now()); // mock operator only
-        prompt("INSERT FILM NOW (insert the film into the carrier; the prescan runs while the film is taken in)");
-        self.log().note(format!("CONTROLLER INSERT FILM NOW: waiting up to {timeout_ms} ms for film (read-only)"));
+        prompt("INSERT FILM NOW (insert the film into the carrier; the film is taken in automatically)");
+        self.log().note(format!("CONTROLLER INSERT FILM NOW: waiting up to {timeout_ms} ms for film (read-only, listens for 0xb105 / 0xb11e / 0xb11f; operator confirm = Enter / confirm_film_loaded)"));
         self.roll_stage = RollStage::WaitingForFilm;
+        self.film_confirm.take();
+        self.film_confirm.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+        let nib0 = self.carrier_film_in_nibble();
         let t0 = std::time::Instant::now();
-        loop {
+        let r = loop {
+            if self.film_confirm.take() {
+                let after_ms = t0.elapsed().as_millis() as u64;
+                self.roll_stage = RollStage::FilmIn;
+                self.log().note(format!("CONTROLLER film confirmed by the operator after {after_ms} ms"));
+                break Ok(FilmInsertReport { detected_by: "operator confirmation (film inserted)".into(), after_ms });
+            }
+            if !nib0 && self.carrier_film_in_nibble() {
+                let after_ms = t0.elapsed().as_millis() as u64;
+                self.roll_stage = RollStage::FilmIn;
+                self.log().note(format!("CONTROLLER film detected by carrier block+8 high nibble -> 3 after {after_ms} ms"));
+                break Ok(FilmInsertReport { detected_by: "carrier block film-in nibble (block+8 -> 3)".into(), after_ms });
+            }
             if let Some(by) = self.film_present_now() {
                 let after_ms = t0.elapsed().as_millis() as u64;
                 self.roll_stage = RollStage::FilmIn;
                 self.log().note(format!("CONTROLLER film detected by {by} after {after_ms} ms"));
-                return Ok(FilmInsertReport { detected_by: by, after_ms });
+                break Ok(FilmInsertReport { detected_by: by, after_ms });
             }
             if t0.elapsed().as_millis() as u64 >= timeout_ms as u64 {
+                let after_ms = t0.elapsed().as_millis() as u64;
+                if force_on_timeout {
+                    self.roll_stage = RollStage::FilmIn;
+                    self.log().note(format!("CONTROLLER no film report within {} s; forcing the intake prescan (--force-prescan-on-timeout)", timeout_ms / 1000));
+                    break Ok(FilmInsertReport { detected_by: "timeout, forced (--force-prescan-on-timeout)".into(), after_ms });
+                }
                 self.roll_stage = RollStage::Configured;
-                return Err(Error::Refused(format!("no film detected within {} s after INSERT FILM NOW; nothing was prescanned", timeout_ms / 1000)));
+                break Err(Error::Refused(format!("no film detected within {} s after INSERT FILM NOW; nothing was prescanned.                     If the film is in the carrier, run again and press Enter once it has been taken in. Automatic eject after a timeout is not done:                     FILMEJECT 0x3119 has never been tried on hardware (switch the scanner off and pull the film out if needed)", timeout_ms / 1000)));
             }
             // read-only: receive indications; settle() drains the inbox into the state history
             let _ = self.scanner.settle(200);
             if let Some(rd) = self.readiness_now() {
                 if rd.carrier_link_error {
                     self.roll_stage = RollStage::Configured;
-                    return Err(Error::Refused(format!("carrier link error while waiting for film: {}", rd.summary())));
+                    break Err(Error::Refused(format!("carrier link error while waiting for film: {}", rd.summary())));
                 }
             }
-        }
+        };
+        self.film_confirm.waiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        r
     }
 
     /// Step 4: the intake prescan of the whole roll (frames 1..N forward). Only after film was detected

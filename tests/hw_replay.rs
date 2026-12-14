@@ -164,7 +164,7 @@ fn probe_on_mock_loader_without_and_with_start_app() {
     let mut s = scanflow::Scanner::new(session::EdbClient::with(mock::MockScanner::loader(), pol, CaptureLog::memory()));
     let o2 = ProbeOptions { start_app: true, ..o };
     let r: Vec<_> = handshake::run(&mut s, &o2, &mut |_| {}).iter().map(|x| (x.id, x.outcome)).collect();
-    assert_eq!(r, vec![("S3", Ok), ("S4", Ok), ("S5", Partial), ("S5b", Ok), ("S5c", Ok), ("S6", Ok), ("S6", Ok), ("S7", Skipped)]);
+    assert_eq!(r, vec![("S3", Ok), ("S4", Ok), ("S5", Partial), ("S5b", Ok), ("S5c", Ok), ("S6", Skipped), ("S6", Ok), ("S7", Skipped)]);
     assert_eq!(s.c.link.t.app_starts, 1);
     assert!(!s.c.link.t.powered, "no PWRON without --allow-hw");
 }
@@ -282,7 +282,7 @@ fn mock_silent_loader_is_detected_actively() {
         let o = ProbeOptions { listen_ms: 50, stage_wait_ms: 300, query_timeout_ms: 1000, app_wait_ms: 1000, start_app: start, ..Default::default() };
         let r: Vec<_> = handshake::run(&mut s, &o, &mut |_| {}).iter().map(|x| (x.id, x.outcome)).collect();
         if start {
-            assert_eq!(r, vec![("S3", Ok), ("S4", Ok), ("S5", Partial), ("S5b", Ok), ("S5c", Ok), ("S6", Ok), ("S6", Ok), ("S7", Skipped)]);
+            assert_eq!(r, vec![("S3", Ok), ("S4", Ok), ("S5", Partial), ("S5b", Ok), ("S5c", Ok), ("S6", Skipped), ("S6", Ok), ("S7", Skipped)]);
             assert_eq!(s.c.link.t.app_starts, 1);
         } else {
             assert_eq!(r, vec![("S3", Ok), ("S4", Ok), ("S5", Partial), ("S5b", Ok), ("S5c", Skipped), ("S6", Skipped)]);
@@ -358,10 +358,12 @@ fn hw_0_2_2_ordered_replay_keeps_replies_for_their_requests() {
     let (r2, s2) = run(after, false);
     let got2: Vec<_> = r2.iter().map(|x| (x.id, x.outcome)).collect();
     assert_eq!(s2.c.evidence().stage(), nn::Stage::Application);
-    assert_eq!(got2.iter().filter(|x| x.0 == "S6" && x.1 == Ok).count(), 2, "{got2:?}");
+    // 0.2.12: S6 sends RUNNINGLOG only; POFFCHK is reported as skipped and never sent
+    assert_eq!(got2.iter().filter(|x| x.0 == "S6" && x.1 == Ok).count(), 1, "{got2:?}");
     let s6: Vec<_> = r2.iter().filter(|x| x.id == "S6").collect();
-    assert!(s6[0].detail.contains("status 1 = the request was answered by the firmware's error responder"), "{}", s6[0].detail);
+    assert_eq!(s6[0].outcome, Skipped, "{}", s6[0].detail);
     assert!(s6[1].detail.contains("carrier log 0x80 bytes: all zero"), "{}", s6[1].detail);
+    assert!(!host_edbs(&s2.c.link.t.written).iter().any(|e| e.ec == ec::POFFCHK), "POFFCHK must not be sent");
     assert!(s6.iter().any(|x| x.detail.contains("id 3201 - 0x3201 = request not handled")), "{}", s6[0].detail);
     let sent2 = host_edbs(&s2.c.link.t.written);
     assert!(!sent2.iter().any(|e| matches!(e.ec, ec::LDR_1077 | ec::PWRON | ec::INITIALIZE)), "read-only after reconnect");

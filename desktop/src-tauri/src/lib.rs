@@ -26,6 +26,7 @@ pub fn run() {
             commands::connect_scanner,
             commands::disconnect_scanner,
             commands::start_roll,
+            commands::confirm_film_loaded,
             commands::cancel_roll,
             commands::reset_roll,
             commands::watch_scanner,

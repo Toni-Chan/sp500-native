@@ -96,6 +96,14 @@ impl Transport for OrderedReplay {
                     // `released` points at the next host entry not yet sent: pass it and every
                     // scanner frame recorded after it, up to the following host entry.
                     let mut k = self.released;
+                    // 0.2.12: S6 no longer sends POFFCHK 0x3103 (it powers off a powered scanner). A recording
+                    // made by an older version has that request next: pass it and drop the scanner frames that
+                    // answered it, up to the following host entry, so the rest stays aligned.
+                    let sent_ec = Edb::decode(&data[8..]).map(|e| e.ec).ok();
+                    while k < self.script.len() && self.script[k].0 && host_ec(&self.script[k].1) == Some(crate::ec::POFFCHK) && sent_ec != Some(crate::ec::POFFCHK) {
+                        k += 1;
+                        while k < self.script.len() && !self.script[k].0 { self.pos = self.pos.max(k + 1); k += 1; }
+                    }
                     if k < self.script.len() && self.script[k].0 { k += 1; }
                     while k < self.script.len() && !self.script[k].0 { k += 1; }
                     self.released = k;
@@ -113,6 +121,9 @@ impl Transport for OrderedReplay {
         Err(Error::Timeout)
     }
 }
+
+/// EC of the EDB in a recorded host frame (EDB channel, 8-byte LCH header), if any.
+fn host_ec(d: &[u8]) -> Option<u16> { if d.len() > 8 && d[1] == 1 { Edb::decode(&d[8..]).ok().map(|e| e.ec) } else { None } }
 
 /// Offline analysis of a capture log.
 #[derive(Debug, Default, Clone)]
