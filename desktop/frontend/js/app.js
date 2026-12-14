@@ -32,13 +32,13 @@ const ui = {
   selMockScenario: $("sel-mock-scenario"),
   rngMockFine: $("rng-mock-fine"),
   lblMockFine: $("lbl-mock-fine"),
+  inpMockFrames: $("inp-mock-frames"),
 
   // Sidebar & Job Config
   workbench: document.querySelector(".workbench"),
   jobLockBadge: $("job-lock-badge"),
   inpRoll: $("inp-roll"),
   lblFilenamePreview: $("lbl-filename-preview"),
-  inpFrames: $("inp-frames"),
   selCarrier: $("sel-carrier"),
   selResolution: $("sel-resolution"),
   rowJpegQuality: $("row-jpeg-quality"),
@@ -63,6 +63,7 @@ const ui = {
   hwCarrier: $("hw-carrier"),
   hwSerial: $("hw-serial"),
   hwFilm: $("hw-film"),
+  btnPrepare: $("btn-prepare"),
   btnWatch: $("btn-watch"),
   btnHwDetails: $("btn-hw-details"),
 
@@ -85,8 +86,44 @@ const ui = {
   workerBannerDot: $("worker-banner-dot"),
   workerBannerText: $("worker-banner-text"),
   workerBannerActions: $("worker-banner-actions"),
-  emptyStage: $("empty-stage"),
-  btnEmptyConnect: $("btn-empty-connect"),
+
+  // Stage 1: Init Screen
+  initScreen: $("init-screen"),
+  initStatusPill: $("init-status-pill"),
+  initFaultCallout: $("init-fault-callout"),
+  initLedLink: $("init-led-link"),
+  initDescLink: $("init-desc-link"),
+  initBadgeLink: $("init-badge-link"),
+  initLedPrep: $("init-led-prep"),
+  initDescPrep: $("init-desc-prep"),
+  initBadgePrep: $("init-badge-prep"),
+  initStepsStrip: $("init-steps-strip"),
+  initUsbGates: $("init-usb-gates"),
+  chkInitStartApp: $("chk-init-start-app"),
+  chkInitAllowHw: $("chk-init-allow-hw"),
+  btnInitPrimary: $("btn-init-primary"),
+  btnInitPrimaryLabel: $("btn-init-primary-label"),
+  btnInitDiagnostics: $("btn-init-diagnostics"),
+
+  // Stage 2: Roll Setup & Insert Film
+  rollSetupStage: $("roll-setup-stage"),
+  setupConfigCard: $("setup-config-card"),
+  setupReadyPill: $("setup-ready-pill"),
+  setupErrorCallout: $("setup-error-callout"),
+  inpSetupRoll: $("inp-setup-roll"),
+  inpSetupOutdir: $("inp-setup-outdir"),
+  btnSetupBrowse: $("btn-setup-browse"),
+  lblSetupPreview: $("lbl-setup-preview"),
+  btnSetupStart: $("btn-setup-start"),
+  btnSetupStartLabel: $("btn-setup-start-label"),
+  insertFilmCard: $("insert-film-card"),
+  insertBeacon: $("insert-beacon"),
+  insertEyebrow: $("insert-eyebrow"),
+  insertTitle: $("insert-title"),
+  insertPromptText: $("insert-prompt-text"),
+  insertSummaryPills: $("insert-summary-pills"),
+  btnInsertCancel: $("btn-insert-cancel"),
+
   loupeView: $("loupe-view"),
   contactView: $("contact-view"),
   contactRange: $("contact-range"),
@@ -183,7 +220,7 @@ function formatSigned(v) {
 }
 
 function getSelectedFrameDto() {
-  if (!appState.snap || !appState.selectedFrame) return null;
+  if (!appState.snap || appState.selectedFrame === null) return null;
   return appState.snap.frames.find((f) => f.frame === appState.selectedFrame) || null;
 }
 
@@ -203,6 +240,47 @@ function formatExt(fmt) {
   if (fmt === "Tiff16") return "tif";
   if (fmt === "Png") return "png";
   return "jpg";
+}
+
+function nextRollName(name) {
+  const base = (name || "roll").trim() || "roll";
+  const m = base.match(/^(.*?)(\d+)$/);
+  if (m) {
+    const prefix = m[1];
+    const numStr = m[2];
+    const nextNum = String(Number(numStr) + 1).padStart(numStr.length, "0");
+    return `${prefix}${nextNum}`;
+  }
+  return `${base}_02`;
+}
+
+function resolutionLabel(res) {
+  const map = {
+    Mode0: "Mode 0 — Base",
+    Mode1: "Mode 1 — Standard",
+    Mode2: "Mode 2 — High",
+    Mode3: "Mode 3 — Maximum",
+  };
+  return map[res] || res;
+}
+
+function filmLabel(film) {
+  const map = {
+    ColorNeg: "C-41 Negative",
+    ColorPos: "Colour Slide",
+    BwNeg: "B&W Negative",
+  };
+  return map[film] || film;
+}
+
+async function startNextRoll() {
+  const prevName = appState.snap?.config?.roll || "roll";
+  const snap = await api.resetRoll();
+  applySnapshot(snap);
+  const bumped = nextRollName(prevName);
+  ui.inpRoll.value = bumped;
+  ui.inpSetupRoll.value = bumped;
+  pushConfigUpdate(true);
 }
 
 function positionPopover(popoverEl, anchorEl) {
@@ -244,7 +322,7 @@ function readConfigFromDom() {
     jpeg_quality: Number(ui.rngJpegQuality.value),
     also_raw: ui.chkAlsoRaw.checked,
     roll: ui.inpRoll.value,
-    frames: Math.max(1, Math.min(40, Number(ui.inpFrames.value) || 6)),
+    frames: Math.max(1, Number(ui.inpMockFrames.value) || cur.frames || 6),
     eject_at_end: ui.chkEject.checked,
     out_dir: ui.inpOutDir.value,
     afc_feed_full: Number(ui.inpAfcFull.value) || 3810,
@@ -421,7 +499,7 @@ function resetChannel(chan) {
 async function confirmFrameByNum(frameNum) {
   try {
     const res = await api.confirmFrame(frameNum);
-    if (res.confirmed && res.next_frame) {
+    if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
       selectFrame(res.next_frame);
     }
   } catch (err) {
@@ -435,9 +513,10 @@ function selectFrame(frameNum, openLoupe = false) {
   if (!target) return;
   appState.selectedFrame = frameNum;
 
-  // Keep 6-up page synced with selected frame
-  const revIdx = appState.snap.frames.length - frameNum;
-  appState.contactPage = Math.floor(revIdx / 6);
+  // Keep 6-up page synced with selected frame (works for arbitrary frame numbers)
+  const ordered = [...appState.snap.frames].reverse();
+  const revIdx = ordered.findIndex((f) => f.frame === frameNum);
+  appState.contactPage = revIdx >= 0 ? Math.floor(revIdx / 6) : 0;
 
   if (openLoupe) {
     setViewMode("loupe");
@@ -452,12 +531,13 @@ function selectFrame(frameNum, openLoupe = false) {
 }
 
 function stepSelection(direction) {
-  // Reverse scan order: Left = higher frame #, Right = lower frame #
+  // Reverse scan order: Left = previous in reverse list (higher frame #), Right = next (lower frame #)
   if (!appState.snap || appState.snap.frames.length === 0) return;
-  const n = appState.snap.frames.length;
-  const cur = appState.selectedFrame || n;
-  const next = direction === "left" ? Math.min(n, cur + 1) : Math.max(1, cur - 1);
-  if (next !== cur) selectFrame(next);
+  const ordered = [...appState.snap.frames].reverse();
+  const curIdx = ordered.findIndex((f) => f.frame === appState.selectedFrame);
+  const idx = curIdx >= 0 ? curIdx : 0;
+  const nextIdx = direction === "left" ? Math.max(0, idx - 1) : Math.min(ordered.length - 1, idx + 1);
+  if (nextIdx !== idx) selectFrame(ordered[nextIdx].frame);
 }
 
 /* ---------------- UI Rendering ---------------- */
@@ -476,10 +556,24 @@ function setViewMode(mode) {
 }
 
 function updateViewportVisibility() {
-  const hasFrames = Boolean(appState.snap && appState.snap.frames.length > 0 && appState.snap.prescanned_count > 0);
-  ui.emptyStage.classList.toggle("hidden", hasFrames);
+  const snap = appState.snap;
+  const hasFrames = Boolean(snap && snap.frames.length > 0 && snap.prescanned_count > 0);
+  const showInit = Boolean(!snap || (!snap.initialized && !hasFrames));
+  const showSetup = Boolean(snap && snap.initialized && !hasFrames);
+
+  ui.initScreen.classList.toggle("hidden", !showInit);
+  ui.rollSetupStage.classList.toggle("hidden", !showSetup);
   ui.loupeView.classList.toggle("hidden", !hasFrames || appState.viewMode !== "loupe");
   ui.contactView.classList.toggle("hidden", !hasFrames || appState.viewMode !== "contact");
+
+  if (showSetup && snap) {
+    const waitingOrIntaking =
+      snap.roll_stage === "waiting_for_film" ||
+      snap.roll_stage === "film_in" ||
+      snap.roll_stage === "prescanning";
+    ui.setupConfigCard.classList.toggle("hidden", waitingOrIntaking);
+    ui.insertFilmCard.classList.toggle("hidden", !waitingOrIntaking);
+  }
 }
 
 function renderFilmstripView() {
@@ -578,7 +672,12 @@ function updateInspectorPanel() {
   }
 
   ui.inspFrameNum.textContent = `F${String(f.frame).padStart(2, "0")}`;
-  ui.inspFrameOf.textContent = `of ${String(n).padStart(2, "0")}`;
+  if (snap.discovered_frames !== null && snap.discovered_frames !== undefined) {
+    const pos = [...snap.frames].reverse().findIndex((x) => x.frame === f.frame) + 1;
+    ui.inspFrameOf.textContent = `(${pos} of ${n} found)`;
+  } else {
+    ui.inspFrameOf.textContent = "(prescanning…)";
+  }
   ui.inspFrameState.className = `pill pill-${stateTone(f.state)}`;
   ui.inspFrameState.textContent = shortState(f.state);
 
@@ -597,17 +696,22 @@ function updateInspectorPanel() {
 
 function updateStepper(snap) {
   const steps = document.querySelectorAll(".stepper .step");
-  const idxMap = { connect: 0, prescan: 1, adjust: 2, done: 3 };
+  const idxMap = { init: 0, setup: 1, adjust: 2, done: 3 };
   let current = 0;
-  if (snap.phase === "finished") current = 3;
-  else if (snap.phase === "adjusting") current = 2;
-  else if (snap.phase === "prescanning") current = 1;
-  else if (snap.connected) current = 1;
+  if (snap.roll_stage === "complete" || (snap.phase === "finished" && snap.done_count > 0)) {
+    current = 3;
+  } else if (snap.phase === "adjusting" || snap.roll_stage === "adjusting") {
+    current = 2;
+  } else if (snap.initialized) {
+    current = 1;
+  } else {
+    current = 0;
+  }
 
   steps.forEach((el) => {
     const i = idxMap[el.dataset.step];
     el.classList.remove("active", "done");
-    if (snap.phase === "finished") {
+    if (current === 3) {
       el.classList.add("done");
     } else if (i < current) {
       el.classList.add("done");
@@ -617,16 +721,269 @@ function updateStepper(snap) {
   });
 }
 
+function updateInitScreen(snap) {
+  const cfg = snap.config;
+  const isUsb = cfg.backend === "usb";
+  const hwReady = !isUsb || cfg.allow_hw;
+
+  // Sync init backend selector & inline safety gates
+  document.querySelectorAll("[data-init-backend]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.initBackend === cfg.backend));
+    b.disabled = snap.busy;
+  });
+  ui.initUsbGates.classList.toggle("hidden", !isUsb);
+  ui.chkInitStartApp.checked = cfg.start_app;
+  ui.chkInitStartApp.disabled = snap.busy;
+  ui.chkInitAllowHw.checked = cfg.allow_hw;
+  ui.chkInitAllowHw.disabled = snap.busy;
+
+  // Overall status pill
+  if (snap.carrier_link_error) {
+    ui.initStatusPill.className = "pill pill-crimson";
+    ui.initStatusPill.textContent = "Carrier Fault 0x14b4";
+  } else if (snap.initialized) {
+    ui.initStatusPill.className = "pill pill-emerald";
+    ui.initStatusPill.textContent = "Backend Ready";
+  } else if (snap.busy && snap.roll_stage === "preparing") {
+    ui.initStatusPill.className = "pill pill-amber";
+    ui.initStatusPill.textContent = "Initializing…";
+  } else if (snap.busy) {
+    ui.initStatusPill.className = "pill pill-sky";
+    ui.initStatusPill.textContent = "Connecting…";
+  } else if (snap.connected) {
+    ui.initStatusPill.className = "pill pill-sky";
+    ui.initStatusPill.textContent = "Connected — Awaiting Init";
+  } else if (snap.stage === "Loader") {
+    ui.initStatusPill.className = "pill pill-amber";
+    ui.initStatusPill.textContent = "Loader Stage";
+  } else {
+    ui.initStatusPill.className = "pill pill-muted";
+    ui.initStatusPill.textContent = "Disconnected";
+  }
+
+  // Fault / error callout
+  if (snap.carrier_link_error) {
+    ui.initFaultCallout.textContent =
+      "Carrier serial-link error (0x14b4): switch the scanner off, re-seat the film carrier until latched, power back on with NO film loaded, then reconnect.";
+    ui.initFaultCallout.classList.remove("hidden");
+  } else if (!snap.busy && snap.status_kind === "error") {
+    ui.initFaultCallout.textContent = snap.status;
+    ui.initFaultCallout.classList.remove("hidden");
+  } else {
+    ui.initFaultCallout.classList.add("hidden");
+  }
+
+  // Row 1: Link & Application (S3-S6)
+  if (snap.connected) {
+    ui.initLedLink.className = "led led-ok";
+    ui.initBadgeLink.className = "pill pill-emerald";
+    ui.initBadgeLink.textContent = "OK";
+    ui.initDescLink.textContent = snap.usb_speed
+      ? `Application running (${snap.usb_speed}).`
+      : "Application firmware running (S6 OK).";
+  } else if (snap.busy && !snap.connected) {
+    ui.initLedLink.className = "led led-info led-pulse";
+    ui.initBadgeLink.className = "pill pill-sky";
+    ui.initBadgeLink.textContent = "Running…";
+    ui.initDescLink.textContent = snap.status;
+  } else if (snap.stage === "Loader") {
+    ui.initLedLink.className = "led led-warn";
+    ui.initBadgeLink.className = "pill pill-amber";
+    ui.initBadgeLink.textContent = "Loader";
+    ui.initDescLink.textContent =
+      "Scanner is in Loader stage. Enable “Start scanner application (0x1077)” below and reconnect.";
+  } else {
+    ui.initLedLink.className = "led led-off";
+    ui.initBadgeLink.className = "pill pill-muted";
+    ui.initBadgeLink.textContent = "Pending";
+    ui.initDescLink.textContent = isUsb
+      ? "Connect SP500 over WinUSB (04CB:6121) to run S3–S6 link handshake."
+      : "Connect to the simulated SP500 scanner to test the full darkroom workflow.";
+  }
+
+  // Row 2: Power On, Carrier Init & Ready Signal (S7a-S7c)
+  if (snap.carrier_link_error) {
+    ui.initLedPrep.className = "led led-error led-pulse";
+    ui.initBadgePrep.className = "pill pill-crimson";
+    ui.initBadgePrep.textContent = "Link Error";
+    ui.initDescPrep.textContent = "Carrier link error (0x14b4) blocked initialization.";
+  } else if (snap.initialized) {
+    ui.initLedPrep.className = "led led-ok";
+    ui.initBadgePrep.className = "pill pill-emerald";
+    ui.initBadgePrep.textContent = "Ready";
+    const cName = snap.carrier?.ready ? snap.carrier.kind_name : "Carrier ready";
+    ui.initDescPrep.textContent = `${cName} initialized. Backend ready signal received.`;
+  } else if (snap.busy && snap.roll_stage === "preparing") {
+    ui.initLedPrep.className = "led led-info led-pulse";
+    ui.initBadgePrep.className = "pill pill-amber";
+    ui.initBadgePrep.textContent = "Waiting…";
+    ui.initDescPrep.textContent = snap.status;
+  } else if (snap.connected) {
+    ui.initLedPrep.className = "led led-warn";
+    ui.initBadgePrep.className = "pill pill-amber";
+    ui.initBadgePrep.textContent = hwReady ? "Ready to Init" : "Arm HW";
+    ui.initDescPrep.textContent = hwReady
+      ? "Click Initialize Scanner to power on, init carrier (0x3493/0x3440), and wait for ready signal."
+      : "Arm “Allow hardware commands” below, then initialize scanner.";
+  } else {
+    ui.initLedPrep.className = "led led-off";
+    ui.initBadgePrep.className = "pill pill-muted";
+    ui.initBadgePrep.textContent = "Waiting";
+    ui.initDescPrep.textContent = "Runs PWRON, carrier power-on (0x3493/0x3440), INITIALIZE, and Unit ID upload.";
+  }
+
+  // Live S3-S7c step pills
+  const steps = snap.handshake_steps || [];
+  ui.initStepsStrip.classList.toggle("hidden", steps.length === 0);
+  if (steps.length > 0) {
+    ui.initStepsStrip.innerHTML = "";
+    for (const st of steps) {
+      const tone =
+        st.outcome === "OK"
+          ? "emerald"
+          : st.outcome === "FAILED"
+            ? "crimson"
+            : st.outcome === "PARTIAL"
+              ? "amber"
+              : "muted";
+      const pill = document.createElement("span");
+      pill.className = `pill pill-${tone} mono`;
+      pill.textContent = `${st.id} ${st.outcome}`;
+      pill.title = `${st.title}${st.detail ? `\n${st.detail}` : ""}`;
+      ui.initStepsStrip.appendChild(pill);
+    }
+  }
+
+  // Primary action button
+  if (snap.busy) {
+    ui.btnInitPrimary.disabled = true;
+    ui.btnInitPrimaryLabel.textContent =
+      snap.roll_stage === "preparing"
+        ? "Waiting for Backend Ready Signal…"
+        : "Connecting to Scanner…";
+  } else if (!snap.connected) {
+    ui.btnInitPrimary.disabled = false;
+    ui.btnInitPrimaryLabel.textContent =
+      snap.stage === "Loader"
+        ? "Reconnect & Start Application"
+        : isUsb
+          ? "Connect SP500 (WinUSB)"
+          : "Connect Simulated Scanner";
+  } else {
+    ui.btnInitPrimary.disabled = !hwReady || snap.carrier_link_error;
+    ui.btnInitPrimaryLabel.textContent = hwReady
+      ? "Initialize Scanner (Wait for Ready)"
+      : "Arm Hardware Commands Above to Initialize";
+  }
+}
+
+function updateRollSetupStage(snap) {
+  const cfg = snap.config;
+  const locked = snap.busy || snap.phase === "adjusting";
+
+  // Ready badge
+  if (snap.carrier?.ready) {
+    ui.setupReadyPill.className = "pill pill-emerald";
+    ui.setupReadyPill.textContent = `${snap.carrier.kind_name} Ready`;
+  } else {
+    ui.setupReadyPill.className = "pill pill-emerald";
+    ui.setupReadyPill.textContent = "Backend Ready";
+  }
+
+  // Error callout if a previous attempt timed out / refused
+  if (!snap.busy && snap.status_kind === "error" && snap.roll_stage === "idle") {
+    ui.setupErrorCallout.textContent = snap.status;
+    ui.setupErrorCallout.classList.remove("hidden");
+  } else {
+    ui.setupErrorCallout.classList.add("hidden");
+  }
+
+  // Sync setup resolution & film tiles + inputs
+  document.querySelectorAll("[data-setup-res]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupRes === cfg.resolution));
+    b.disabled = locked;
+  });
+  document.querySelectorAll("[data-setup-film]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupFilm === cfg.film));
+    b.disabled = locked;
+  });
+  if (document.activeElement !== ui.inpSetupRoll) ui.inpSetupRoll.value = cfg.roll;
+  ui.inpSetupRoll.disabled = locked;
+  document.querySelectorAll("[data-setup-format]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupFormat === cfg.format));
+    b.disabled = locked;
+  });
+  if (document.activeElement !== ui.inpSetupOutdir) ui.inpSetupOutdir.value = cfg.out_dir;
+  ui.inpSetupOutdir.disabled = locked;
+  ui.btnSetupBrowse.disabled = locked;
+  ui.lblSetupPreview.textContent = ui.lblFilenamePreview.textContent;
+
+  const canStart =
+    snap.connected &&
+    snap.initialized &&
+    !snap.busy &&
+    (cfg.backend === "mock" || cfg.allow_hw) &&
+    !snap.carrier_link_error;
+  ui.btnSetupStart.disabled = !canStart;
+  ui.btnSetupStartLabel.textContent = "Confirm Settings & Insert Film";
+
+  // Insert Film / Intake sub-card
+  const isWaiting = snap.roll_stage === "waiting_for_film";
+  ui.insertBeacon.classList.toggle("intaking", !isWaiting);
+  ui.insertEyebrow.textContent = isWaiting
+    ? "CARRIER READY • GREEN LIGHT"
+    : "FILM DETECTED • LOW-RES PRESCAN";
+  ui.insertTitle.textContent = isWaiting ? "Insert Film Now" : "Intake Prescan Starting…";
+  ui.insertPromptText.textContent = isWaiting
+    ? snap.insert_prompt ||
+      "Insert the film strip into the carrier now. Low-resolution intake prescan starts automatically when film is detected."
+    : "Film detected in carrier. Pulling low-resolution prescan frames as they are detected…";
+
+  ui.insertSummaryPills.innerHTML = "";
+  const pills = [
+    resolutionLabel(cfg.resolution),
+    filmLabel(cfg.film),
+    cfg.format,
+    cfg.roll || "roll",
+  ];
+  for (const text of pills) {
+    const p = document.createElement("span");
+    p.className = "pill pill-muted mono";
+    p.textContent = text;
+    ui.insertSummaryPills.appendChild(p);
+  }
+}
+
 function updateWorkerBanner(snap) {
   const b = ui.workerBanner;
   ui.workerBannerActions.innerHTML = "";
-  b.classList.remove("scanning", "waiting", "error", "hidden");
+  b.classList.remove("scanning", "waiting", "error", "complete", "hidden");
 
   if (snap.carrier_link_error) {
     b.classList.add("error");
     ui.workerBannerDot.className = "led led-error led-pulse";
     ui.workerBannerText.textContent =
       "Carrier serial-link error (0x14b4): switch scanner off, re-seat film carrier until latched, then reconnect.";
+    return;
+  }
+
+  if (snap.roll_stage === "complete" && snap.last_roll_summary) {
+    const sum = snap.last_roll_summary;
+    b.classList.add("complete");
+    ui.workerBannerDot.className = "led led-ok";
+    const ejectNote = sum.ejected ? " • film ejected" : "";
+    ui.workerBannerText.textContent = `Roll “${sum.roll}” complete — ${sum.saved} frame(s) (${sum.file_count} files) saved to ${sum.out_dir}${ejectNote}`;
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "btn btn-subtle btn-xs";
+    openBtn.textContent = "Open Folder";
+    openBtn.addEventListener("click", () => api.openFolder(sum.out_dir));
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "btn btn-primary btn-xs";
+    nextBtn.textContent = "Start Next Roll →";
+    nextBtn.addEventListener("click", () => startNextRoll());
+    ui.workerBannerActions.append(openBtn, nextBtn);
     return;
   }
 
@@ -656,10 +1013,11 @@ function updateWorkerBanner(snap) {
     return;
   }
 
-  if (snap.phase === "prescanning") {
+  if (snap.phase === "prescanning" && snap.prescanned_count > 0) {
     b.classList.add("scanning");
     ui.workerBannerDot.className = "led led-ok led-pulse";
-    ui.workerBannerText.textContent = `Phase 1: Prescanning roll forward (${snap.prescanned_count}/${snap.config.frames} frames)…`;
+    const resTxt = snap.prescan_resolution ? ` • ${snap.prescan_resolution} low-res` : "";
+    ui.workerBannerText.textContent = `Intake prescan forward: ${snap.prescanned_count} frame(s) found${resTxt}…`;
     return;
   }
 
@@ -686,6 +1044,9 @@ function updateHardwareTelemetry(snap) {
 
   ui.hwSerial.textContent = snap.unit_id ? String(snap.unit_id.serial) : "—";
   ui.hwFilm.textContent = snap.film_detected || "—";
+  const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
+  ui.btnPrepare.disabled = !snap.connected || snap.busy || snap.initialized || !hwAllowed || snap.carrier_link_error;
+  ui.btnPrepare.textContent = snap.initialized ? "Initialized ✓" : "Init Scanner";
   ui.btnWatch.disabled = !snap.connected || snap.busy;
 
   // Drawer Hardware Tab
@@ -846,6 +1207,8 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   ui.rngMockFine.value = String(cfg.mock_fine_ms);
   ui.rngMockFine.disabled = busy;
   ui.lblMockFine.textContent = `${cfg.mock_fine_ms} ms`;
+  if (document.activeElement !== ui.inpMockFrames) ui.inpMockFrames.value = String(cfg.frames);
+  ui.inpMockFrames.disabled = lockedJob;
 
   ui.chkStartApp.checked = cfg.start_app;
   ui.chkAllowHw.checked = cfg.allow_hw;
@@ -870,12 +1233,6 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   ui.jobLockBadge.classList.toggle("hidden", !lockedJob);
   if (document.activeElement !== ui.inpRoll) ui.inpRoll.value = cfg.roll;
   ui.inpRoll.disabled = lockedJob;
-  if (document.activeElement !== ui.inpFrames) ui.inpFrames.value = String(cfg.frames);
-  ui.inpFrames.disabled = lockedJob;
-  document.querySelectorAll("[data-frames]").forEach((c) => {
-    c.disabled = lockedJob;
-    c.classList.toggle("active", Number(c.dataset.frames) === cfg.frames);
-  });
 
   document.querySelectorAll("[data-film]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.film === cfg.film));
@@ -956,18 +1313,10 @@ function applySnapshot(snap) {
     ui.btnConnectLabel.textContent = "Connect";
   }
 
-  // Empty welcome button copy
-  ui.btnEmptyConnect.textContent =
-    snap.connected
-      ? "Start Prescan Roll"
-      : snap.config.backend === "mock"
-        ? "Connect Simulated Scanner"
-        : "Connect SP500 (WinUSB)";
-  ui.btnEmptyConnect.disabled = snap.busy;
-
   // Primary CTA & Readiness checklist
   const canStart =
     snap.connected &&
+    snap.initialized &&
     !snap.busy &&
     snap.phase !== "adjusting" &&
     (snap.config.backend === "mock" || snap.config.allow_hw) &&
@@ -976,9 +1325,9 @@ function applySnapshot(snap) {
   ui.btnStartRoll.disabled = !canStart;
   ui.btnStartRoll.classList.toggle("hidden", snap.phase === "prescanning" || snap.phase === "adjusting");
   ui.btnStartRollLabel.textContent =
-    snap.phase === "finished"
-      ? `Scan Another Roll (${snap.config.frames} frames)`
-      : `Prescan Roll (${snap.config.frames} frames)`;
+    snap.roll_stage === "complete"
+      ? "Start Next Roll"
+      : "Insert Film & Prescan";
 
   ui.activeRollActions.classList.toggle("hidden", !(snap.busy || snap.phase === "adjusting"));
   ui.btnAcceptAll.classList.toggle("hidden", snap.phase !== "adjusting");
@@ -995,6 +1344,7 @@ function applySnapshot(snap) {
       ui.readinessHints.appendChild(p);
     };
     addHint(snap.connected ? "✓ Connected" : "○ Connect first", snap.connected ? "emerald" : "muted");
+    addHint(snap.initialized ? "✓ Initialized" : "○ Awaiting Init", snap.initialized ? "emerald" : "muted");
     if (snap.config.backend === "usb") {
       addHint(snap.config.allow_hw ? "✓ HW Armed" : "○ Arm HW commands", snap.config.allow_hw ? "amber" : "muted");
     } else {
@@ -1007,20 +1357,25 @@ function applySnapshot(snap) {
   ui.statusLed.className = `led led-${snap.status_kind === "ok" ? "ok" : snap.status_kind === "warn" ? "warn" : snap.status_kind === "error" ? "error" : "info"}${snap.busy ? " led-pulse" : ""}`;
 
   updateStepper(snap);
+  updateInitScreen(snap);
+  updateRollSetupStage(snap);
   updateWorkerBanner(snap);
   updateHardwareTelemetry(snap);
   updateOutputsTab(snap);
 
-  // Smart frame selection on phase transitions
+  // Smart frame selection on phase transitions (arbitrary frame numbers)
   if (snap.frames.length === 0) {
     appState.selectedFrame = null;
   } else if (prevPhase !== "adjusting" && snap.phase === "adjusting") {
     // Pick highest unconfirmed frame (handles both normal roll and SP500_GUI_AUTOSCAN)
     const firstEditable = [...snap.frames].reverse().find((f) => isFrameEditable(f));
-    appState.selectedFrame = firstEditable ? firstEditable.frame : snap.frames.length;
-  } else if (!appState.selectedFrame || appState.selectedFrame > snap.frames.length) {
+    appState.selectedFrame = firstEditable ? firstEditable.frame : snap.frames[snap.frames.length - 1].frame;
+  } else if (
+    appState.selectedFrame === null ||
+    !snap.frames.some((f) => f.frame === appState.selectedFrame)
+  ) {
     const latestReady = [...snap.frames].reverse().find((f) => f.has_image);
-    appState.selectedFrame = latestReady ? latestReady.frame : snap.frames.length;
+    appState.selectedFrame = latestReady ? latestReady.frame : snap.frames[snap.frames.length - 1].frame;
   }
 
   updateViewportVisibility();
@@ -1170,14 +1525,6 @@ function bindEvents() {
     });
   });
 
-  // Quick frame count presets
-  document.querySelectorAll("[data-frames]").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      ui.inpFrames.value = chip.dataset.frames;
-      pushConfigUpdate(true);
-    });
-  });
-
   // Form change bindings
   [
     ui.chkStartApp,
@@ -1192,7 +1539,7 @@ function bindEvents() {
     ui.chkCarrierInit,
   ].forEach((el) => el.addEventListener("change", () => pushConfigUpdate(true)));
 
-  [ui.inpRoll, ui.inpFrames, ui.inpOutDir, ui.inpAfcFull, ui.inpAfcHalf].forEach((el) =>
+  [ui.inpRoll, ui.inpMockFrames, ui.inpOutDir, ui.inpAfcFull, ui.inpAfcHalf].forEach((el) =>
     el.addEventListener("input", () => pushConfigUpdate(false))
   );
   ui.rngJpegQuality.addEventListener("input", () => {
@@ -1214,25 +1561,87 @@ function bindEvents() {
       await api.connect();
     }
   });
-  ui.btnEmptyConnect.addEventListener("click", async () => {
-    if (!appState.snap) return;
-    if (appState.snap.connected) {
-      await api.startRoll();
-    } else {
+
+  // Stage 1: Init Screen controls
+  document.querySelectorAll("[data-init-backend]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.initBackend;
+      document.querySelectorAll("[data-backend]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.backend === val))
+      );
+      pushConfigUpdate(true);
+    });
+  });
+  ui.chkInitStartApp.addEventListener("change", () => {
+    ui.chkStartApp.checked = ui.chkInitStartApp.checked;
+    pushConfigUpdate(true);
+  });
+  ui.chkInitAllowHw.addEventListener("change", () => {
+    ui.chkAllowHw.checked = ui.chkInitAllowHw.checked;
+    pushConfigUpdate(true);
+  });
+  ui.btnInitPrimary.addEventListener("click", async () => {
+    const snap = appState.snap;
+    if (!snap || snap.busy) return;
+    if (!snap.connected) {
       await api.connect();
+    } else if (!snap.initialized) {
+      await api.prepareScanner(0);
     }
   });
+  ui.btnInitDiagnostics.addEventListener("click", () => setDrawerOpen(true, "hardware"));
+
+  // Stage 2: Roll Setup controls (synced 1:1 with sidebar)
+  document.querySelectorAll("[data-setup-res]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      ui.selResolution.value = btn.dataset.setupRes;
+      pushConfigUpdate(true);
+    });
+  });
+  document.querySelectorAll("[data-setup-film]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.setupFilm;
+      document.querySelectorAll("[data-film]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.film === val))
+      );
+      pushConfigUpdate(true);
+    });
+  });
+  ui.inpSetupRoll.addEventListener("input", () => {
+    ui.inpRoll.value = ui.inpSetupRoll.value;
+    pushConfigUpdate(false);
+  });
+  document.querySelectorAll("[data-setup-format]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.setupFormat;
+      document.querySelectorAll("[data-format]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.format === val))
+      );
+      pushConfigUpdate(true);
+    });
+  });
+  ui.inpSetupOutdir.addEventListener("input", () => {
+    ui.inpOutDir.value = ui.inpSetupOutdir.value;
+    pushConfigUpdate(false);
+  });
+  ui.btnSetupBrowse.addEventListener("click", () => api.pickOutputFolder());
+  ui.btnSetupStart.addEventListener("click", () => api.startRoll());
+  ui.btnInsertCancel.addEventListener("click", () => api.cancelRoll());
 
   // Roll Actions
-  ui.btnStartRoll.addEventListener("click", () => api.startRoll());
+  ui.btnStartRoll.addEventListener("click", () => {
+    if (appState.snap?.roll_stage === "complete") {
+      startNextRoll();
+    } else {
+      api.startRoll();
+    }
+  });
   ui.btnAcceptAll.addEventListener("click", () => api.confirmAllRemaining());
   ui.btnCancelRoll.addEventListener("click", () => api.cancelRoll());
-  ui.btnNewRoll.addEventListener("click", async () => {
-    const snap = await api.resetRoll();
-    applySnapshot(snap);
-  });
+  ui.btnNewRoll.addEventListener("click", () => startNextRoll());
 
-  // Folder / Payload / Watch
+  // Folder / Payload / Prepare / Watch
+  ui.btnPrepare.addEventListener("click", () => api.prepareScanner(0));
   ui.btnBrowseOut.addEventListener("click", () => api.pickOutputFolder());
   ui.btnOpenOut.addEventListener("click", () => {
     if (appState.snap) api.openFolder(appState.snap.config.out_dir);
@@ -1257,7 +1666,7 @@ function bindEvents() {
   });
   ui.btnWatch.addEventListener("click", () => {
     setDrawerOpen(true, "hardware");
-    api.watchScanner(5000);
+    api.watchScanner(60000);
   });
   ui.btnHwDetails.addEventListener("click", () => setDrawerOpen(true, "hardware"));
 
@@ -1383,7 +1792,7 @@ function bindEvents() {
     }
   });
   ui.btnConfirmFrame.addEventListener("click", () => {
-    if (appState.selectedFrame) confirmFrameByNum(appState.selectedFrame);
+    if (appState.selectedFrame !== null) confirmFrameByNum(appState.selectedFrame);
   });
 
   // Shortcuts Modal
@@ -1447,7 +1856,7 @@ function bindKeyboardShortcuts() {
     }
 
     if (e.key === "Enter") {
-      if (appState.snap?.phase === "adjusting" && appState.selectedFrame) {
+      if (appState.snap?.phase === "adjusting" && appState.selectedFrame !== null) {
         e.preventDefault();
         confirmFrameByNum(appState.selectedFrame);
       }
@@ -1508,6 +1917,18 @@ async function init() {
   }
 
   await listen("sp500:snapshot", (snap) => applySnapshot(snap));
+  await listen("sp500:step", async () => {
+    const snap = await api.getSnapshot();
+    applySnapshot(snap);
+  });
+  await listen("sp500:backend-ready", async () => {
+    const snap = await api.getSnapshot();
+    applySnapshot(snap);
+  });
+  await listen("sp500:roll-complete", async () => {
+    const snap = await api.getSnapshot();
+    applySnapshot(snap);
+  });
   await listen("sp500:prescan-frame", async (frameNum) => {
     if (appState.snap?.phase === "prescanning") {
       appState.selectedFrame = frameNum;

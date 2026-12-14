@@ -50,14 +50,14 @@
 
       <!-- 4-Stage Workflow Stepper -->
       <nav class="stepper" aria-label="Scan workflow progress">
-        <div class="step" data-step="connect">
+        <div class="step" data-step="init">
           <span class="step-num">1</span>
-          <span class="step-label">Connect</span>
+          <span class="step-label">Init</span>
         </div>
         <span class="step-arrow" aria-hidden="true">›</span>
-        <div class="step" data-step="prescan">
+        <div class="step" data-step="setup">
           <span class="step-num">2</span>
-          <span class="step-label">Prescan</span>
+          <span class="step-label">Setup &amp; Insert</span>
         </div>
         <span class="step-arrow" aria-hidden="true">›</span>
         <div class="step" data-step="adjust">
@@ -137,6 +137,11 @@
         </div>
         <input type="range" id="rng-mock-fine" min="0" max="6000" step="200" value="2400" />
       </div>
+      <div class="field">
+        <label for="inp-mock-frames">Simulated Roll Length (Mock only)</label>
+        <input type="number" id="inp-mock-frames" min="1" value="6" class="mono" />
+        <div class="field-hint">Real hardware discovers frame count automatically during prescan.</div>
+      </div>
     </div>
 
     <!-- ==================== MAIN 3-COLUMN WORKBENCH ==================== -->
@@ -155,19 +160,6 @@
               <label for="inp-roll">Roll Name</label>
               <input type="text" id="inp-roll" value="roll" placeholder="e.g. portra400_tokyo" spellcheck="false" />
               <div id="lbl-filename-preview" class="field-hint mono">roll_YYYYMMDD_F01.jpg + .json</div>
-            </div>
-
-            <div class="field">
-              <div class="field-head">
-                <label for="inp-frames">Frames on Roll</label>
-                <div class="quick-chips">
-                  <button type="button" class="chip" data-frames="6">6</button>
-                  <button type="button" class="chip" data-frames="12">12</button>
-                  <button type="button" class="chip" data-frames="24">24</button>
-                  <button type="button" class="chip" data-frames="36">36</button>
-                </div>
-              </div>
-              <input type="number" id="inp-frames" min="1" max="40" value="6" class="mono" />
             </div>
 
             <div class="field">
@@ -347,9 +339,14 @@
                 <span id="hw-film" class="hw-v">—</span>
               </div>
             </div>
-            <button type="button" id="btn-watch" class="btn btn-subtle btn-sm btn-full" disabled title="Listen read-only for carrier, film, and state indications">
-              Read-Only Watch (5 s)
-            </button>
+            <div class="action-row">
+              <button type="button" id="btn-prepare" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Power on, carrier power-on (0x3493/0x3440), and INITIALIZE">
+                Init Scanner
+              </button>
+              <button type="button" id="btn-watch" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Listen read-only for carrier, film, and state indications (60 s)">
+                Watch (60 s)
+              </button>
+            </div>
           </section>
         </div>
 
@@ -426,50 +423,198 @@
 
         <!-- Main Darkroom Viewport -->
         <div class="viewport-wrap" id="viewport-wrap">
-          <!-- Empty / Welcome State -->
-          <div id="empty-stage" class="empty-stage">
-            <div class="empty-card">
-              <div class="empty-emblem" aria-hidden="true">
-                <svg width="52" height="52" viewBox="0 0 48 48">
-                  <rect x="4" y="8" width="40" height="32" rx="4" fill="#14171d" stroke="#2c3340" stroke-width="1.5"/>
-                  <rect x="11" y="13" width="26" height="17" rx="1.5" fill="#0d1015" stroke="#10c97e" stroke-width="1.5"/>
-                  <circle cx="15" cy="10.5" r="1" fill="#4b5563"/><circle cx="20" cy="10.5" r="1" fill="#4b5563"/>
-                  <circle cx="24" cy="10.5" r="1" fill="#4b5563"/><circle cx="28" cy="10.5" r="1" fill="#4b5563"/>
-                  <circle cx="33" cy="10.5" r="1" fill="#4b5563"/>
-                  <rect x="12" y="33.5" width="7" height="2.5" rx="1" fill="#22d3ee"/>
-                  <rect x="20.5" y="33.5" width="7" height="2.5" rx="1" fill="#e879f9"/>
-                  <rect x="29" y="33.5" width="7" height="2.5" rx="1" fill="#facc15"/>
-                </svg>
+          <!-- Stage 1: Backend Init Screen (waits for ready signal from backend) -->
+          <div id="init-screen" class="workflow-stage">
+            <div class="workflow-card init-card">
+              <div class="workflow-head">
+                <div class="workflow-head-left">
+                  <div class="empty-emblem" aria-hidden="true">
+                    <svg width="44" height="44" viewBox="0 0 48 48">
+                      <rect x="4" y="8" width="40" height="32" rx="4" fill="#14171d" stroke="#2c3340" stroke-width="1.5"/>
+                      <rect x="11" y="13" width="26" height="17" rx="1.5" fill="#0d1015" stroke="#10c97e" stroke-width="1.5"/>
+                      <circle cx="15" cy="10.5" r="1" fill="#4b5563"/><circle cx="20" cy="10.5" r="1" fill="#4b5563"/>
+                      <circle cx="24" cy="10.5" r="1" fill="#4b5563"/><circle cx="28" cy="10.5" r="1" fill="#4b5563"/>
+                      <circle cx="33" cy="10.5" r="1" fill="#4b5563"/>
+                      <rect x="12" y="33.5" width="7" height="2.5" rx="1" fill="#22d3ee"/>
+                      <rect x="20.5" y="33.5" width="7" height="2.5" rx="1" fill="#e879f9"/>
+                      <rect x="29" y="33.5" width="7" height="2.5" rx="1" fill="#facc15"/>
+                    </svg>
+                  </div>
+                  <div>
+                    <span class="workflow-eyebrow">STAGE 1 • BACKEND INITIALIZATION</span>
+                    <h2>Waiting for Scanner Ready Signal</h2>
+                  </div>
+                </div>
+                <span id="init-status-pill" class="pill pill-muted">Disconnected</span>
               </div>
-              <h2>Fujifilm Frontier SP500 Workstation</h2>
-              <p class="empty-lead">
-                Native clean-room host with Frontier’s real per-roll workflow: forward prescan, reverse-order C/M/Y/D optical grading, and pipelined background fine scanning.
+
+              <div class="init-notice">
+                <span class="led led-warn"></span>
+                <span><strong>Keep NO film in the carrier</strong> until initialization finishes and the green insert prompt appears.</span>
+              </div>
+
+              <div id="init-fault-callout" class="callout-error hidden"></div>
+
+              <div class="init-checklist">
+                <div class="init-check-row" id="init-row-link">
+                  <span class="led led-off" id="init-led-link"></span>
+                  <div class="init-check-body">
+                    <strong>1. Link &amp; Firmware Application (S3–S6)</strong>
+                    <span id="init-desc-link">Connect to simulated scanner or SP500 over WinUSB (04CB:6121).</span>
+                  </div>
+                  <span id="init-badge-link" class="pill pill-muted">Pending</span>
+                </div>
+
+                <div class="init-check-row" id="init-row-prep">
+                  <span class="led led-off" id="init-led-prep"></span>
+                  <div class="init-check-body">
+                    <strong>2. Power On, Carrier Init &amp; Ready Signal (S7a → S7c)</strong>
+                    <span id="init-desc-prep">Runs PWRON, carrier power-on (0x3493/0x3440), INITIALIZE, and Unit ID upload.</span>
+                  </div>
+                  <span id="init-badge-prep" class="pill pill-muted">Waiting</span>
+                </div>
+              </div>
+
+              <div id="init-steps-strip" class="init-steps-strip hidden"></div>
+
+              <div class="init-controls">
+                <div class="init-control-row">
+                  <span class="init-control-label">Backend</span>
+                  <div class="segmented" role="radiogroup" aria-label="Init Backend Selector">
+                    <button type="button" class="seg-btn" data-init-backend="mock" aria-checked="true">Simulated (Mock)</button>
+                    <button type="button" class="seg-btn" data-init-backend="usb" aria-checked="false">SP500 via WinUSB</button>
+                  </div>
+                </div>
+
+                <div id="init-usb-gates" class="init-usb-gates hidden">
+                  <label class="toggle-row compact">
+                    <span class="toggle-copy">
+                      <strong>Start scanner application on Connect (0x1077)</strong>
+                      <small>Required if scanner is in Loader stage after power-on.</small>
+                    </span>
+                    <input type="checkbox" id="chk-init-start-app" class="switch" />
+                  </label>
+                  <label class="toggle-row compact toggle-row-warn">
+                    <span class="toggle-copy">
+                      <strong>Allow hardware commands</strong>
+                      <small>Required to power on, initialize carrier, and scan.</small>
+                    </span>
+                    <input type="checkbox" id="chk-init-allow-hw" class="switch switch-warn" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="workflow-actions">
+                <button type="button" id="btn-init-primary" class="btn btn-primary btn-cta" style="flex:1;">
+                  <span id="btn-init-primary-label">Connect Simulated Scanner</span>
+                </button>
+                <button type="button" id="btn-init-diagnostics" class="btn btn-subtle">
+                  Diagnostics
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Stage 2: Roll Setup & Insert Film Prompt (shown once backend signals ready) -->
+          <div id="roll-setup-stage" class="workflow-stage hidden">
+            <!-- Sub-view 2A: Select Resolution, Film Type & Destination -->
+            <div id="setup-config-card" class="workflow-card setup-card">
+              <div class="workflow-head">
+                <div>
+                  <span class="workflow-eyebrow">STAGE 2 • NEW ROLL CONFIGURATION</span>
+                  <h2>Select Resolution &amp; Film Type</h2>
+                </div>
+                <span id="setup-ready-pill" class="pill pill-emerald">Backend Ready</span>
+              </div>
+
+              <div id="setup-error-callout" class="callout-error hidden"></div>
+
+              <div class="setup-section">
+                <label class="setup-label">1. Output Resolution (Fine-Scan Mode)</label>
+                <div class="option-grid option-grid-4" id="setup-res-grid" role="radiogroup" aria-label="Output resolution">
+                  <button type="button" class="opt-tile" data-setup-res="Mode0" aria-checked="false">
+                    <strong>Mode 0</strong>
+                    <small>Base (0x0400)</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-res="Mode1" aria-checked="true">
+                    <strong>Mode 1</strong>
+                    <small>Standard (0x0800)</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-res="Mode2" aria-checked="false">
+                    <strong>Mode 2</strong>
+                    <small>High (0x1000)</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-res="Mode3" aria-checked="false">
+                    <strong>Mode 3</strong>
+                    <small>Maximum (0x2000)</small>
+                  </button>
+                </div>
+              </div>
+
+              <div class="setup-section">
+                <label class="setup-label">2. Film Type</label>
+                <div class="option-grid option-grid-3" id="setup-film-grid" role="radiogroup" aria-label="Film type">
+                  <button type="button" class="opt-tile" data-setup-film="ColorNeg" aria-checked="true">
+                    <strong>C-41 Negative</strong>
+                    <small>Colour negative film</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-film="ColorPos" aria-checked="false">
+                    <strong>Colour Slide</strong>
+                    <small>E-6 positive reversal</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-film="BwNeg" aria-checked="false">
+                    <strong>B&amp;W Negative</strong>
+                    <small>Monochrome negative</small>
+                  </button>
+                </div>
+              </div>
+
+              <div class="setup-grid-2">
+                <div class="field">
+                  <label for="inp-setup-roll">Roll Name</label>
+                  <input type="text" id="inp-setup-roll" value="roll" placeholder="e.g. portra400_01" spellcheck="false" />
+                </div>
+                <div class="field">
+                  <label>Output Format</label>
+                  <div class="segmented segmented-full" id="grp-setup-format" role="radiogroup" aria-label="Roll setup output format">
+                    <button type="button" class="seg-btn" data-setup-format="Jpeg" aria-checked="true">JPEG</button>
+                    <button type="button" class="seg-btn" data-setup-format="Tiff16" aria-checked="false">TIFF 16</button>
+                    <button type="button" class="seg-btn" data-setup-format="Png" aria-checked="false">PNG</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="inp-setup-outdir">Save Destination Folder</label>
+                <div class="path-row">
+                  <input type="text" id="inp-setup-outdir" class="mono" spellcheck="false" />
+                  <button type="button" id="btn-setup-browse" class="btn btn-subtle btn-sm">Browse…</button>
+                </div>
+                <div id="lbl-setup-preview" class="field-hint mono"></div>
+              </div>
+
+              <div class="workflow-actions">
+                <button type="button" id="btn-setup-start" class="btn btn-primary btn-cta" style="flex:1;">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                  <span id="btn-setup-start-label">Confirm Settings &amp; Insert Film</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Sub-view 2B: Green-Light INSERT FILM NOW Prompt / Low-Res Intake Prescan -->
+            <div id="insert-film-card" class="workflow-card insert-card hidden">
+              <div class="insert-beacon" id="insert-beacon" aria-hidden="true">
+                <div class="insert-beacon-ring"></div>
+                <div class="insert-beacon-core"></div>
+              </div>
+              <span class="workflow-eyebrow" id="insert-eyebrow">CARRIER READY • GREEN LIGHT</span>
+              <h2 id="insert-title">Insert Film Now</h2>
+              <p id="insert-prompt-text" class="insert-lead">
+                Insert the film strip into the carrier. Low-resolution intake prescan will begin automatically as soon as film is detected.
               </p>
-              <div class="empty-steps">
-                <div class="empty-step">
-                  <span class="empty-step-num">01</span>
-                  <div>
-                    <strong>Connect Scanner</strong>
-                    <span>Test safely with Simulated Mock or connect SP500 over WinUSB.</span>
-                  </div>
-                </div>
-                <div class="empty-step">
-                  <span class="empty-step-num">02</span>
-                  <div>
-                    <strong>Prescan Forward (F01 → F0N)</strong>
-                    <span>Frames stream into the 35mm filmstrip and 6-Up Light Table live.</span>
-                  </div>
-                </div>
-                <div class="empty-step">
-                  <span class="empty-step-num">03</span>
-                  <div>
-                    <strong>Grade &amp; Confirm (F0N → F01)</strong>
-                    <span>Use legacy keypad 4/7 C, 5/8 M, 6/9 Y, 3/1 D, and Enter to queue fine scans.</span>
-                  </div>
-                </div>
-              </div>
-              <div class="empty-actions">
-                <button type="button" id="btn-empty-connect" class="btn btn-primary">Connect Simulated Scanner</button>
+              <div id="insert-summary-pills" class="insert-summary-pills"></div>
+              <div class="workflow-actions" style="justify-content:center;">
+                <button type="button" id="btn-insert-cancel" class="btn btn-danger btn-sm">Cancel Roll</button>
               </div>
             </div>
           </div>

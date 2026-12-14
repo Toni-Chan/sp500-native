@@ -28,15 +28,22 @@ export function renderFilmstrip({
 
   if (n === 0) {
     orderEl.textContent = "Scan order: reverse (highest frame first)";
-    countsEl.textContent = "No roll active";
+    countsEl.textContent = snap.roll_stage === "prescanning" ? "Scanning roll…" : "No roll active";
     progressBarEl.style.width = "0%";
-    railEl.innerHTML = `<div class="empty-mini">Prescanned frames will appear here in reverse fine-scan order (F${String(snap.config.frames).padStart(2, "0")} → F01).</div>`;
+    railEl.innerHTML = `<div class="empty-mini">Frames will appear here automatically as intake prescan discovers them.</div>`;
     return;
   }
 
-  orderEl.textContent = `Scan order: F${String(n).padStart(2, "0")} → F01`;
-  countsEl.textContent = `Prescanned ${snap.prescanned_count}/${n}  •  Confirmed ${snap.confirmed_count}/${n}  •  Done ${snap.done_count}/${n}`;
-  progressBarEl.style.width = `${Math.round((snap.done_count / Math.max(1, n)) * 100)}%`;
+  const hiFrame = frames[n - 1].frame;
+  const loFrame = frames[0].frame;
+  orderEl.textContent = `Scan order: F${String(hiFrame).padStart(2, "0")} → F${String(loFrame).padStart(2, "0")}`;
+  if (snap.discovered_frames === null || snap.discovered_frames === undefined) {
+    countsEl.textContent = `Found ${snap.prescanned_count} frame(s) (prescanning…)`;
+    progressBarEl.style.width = "0%";
+  } else {
+    countsEl.textContent = `Found ${n}  •  Confirmed ${snap.confirmed_count}/${n}  •  Done ${snap.done_count}/${n}`;
+    progressBarEl.style.width = `${Math.round((snap.done_count / Math.max(1, n)) * 100)}%`;
+  }
 
   railEl.innerHTML = "";
   for (let i = n - 1; i >= 0; i--) {

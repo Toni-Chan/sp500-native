@@ -2,7 +2,7 @@
 
 use crate::bridge::{
     parse_carrier, parse_film, parse_format, parse_prescan_kind, parse_resolution, AppState,
-    BackendKind, ConfigDto, MockScenario, Phase, SnapshotDto, StatusKind,
+    BackendKind, ConfigDto, MockScenario, Phase, RollStageDto, SnapshotDto, StatusKind,
 };
 use crate::imaging::{self, AdjustDto, AdjustMetricsDto};
 use serde::Serialize;
@@ -58,7 +58,7 @@ pub fn update_config(
             g.cfg.jpeg_quality = cfg.jpeg_quality.clamp(50, 100);
             g.cfg.also_raw = cfg.also_raw;
             g.cfg.roll = cfg.roll;
-            g.cfg.frames = cfg.frames.clamp(1, 40);
+            g.cfg.frames = cfg.frames.max(1);
             g.cfg.eject_at_end = cfg.eject_at_end;
             let trimmed = cfg.out_dir.trim();
             if !trimmed.is_empty() {
@@ -92,7 +92,12 @@ pub fn disconnect_scanner(app: AppHandle, state: State<'_, AppState>) -> Result<
     {
         let mut g = state.inner.lock().unwrap();
         g.connected = false;
+        g.initialized = false;
+        g.ready_for_prescan = false;
         g.phase = Phase::Idle;
+        g.roll_stage = RollStageDto::Idle;
+        g.insert_prompt = None;
+        g.last_roll_summary = None;
         g.stage = sp500_core::nn::Stage::Unknown;
         g.usb_speed = None;
         g.status = "Disconnected".into();
@@ -128,13 +133,20 @@ pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot
             return Err("Cannot reset roll while scanner is busy.".into());
         }
         g.phase = Phase::Idle;
+        g.roll_stage = RollStageDto::Idle;
+        g.insert_prompt = None;
+        g.last_roll_summary = None;
+        g.film_detected = None;
         g.shared = None;
+        g.discovered_frames = None;
         g.waiting_for = None;
         g.scanning = None;
         g.frames.clear();
         g.saved_files.clear();
-        g.status = if g.connected {
-            "Ready for next roll".into()
+        g.status = if g.initialized {
+            "Scanner ready — choose resolution & film type for next roll".into()
+        } else if g.connected {
+            "Connected — initialize scanner to begin".into()
         } else {
             "Ready to connect".into()
         };
@@ -170,8 +182,11 @@ pub fn set_frame_adjust(
     let adj: Adjust = adjust.into();
     let sh = {
         let mut g = state.inner.lock().unwrap();
-        let idx = frame.checked_sub(1).ok_or("Invalid frame index")? as usize;
-        let slot = g.frames.get_mut(idx).ok_or_else(|| format!("Frame F{frame:02} not found"))?;
+        let slot = g
+            .frames
+            .iter_mut()
+            .find(|s| s.frame == frame)
+            .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
         if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
             return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
         }
@@ -197,11 +212,11 @@ pub fn apply_adjust_to_remaining(
     let (sh, editable) = {
         let mut g = state.inner.lock().unwrap();
         let mut editable = vec![];
-        for (idx, slot) in g.frames.iter_mut().enumerate() {
+        for slot in g.frames.iter_mut() {
             if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
                 slot.adjust = adj;
                 slot.state = FrameState::Adjusting;
-                editable.push(idx as u32 + 1);
+                editable.push(slot.frame);
             }
         }
         (g.shared.clone(), editable)
@@ -223,8 +238,12 @@ pub fn confirm_frame(
 ) -> Result<ConfirmResultDto, String> {
     let (sh, adj) = {
         let g = state.inner.lock().unwrap();
-        let idx = frame.checked_sub(1).ok_or("Invalid frame index")? as usize;
-        let adj = g.frames.get(idx).map(|s| s.adjust).unwrap_or_default();
+        let adj = g
+            .frames
+            .iter()
+            .find(|s| s.frame == frame)
+            .map(|s| s.adjust)
+            .unwrap_or_default();
         (g.shared.clone(), adj)
     };
     let Some(sh) = sh else {
@@ -237,7 +256,7 @@ pub fn confirm_frame(
     let ok = scanflow::confirm(&sh, frame, adj);
     let next_frame = if ok {
         let mut g = state.inner.lock().unwrap();
-        if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+        if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
             if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
                 slot.state = FrameState::Queued;
             }
@@ -245,27 +264,23 @@ pub fn confirm_frame(
         if g.waiting_for == Some(frame) {
             g.waiting_for = None;
         }
-        let n = g.frames.len() as u32;
-        let mut found = None;
-        for f in (1..frame).rev() {
-            if matches!(
-                g.frames[f as usize - 1].state,
-                FrameState::Prescanned | FrameState::Adjusting
-            ) {
-                found = Some(f);
-                break;
-            }
-        }
+        // Pick the next unconfirmed frame in reverse frame-number order (highest below `frame`, else highest overall).
+        let mut found = g
+            .frames
+            .iter()
+            .rev()
+            .find(|s| {
+                s.frame < frame
+                    && matches!(s.state, FrameState::Prescanned | FrameState::Adjusting)
+            })
+            .map(|s| s.frame);
         if found.is_none() {
-            for f in (frame..=n).rev() {
-                if matches!(
-                    g.frames[f as usize - 1].state,
-                    FrameState::Prescanned | FrameState::Adjusting
-                ) {
-                    found = Some(f);
-                    break;
-                }
-            }
+            found = g
+                .frames
+                .iter()
+                .rev()
+                .find(|s| matches!(s.state, FrameState::Prescanned | FrameState::Adjusting))
+                .map(|s| s.frame);
         }
         found
     } else {
@@ -285,9 +300,8 @@ pub fn confirm_all_remaining(app: AppHandle, state: State<'_, AppState>) -> u32 
         let list: Vec<(u32, Adjust)> = g
             .frames
             .iter()
-            .enumerate()
-            .filter(|(_, s)| matches!(s.state, FrameState::Prescanned | FrameState::Adjusting))
-            .map(|(i, s)| (i as u32 + 1, s.adjust))
+            .filter(|s| matches!(s.state, FrameState::Prescanned | FrameState::Adjusting))
+            .map(|s| (s.frame, s.adjust))
             .collect();
         (g.shared.clone(), list)
     };
@@ -319,8 +333,7 @@ pub fn render_frame_buffer(
 ) -> Result<Response, String> {
     let (img, film, eff_adj) = {
         let g = state.inner.lock().unwrap();
-        let idx = frame.checked_sub(1).ok_or("Invalid frame index")? as usize;
-        let slot = g.frames.get(idx).ok_or("Frame not found")?;
+        let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let img = slot.img.clone().ok_or("Frame not prescanned yet")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
         (img, g.cfg.film, eff_adj)

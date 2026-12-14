@@ -587,6 +587,11 @@ input[type="range"] {
   background: rgba(239, 68, 68, 0.14);
   color: #fecaca;
 }
+.worker-banner.complete {
+  background: rgba(16, 201, 126, 0.16);
+  border-bottom-color: rgba(16, 201, 126, 0.35);
+  color: #d1fae5;
+}
 .worker-banner-left,
 .worker-banner-actions {
   display: flex;
@@ -594,67 +599,263 @@ input[type="range"] {
   gap: 8px;
 }
 
-/* Empty Stage Welcome */
-.empty-stage {
-  padding: 24px;
-  max-width: 560px;
+/* Stage 1 (Init Screen) & Stage 2 (Roll Setup / Insert Film) */
+.workflow-stage {
+  padding: 20px;
+  max-width: 620px;
   width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
 }
-.empty-card {
-  padding: 28px;
+.workflow-card {
+  padding: 24px 26px;
   border-radius: var(--radius-lg);
-  background: rgba(19, 21, 25, 0.92);
+  background: rgba(19, 21, 25, 0.94);
   border: 1px solid var(--border-default);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
-.empty-card h2 {
-  margin: 0;
-  font-size: 18px;
+.workflow-card h2 {
+  margin: 2px 0 0;
+  font-size: 17px;
   font-weight: 650;
   letter-spacing: -0.01em;
 }
-.empty-lead {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  line-height: 1.5;
+.workflow-eyebrow {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--accent-emerald);
 }
-.empty-steps {
+.workflow-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.workflow-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.workflow-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.init-notice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+  font-size: 12px;
+}
+.callout-error {
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--accent-crimson-dim);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.init-checklist {
   display: flex;
   flex-direction: column;
+  gap: 8px;
+}
+.init-check-row {
+  display: flex;
+  align-items: center;
   gap: 10px;
-  padding: 12px;
+  padding: 10px 12px;
   border-radius: var(--radius-md);
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
 }
-.empty-step {
+.init-check-body {
+  flex: 1;
+  min-width: 0;
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  flex-direction: column;
+  gap: 2px;
 }
-.empty-step-num {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--accent-emerald);
-  padding-top: 1px;
-}
-.empty-step strong {
-  display: block;
+.init-check-body strong {
   font-size: 12px;
   color: var(--text-primary);
 }
-.empty-step span {
+.init-check-body span {
   font-size: 11.5px;
   color: var(--text-muted);
 }
-.empty-actions {
+.init-steps-strip {
   display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(11, 13, 16, 0.7);
+  border: 1px solid var(--border-subtle);
+}
+.init-controls {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+.init-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.init-control-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.init-usb-gates {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Stage 2: Roll Setup Option Tiles */
+.setup-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.setup-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-secondary);
+}
+.option-grid {
+  display: grid;
+  gap: 8px;
+}
+.option-grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.option-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.opt-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1.5px solid var(--border-default);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--ease-fast), background var(--ease-fast), box-shadow var(--ease-fast);
+}
+.opt-tile strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+.opt-tile small {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.opt-tile:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+.opt-tile[aria-checked="true"] {
+  border-color: var(--accent-emerald);
+  background: var(--accent-emerald-dim);
+  box-shadow: 0 0 0 1px rgba(16, 201, 126, 0.3);
+}
+.opt-tile[aria-checked="true"] strong {
+  color: #ecfdf5;
+}
+.opt-tile[aria-checked="true"] small {
+  color: #a7f3d0;
+}
+.opt-tile:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.setup-grid-2 {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 10px;
+}
+
+/* Stage 2B: Green-Light INSERT FILM NOW Card */
+.insert-card {
+  align-items: center;
+  text-align: center;
+  padding: 34px 28px;
+  border-color: rgba(16, 201, 126, 0.45);
+}
+.insert-beacon {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 4px;
+}
+.insert-beacon-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 2px solid var(--accent-emerald);
+  opacity: 0.55;
+  animation: insert-pulse 1.6s ease-out infinite;
+}
+.insert-beacon-core {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--accent-emerald);
+  box-shadow: 0 0 28px rgba(16, 201, 126, 0.75);
+}
+.insert-beacon.intaking .insert-beacon-ring {
+  border-color: var(--accent-sky);
+  animation-duration: 0.9s;
+}
+.insert-beacon.intaking .insert-beacon-core {
+  background: var(--accent-sky);
+  box-shadow: 0 0 28px rgba(56, 189, 248, 0.75);
+}
+@keyframes insert-pulse {
+  0% { transform: scale(0.75); opacity: 0.85; }
+  100% { transform: scale(1.32); opacity: 0; }
+}
+.insert-lead {
+  margin: 0;
+  max-width: 440px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.insert-summary-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
 }
 
 /* Loupe HUD Pills & Before/After Split Handle */

@@ -55,6 +55,27 @@ pub enum Phase {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum RollStageDto {
+    Idle,
+    Preparing,
+    WaitingForFilm,
+    FilmIn,
+    Prescanning,
+    Adjusting,
+    Complete,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RollCompleteDto {
+    pub roll: String,
+    pub saved: usize,
+    pub out_dir: String,
+    pub file_count: usize,
+    pub ejected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StatusKind {
     Info,
     Ok,
@@ -211,8 +232,14 @@ pub struct SnapshotDto {
     pub version: String,
     pub config: ConfigDto,
     pub connected: bool,
+    pub initialized: bool,
+    pub ready_for_prescan: bool,
     pub busy: bool,
     pub phase: Phase,
+    pub roll_stage: RollStageDto,
+    pub insert_prompt: Option<String>,
+    pub prescan_resolution: Option<String>,
+    pub last_roll_summary: Option<RollCompleteDto>,
     pub status: String,
     pub status_kind: StatusKind,
     pub usb_speed: Option<String>,
@@ -223,6 +250,7 @@ pub struct SnapshotDto {
     pub film_detected: Option<String>,
     pub unit_id: Option<UnitIdDto>,
     pub watch_lines: Vec<String>,
+    pub discovered_frames: Option<usize>,
     pub prescanned_count: usize,
     pub confirmed_count: usize,
     pub done_count: usize,
@@ -235,6 +263,7 @@ pub struct SnapshotDto {
 }
 
 pub struct FrameSlotData {
+    pub frame: u32,
     pub img: Option<Frame10>,
     pub adjust: Adjust,
     pub state: FrameState,
@@ -252,7 +281,12 @@ pub struct BridgeInner {
     pub payload_file: Option<String>,
     pub busy: bool,
     pub connected: bool,
+    pub initialized: bool,
+    pub ready_for_prescan: bool,
     pub phase: Phase,
+    pub roll_stage: RollStageDto,
+    pub insert_prompt: Option<String>,
+    pub last_roll_summary: Option<RollCompleteDto>,
     pub status: String,
     pub status_kind: StatusKind,
     pub usb_speed: Option<String>,
@@ -264,6 +298,7 @@ pub struct BridgeInner {
     pub unit_id: Option<UnitIdDto>,
     pub watch_lines: Vec<String>,
     pub shared: Option<Shared>,
+    pub discovered_frames: Option<usize>,
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
     pub frames: Vec<FrameSlotData>,
@@ -433,7 +468,12 @@ impl AppState {
             payload_file: None,
             busy: false,
             connected: false,
+            initialized: false,
+            ready_for_prescan: false,
             phase: Phase::Idle,
+            roll_stage: RollStageDto::Idle,
+            insert_prompt: None,
+            last_roll_summary: None,
             status: "Ready to connect".into(),
             status_kind: StatusKind::Info,
             usb_speed: None,
@@ -445,6 +485,7 @@ impl AppState {
             unit_id: None,
             watch_lines: vec![],
             shared: None,
+            discovered_frames: None,
             waiting_for: None,
             scanning: None,
             frames: vec![],
@@ -497,7 +538,7 @@ impl AppState {
         let mut confirmed_count = 0usize;
         let mut done_count = 0usize;
 
-        for (idx, slot) in g.frames.iter().enumerate() {
+        for slot in &g.frames {
             let st = slot.state;
             if slot.img.is_some() {
                 prescanned_count += 1;
@@ -514,7 +555,7 @@ impl AppState {
                 .map(|i| (i.w, i.h, i.ir.is_some()))
                 .unwrap_or((0, 0, false));
             frames.push(FrameDto {
-                frame: idx as u32 + 1,
+                frame: slot.frame,
                 state: state_slug(st).into(),
                 state_label: st.label().into(),
                 has_image: slot.img.is_some(),
@@ -528,12 +569,23 @@ impl AppState {
             });
         }
 
+        let prescan_resolution = frames
+            .iter()
+            .find(|f| f.has_image && f.width > 0 && f.height > 0)
+            .map(|f| format!("{}×{}", f.width, f.height));
+
         SnapshotDto {
             version: env!("CARGO_PKG_VERSION").into(),
             config,
             connected: g.connected,
+            initialized: g.initialized,
+            ready_for_prescan: g.ready_for_prescan,
             busy: g.busy,
             phase: g.phase,
+            roll_stage: g.roll_stage,
+            insert_prompt: g.insert_prompt.clone(),
+            prescan_resolution,
+            last_roll_summary: g.last_roll_summary.clone(),
             status: g.status.clone(),
             status_kind: g.status_kind,
             usb_speed: g.usb_speed.clone(),
@@ -544,6 +596,7 @@ impl AppState {
             film_detected: g.film_detected.clone(),
             unit_id: g.unit_id.clone(),
             watch_lines: g.watch_lines.clone(),
+            discovered_frames: g.discovered_frames,
             prescanned_count,
             confirmed_count,
             done_count,
@@ -627,6 +680,11 @@ impl AppState {
             }
             g.busy = true;
             g.connected = false;
+            g.initialized = false;
+            g.ready_for_prescan = false;
+            g.roll_stage = RollStageDto::Idle;
+            g.insert_prompt = None;
+            g.last_roll_summary = None;
             g.handshake_steps.clear();
             g.carrier = None;
             g.carrier_link_error = false;
@@ -859,21 +917,22 @@ impl AppState {
             }
             let sh = scanflow::new_pipeline(cfg.frames);
             g.shared = Some(sh.clone());
+            g.discovered_frames = None;
             g.waiting_for = None;
             g.scanning = None;
-            g.frames = (0..cfg.frames)
-                .map(|_| FrameSlotData {
-                    img: None,
-                    adjust: Adjust::default(),
-                    state: FrameState::Pending,
-                    outputs: vec![],
-                    error: None,
-                })
-                .collect();
+            // Start empty: frames are discovered dynamically during intake prescan (any frame number).
+            g.frames.clear();
             g.saved_files.clear();
+            g.insert_prompt = None;
+            g.last_roll_summary = None;
             g.phase = Phase::Prescanning;
+            g.roll_stage = if g.initialized {
+                RollStageDto::WaitingForFilm
+            } else {
+                RollStageDto::Preparing
+            };
             g.busy = true;
-            g.status = format!("Starting roll “{}” ({} frames)…", cfg.roll, cfg.frames);
+            g.status = format!("Starting roll “{}”…", cfg.roll);
             g.status_kind = StatusKind::Info;
             (cfg, allow, sh)
         };
@@ -905,6 +964,7 @@ impl AppState {
                     let mut handle_event = |e: Event| {
                         let mut frame_ready: Option<u32> = None;
                         let mut auto_demo_frames: Option<u32> = None;
+                        let mut roll_complete_ev: Option<RollCompleteDto> = None;
                         {
                             let mut g = inner.lock().unwrap();
                             match e {
@@ -918,25 +978,51 @@ impl AppState {
                                     g.status_kind = StatusKind::Warn;
                                 }
                                 Event::Prescan { frame, img } => {
-                                    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+                                    g.insert_prompt = None;
+                                    g.roll_stage = RollStageDto::Prescanning;
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.img = Some(img);
                                         slot.state = FrameState::Prescanned;
+                                    } else {
+                                        g.frames.push(FrameSlotData {
+                                            frame,
+                                            img: Some(img),
+                                            adjust: Adjust::default(),
+                                            state: FrameState::Prescanned,
+                                            outputs: vec![],
+                                            error: None,
+                                        });
+                                        g.frames.sort_by_key(|s| s.frame);
                                     }
                                     frame_ready = Some(frame);
                                 }
                                 Event::PrescanDone { frames } => {
+                                    g.insert_prompt = None;
                                     g.phase = Phase::Adjusting;
+                                    g.roll_stage = RollStageDto::Adjusting;
                                     for slot in &mut g.frames {
                                         if slot.state == FrameState::Pending {
                                             slot.state = FrameState::Prescanned;
                                         }
                                     }
+                                    let found = if g.frames.is_empty() {
+                                        frames as usize
+                                    } else {
+                                        g.frames.len()
+                                    };
+                                    g.discovered_frames = Some(found);
+                                    let range_desc = match (g.frames.first(), g.frames.last()) {
+                                        (Some(lo), Some(hi)) => {
+                                            format!("F{:02} → F{:02}", hi.frame, lo.frame)
+                                        }
+                                        _ => format!("{found} frames"),
+                                    };
                                     g.status = format!(
-                                        "Prescan complete ({frames} frames). Adjust in reverse order (F{frames:02} → F01) and press Enter to confirm."
+                                        "Prescan complete — {found} frame(s) found. Adjust in reverse order ({range_desc}) and press Enter to confirm."
                                     );
                                     g.status_kind = StatusKind::Ok;
-                                    if auto_demo && frames >= 3 {
-                                        auto_demo_frames = Some(frames);
+                                    if auto_demo && g.frames.len() >= 3 {
+                                        auto_demo_frames = Some(g.frames.len() as u32);
                                     }
                                 }
                                 Event::Waiting { frame } => {
@@ -951,7 +1037,7 @@ impl AppState {
                                         g.waiting_for = None;
                                     }
                                     g.scanning = Some(frame);
-                                    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.state = FrameState::Scanning;
                                     }
                                     g.status = format!("Fine scanning Frame F{frame:02}…");
@@ -965,7 +1051,7 @@ impl AppState {
                                         .unwrap_or("")
                                         .to_string();
                                     let kind = classify_output(&path).to_string();
-                                    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.outputs.push(path_str.clone());
                                     }
                                     g.saved_files.push(SavedFileDto {
@@ -979,7 +1065,7 @@ impl AppState {
                                     if g.scanning == Some(frame) {
                                         g.scanning = None;
                                     }
-                                    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.state = FrameState::Done;
                                     }
                                     g.status = format!("Frame F{frame:02} fine scan written");
@@ -988,7 +1074,18 @@ impl AppState {
                                 Event::Done { saved } => {
                                     g.waiting_for = None;
                                     g.scanning = None;
+                                    g.insert_prompt = None;
                                     g.phase = Phase::Finished;
+                                    g.roll_stage = RollStageDto::Complete;
+                                    let summary = RollCompleteDto {
+                                        roll: cfg.roll.clone(),
+                                        saved,
+                                        out_dir: cfg.out_dir.display().to_string(),
+                                        file_count: g.saved_files.len(),
+                                        ejected: cfg.eject_at_end,
+                                    };
+                                    g.last_roll_summary = Some(summary.clone());
+                                    roll_complete_ev = Some(summary);
                                     g.status = format!(
                                         "Roll complete — {saved} frame(s) written to {}",
                                         cfg.out_dir.display()
@@ -997,38 +1094,49 @@ impl AppState {
                                 }
                                 Event::Failed(msg) => {
                                     g.waiting_for = None;
+                                    g.insert_prompt = None;
                                     if let Some(f) = g.scanning.take() {
-                                        if let Some(slot) = g.frames.get_mut(f as usize - 1) {
+                                        if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == f) {
                                             slot.state = FrameState::Failed;
                                             slot.error = Some(msg.clone());
                                         }
                                     }
                                     g.phase = Phase::Finished;
+                                    g.roll_stage = RollStageDto::Idle;
                                     g.status = format!("Stopped: {msg}");
                                     g.status_kind = StatusKind::Error;
                                 }
                             }
                         }
                         // Perform auto-demo confirms outside `inner` lock so `inner` and `sh.0` never nest.
-                        if let Some(n) = auto_demo_frames {
-                            let demo_adj = Adjust::new(3, -2, 1, 2);
-                            scanflow::confirm(&sh, n, Adjust::default());
-                            scanflow::confirm(&sh, n - 1, Adjust::default());
-                            scanflow::mark_adjusting(&sh, n - 2, demo_adj);
-                            let mut g = inner.lock().unwrap();
-                            if let Some(slot) = g.frames.get_mut(n as usize - 1) {
-                                slot.state = FrameState::Queued;
-                            }
-                            if let Some(slot) = g.frames.get_mut(n as usize - 2) {
-                                slot.state = FrameState::Queued;
-                            }
-                            if let Some(slot) = g.frames.get_mut(n as usize - 3) {
-                                slot.adjust = demo_adj;
-                                slot.state = FrameState::Adjusting;
+                        if auto_demo_frames.is_some() {
+                            let top3: Vec<u32> = {
+                                let g = inner.lock().unwrap();
+                                g.frames.iter().rev().take(3).map(|s| s.frame).collect()
+                            };
+                            if top3.len() == 3 {
+                                let demo_adj = Adjust::new(3, -2, 1, 2);
+                                scanflow::confirm(&sh, top3[0], Adjust::default());
+                                scanflow::confirm(&sh, top3[1], Adjust::default());
+                                scanflow::mark_adjusting(&sh, top3[2], demo_adj);
+                                let mut g = inner.lock().unwrap();
+                                if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == top3[0]) {
+                                    slot.state = FrameState::Queued;
+                                }
+                                if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == top3[1]) {
+                                    slot.state = FrameState::Queued;
+                                }
+                                if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == top3[2]) {
+                                    slot.adjust = demo_adj;
+                                    slot.state = FrameState::Adjusting;
+                                }
                             }
                         }
                         if let Some(f) = frame_ready {
                             let _ = app.emit("sp500:prescan-frame", f);
+                        }
+                        if let Some(summary) = roll_complete_ev {
+                            let _ = app.emit("sp500:roll-complete", summary);
                         }
                         state_ref.emit_snapshot(&app);
                     };
@@ -1049,7 +1157,23 @@ impl AppState {
                                 }
                                 handle_event(Event::Step("Prepare: power on, carrier power-on, initialize (keep NO film in the carrier)".into()));
                                 let o = ProbeOptions { allow_hw: true, prescan: false, scan: cfg.clone(), ..Default::default() };
-                                let prep = s.prepare(&o, &mut |r| { log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title)); });
+                                let prep = s.prepare(&o, &mut |r| {
+                                    log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
+                                    let mut g = inner.lock().unwrap();
+                                    g.handshake_steps.push(StepResultDto::from(r));
+                                    g.status = format!("{}: {}", r.id, r.title);
+                                    drop(g);
+                                    let _ = app.emit("sp500:step", StepResultDto::from(r));
+                                });
+                                {
+                                    let mut g = inner.lock().unwrap();
+                                    g.initialized = prep.initialized;
+                                    g.ready_for_prescan = prep.ready_for_prescan;
+                                    if let Some(rd) = &prep.readiness {
+                                        Self::apply_readiness(&mut g, rd);
+                                    }
+                                    Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                                }
                                 if !prep.initialized {
                                     return Err(sp500_core::Error::Refused("start roll: prepare did not finish (INITIALIZE)".into()));
                                 }
@@ -1064,13 +1188,24 @@ impl AppState {
                             let inner2 = inner.clone();
                             let app2 = app.clone();
                             let st2 = Self { dev: dev.clone(), log: log.clone(), inner: inner.clone() };
-                            s.await_film_insert(insert_timeout_ms, &mut |m| {
+                            let fi = s.await_film_insert(insert_timeout_ms, &mut |m| {
                                 let mut g = inner2.lock().unwrap();
+                                g.roll_stage = RollStageDto::WaitingForFilm;
+                                g.insert_prompt = Some(m.to_string());
                                 g.status = format!("{m}");
                                 g.status_kind = StatusKind::Warn;
                                 drop(g);
                                 st2.emit_snapshot(&app2);
                             })?;
+                            {
+                                let mut g = inner.lock().unwrap();
+                                g.film_detected = Some(fi.detected_by);
+                                g.insert_prompt = None;
+                                g.roll_stage = RollStageDto::FilmIn;
+                                g.status = "Film detected — starting low-res intake prescan…".into();
+                                g.status_kind = StatusKind::Ok;
+                            }
+                            state_ref.emit_snapshot(&app);
                         }
                         if s.roll_stage == RollStage::IntakePrescanned { Ok(()) } else { s.intake_prescan(&cfg, &sh, &mut handle_event) }
                     })();
@@ -1125,6 +1260,7 @@ impl AppState {
                 cfg.film_wait_ms = 1200;
             }
             g.busy = true;
+            g.roll_stage = RollStageDto::Preparing;
             g.status = "Power on + carrier power-on + initialize…".into();
             g.status_kind = StatusKind::Info;
             (cfg, allow)
@@ -1168,40 +1304,57 @@ impl AppState {
                     });
                     s.scanner.c.policy.allow_hw = false;
                     s.arming.allow_hw = false;
-                    let mut g = inner.lock().unwrap();
-                    Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
-                    if let Some(rd) = &rep.readiness {
-                        Self::apply_readiness(&mut g, rd);
-                    }
-                    if let Some(w) = rep.step("S7w") {
-                        g.watch_lines = w.detail.lines().map(|l| l.to_string()).collect();
-                    }
-                    let summary = rep
-                        .steps
-                        .iter()
-                        .map(|r| format!("{}:{}", r.id, r.outcome.tag()))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let link_err = rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error)
-                        || g.carrier_link_error;
-                    if link_err {
-                        g.status = format!("Carrier link error (0x14b4): switch the scanner off, re-seat the carrier until it latches, switch on, reconnect ({summary})");
-                        g.status_kind = StatusKind::Error;
-                    } else if !rep.initialized {
-                        let why = rep
+                    let mut emit_ready = false;
+                    {
+                        let mut g = inner.lock().unwrap();
+                        g.roll_stage = RollStageDto::Idle;
+                        g.initialized = rep.initialized;
+                        g.ready_for_prescan = rep.ready_for_prescan;
+                        Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                        if let Some(rd) = &rep.readiness {
+                            Self::apply_readiness(&mut g, rd);
+                        }
+                        if let Some(w) = rep.step("S7w") {
+                            g.watch_lines = w.detail.lines().map(|l| l.to_string()).collect();
+                        }
+                        let summary = rep
                             .steps
                             .iter()
-                            .find(|r| r.outcome == Outcome::Skipped || r.outcome == Outcome::Failed)
-                            .map(|r| format!("{} {}", r.id, r.detail.lines().next().unwrap_or("")))
-                            .unwrap_or_default();
-                        g.status = format!("Not initialised: {why} ({summary})");
-                        g.status_kind = StatusKind::Warn;
-                    } else if rep.ready_for_prescan {
-                        g.status = format!("Initialised — carrier/film ready for prescan ({summary})");
-                        g.status_kind = StatusKind::Ok;
-                    } else {
-                        g.status = format!("Initialised — carrier not ready / no film reported yet ({summary})");
-                        g.status_kind = StatusKind::Warn;
+                            .map(|r| format!("{}:{}", r.id, r.outcome.tag()))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let link_err = rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error)
+                            || g.carrier_link_error;
+                        if link_err {
+                            g.status = format!("Carrier link error (0x14b4): switch the scanner off, re-seat the carrier until it latches, switch on, reconnect ({summary})");
+                            g.status_kind = StatusKind::Error;
+                        } else if !rep.initialized {
+                            let why = rep
+                                .steps
+                                .iter()
+                                .find(|r| r.outcome == Outcome::Skipped || r.outcome == Outcome::Failed)
+                                .map(|r| format!("{} {}", r.id, r.detail.lines().next().unwrap_or("")))
+                                .unwrap_or_default();
+                            g.status = format!("Not initialised: {why} ({summary})");
+                            g.status_kind = StatusKind::Warn;
+                        } else if rep.ready_for_prescan {
+                            emit_ready = true;
+                            g.status = format!("Initialised — carrier ready for roll setup ({summary})");
+                            g.status_kind = StatusKind::Ok;
+                        } else {
+                            emit_ready = true;
+                            g.status = format!("Initialised — ready for roll setup ({summary})");
+                            g.status_kind = StatusKind::Ok;
+                        }
+                    }
+                    if emit_ready {
+                        let _ = app.emit(
+                            "sp500:backend-ready",
+                            serde_json::json!({
+                                "initialized": rep.initialized,
+                                "ready_for_prescan": rep.ready_for_prescan,
+                            }),
+                        );
                     }
                 }
             }
@@ -1300,15 +1453,8 @@ mod tests {
             let mut g = state.inner.lock().unwrap();
             g.cfg = cfg.clone();
             g.shared = Some(sh.clone());
-            g.frames = (0..cfg.frames)
-                .map(|_| FrameSlotData {
-                    img: None,
-                    adjust: Adjust::default(),
-                    state: FrameState::Pending,
-                    outputs: vec![],
-                    error: None,
-                })
-                .collect();
+            g.discovered_frames = None;
+            g.frames.clear();
         }
 
         let inner = state.inner.clone();
@@ -1331,13 +1477,24 @@ mod tests {
                     let mut g = inner.lock().unwrap();
                     match e {
                         Event::Prescan { frame, img } => {
-                            if let Some(s) = g.frames.get_mut(frame as usize - 1) {
+                            if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                 s.img = Some(img);
                                 s.state = FrameState::Prescanned;
+                            } else {
+                                g.frames.push(FrameSlotData {
+                                    frame,
+                                    img: Some(img),
+                                    adjust: Adjust::default(),
+                                    state: FrameState::Prescanned,
+                                    outputs: vec![],
+                                    error: None,
+                                });
+                                g.frames.sort_by_key(|s| s.frame);
                             }
                         }
                         Event::PrescanDone { .. } => {
                             g.phase = Phase::Adjusting;
+                            g.discovered_frames = Some(g.frames.len());
                         }
                         Event::Waiting { frame } => {
                             g.waiting_for = Some(frame);
@@ -1345,13 +1502,13 @@ mod tests {
                         Event::FineStart { frame } => {
                             g.waiting_for = None;
                             g.scanning = Some(frame);
-                            if let Some(s) = g.frames.get_mut(frame as usize - 1) {
+                            if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                 s.state = FrameState::Scanning;
                             }
                         }
                         Event::FrameDone { frame } => {
                             g.scanning = None;
-                            if let Some(s) = g.frames.get_mut(frame as usize - 1) {
+                            if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                 s.state = FrameState::Done;
                             }
                         }
@@ -1385,8 +1542,94 @@ mod tests {
         assert_eq!(saved, 3);
         let final_snap = state.snapshot();
         assert_eq!(final_snap.phase, Phase::Finished);
+        assert_eq!(final_snap.discovered_frames, Some(3));
         assert_eq!(final_snap.done_count, 3);
+        assert_eq!(final_snap.prescan_resolution.as_deref(), Some("300×200"));
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn arbitrary_frame_numbers_and_dynamic_discovery() {
+        let state = AppState::new();
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.phase = Phase::Prescanning;
+            g.roll_stage = RollStageDto::Prescanning;
+            g.discovered_frames = None;
+            for f in [42u32, 0u32, 14u32] {
+                g.frames.push(FrameSlotData {
+                    frame: f,
+                    img: None,
+                    adjust: Adjust::default(),
+                    state: FrameState::Prescanned,
+                    outputs: vec![],
+                    error: None,
+                });
+                g.frames.sort_by_key(|s| s.frame);
+            }
+        }
+        let during = state.snapshot();
+        assert_eq!(during.discovered_frames, None);
+        let nums: Vec<u32> = during.frames.iter().map(|f| f.frame).collect();
+        assert_eq!(nums, vec![0, 14, 42]);
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.phase = Phase::Adjusting;
+            g.roll_stage = RollStageDto::Adjusting;
+            g.discovered_frames = Some(g.frames.len());
+        }
+        let after = state.snapshot();
+        assert_eq!(after.discovered_frames, Some(3));
+    }
+
+    #[test]
+    fn snapshot_defaults_uninitialized_and_mirrors_roll_lifecycle() {
+        let state = AppState::new();
+        let s0 = state.snapshot();
+        assert!(!s0.connected);
+        assert!(!s0.initialized);
+        assert!(!s0.ready_for_prescan);
+        assert_eq!(s0.roll_stage, RollStageDto::Idle);
+        assert!(s0.insert_prompt.is_none());
+        assert!(s0.prescan_resolution.is_none());
+        assert!(s0.last_roll_summary.is_none());
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.connected = true;
+            g.initialized = true;
+            g.ready_for_prescan = true;
+            g.roll_stage = RollStageDto::WaitingForFilm;
+            g.insert_prompt = Some("INSERT FILM NOW".into());
+        }
+        let s1 = state.snapshot();
+        assert!(s1.initialized);
+        assert!(s1.ready_for_prescan);
+        assert_eq!(s1.roll_stage, RollStageDto::WaitingForFilm);
+        assert_eq!(s1.insert_prompt.as_deref(), Some("INSERT FILM NOW"));
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.insert_prompt = None;
+            g.phase = Phase::Finished;
+            g.roll_stage = RollStageDto::Complete;
+            g.last_roll_summary = Some(RollCompleteDto {
+                roll: "roll_01".into(),
+                saved: 6,
+                out_dir: "/tmp/out".into(),
+                file_count: 12,
+                ejected: true,
+            });
+        }
+        let s2 = state.snapshot();
+        assert_eq!(s2.roll_stage, RollStageDto::Complete);
+        assert!(s2.insert_prompt.is_none());
+        let sum = s2.last_roll_summary.expect("summary present");
+        assert_eq!(sum.roll, "roll_01");
+        assert_eq!(sum.saved, 6);
+        assert_eq!(sum.file_count, 12);
+        assert!(sum.ejected);
     }
 }
