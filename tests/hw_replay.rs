@@ -652,3 +652,93 @@ fn carrier_payload_clamps_like_scanmain() {
     let p = scanflow::Scanner::<mock::MockScanner>::cy_afc_feed_payload(9999, 10);
     assert_eq!(&p[4..8], &[0x0f, 0xa0, 0x07, 0x6c]); // 4000 / 1900
 }
+
+// ---------------------------------------------------------------- 0.2.8 run: carrier power-on worked (carrier moved)
+
+/// Rebuild the uploaded blocks from the log's "UPLOAD-HEX" dump lines (inline frames over 1024 bytes
+/// are truncated in the transfer lines unless SP500_FULL_HEX=1).
+fn uploaded_blocks(text: &str) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = vec![];
+    for line in text.lines() {
+        let Some(i) = line.find("UPLOAD hex dump of ") else {
+            if let Some(j) = line.find("UPLOAD-HEX ") {
+                let body = line[j + 11..].split("  |").next().unwrap_or("");
+                let hexpart = body.split_once(':').map(|x| x.1).unwrap_or("");
+                if let Some(last) = out.last_mut() {
+                    for h in hexpart.split_whitespace() { if let std::result::Result::Ok(b) = u8::from_str_radix(h, 16) { last.push(b); } }
+                }
+            }
+            continue;
+        };
+        let _ = i;
+        out.push(vec![]);
+    }
+    out
+}
+
+#[test]
+fn hw_0_2_8_log_decodes_carrier_ready_without_link_error() {
+    let Some(text) = data("hw_run_0.2.8_carrier.log") else { eprintln!("skipped"); return; };
+    let a = replay::analyse(&text);
+    // no 0x14b4 anywhere in this run [DATA]
+    assert!(!a.scanner_edbs.iter().any(|(_, e)| e.ec == ec::IND_MSG_DISPLAY
+        && status::MsgDisplay::decode(&e.payload).map_or(false, |m| m.msg == 0x14b4)));
+    // 0x7493 before INITIALIZE: type masked, "not initialised", no link error [DATA] [CODE BseParSet]
+    let r7493 = a.scanner_edbs.iter().find(|(_, e)| e.ec == 0x7493).expect("0x7493");
+    let c = status::CarrierStatus::decode(&r7493.1.payload[4..0x14]).unwrap();
+    assert!(c.answered_before_carrier_init() && !c.ready() && !c.comm_error(), "{}", c.describe());
+    // 0x7440 reply carries the same carrier block [DATA]
+    let r7440 = a.scanner_edbs.iter().find(|(_, e)| e.ec == 0x7440).expect("0x7440");
+    assert_eq!(r7440.1.payload.len(), 0x18);
+    // same block except byte +8, which is 0x02 in 0x7440 and 0x00 in 0x7493 (meaning UNKNOWN) [DATA]
+    assert_eq!(&r7440.1.payload[4..12], &r7493.1.payload[4..12]);
+    assert_eq!(&r7440.1.payload[13..0x14], &r7493.1.payload[13..0x14]);
+    let c40 = status::CarrierStatus::decode(&r7440.1.payload[4..0x14]).unwrap();
+    assert!(c40.answered_before_carrier_init() && !c40.comm_error());
+    assert!(status::cy_afc_feed_reply(&r7440.1.payload).unwrap().contains("carrier block"));
+    // carrier identified during INITIALIZE: type 1, initialised, no link error, version read [DATA]
+    let st: Vec<_> = a.scanner_edbs.iter().filter(|(_, e)| e.ec == ec::IND_STATE && e.payload.len() >= 0x20)
+        .map(|(_, e)| status::CarrierStatus::decode(&e.payload[4..0x20]).unwrap()).collect();
+    let ready: Vec<_> = st.iter().filter(|c| c.ready()).collect();
+    assert!(ready.len() >= 3, "{} ready blocks", ready.len());
+    for c in ready { assert_eq!(c.kind(), 1); assert!(c.version_known()); }
+    // uploads: two carrier data files, then the ID file [DATA]
+    let names: Vec<String> = a.scanner_edbs.iter().filter(|(_, e)| e.ec == ec::UPLOAD)
+        .filter_map(|(_, e)| sp500_core::upload::UploadReq::decode(&e.payload).map(|r| r.filename)).collect();
+    let kinds: Vec<_> = names.iter().map(|n| sp500_core::upload::upload_kind(n)).collect();
+    assert_eq!(kinds.len(), 3);
+    assert!(matches!(kinds[0], sp500_core::upload::UploadKind::CarrierData { .. }));
+    assert!(matches!(kinds[1], sp500_core::upload::UploadKind::CarrierData { .. }));
+    assert_eq!(kinds[2], sp500_core::upload::UploadKind::IdFile);
+    let blocks = uploaded_blocks(&text);
+    assert_eq!(blocks.iter().map(|b| b.len()).collect::<Vec<_>>(), vec![388, 2272, 7112]);
+    for (n, b) in names.iter().zip(&blocks).take(2) {
+        let s = sp500_core::upload::file_summary(n, b).join("\n");
+        assert!(!s.contains("MISMATCH") && s.contains("= file size"), "{s}");
+    }
+}
+
+#[test]
+fn hw_0_2_8_ordered_replay_s7a2_ok_and_carrier_ready() {
+    let Some(text) = data("hw_run_0.2.8_carrier.log") else { eprintln!("skipped"); return; };
+    let dir = std::env::temp_dir().join(format!("sp500-028-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blocks = uploaded_blocks(&text);
+    let mut t = replay::DtmServer::new(replay::OrderedReplay::from_log(&text));
+    for (i, b) in blocks.iter().enumerate() { t = t.with_blob(0x0100_0001 + i as u32, b.clone()); }
+    let pol = safety::Policy { allow_hw: true, ..safety::Policy::read_only() };
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(t, pol, CaptureLog::memory()));
+    s.c.upload_dir = Some(dir.clone());
+    let r = handshake::run(&mut s, &fast_opts(false), &mut |_| {});
+    let dump = r.iter().map(|x| format!("{} {:?} {}", x.id, x.outcome, x.detail)).collect::<Vec<_>>().join("\n");
+    let got: Vec<_> = r.iter().map(|x| (x.id, x.outcome)).collect();
+    for id in ["S7a", "S7a2", "S7b", "S7c"] { assert!(got.contains(&(id, Ok)), "{dump}"); }
+    let s7a2 = r.iter().find(|x| x.id == "S7a2").unwrap();
+    assert!(s7a2.detail.contains("carrier answered the power-on"), "{}", s7a2.detail);
+    let s7c = r.iter().find(|x| x.id == "S7c").unwrap();
+    assert!(s7c.detail.contains("carrier ready (type 1"), "{}", s7c.detail);
+    assert_eq!(s.c.uploads.len(), 3, "{dump}");
+    let notes = s.c.log.lines().join("\n");
+    assert!(!notes.contains("MISMATCH") && !notes.contains("DIFFERENT"), "carrier files must not be judged as the ID file");
+    let _ = std::fs::remove_dir_all(&dir);
+}

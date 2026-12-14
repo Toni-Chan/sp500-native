@@ -84,7 +84,7 @@ pub fn describe_ec(ec: u16, p: &[u8]) -> Option<String> {
         0xb129 | 0xb12a => MsgDisplay::decode(p).map(|m| m.describe()),
         0xb105 => ind_state(p),
         0x7493 => cy_version_reply(p),
-        0x7440 => RespHead::decode(p).map(|h| format!("carrier feed-length reply {:04x}->{:04x}: word {:#x}", h.src, h.dst, h.status)),
+        0x7440 => cy_afc_feed_reply(p),
         0x3128 => crate::upload::UploadReq::decode(p).map(|r| r.describe()),
         0x7128 => crate::upload::describe_reply(p),
         0x5090 => crate::nn::LoaderInfo::decode(p).map(|li| {
@@ -154,6 +154,17 @@ impl CarrierStatus {
     pub fn not_initialised(&self) -> bool { self.w[2] & 0x00c0 == 0x0040 }
     pub fn comm_error(&self) -> bool { (self.w[4] >> 4) & 0xf == 3 }
     pub fn version_known(&self) -> bool { self.ver.map_or(false, |v| v != (0, 0)) }
+    /// The 0x7493 reply to the carrier power-on is built before the carrier finishes initialising:
+    /// every carrier reply runs `Cy_Cmn_BseParSet(.., CmnFgCyIni)`, and while `CmnFgCyIni == 0` it
+    /// clears the type nibble and sets the "not initialised" bits 6..7 = 01 [CODE fw 0x51988 lines for
+    /// param_3 == 0]. `CmnFgCyIni` is set to 1 only when the carrier initialisation completes
+    /// [CODE fw zCyMan_0_m0_7e4s0p 0x5f1c4], which on the 0.2.8 hardware run happened during
+    /// INITIALIZE (b105 type 1 at +45.24 s) [DATA]. So a 0x7493 block that shows type 0 + "not
+    /// initialised" but no serial-link error means "carrier powered and answered; identification
+    /// follows during INITIALIZE", not "no carrier".
+    pub fn answered_before_carrier_init(&self) -> bool {
+        !self.all_zero() && !self.comm_error() && !self.ready() && self.kind() == 0 && self.not_initialised()
+    }
     /// Carrier identified, link up, version read: what the Fujifilm start sequence ends with.
     pub fn ready(&self) -> bool { matches!(self.kind(), 1 | 2) && !self.comm_error() && !self.not_initialised() }
     pub fn describe(&self) -> String {
@@ -185,6 +196,21 @@ pub fn cy_version_reply(p: &[u8]) -> Option<String> {
     let src = u16_at(p, 0)?; let dst = u16_at(p, 2)?;
     let cs = CarrierStatus::decode(p.get(4..0x14)?)?;
     Some(format!("carrier power-on reply {src:04x}->{dst:04x}: {}", cs.describe()))
+}
+
+/// 0x7440 reply to CY_AFC_FEED 0x3440 (0x18 = 24 bytes on the 0.2.8 hardware run) [DATA]: +0 src
+/// 0x3401, +2 dst 0x3101, +4 the carrier base parameter block as in 0x7493 (status word 0 = OK), +0x14
+/// 4 trailing bytes (UNKNOWN, not decoded). Replies are built by the generic carrier response senders
+/// `Cy_Cmn_TurnBackResSndScn` / `Cy_Cmn_ThrougtResSndScn`, which copy the base parameters through
+/// `BseParSet` [CODE].
+pub fn cy_afc_feed_reply(p: &[u8]) -> Option<String> {
+    let h = RespHead::decode(p)?;
+    let mut t = format!("carrier feed-length reply {:04x}->{:04x}: status {:#x}", h.src, h.dst, h.status);
+    if p.len() >= 0x14 {
+        if let Some(cs) = CarrierStatus::decode(&p[4..0x14]) { t += &format!("; carrier block {}", cs.describe()); }
+        if p.len() > 0x14 { t += &format!("; trailing {} bytes (UNKNOWN)", p.len() - 0x14); }
+    }
+    Some(t)
 }
 
 /// 0xb105 IND_STATE (0x44 = 68 bytes) [CODE fw Gsgb_SendSpInd_STATE 0x714d8]: +0 src, +2 dst 0x3101,

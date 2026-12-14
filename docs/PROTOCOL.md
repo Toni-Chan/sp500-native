@@ -912,3 +912,43 @@ Comparison with our sequence [DATA]: the PC side of the Fujifilm software sends 
 - Enable capture of newly connected devices, so the address after re-enumeration is recorded.
 - Save the whole capture as pcapng with all packets.
 - If trimming is needed, filter with `usb.device_address in {<old> <new>}`.
+
+### 3.14 Hardware run with the carrier power-on (0.2.8): the carrier initialises [DATA]
+
+The run was `sp500-probe probe --listen 5 --allow-hw --watch 60` on crate 0.2.8. The user confirmed that the carrier moved and that the red light went off. Times are seconds from the start of the log.
+
+| t (s) | Event | Finding |
+|---|---|---|
+| 8.55 | S6 POFFCHK / RUNNINGLOG status 1 + 0xb129 0x3201 | normal before PWRON, same as earlier runs |
+| 9.57–15.04 | S7a PWRON → 0x7101 status 0 | OK |
+| 15.04–16.55 | listen after PWRON | **no 0x14b4**, and no link-error bits in any carrier block: the 0.2.5 serial link error is gone |
+| 16.55 | S7a2 0x3493 CY_VERSION_TABLE (all-zero table, 0x54 bytes) | acked |
+| 18.537 | 0xb105, carrier block `0000 0000 0241 1000 0020 0000 ffff 000e`, version 0x1060/0x5006 | type nibble 0, bits 6..7 = 01 ("not initialised"), no link error (0.2.5 had nibble 3 here) |
+| 18.538 | 0x7493 reply, same 16-byte block | same |
+| 18.538–18.574 | 0x3440 CY_AFC_FEED (3810/1940) → 0x7440, 24 bytes | status word 0; +4..+0x14 = the same carrier block except byte +8 = 0x02 (UNKNOWN); 4 trailing bytes (UNKNOWN) |
+| 18.575 | S7b INITIALIZE | |
+| 19.634 | 0xb12a clear 0x15ee from CyMain | carrier prompt cleared (non-button message) [CODE] |
+| 45.22 | 0x3128 UPLOAD **carrier file `CyA<ver>Aj.dat`**, 388 = 0x184 bytes | fetched over DTM, saved, 0x7128 status 0 |
+| 45.23 | 0x3128 UPLOAD **carrier file `CyA<ver>Err.dat`**, 2272 = 0x8e0 bytes | fetched, saved, status 0 |
+| 45.244 | 0xb105 carrier block `0000 0000 1201 1004 0210 0000 ffff 000e`; sk0 block filled; mask word 1 | **type 1 = 135 AFC, initialised, no link error, version read** |
+| 46.23 | 0x3128 UPLOAD `Luke_U_idfile.bin`, 7112 bytes | as in earlier runs |
+| 46.27 | 0x7102 INITIALIZE status 0 | OK |
+| 54.79 | S7c | "carrier ready (type 1 …); film no film indication" |
+| 54.8–114.8 | S7w watch, 60 s | one 0xb105 at 106.79 with the same carrier block; sk0 block word +6 changed 0x0003 → 0x0002 (UNKNOWN). No film, no messages. |
+
+**Why the 0x7493 reply shows "type 0 / not initialised" [CODE]:** every carrier reply copies the base parameters through `Cy_Cmn_BseParSet(dst, src, CmnFgCyIni)`. When `CmnFgCyIni == 0`, it clears the type nibble and sets bits 6..7 = 01. `CmnFgCyIni` is set to 1 only when the carrier initialisation completes (`zCyMan_0_m0_7e4s0p`, which also calls `Cy_Cmn_EvAFC_Act(2)` and `StsSave(2)`). It is cleared again by `Cy_Cmn_InitInit` and `Cy_Cmn_CyaRemoveSet`. On this run the initialisation finished during INITIALIZE, about 26 s after the request [DATA]. So the 0x7493 block is **not** a readiness verdict. In 0.2.8 it made S7a2 report PARTIAL even though the carrier went on to become ready.
+
+**Carrier data files [CODE fw `Cy_Cmn_GetFileName` 0x69978]:** the name is `"%s%08x%s.dat"`:
+- prefix "CyA" or "CyM";
+- the 8-hex carrier version;
+- kind: 0x1000 Run, 0x1100 Pro, 0x1200 Err, 0x1300 LngEcd, 0x1500 LngJam, 0x1600 Aj.
+
+The file header is +0 u32 size, +4 u16 0x20, +6 u16 kind, +8 label (`Cy_Cmn_FilIniFilData`) [CODE]. Both uploaded files match this layout [DATA]. The Aj / Err contents are unit- and carrier-specific. What "Aj" holds is [ESTIMATE] adjustment data, and "Err" an error log or counters. These files were not uploaded in the 0.2.4/0.2.5 runs, where the carrier never initialised [DATA].
+
+**Changes in 0.2.9:**
+- S7a2 = OK when the 0x7493 block is the masked "answered before carrier init" form (not all zero, no link error, type 0, not-initialised bits). The detail says readiness is judged at S7c. A link error or an all-zero block still gives PARTIAL, and the 0x14b4 refusal is unchanged.
+- The 0x7440 reply is decoded with its carrier block.
+- UPLOAD summaries depend on the file name. The ID-file checks (7112 bytes, PWRON id-bytes cross-check) apply only to `Luke_U_idfile.bin`. Carrier files get a carrier-file header summary.
+- ScannerController, the CLI flow and the bridge needed no logic change: `prepare` decides from S7b and S7c, not from S7a2.
+
+**S8 readiness:** after this run the S7c gate is open: the carrier is ready and there is no link error. Nothing in the protocol blocks an S8 prescan. What remains untested on hardware is the prescan itself, and it needs film: no film indication was seen, because no film was loaded [DATA]. With no film, a prescan would have nothing to feed [ESTIMATE].

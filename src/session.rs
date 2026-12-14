@@ -318,8 +318,8 @@ impl<T: Transport> EdbClient<T> {
                 },
                 None => self.log.note("UPLOAD: no log directory configured; file kept in memory only"),
             }
-            for l in upload::idfile_summary(&rec.bytes) { self.log.note(format!("UPLOAD file summary: {l}")); }
-            if let (Some(id4), true) = (self.unit_id4, rec.bytes.len() >= 4) {
+            for l in upload::file_summary(&rq.filename, &rec.bytes) { self.log.note(format!("UPLOAD file summary: {l}")); }
+            if let (Some(id4), true, true) = (self.unit_id4, rec.bytes.len() >= 4, upload::is_idfile_name(&rq.filename)) {
                 let same = rec.bytes[..4] == id4;
                 self.log.note(format!("UPLOAD cross-check: file starts with {} and the PWRON reply carried {}: {}",
                     crate::capture::hex(&rec.bytes[..4]), crate::capture::hex(&id4), if same { "same bytes (consistent)" } else { "DIFFERENT" }));

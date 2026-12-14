@@ -298,16 +298,19 @@ pub fn run_s7<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOption
             match s.carrier_power_on(&o.scan) {
                 Ok((cs, feed)) => {
                     let ready = cs.map_or(false, |c| c.ready());
+                    let early = cs.map_or(false, |c| c.answered_before_carrier_init());
                     let mut detail = format!("0x7493 carrier status: {}
 ", cs.map(|c| c.describe()).unwrap_or_else(|| "not decodable".into()));
                     detail += &format!("0x3440 feed lengths {}/{} (clamped 3600..4000 / 1900..2000): {}
 ", o.scan.afc_feed.0, o.scan.afc_feed.1,
                         match feed { Some(true) => "answered", Some(false) => "no reply within 10 s (not fatal)", None => "not sent" });
-                    if !ready { detail += "carrier NOT ready: if the block says 'no carrier', the carrier is not seated/latched (CyMain checks the DSR + lock lines before powering it) [CODE].
+                    if early {
+                        detail += "carrier answered the power-on; type / initialised are masked in this reply until the carrier initialisation completes (CmnFgCyIni == 0 in BseParSet) [CODE]. Readiness is judged at S7c after INITIALIZE [DATA 0.2.8: type 1 ready at +45.24 s].\n";
+                    } else if !ready { detail += "carrier NOT ready: if the block says 'no carrier', the carrier is not seated/latched (CyMain checks the DSR + lock lines before powering it) [CODE].
 "; }
                     detail += &summarize_inbox(&mut s.c);
                     StepResult { id: "S7a2", title, confidence: "medium [CODE ScanMain CScnEvsSSStart + fw zCyMan_0_m0_1]",
-                        outcome: if ready { Outcome::Ok } else { Outcome::Partial }, detail }
+                        outcome: if ready || early { Outcome::Ok } else { Outcome::Partial }, detail }
                 }
                 Err(e @ crate::Error::Refused(_)) => StepResult { id: "S7a2", title, confidence: "medium [CODE fw Cy_Cmn_SipRcvResErr -> 0x14b4]", outcome: Outcome::Failed,
                     detail: format!("{e:?}

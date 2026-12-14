@@ -144,6 +144,75 @@ pub fn idfile_summary(b: &[u8]) -> Vec<String> {
     out
 }
 
+/// Kind of file the scanner asks the host to fetch with 0x3128.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadKind {
+    /// `Luke_U_idfile.bin` (7112 bytes): the unit ID file.
+    IdFile,
+    /// `Cy<A|M><ver8hex><kind>.dat`: carrier data files, named by `Cy_Cmn_GetFileName`
+    /// ("%s%08x%s.dat", prefix "CyA" / "CyM", kind Run / Pro / Err / LngEcd / LngJam / Aj) [CODE fw 0x69978].
+    /// The 0.2.8 hardware run uploaded `...Aj.dat` (388 = 0x184 bytes) and `...Err.dat`
+    /// (2272 = 0x8e0 bytes, the size Cy_Cmn_FilIniFilData gives an Err file) during INITIALIZE [DATA].
+    CarrierData { prefix: String, kind: String },
+    Other,
+}
+
+pub fn upload_kind(name: &str) -> UploadKind {
+    if name.eq_ignore_ascii_case("Luke_U_idfile.bin") { return UploadKind::IdFile; }
+    let stem = name.strip_suffix(".dat").or_else(|| name.strip_suffix(".DAT"));
+    if let Some(stem) = stem {
+        for p in ["CyA", "CyM"] {
+            if let Some(rest) = stem.strip_prefix(p) {
+                if rest.len() > 8 && rest[..8].chars().all(|c| c.is_ascii_hexdigit()) {
+                    return UploadKind::CarrierData { prefix: p.into(), kind: rest[8..].into() };
+                }
+            }
+        }
+    }
+    UploadKind::Other
+}
+
+fn carrier_kind_text(k: &str) -> &'static str {
+    match k {
+        "Aj" => "carrier adjustment data [ESTIMATE from the name 'Aj']",
+        "Err" => "carrier error log / counters [ESTIMATE from the name 'Err']",
+        "Run" => "carrier run data [ESTIMATE from the name 'Run']",
+        _ => "role UNKNOWN",
+    }
+}
+
+/// Summary of an uploaded file, chosen by file name: the ID-file checks (7112 bytes, ID-file header
+/// layout) only apply to `Luke_U_idfile.bin`. Before 0.2.9 every upload was summarised as an ID file,
+/// so the carrier files of the 0.2.8 run were logged as "MISMATCH" / "DIFFERENT" although they were
+/// complete and acknowledged with status 0 [DATA].
+pub fn file_summary(name: &str, b: &[u8]) -> Vec<String> {
+    match upload_kind(name) {
+        UploadKind::IdFile => idfile_summary(b),
+        UploadKind::CarrierData { prefix, kind } => {
+            let mut out = vec![];
+            let nz = b.iter().filter(|&&c| c != 0).count();
+            out.push(format!("carrier data file '{}' ({}, {}): size {} bytes (announced by the scanner; not the ID file), {} non-zero bytes, crc32 {:08x}",
+                name, prefix, carrier_kind_text(&kind), b.len(), nz, crc32(b)));
+            if b.len() >= 8 {
+                let size = u32_at(b, 0).unwrap_or(0);
+                let hdr = u16_at(b, 4).unwrap_or(0);
+                let fkind = u16_at(b, 6).unwrap_or(0);
+                let label: String = b[8..b.len().min(16)].iter().take_while(|&&c| c != 0).map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '?' }).collect();
+                out.push(format!("carrier file header [CODE fw Cy_Cmn_FilIniFilData: +0 u32 size, +4 u16 0x20, +6 u16 file kind]: size {size:#x} ({}), header size {hdr:#x}, kind {fkind:#06x}, label '{label}'",
+                    if size as usize == b.len() { "= file size" } else { "differs from file size" }));
+            }
+            out
+        }
+        UploadKind::Other => {
+            let nz = b.iter().filter(|&&c| c != 0).count();
+            vec![format!("file '{}': size {} bytes (unknown file type; not the ID file), {} non-zero bytes, crc32 {:08x}", name, b.len(), nz, crc32(b))]
+        }
+    }
+}
+
+/// Whether the PWRON id-bytes cross-check applies (only the ID file starts with those bytes).
+pub fn is_idfile_name(name: &str) -> bool { upload_kind(name) == UploadKind::IdFile }
+
 #[cfg(test)]
 mod tests {
     use super::*;

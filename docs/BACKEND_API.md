@@ -80,3 +80,11 @@ All mechanical; no frontend change is required for the existing buttons.
 | 3. Carrier gate & frame crop | **Partly known** | Carrier type comes from the carrier block (§3.12) [CODE]. 135 AFC feed lengths = 0x3440 (full/half, 3810/1940) [CODE + DATA]. Mask / registration / advance-nudge commands: UNKNOWN. |
 | 4. IR dust removal & honeycomb | **Host-side only** | The image block has 4 planes (IR + 3) in the packed 10-bit format; honeycomb ("chidori") interpolation is done on the PC by SCcore.dll [CODE]. No scanner command is involved [ESTIMATE]. |
 | 5. Film channels & base density | **Indication known, layout partly** | 0xb114 FIRST_BASEDENSITY, 0x2c bytes, u32×10 @4, is the roll base density [ESTIMATE meaning]. Film-channel selection on the wire: UNKNOWN. spektrafilm presets are host-side. |
+
+## 6. 0.2.9: after the first successful carrier power-on (hardware, 0.2.8 run)
+
+- **S7a2 outcome:** OK when the carrier answered the power-on, even though the 0x7493 block still shows "type 0 / not initialised". That reply is masked until the carrier finishes initialising, which happens during INITIALIZE [CODE + DATA, PROTOCOL §3.14]. PARTIAL now means the reply was missing, all zero, or showed a link error. The UI should show carrier readiness from **S7c** (`PrepareReport::readiness`), not from the S7a2 detail.
+- `CarrierStatus::answered_before_carrier_init()` is new. `ready()` is unchanged.
+- The bridge's carrier snapshot takes the latest block in `state_history`. The masked 0x7493 comes before the 0xb105 blocks sent during INITIALIZE, so after `prepare` the snapshot shows the identified carrier. No bridge change was needed.
+- UPLOAD log summaries no longer report carrier data files (`CyA…Aj.dat`, `CyA…Err.dat`) as ID-file "MISMATCH".
+- Prescan: `prescan_roll` / `scan --allow-hw --prescan` is allowed once S7c reports the carrier ready. Film must be loaded for a meaningful prescan [ESTIMATE].
