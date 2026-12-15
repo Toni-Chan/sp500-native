@@ -156,6 +156,9 @@ pub struct QuickScanConfig {
     /// RGB+IR planes before Mode 2 `doCompose`. Automatically skipped for `FilmType::BwNeg` (silver B&W is
     /// IR-opaque). Default `IrScratchStrength::Normal`.
     pub ir_scratch: packed::IrScratchStrength,
+    /// 0.2.23: Phase B Frontier color, tone, scene light-weighting, Hyper-Tone, Hyper-Sharpness,
+    /// monotone, and orientation controls (host-side only; identical on prescan & fine scan).
+    pub frontier: crate::render::FrontierParams,
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
@@ -164,7 +167,8 @@ impl Default for QuickScanConfig {
                eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
                exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true,
-               auto_lightexp: true, ir_scratch: packed::IrScratchStrength::Normal }
+               auto_lightexp: true, ir_scratch: packed::IrScratchStrength::Normal,
+               frontier: crate::render::FrontierParams::default() }
     }
 }
 

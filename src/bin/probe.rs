@@ -97,6 +97,21 @@ OPTIONS:
   --mode 0|1|2|3 (FINESCAN mode bit, default 1)  --film neg|pos|bw  --eject
   --ir off|low|normal|high   IR dust & scratch removal strength (default normal; auto-off for bw)
   --no-auto-exp              disable per-frame FineKoryo LED exposure in 0x3110 & PreFine LUT reconciliation
+  --scene normal|cloudy|backlight|strobe   Frontier light-weighting / subject metering preset (default normal)
+  --tone standard|all-soft|soft|hard|all-hard|highlight-soft|highlight-hard|shadow-soft|shadow-hard|rp
+  --highlight <-10..10>      manual highlight contrast/rolloff (negative = recover/soft, default 0)
+  --shadow <-10..10>         manual shadow contrast/lift (negative = lift shadows, default 0)
+  --hypertone auto|off|low|normal|high     Image Intelligence local shadow/highlight recovery (default auto)
+  --sharpness <-3..3>        luminance-only Hyper-Sharpness (Frontier Low3..Normal(0)..High3; -3 = off)
+  --grain-suppress <0..3>    Hyper-Sharpness film-grain deadzone (default 2)
+  --saturation <-9..9>       Frontier VividLevel saturation adjustment (default 0)
+  --over-under off|low|normal|high         automatic over/under-exposure recovery (default normal)
+  --awb-high                 high AWB neutralization for mixed tungsten/fluorescent lighting
+  --no-skin-weight           disable skin-tone exposure weighting and warm skin rolloff
+  --channel fuji|kodak|standard|slide|bw   Frontier film channel color palette (default fuji)
+  --monotone off|bw|sepia1|sepia2|C,M,Y    monotone / sepia / custom CMY (-99..99) toning
+  --rotate 0|90|180|270      lossless clockwise image rotation (default 0)
+  --cmyd <C,M,Y,D>           operator Frontier C/M/Y/D keys in -10..10 (e.g. 0,0,0,-1)
   --prescan-kind first-then-normal|normal|fast   which prescan request (default first-then-normal)
   --exp-intake 3112     experiment: after 0x311b send 0xb138 then FIRST_PRESCAN 0x3112 (+4 = 1) instead of 0x310c
   --geom <xsize,ysize,dummy,planes>   image geometry override for decoding blocks
@@ -108,7 +123,8 @@ struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<Pa
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
               no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool,
               prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, loop_rolls: bool,
-              ir: packed::IrScratchStrength, no_auto_exp: bool }
+              ir: packed::IrScratchStrength, no_auto_exp: bool,
+              frontier: sp500_core::render::FrontierParams, adjust: sp500_core::render::Adjust }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
@@ -117,7 +133,8 @@ fn parse() -> Result<Args, String> {
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
                        no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false,
                        prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, loop_rolls: false,
-                       ir: packed::IrScratchStrength::Normal, no_auto_exp: false };
+                       ir: packed::IrScratchStrength::Normal, no_auto_exp: false,
+                       frontier: sp500_core::render::FrontierParams::default(), adjust: sp500_core::render::Adjust::default() };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -138,6 +155,25 @@ fn parse() -> Result<Args, String> {
             "--ir" => {
                 let s = val("--ir")?;
                 a.ir = packed::IrScratchStrength::from_str_opt(&s).ok_or_else(|| format!("unknown --ir strength {s} (use off|low|normal|high)"))?;
+            }
+            "--scene" => a.frontier.scene = sp500_core::render::SceneMode::parse(&val("--scene")?)?,
+            "--tone" => a.frontier.tone = sp500_core::render::TonePreset::parse(&val("--tone")?)?,
+            "--highlight" => a.frontier.highlight = val("--highlight")?.parse::<i32>().map_err(|_| "bad --highlight")?.clamp(-10, 10) as i8,
+            "--shadow" => a.frontier.shadow = val("--shadow")?.parse::<i32>().map_err(|_| "bad --shadow")?.clamp(-10, 10) as i8,
+            "--hypertone" => a.frontier.hypertone = sp500_core::render::HypertoneLevel::parse(&val("--hypertone")?)?,
+            "--sharpness" => a.frontier.sharpness = val("--sharpness")?.parse::<i32>().map_err(|_| "bad --sharpness")?.clamp(-3, 3) as i8,
+            "--grain-suppress" => a.frontier.grain_suppress = val("--grain-suppress")?.parse::<u8>().map_err(|_| "bad --grain-suppress")?.min(3),
+            "--saturation" => a.frontier.saturation = val("--saturation")?.parse::<i32>().map_err(|_| "bad --saturation")?.clamp(-9, 9) as i8,
+            "--over-under" => a.frontier.over_under = sp500_core::render::ExposureCorrection::parse(&val("--over-under")?)?,
+            "--awb-high" => a.frontier.awb_high = true,
+            "--no-skin-weight" => a.frontier.skin_weight = false,
+            "--channel" => a.frontier.film_channel = sp500_core::render::FilmChannel::parse(&val("--channel")?)?,
+            "--monotone" => a.frontier.monotone = sp500_core::render::MonotoneMode::parse(&val("--monotone")?)?,
+            "--rotate" => a.frontier.orientation = sp500_core::render::Orientation::from_degrees(val("--rotate")?.parse().map_err(|_| "bad --rotate")?)?,
+            "--cmyd" => {
+                let v: Vec<i32> = val("--cmyd")?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if v.len() != 4 { return Err("--cmyd needs C,M,Y,D (4 integers in -10..10)".into()); }
+                a.adjust = sp500_core::render::Adjust::new(v[0], v[1], v[2], v[3]);
             }
             "--loop" => { a.loop_rolls = true; a.eject = true; }
             // 0.2.15 experiment: intake with 0xb138 + FIRST_PRESCAN_EXECUTION 0x3112 instead of 0x310c
@@ -271,8 +307,8 @@ fn main() {
         if let Err(e) = std::fs::create_dir_all(&out_dir) { eprintln!("cannot create {}: {e}", out_dir.display()); std::process::exit(1); }
         let stem_name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rerender".into());
         let stem = out_dir.join(&stem_name);
-        let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, out_dir, ..Default::default() };
-        match sp500_core::export::write_frame(&frame, &cfg, &stem, &pi, 1, sp500_core::render::Adjust::default()) {
+        let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, out_dir, frontier: a.frontier, ..Default::default() };
+        match sp500_core::export::write_frame(&frame, &cfg, &stem, &pi, 1, a.adjust) {
             Ok(paths) => { for p in paths { println!("wrote {}", p.display()); } }
             Err(e) => { eprintln!("render failed: {e}"); std::process::exit(1); }
         }
@@ -379,7 +415,7 @@ fn main() {
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
                                      carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake,
                                      rtscan_intake: !a.no_rtscan, s2_mode_init: !a.no_s2_mode, af_before_finescan: !a.no_af,
-                                     auto_lightexp: !a.no_auto_exp, ir_scratch: a.ir, ..Default::default() };
+                                     auto_lightexp: !a.no_auto_exp, ir_scratch: a.ir, frontier: a.frontier, ..Default::default() };
     let init_serial = init_params.as_ref().map(|f| f.serial);
     let arming = controller::Arming { allow_hw: policy.allow_hw, start_app: policy.allow_boot };
     let mut ctl = controller::ScannerController::new(Scanner::new(client), arming);

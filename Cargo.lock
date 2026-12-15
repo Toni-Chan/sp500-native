@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "sp500-core"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "chrono",
  "eframe",
