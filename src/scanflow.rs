@@ -148,6 +148,14 @@ pub struct QuickScanConfig {
     /// 0.2.17: send `0x3106 AF_EXECUTION` on the last prescanned frame right before reverse-order `0x3110`
     /// fine scans (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycle 11 #185) [DATA + CODE ScanMain 0x41e66a].
     pub af_before_finescan: bool,
+    /// 0.2.22: compute per-frame `FineKoryo` LED exposure (`LightexpR/G/B` in `0x3110 +0x28/+0x2c/+0x30`)
+    /// from each frame's 241x384 prescan and apply `PreFineLut` 10-bit reconciliation after fine scan
+    /// [CODE ExpCorrUtil.dll + DATA vmware_recovery.log]. Default true.
+    pub auto_lightexp: bool,
+    /// 0.2.22: clean-room IR dust & scratch removal strength (`SCcore!doScratch` equivalent) run on aligned
+    /// RGB+IR planes before Mode 2 `doCompose`. Automatically skipped for `FilmType::BwNeg` (silver B&W is
+    /// IR-opaque). Default `IrScratchStrength::Normal`.
+    pub ir_scratch: packed::IrScratchStrength,
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
@@ -155,7 +163,8 @@ impl Default for QuickScanConfig {
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
                eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
-               exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true }
+               exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true,
+               auto_lightexp: true, ir_scratch: packed::IrScratchStrength::Normal }
     }
 }
 
@@ -215,7 +224,14 @@ impl FrameState {
 }
 
 #[derive(Debug, Clone)]
-pub struct FrameSlot { pub state: FrameState, pub adjust: Adjust, pub outputs: Vec<PathBuf>, pub error: Option<String> }
+pub struct FrameSlot {
+    pub state: FrameState,
+    pub adjust: Adjust,
+    pub outputs: Vec<PathBuf>,
+    pub error: Option<String>,
+    /// Per-frame prescan exposure & histogram anchor signature (`FineKoryo` -> `0x3110` + `PreFineLut`).
+    pub prescan_sig: Option<crate::expcorr::PrescanSignature>,
+}
 
 /// Shared roll state between the operator side (GUI/CLI) and the fine-scan worker.
 #[derive(Debug)]
@@ -232,7 +248,7 @@ pub struct Pipeline {
 pub type Shared = Arc<(Mutex<Pipeline>, Condvar)>;
 
 pub fn new_pipeline(n: u32) -> Shared {
-    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), outputs: vec![], error: None }).collect();
+    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), outputs: vec![], error: None, prescan_sig: None }).collect();
     Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false }), Condvar::new()))
 }
 
@@ -279,29 +295,49 @@ pub struct Block {
     pub tag: u32,
     /// Real hardware prescan wire format (interleaved u16 LE 10-bit RGB, no header; e.g. 241x384 = 555,264 B) [DATA].
     pub raw_rgb16: Option<(usize, usize)>,
-    /// Real hardware fine-scan CCD `(w, h)` for 4-plane 3x10-bit packed honeycomb (`chidori_1plane` -> `(w-1)x(2h-1)`) [CODE].
+    /// Real hardware fine-scan CCD `(w, h)` for 4-plane 3x10-bit packed honeycomb (`Mode 0/1/2/3`) [CODE].
     pub finescan_ccd: Option<(usize, usize)>,
+    /// Fine-scan mode (`0..=3`) used when capturing this block (selects 1/2/4-shot honeycomb decode).
+    pub finescan_mode: Option<u32>,
+    /// Area A ("Rectify") bytes pulled from `0x7110` alongside Area B (Image).
+    pub rectify_bytes: Option<Vec<u8>>,
 }
 
 impl Block {
     /// Decode the block into a 10-bit `Frame10`, trying:
-    /// 1. Real-hardware fine-scan 4-plane 3x10-bit honeycomb (`finescan_ccd`) [CODE ScanMain + SCcore.dll],
+    /// 1. Real-hardware fine-scan 4-plane 3x10-bit honeycomb (`finescan_ccd`, Mode 0/1/2/3) [CODE ScanMain + SCcore.dll],
     /// 2. Explicit packed 3x10-bit (`geom`: mock or `--geom`),
     /// 3. Raw interleaved 16-bit LE 10-bit RGB (`raw_rgb16` or exact 241x384 prescan byte length) [DATA].
     pub fn decode_frame(&self) -> Option<Frame10> {
+        self.decode_frame_with_ir(packed::IrScratchStrength::Off).map(|(f, _)| f)
+    }
+
+    /// Decode the block with optional IR dust & scratch removal (`SCcore!doScratch` equivalent run on
+    /// aligned RGB+IR planes before Mode 2 `compose_2plane`).
+    pub fn decode_frame_with_ir(&self, ir_strength: packed::IrScratchStrength) -> Option<(Frame10, packed::IrCleanStats)> {
         if let Some((w, h)) = self.finescan_ccd {
-            if let Ok(f) = packed::unpack_finescan_shot0(&self.bytes, w, h, true) { return Some(f); }
+            let mode = self.finescan_mode.unwrap_or(0);
+            if let Ok(res) = packed::unpack_finescan(&self.bytes, w, h, mode, ir_strength, true) {
+                return Some(res);
+            }
         }
         if let Some(pi) = self.geom {
-            if let Ok(f) = packed::unpack(&self.bytes, &pi, true) { return Some(f); }
+            if let Ok(mut f) = packed::unpack(&self.bytes, &pi, true) {
+                let st = packed::remove_dust_ir(&mut f, ir_strength);
+                return Some((f, st));
+            }
         }
         if let Some((w, h)) = self.raw_rgb16 {
             if self.bytes.len() == w * h * 6 {
-                if let Ok(f) = packed::unpack_u16le_rgb(&self.bytes, w, h) { return Some(f); }
+                if let Ok(f) = packed::unpack_u16le_rgb(&self.bytes, w, h) {
+                    return Some((f, packed::IrCleanStats::default()));
+                }
             }
         }
         if self.bytes.len() == crate::payload::prescan::DEFAULT_BYTES {
-            return packed::unpack_u16le_rgb(&self.bytes, crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT).ok();
+            return packed::unpack_u16le_rgb(&self.bytes, crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT)
+                .ok()
+                .map(|f| (f, packed::IrCleanStats::default()));
         }
         None
     }
@@ -1099,14 +1135,22 @@ impl<T: Transport> Scanner<T> {
     /// 0.2.17: builds the ScanMain-verified 100-byte 135 full-frame payload (`finescan::s2_135`) unless
     /// `--payload-file` overrides `0x3110` or `cfg.s2_mode_init` is false [CODE ScanMain 0x434be0].
     pub fn finescan(&mut self, cfg: &QuickScanConfig, frame: u32) -> Result<Edb> {
+        self.finescan_with_exp(cfg, frame, crate::expcorr::FineExposure::ZERO)
+    }
+
+    /// 0.2.22: send `FINESCAN_EXECUTION 0x3110` with per-frame `FineKoryo` LED exposure (`LightexpR/G/B`
+    /// at `+0x28/+0x2c/+0x30`) and Digital ICE flag (`+0x44/+0x48`) [DATA vmware_recovery.log + CODE ScanMain].
+    pub fn finescan_with_exp(&mut self, cfg: &QuickScanConfig, frame: u32, lightexp: crate::expcorr::FineExposure) -> Result<Edb> {
         let p = if !cfg.payloads.contains_key(&ec::FINESCAN_EXECUTION) && cfg.s2_mode_init {
-            let p = finescan::s2_135(frame, cfg.resolution as u32);
+            let ice_flag = if cfg.film != FilmType::BwNeg && cfg.ir_scratch != packed::IrScratchStrength::Off { 1 } else { 0 };
+            let p = finescan::s2_135_with_exp(frame, cfg.resolution as u32, lightexp.as_array(), ice_flag);
             let (cw, ch) = finescan::ccd_dims_from_payload(&p).unwrap_or((finescan::DEFAULT_CCD_W as usize, finescan::DEFAULT_CCD_H as usize));
             let (ow, oh) = finescan::output_dims(cfg.resolution as u32, cw as u32, ch as u32);
             self.c.log.note(format!(
-                "FINESCAN_EXECUTION 0x3110 frame {frame} mode {} (shots {}, flags {:#06x}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mode {} (shots {}, flags {:#06x}, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
                 cfg.resolution as u32, finescan::shots_for_mode(cfg.resolution as u32),
-                cfg.resolution.bit() | 0x0f, cw, ch, finescan::DEFAULT_CCD_X0, finescan::DEFAULT_CCD_Y0, ow, oh, finescan::DEFAULT_MAGNI
+                cfg.resolution.bit() | 0x0f, lightexp.r, lightexp.g, lightexp.b, ice_flag,
+                cw, ch, finescan::DEFAULT_CCD_X0, finescan::DEFAULT_CCD_Y0, ow, oh, finescan::DEFAULT_MAGNI
             ));
             p
         } else {
@@ -1200,14 +1244,14 @@ impl<T: Transport> Scanner<T> {
             let mut bytes = vec![];
             for i in 0..n { bytes.extend(self.pull_tagged(a.tag, a.size, n, i, timeout_ms)?); }
             let geom = cfg.geom_override.or(pgeom_from(&info.payload)).filter(|pi| bytes.len() >= pi.total_bytes());
-            return Ok(Block { bytes, geom, tag: a.tag, raw_rgb16, finescan_ccd: None });
+            return Ok(Block { bytes, geom, tag: a.tag, raw_rgb16, finescan_ccd: None, finescan_mode: None, rectify_bytes: None });
         }
         let g = geom_from(&info.payload);
         let tag = g.map(|x| x.1).unwrap_or(0);
         let size = g.map(|x| x.0.total_bytes() as u32).unwrap_or(0); // [ESTIMATE] block size = packed frame size
         let bytes = self.pull_block_sized(tag, size, timeout_ms)?;
         let geom = cfg.geom_override.or(g.map(|x| x.0)).filter(|pi| bytes.len() >= pi.total_bytes());
-        Ok(Block { bytes, geom, tag, raw_rgb16: None, finescan_ccd: None })
+        Ok(Block { bytes, geom, tag, raw_rgb16: None, finescan_ccd: None, finescan_mode: None, rectify_bytes: None })
     }
 
     /// 0.2.17: fetch a fine-scan `0x7110 FINESCAN_EXECUTION_RES` reply [CODE ScanMain 0x433880 + Ez2DtmApp 0x401bd0].
@@ -1229,13 +1273,15 @@ impl<T: Transport> Scanner<T> {
                     bytes.extend(self.pull_tagged(fs.image.tag, fs.image.size, n, i, timeout_ms)?);
                 }
                 // 2. Pull & release Area A (Rectify) so firmware CMM buffer is freed [CODE ScanMain 0x4343ff]
+                let mut rectify_bytes = None;
                 if fs.rectify.plausible() {
                     let nr = fs.rectify.nblocks.max(1);
-                    let mut rect_bytes = 0usize;
+                    let mut rbuf = Vec::with_capacity((fs.rectify.size as usize).saturating_mul(nr as usize));
                     for i in 0..nr {
-                        rect_bytes += self.pull_tagged(fs.rectify.tag, fs.rectify.size, nr, i, timeout_ms)?.len();
+                        rbuf.extend(self.pull_tagged(fs.rectify.tag, fs.rectify.size, nr, i, timeout_ms)?);
                     }
-                    self.c.log.note(format!("finescan area A (Rectify): pulled & released {rect_bytes} byte(s) (tag {:#010x})", fs.rectify.tag));
+                    self.c.log.note(format!("finescan area A (Rectify): pulled & released {} byte(s) (tag {:#010x})", rbuf.len(), fs.rectify.tag));
+                    rectify_bytes = Some(rbuf);
                 }
                 let geom = cfg.geom_override.filter(|pi| bytes.len() >= pi.total_bytes());
                 let finescan_ccd = if geom.is_some() {
@@ -1246,7 +1292,15 @@ impl<T: Transport> Scanner<T> {
                         bytes.len() >= pi.total_bytes()
                     })
                 };
-                return Ok(Block { bytes, geom, tag: fs.image.tag, raw_rgb16: None, finescan_ccd });
+                return Ok(Block {
+                    bytes,
+                    geom,
+                    tag: fs.image.tag,
+                    raw_rgb16: None,
+                    finescan_ccd,
+                    finescan_mode: Some(cfg.resolution as u32),
+                    rectify_bytes,
+                });
             }
         }
         self.fetch_with_dims(info, cfg, None, timeout_ms)
@@ -1320,19 +1374,33 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         let (m, _) = &**sh;
         let mut g = m.lock().unwrap();
         // pipeline sized to the frames found; slots beyond them (if the UI pre-created some) are marked Done
-        while g.frames.len() < got.len() { g.frames.push(FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), outputs: vec![], error: None }); }
+        while g.frames.len() < got.len() { g.frames.push(FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), outputs: vec![], error: None, prescan_sig: None }); }
         // slots the UI pre-created beyond the frames found are dropped, so the reverse fine scans start at
         // the last frame actually found
         if got.len() < g.frames.len() { g.frames.truncate(got.len()); }
     }
     for (i, (_ind, pre)) in got.into_iter().enumerate() {
         let frame = i as u32 + 1;
-        match pre.decode_frame() {
-            Some(img) => emit(Event::Prescan { frame, img }),
-            None => emit(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len()))),
-        }
+        let sig = match pre.decode_frame() {
+            Some(img) => {
+                let sig = crate::expcorr::compute_fine_exposure(&img);
+                s.c.log.note(format!(
+                    "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?})",
+                    sig.lightexp.r, sig.lightexp.g, sig.lightexp.b, sig.p_min, sig.p_ave
+                ));
+                emit(Event::Prescan { frame, img });
+                Some(sig)
+            }
+            None => {
+                emit(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len())));
+                None
+            }
+        };
         let (m, _) = &**sh;
-        m.lock().unwrap().frames[frame as usize - 1].state = FrameState::Prescanned;
+        let mut g = m.lock().unwrap();
+        let slot = &mut g.frames[frame as usize - 1];
+        slot.state = FrameState::Prescanned;
+        slot.prescan_sig = sig;
     }
     if found == 0 { emit(Event::Warn("No prescan frame was received".into())); }
     else if found != cfg.frames { emit(Event::Step(format!("{found} frame(s) found on the roll (the configured frame count was {})", cfg.frames))); }
@@ -1393,7 +1461,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     for frame in (1..=n_frames).rev() {
         // wait until this frame is confirmed
         let mut announced = false;
-        let adjust = {
+        let (adjust, prescan_sig) = {
             let mut g = m.lock().unwrap();
             loop {
                 if g.cancel { g.finished = true; emit(Event::Warn("Cancelled".into())); return Ok(saved); }
@@ -1404,17 +1472,39 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             g.waiting_for = None;
             g.scanning = Some(frame);
             g.frames[frame as usize - 1].state = FrameState::Scanning;
-            g.frames[frame as usize - 1].adjust
+            (g.frames[frame as usize - 1].adjust, g.frames[frame as usize - 1].prescan_sig.clone())
         };
+        let lightexp = if cfg.auto_lightexp {
+            prescan_sig.as_ref().map(|sig| sig.lightexp).unwrap_or(crate::expcorr::FineExposure::ZERO)
+        } else {
+            crate::expcorr::FineExposure::ZERO
+        };
+        let eff_ir = if cfg.film == FilmType::BwNeg { packed::IrScratchStrength::Off } else { cfg.ir_scratch };
         emit(Event::FineStart { frame });
-        emit(Event::Step(format!("Fine scan frame {frame} ({}), reverse order", cfg.resolution.label())));
+        emit(Event::Step(format!(
+            "Fine scan frame {frame} ({}), reverse order (Lightexp R={} G={} B={}, IR {})",
+            cfg.resolution.label(), lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
+        )));
         let res = (|| -> Result<Vec<PathBuf>> {
-            let r = s.finescan(cfg, frame)?;
+            let r = s.finescan_with_exp(cfg, frame, lightexp)?;
             let blk = s.fetch_finescan(&r, cfg, ccd_dims, 300_000)?;
             let stem = output_stem(&cfg.out_dir, &cfg.roll, &date, frame, cfg.format.ext());
-            match blk.decode_frame() {
-                Some(f) => {
-                    let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: 3 });
+            match blk.decode_frame_with_ir(eff_ir) {
+                Some((mut f, ir_stats)) => {
+                    if eff_ir != packed::IrScratchStrength::Off {
+                        s.c.log.note(format!(
+                            "Frame {frame} IR dust/scratch ({}): cleaned {} / {} px ({:.3}%)",
+                            eff_ir.label(), ir_stats.detected_pixels, ir_stats.total_pixels, ir_stats.fraction_pct
+                        ));
+                    }
+                    if cfg.auto_lightexp && !lightexp.is_zero() {
+                        if let Some(ref sig) = prescan_sig {
+                            let lut = crate::expcorr::PreFineLut::fit(&f, sig);
+                            s.c.log.note(format!("Frame {frame} {}", lut.summary()));
+                            lut.apply(&mut f);
+                        }
+                    }
+                    let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } });
                     let mut paths = export::write_frame(&f, cfg, &stem, &pi, frame, adjust).map_err(Error::Io)?;
                     if cfg.also_raw && blk.finescan_ccd.is_some() {
                         let raw_bin = stem.with_extension("bin");

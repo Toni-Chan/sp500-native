@@ -120,12 +120,20 @@ impl FineScanReply {
     /// True when the reply carries a real-hardware Image TagArea B at `+0x2c` (vs legacy mock `geom` offsets).
     pub fn has_tag_areas(&self) -> bool { self.image.plausible() }
 
+    /// Hardware LED exposure readback `[R, G, B]` echoed in `0x7110` (`+0x28, +0x24, +0x20` = `Lightexp - 97`)
+    /// [DATA vmware_recovery.log]. Note wire order in TagArea is B, G, R (`h68, h64, h60`).
+    pub fn exposure_readback_rgb(&self) -> [i32; 3] {
+        [self.image.h60 as i32, self.image.h64 as i32, self.image.h68 as i32]
+    }
+
     pub fn describe(&self) -> String {
+        let exp = self.exposure_readback_rgb();
         format!(
-            "FINESCAN_EXECUTION_RES 0x7110 status {} ({}), frame {}, w08 {:#x}, w48 {:#x}; area A (Rectify): {}; area B (Image): {}",
+            "FINESCAN_EXECUTION_RES 0x7110 status {} ({}), frame {}, exp_rgb [{}, {}, {}], w08 {:#x}, w48 {:#x}; area A (Rectify): {}; area B (Image): {}",
             self.status,
             if self.status == 0 { "OK" } else { "error" },
             self.frame,
+            exp[0], exp[1], exp[2],
             self.w08,
             self.w48,
             self.rectify.describe(),

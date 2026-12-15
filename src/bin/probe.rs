@@ -95,6 +95,8 @@ OPTIONS:
   --out <dir> (default ./scans)  --roll <name>  --frames <n> (default 6)
   --format jpg|tif|png (default jpg)  --quality <1-100> (default 92)  --raw
   --mode 0|1|2|3 (FINESCAN mode bit, default 1)  --film neg|pos|bw  --eject
+  --ir off|low|normal|high   IR dust & scratch removal strength (default normal; auto-off for bw)
+  --no-auto-exp              disable per-frame FineKoryo LED exposure in 0x3110 & PreFine LUT reconciliation
   --prescan-kind first-then-normal|normal|fast   which prescan request (default first-then-normal)
   --exp-intake 3112     experiment: after 0x311b send 0xb138 then FIRST_PRESCAN 0x3112 (+4 = 1) instead of 0x310c
   --geom <xsize,ysize,dummy,planes>   image geometry override for decoding blocks
@@ -105,7 +107,8 @@ struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<Pa
               quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
               no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool,
-              prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, loop_rolls: bool }
+              prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, loop_rolls: bool,
+              ir: packed::IrScratchStrength, no_auto_exp: bool }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
@@ -113,7 +116,8 @@ fn parse() -> Result<Args, String> {
                        quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
                        no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false,
-                       prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, loop_rolls: false };
+                       prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, loop_rolls: false,
+                       ir: packed::IrScratchStrength::Normal, no_auto_exp: false };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -130,6 +134,11 @@ fn parse() -> Result<Args, String> {
             "--no-rtscan" => a.no_rtscan = true,
             "--no-s2-mode" => a.no_s2_mode = true,
             "--no-af" => a.no_af = true,
+            "--no-auto-exp" => a.no_auto_exp = true,
+            "--ir" => {
+                let s = val("--ir")?;
+                a.ir = packed::IrScratchStrength::from_str_opt(&s).ok_or_else(|| format!("unknown --ir strength {s} (use off|low|normal|high)"))?;
+            }
             "--loop" => { a.loop_rolls = true; a.eject = true; }
             // 0.2.15 experiment: intake with 0xb138 + FIRST_PRESCAN_EXECUTION 0x3112 instead of 0x310c
             "--exp-intake" => a.exp_intake = match val("--exp-intake")?.as_str() { "3112" => true, f => return Err(format!("unknown --exp-intake value {f} (only 3112)")) },
@@ -233,8 +242,28 @@ fn main() {
             (fr, pi)
         } else {
             let (cw, ch) = a.geom.map(|g| (g.xsize, g.ysize)).unwrap_or((1752, 1300));
-            let fr = packed::unpack_finescan_shot0(&bytes, cw, ch, true)
-                .unwrap_or_else(|e| { eprintln!("finescan decode ({cw}x{ch}) failed: {e:?}"); std::process::exit(1); });
+            let shot_bytes = packed::PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 }.total_bytes();
+            let avail_shots = if shot_bytes > 0 { bytes.len() / shot_bytes } else { 1 };
+            let auto_mode = if std::env::args().any(|x| x == "--mode") {
+                a.mode as u32
+            } else if avail_shots >= 4 {
+                2
+            } else if avail_shots >= 2 {
+                1
+            } else {
+                0
+            };
+            let eff_ir = if a.film == FilmType::BwNeg { packed::IrScratchStrength::Off } else { a.ir };
+            let (fr, ir_stats) = packed::unpack_finescan(&bytes, cw, ch, auto_mode, eff_ir, true)
+                .unwrap_or_else(|e| { eprintln!("finescan decode ({cw}x{ch}, mode {auto_mode}) failed: {e:?}"); std::process::exit(1); });
+            if eff_ir != packed::IrScratchStrength::Off {
+                println!(
+                    "decoded mode {auto_mode} ({avail_shots} shot(s)) -> {}x{}, IR dust/scratch ({}): cleaned {} / {} px ({:.3}%)",
+                    fr.w, fr.h, eff_ir.label(), ir_stats.detected_pixels, ir_stats.total_pixels, ir_stats.fraction_pct
+                );
+            } else {
+                println!("decoded mode {auto_mode} ({avail_shots} shot(s)) -> {}x{} (IR dust removal off)", fr.w, fr.h);
+            }
             let pi = packed::PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 };
             (fr, pi)
         };
@@ -349,7 +378,8 @@ fn main() {
                                      roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
                                      carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake,
-                                     rtscan_intake: !a.no_rtscan, s2_mode_init: !a.no_s2_mode, af_before_finescan: !a.no_af, ..Default::default() };
+                                     rtscan_intake: !a.no_rtscan, s2_mode_init: !a.no_s2_mode, af_before_finescan: !a.no_af,
+                                     auto_lightexp: !a.no_auto_exp, ir_scratch: a.ir, ..Default::default() };
     let init_serial = init_params.as_ref().map(|f| f.serial);
     let arming = controller::Arming { allow_hw: policy.allow_hw, start_app: policy.allow_boot };
     let mut ctl = controller::ScannerController::new(Scanner::new(client), arming);

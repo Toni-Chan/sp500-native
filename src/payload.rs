@@ -69,8 +69,14 @@ pub mod finescan {
     pub const CCD_H: usize = 0x20;
     /// Scan kind selector `1/2/3` -> fw DAT_0031a3aa `0/1/2` (`1` = normal fine scan). [CODE]
     pub const SEL_24: usize = 0x24;
-    /// Optional crop/override parameters (4 x u32, all `0` for standard full-frame) -> fw DAT_0031bf9e..98. [CODE]
+    /// Per-frame hardware LED exposure `[LightexpR, LightexpG, LightexpB, LightexpIR]` in `0.001 D` (`0..=4000`),
+    /// computed from the prescan by `ExpCorrUtil::_FineKoryoUtil` -> fw DAT_0031bf9e..98
+    /// [DATA vmware_recovery.log + CODE ScanMain 0x434c8b..0x434cb5].
     pub const RECT_B: usize = 0x28;
+    pub const LIGHTEXP_R: usize = 0x28;
+    pub const LIGHTEXP_G: usize = 0x2c;
+    pub const LIGHTEXP_B: usize = 0x30;
+    pub const LIGHTEXP_IR: usize = 0x34;
     /// Hardcoded `0` (`[edi+0x4c]`). [CODE ScanMain 0x45935d]
     pub const F38: usize = 0x38;
     /// Per-frame AF trigger flag (`0` after post-prescan `0x3106` AF, `1` to re-AF). [CODE ScanMain 0x434cd1]
@@ -120,8 +126,15 @@ pub mod finescan {
     }
 
     /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload for a 135 full-frame scan matching
-    /// `ScanMain` `0x434be0` / `0x458b70` / `0x45bb60` / `0x45bc10` [CODE].
+    /// `ScanMain` `0x434be0` / `0x458b70` / `0x45bb60` / `0x45bc10` [CODE], with zeroed LED exposure.
     pub fn s2_135(frame: u32, mode: u32) -> Vec<u8> {
+        s2_135_with_exp(frame, mode, [0, 0, 0], 0)
+    }
+
+    /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload with per-frame `FineKoryo` hardware
+    /// LED exposure `[LightexpR, LightexpG, LightexpB]` (`0..=4000` in `0.001 D`) and Digital ICE mode
+    /// (`0` = off, `1` = on) [DATA vmware_recovery.log + CODE ScanMain 0x434be0].
+    pub fn s2_135_with_exp(frame: u32, mode: u32, lightexp_rgb: [u32; 3], ice_mode: u32) -> Vec<u8> {
         let mode_bit: u32 = match mode { 0 => 0x0400, 1 => 0x0800, 2 => 0x1000, _ => 0x2000 };
         let mode_flags = mode_bit | 0x000f; // [CODE ScanMain 0x458f6b..0x459223]
         let (x0, y0, w, h) = (DEFAULT_CCD_X0, DEFAULT_CCD_Y0, DEFAULT_CCD_W, DEFAULT_CCD_H);
@@ -130,6 +143,7 @@ pub mod finescan {
         let cy_base = if mode == 0 { 1535.5 } else { 1536.0 }; // [CODE ScanMain 0x45bc4e / 0x45bc87]
         let cy = round_f64(cy_base - 2.0 * y0 as f64);
         let (out_w, out_h) = output_dims(mode, w, h);
+        let ice = if ice_mode > 0 { 1u32 } else { 0u32 };
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
         b.u32(1)             // +0x04 job_id
          .u32(frame)         // +0x08 frame (1..N)
@@ -140,12 +154,15 @@ pub mod finescan {
          .u32(w)             // +0x1c ccd_w
          .u32(h)             // +0x20 ccd_h
          .u32(1)             // +0x24 sel_24 (1 = normal)
-         .u32(0).u32(0).u32(0).u32(0) // +0x28..+0x34 rect_b (0 for full-frame)
+         .u32(lightexp_rgb[0].min(crate::expcorr::MAX_LIGHTEXP)) // +0x28 LightexpR
+         .u32(lightexp_rgb[1].min(crate::expcorr::MAX_LIGHTEXP)) // +0x2c LightexpG
+         .u32(lightexp_rgb[2].min(crate::expcorr::MAX_LIGHTEXP)) // +0x30 LightexpB
+         .u32(0)             // +0x34 LightexpIR (0)
          .u32(0)             // +0x38 hardcoded 0
          .u32(0)             // +0x3c per-frame AF flag (0 after 0x3106 AF)
          .u32(0)             // +0x40 offset table param (0)
-         .u32(0)             // +0x44 Digital ICE off
-         .u32(0)             // +0x48 Digital ICE secondary off
+         .u32(ice)           // +0x44 Digital ICE / scratch flag (0=off, 1=on)
+         .u32(ice)           // +0x48 Digital ICE secondary flag (0=off, 1=on)
          .i32(cx)            // +0x4c round(1023.5 - x0)
          .i32(cy)            // +0x50 round(1535.5/1536.0 - 2*y0)
          .u32(out_w)         // +0x54 out_w

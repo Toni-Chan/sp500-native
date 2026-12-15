@@ -754,8 +754,10 @@ fn real_wire_end_to_end_prescan_af_finescan_eject_releases_all_cmm_blocks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 0.2.17: default `s2_135` 100-byte 0x3110 payload is sent when no payload override is given, and `--no-af`
-/// (`af_before_finescan = false`) skips 0x3106 while keeping reverse fine scan order.
+/// 0.2.17 / 0.2.22: with `auto_lightexp = false`, the exact baseline `s2_135` 100-byte 0x3110
+/// payload is sent, and `--no-af` (`af_before_finescan = false`) skips 0x3106 while keeping
+/// reverse fine scan order. With default `auto_lightexp = true`, `0x3110` carries per-frame
+/// FineKoryo LED exposure at `+0x28..+0x30`.
 #[test]
 fn finescan_sends_verified_s2_135_payload_and_respects_no_af() {
     let _serial = serial();
@@ -767,6 +769,8 @@ fn finescan_sends_verified_s2_135_payload_and_respects_no_af() {
     cf.out_dir = dir.clone();
     cf.resolution = scanflow::Resolution::Mode0;
     cf.af_before_finescan = false;
+    cf.auto_lightexp = false;
+    cf.ir_scratch = sp500_core::packed::IrScratchStrength::Off;
     c.configure(&cf).unwrap();
     c.await_film_insert(5000, &mut |_| {}).unwrap();
     let sh = scanflow::new_pipeline(2);
@@ -779,6 +783,40 @@ fn finescan_sends_verified_s2_135_payload_and_respects_no_af() {
     assert_eq!(mock.finescan_payloads.len(), 2);
     assert_eq!(mock.finescan_payloads[0], sp500_core::payload::finescan::s2_135(2, 0));
     assert_eq!(mock.finescan_payloads[1], sp500_core::payload::finescan::s2_135(1, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn finescan_auto_lightexp_populates_0x3110_exposure_from_prescan() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film().with_frames_on_strip(2));
+    let dir = std::env::temp_dir().join(format!("sp500-autoexp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.resolution = scanflow::Resolution::Mode0;
+    cf.af_before_finescan = false;
+    assert!(cf.auto_lightexp, "auto_lightexp should default to true");
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(2);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).unwrap();
+    let sig2 = sh.0.lock().unwrap().frames[1].prescan_sig.clone().expect("frame 2 prescan_sig");
+    let sig1 = sh.0.lock().unwrap().frames[0].prescan_sig.clone().expect("frame 1 prescan_sig");
+    scanflow::confirm_all(&sh);
+    c.fine_worker(&cf, &sh, &mut |_| {}).unwrap();
+
+    let mock = &c.scanner.c.link.t;
+    assert_eq!(mock.finescan_payloads.len(), 2);
+    assert_eq!(
+        mock.finescan_payloads[0],
+        sp500_core::payload::finescan::s2_135_with_exp(2, 0, sig2.lightexp.as_array(), 1)
+    );
+    assert_eq!(
+        mock.finescan_payloads[1],
+        sp500_core::payload::finescan::s2_135_with_exp(1, 0, sig1.lightexp.as_array(), 1)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
