@@ -81,6 +81,17 @@ pub fn describe_ec(ec: u16, p: &[u8]) -> Option<String> {
         0x7101 => power_reply("PWRON", p),
         0x7102 => power_reply("INITIALIZE", p),
         0x7104 => runninglog(p),
+        0x7106 => af_exec_reply(p),
+        0x7107 => simple_status_reply("RTSCAN_EXECUTION", p),
+        0x7109 => get_rtscan_reply(p),
+        0x710a => simple_status_reply("RTSCAN_COMPLETION", p),
+        0x710c => prescan_exec_reply(p),
+        0x7110 => crate::prescan::FineScanReply::decode(p).map(|r| r.describe()).or_else(|| simple_status_reply("FINESCAN_EXECUTION", p)),
+        0x7119 => simple_status_reply("FILMEJECT", p),
+        0x711a => simple_status_reply("SCANNERCORRECT", p),
+        0x711b => simple_status_reply("FRAME_EXECUTION", p),
+        0x711d => frame_decision_reply(p),
+        0x7130 => simple_status_reply("WRT_MODE", p),
         0xb129 | 0xb12a => MsgDisplay::decode(p).map(|m| m.describe()),
         0xb105 => ind_state(p),
         0x7493 => cy_version_reply(p),
@@ -93,6 +104,54 @@ pub fn describe_ec(ec: u16, p: &[u8]) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// Generic 8-byte status reply (`src, dst, u32 status`).
+pub fn simple_status_reply(name: &str, p: &[u8]) -> Option<String> {
+    let h = RespHead::decode(p)?;
+    Some(format!("{name} reply {:04x}->{:04x}: status {} ({})", h.src, h.dst, h.status, if h.status == 0 { "OK" } else { "error" }))
+}
+
+/// 0x7106 AF_EXECUTION reply (0x0c = 12 bytes): +4 status, +8 focus value/word [CODE fw 0x6fb84].
+pub fn af_exec_reply(p: &[u8]) -> Option<String> {
+    let h = RespHead::decode(p)?;
+    let w08 = u32_at(p, 8).unwrap_or(0);
+    Some(format!("AF_EXECUTION reply {:04x}->{:04x}: status {} ({}), w08={w08:#x} ({w08})",
+        h.src, h.dst, h.status, if h.status == 0 { "OK" } else { "error" }))
+}
+
+/// 0x7109 GET_RTSCAN reply (0x24 = 36 bytes): +4 status (0=buffer ready, 1=none yet), +8 tag, +0xc nblocks,
+/// +0x10 alloc_size, +0x14 actual_size [DATA vmware.log #106, #109..#141].
+pub fn get_rtscan_reply(p: &[u8]) -> Option<String> {
+    let h = RespHead::decode(p)?;
+    if h.status != 0 {
+        return Some(format!("GET_RTSCAN reply {:04x}->{:04x}: status {} (no strip ready)", h.src, h.dst, h.status));
+    }
+    let tag = u32_at(p, 8).unwrap_or(0);
+    let nblocks = u32_at(p, 12).unwrap_or(0);
+    let alloc = u32_at(p, 16).unwrap_or(0);
+    let actual = u32_at(p, 20).unwrap_or(0);
+    Some(format!("GET_RTSCAN reply {:04x}->{:04x}: status 0, tag {tag:#010x}, blocks {nblocks}, alloc {alloc} ({alloc:#x}), actual {actual} ({actual:#x})", h.src, h.dst))
+}
+
+/// 0x711d FRAME_DECISION reply (0x14 = 20 bytes): +4 status, +8 a, +0xc b, +0x10 pos [DATA vmware.log #149].
+pub fn frame_decision_reply(p: &[u8]) -> Option<String> {
+    let h = RespHead::decode(p)?;
+    let a = u32_at(p, 8).unwrap_or(0);
+    let b = u32_at(p, 12).unwrap_or(0);
+    let pos = u32_at(p, 16).unwrap_or(0);
+    Some(format!("FRAME_DECISION reply {:04x}->{:04x}: status {} ({}), a={a}, b={b}, pos={pos:#x} ({pos})",
+        h.src, h.dst, h.status, if h.status == 0 { "OK" } else { "error" }))
+}
+
+/// 0x710c PRESCAN_EXECUTION reply (0x14 = 20 bytes): +4 status, +8 strip_len, +0xc w2, +0x10 w3 [DATA vmware.log #182].
+pub fn prescan_exec_reply(p: &[u8]) -> Option<String> {
+    let h = RespHead::decode(p)?;
+    let strip = u32_at(p, 8).unwrap_or(0);
+    let w2 = u32_at(p, 12).unwrap_or(0);
+    let w3 = u32_at(p, 16).unwrap_or(0);
+    Some(format!("PRESCAN_EXECUTION reply {:04x}->{:04x}: status {} ({}), strip_len={strip:#x} ({strip}), w2={w2:#x}, w3={w3:#x}",
+        h.src, h.dst, h.status, if h.status == 0 { "OK" } else { "error" }))
 }
 
 /// 0x7101 PWRON reply (0x4c = 76 bytes) / 0x7102 INITIALIZE reply (8 bytes): +0 src, +2 dst,
@@ -193,10 +252,13 @@ impl CarrierStatus {
     /// bits set counts as film in, whatever the carrier kind nibble says. 0.2.12 hardware block after the
     /// film was loaded: `d000 0100` (bits set, kind nibble 0) [DATA].
     pub fn film_maybe_in_carrier(&self) -> bool { self.w[2] & 0xc000 != 0 || self.afc_film_loaded() }
-    /// Carrier block +8 high nibble (AFC film-position / film-state nibble). 0x2 -> 0x3 when the film is
-    /// inserted [DATA 0.2.11/0.2.12/0.2.13 runs]; 0x3 -> 0x5 after FRAME_EXECUTION 0x311b loaded the film
-    /// [DATA 0.2.13 run]. The meaning of 5 is UNKNOWN.
+    /// Carrier block +8 high nibble (AFC film-position / film-state nibble). Observed progression in
+    /// Fujifilm S2 USB trace (`docs/VMWARE_LOG_TRACE_DECODED.md`) [DATA]:
+    /// 0 (empty) -> 1 (entry) -> 3 (inserted) -> 5 (loaded after 0x311b) -> 7 (decided after 0x311d)
+    /// -> 6/7 (prescanning) -> 9 (AF/fine) -> b (ejecting) -> 0 (ejected).
     pub fn film_state_nibble(&self) -> u16 { self.w[4] >> 12 }
+    /// Carrier block +7 low byte == 0x18 (transitioned 0x14 -> 0x18 on 0x311d FRAME_DECISION) [DATA vmware.log #148].
+    pub fn frame_decided(&self) -> bool { self.kind() == 1 && (self.w[3] & 0xff) == 0x18 && self.film_state_nibble() == 7 }
     /// The firmware's prescan refusal test in root state 2 [CODE fw m0_3e9s0p 0x89130 (0x310c) and
     /// m0_3e10s0p 0x892a0 (0x3112); same test in Gsgb_RcvCyRes_DTC_FRM / NXT_PRS / RES_PRS]:
     /// refuse (reply status 1, root -> 1) if (DAT_0034d4e4 >> 28) == 1 and ((DAT_0034d4e8 >> 20) & 0xf) != 1.

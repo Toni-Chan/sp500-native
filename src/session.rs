@@ -65,10 +65,23 @@ impl<T: Transport> LchLink<T> {
                 self.t.write(Pipe::MsgOut, &lch::ack_for(&h, h.len), self.msg_timeout_ms)?;
                 let mut body = Vec::with_capacity(h.len as usize);
                 let to = lch::large_read_timeout_ms(h.len, self.speed_mbps);
+                // 0.2.18: USB 2.0 High-Speed Bulk-IN transfers whose length is an exact multiple of
+                // wMaxPacketSize (512 B) — such as 12,147,200 B (23,725 * 512) fine-scan shots —
+                // are terminated by a Zero-Length Packet (ZLP) from the SP500 hardware [DATA].
+                // Because the preceding transfer completes as soon as body.len() == h.len, that
+                // trailing ZLP arrives as a 0-byte read at the start of the next LargeAnnounce.
+                // Consume at most one leading ZLP cleanly without treating it as a short read.
+                let mut skipped_zlp = false;
                 while body.len() < h.len as usize {
                     let want = (h.len as usize - body.len()).min(lch::LARGE_CHUNK);
                     let chunk = self.t.read(Pipe::DataIn, want, to)?;
-                    if chunk.is_empty() { return Err(Error::Short { need: h.len as usize, got: body.len() }); }
+                    if chunk.is_empty() {
+                        if body.is_empty() && !skipped_zlp {
+                            skipped_zlp = true;
+                            continue;
+                        }
+                        return Err(Error::Short { need: h.len as usize, got: body.len() });
+                    }
                     body.extend_from_slice(&chunk);
                 }
                 Ok((h, Some(body)))
@@ -302,7 +315,8 @@ impl<T: Transport> EdbClient<T> {
         }
         let mut rec = UploadRecord { name: rq.filename.clone(), bytes: vec![], saved: None, status: 1, error: None };
         let timeout = self.upload_timeout_ms;
-        match self.dtm_read_block(rq.tag, rq.size, rq.count.max(1), 1, timeout) {
+        // Fujifilm S2 uses flag = 2 on every DTM_READ_REQ (uploads, RTSCAN, prescans) [DATA vmware.log]
+        match self.dtm_read_block(rq.tag, rq.size, rq.count.max(1), 2, timeout) {
             Ok(b) => {
                 if b.len() != rq.size as usize { self.log.note(format!("WARNING: received {} bytes, announced {}", b.len(), rq.size)); }
                 if b.is_empty() { rec.error = Some("empty block".into()); } else { rec.status = 0; rec.bytes = b; }

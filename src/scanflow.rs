@@ -66,7 +66,14 @@ pub enum Resolution { Mode0, Mode1, Mode2, Mode3 }
 impl Resolution {
     pub const ALL: [Resolution; 4] = [Resolution::Mode0, Resolution::Mode1, Resolution::Mode2, Resolution::Mode3];
     pub fn bit(self) -> u32 { [0x400, 0x800, 0x1000, 0x2000][self as usize] }
-    pub fn label(self) -> &'static str { ["Mode 0 (smallest?)", "Mode 1", "Mode 2", "Mode 3 (largest?)"][self as usize] }
+    pub fn label(self) -> &'static str {
+        [
+            "Mode 0 (1-shot, ~1751x2599)",
+            "Mode 1 (2-shot, ~1751x2600)",
+            "Mode 2 (4-shot, ~3502x5198)",
+            "Mode 3 (8-shot, ~3502x5199)",
+        ][self as usize]
+    }
 }
 
 /// Which prescan request to use. ScanMain has two prescan sequences: `HSearchPI` sends
@@ -131,6 +138,16 @@ pub struct QuickScanConfig {
     /// way ScanMain's PI search does it: 0xb138 (eject mode 0, no reply) and then FIRST_PRESCAN_EXECUTION
     /// 0x3112 with +4 = 1, instead of PRESCAN_EXECUTION 0x310c [CODE ScanMain FUN_00414860, FUN_004169c0].
     pub exp_intake_first_prescan: bool,
+    /// 0.2.16: wrap film intake (`0x311b FRAME_EXECUTION` + `0x311d FRAME_DECISION`) with real-time strip
+    /// scan (`0x3107 RTSCAN_EXECUTION` -> `0x3109 GET_RTSCAN` polling -> `0x310a RTSCAN_COMPLETION`),
+    /// matching the working Fujifilm S2 USB trace (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycles 9-10) [DATA].
+    pub rtscan_intake: bool,
+    /// 0.2.16: send S2 mode/engine setup messages: `0x3130 WRT_MODE` (mode 0 before INITIALIZE, mode 1 before
+    /// scanning) and `0xb38a` (sk0 start indication after INITIALIZE) [DATA vmware.log Cycles 6-8].
+    pub s2_mode_init: bool,
+    /// 0.2.17: send `0x3106 AF_EXECUTION` on the last prescanned frame right before reverse-order `0x3110`
+    /// fine scans (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycle 11 #185) [DATA + CODE ScanMain 0x41e66a].
+    pub af_before_finescan: bool,
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
@@ -138,7 +155,7 @@ impl Default for QuickScanConfig {
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
                eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
-               exp_intake_first_prescan: false }
+               exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true }
     }
 }
 
@@ -256,7 +273,39 @@ pub fn request_cancel(sh: &Shared) { let (m, cv) = &**sh; m.lock().unwrap().canc
 
 /// A fetched image block.
 #[derive(Debug, Clone)]
-pub struct Block { pub bytes: Vec<u8>, pub geom: Option<PackInfo>, pub tag: u32 }
+pub struct Block {
+    pub bytes: Vec<u8>,
+    pub geom: Option<PackInfo>,
+    pub tag: u32,
+    /// Real hardware prescan wire format (interleaved u16 LE 10-bit RGB, no header; e.g. 241x384 = 555,264 B) [DATA].
+    pub raw_rgb16: Option<(usize, usize)>,
+    /// Real hardware fine-scan CCD `(w, h)` for 4-plane 3x10-bit packed honeycomb (`chidori_1plane` -> `(w-1)x(2h-1)`) [CODE].
+    pub finescan_ccd: Option<(usize, usize)>,
+}
+
+impl Block {
+    /// Decode the block into a 10-bit `Frame10`, trying:
+    /// 1. Real-hardware fine-scan 4-plane 3x10-bit honeycomb (`finescan_ccd`) [CODE ScanMain + SCcore.dll],
+    /// 2. Explicit packed 3x10-bit (`geom`: mock or `--geom`),
+    /// 3. Raw interleaved 16-bit LE 10-bit RGB (`raw_rgb16` or exact 241x384 prescan byte length) [DATA].
+    pub fn decode_frame(&self) -> Option<Frame10> {
+        if let Some((w, h)) = self.finescan_ccd {
+            if let Ok(f) = packed::unpack_finescan_shot0(&self.bytes, w, h, true) { return Some(f); }
+        }
+        if let Some(pi) = self.geom {
+            if let Ok(f) = packed::unpack(&self.bytes, &pi, true) { return Some(f); }
+        }
+        if let Some((w, h)) = self.raw_rgb16 {
+            if self.bytes.len() == w * h * 6 {
+                if let Ok(f) = packed::unpack_u16le_rgb(&self.bytes, w, h) { return Some(f); }
+            }
+        }
+        if self.bytes.len() == crate::payload::prescan::DEFAULT_BYTES {
+            return packed::unpack_u16le_rgb(&self.bytes, crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT).ok();
+        }
+        None
+    }
+}
 
 fn rd32(p: &[u8], o: usize) -> u32 { p.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]])).unwrap_or(0) }
 
@@ -352,7 +401,17 @@ impl<T: Transport> Scanner<T> {
         if r.payload.len() >= 12 { self.c.unit_id4 = Some([r.payload[8], r.payload[9], r.payload[10], r.payload[11]]); }
         Ok(r)
     }
-    pub fn initialize_raw(&mut self, cfg: Option<&QuickScanConfig>) -> Result<Edb> { let p = self.payload(cfg, ec::INITIALIZE, 0x24); self.req(ec::INITIALIZE, p, 60_000) }
+    pub fn initialize_raw(&mut self, cfg: Option<&QuickScanConfig>) -> Result<Edb> {
+        let p = self.payload(cfg, ec::INITIALIZE, 0x24);
+        let r = self.req(ec::INITIALIZE, p, 60_000)?;
+        // 0.2.19: Fujifilm S2 only sends 0xb38a (sk0 start) once the carrier is up without a link
+        // error; if 0x14b4 is active, S2 waits for carrier re-seat uploads first and sends 0xb38a
+        // immediately after 0xb105 reports the carrier ready [DATA vmware_recovery.log L2305-L2316].
+        if rd32(&r.payload, 4) == 0 && cfg.map_or(true, |c| c.s2_mode_init) && !self.carrier_link_error_seen() {
+            let _ = self.sk_start_ind();
+        }
+        Ok(r)
+    }
     /// PWRON; a non-zero status is an error (`Error::Device(status)`) [0 = OK: CODE; hardware 0.2.3: PWRON 0].
     pub fn power_on(&mut self) -> Result<Edb> { let r = self.power_on_raw()?; Self::ok_status(r) }
     /// INITIALIZE; status 1 = failed (hardware 0.2.3: the scanner's UPLOAD was not serviced) -> `Error::Device(1)`.
@@ -419,6 +478,9 @@ impl<T: Transport> Scanner<T> {
             Err(Error::Timeout) => { self.c.log.note("no reply to CY_AFC_FEED 0x3440 within 10 s (not fatal; the reply format is UNKNOWN)"); Some(false) }
             Err(e) => return Err(e),
         };
+        if cfg.s2_mode_init {
+            let _ = self.wrt_mode(0)?;
+        }
         Ok((cs, feed))
     }
 
@@ -470,8 +532,12 @@ impl<T: Transport> Scanner<T> {
     /// Prescan one frame; returns the completion indication (0xb10e / 0xb115).
     pub fn prescan(&mut self, cfg: &QuickScanConfig, frame: u32, fast: bool) -> Result<Edb> {
         let (ec_, len, ind, cancel) = if fast { (ec::FIRST_PRESCAN_EXECUTION, 0xd4, ec::IND_FIRST_PRESCAN_COMPLETION, ec::FIRST_PRESCAN_CANCEL) } else { (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, ec::PRESCAN_CANCEL) };
-        let mut p = self.payload(Some(cfg), ec_, len);
-        if !cfg.payloads.contains_key(&ec_) && p.len() >= 8 { p[4..8].copy_from_slice(&frame.to_be_bytes()); } // PRESCAN +0x04 = cond[0] (frame/job id) [ESTIMATE]
+        let mut p = if !fast && !cfg.payloads.contains_key(&ec_) {
+            crate::payload::prescan::s2_default_135()
+        } else {
+            self.payload(Some(cfg), ec_, len)
+        };
+        if fast && !cfg.payloads.contains_key(&ec_) && p.len() >= 8 { p[4..8].copy_from_slice(&frame.to_be_bytes()); }
         let r = self.req(ec_, p, 120_000)?;
         let st = rd32(&r.payload, 4);
         if st != 0 {
@@ -592,6 +658,185 @@ impl<T: Transport> Scanner<T> {
         Ok(r)
     }
 
+    /// 0.2.16: WRT_MODE 0x3130 (16 bytes) [DATA vmware.log #65 (mode=0 before INITIALIZE) and #99 (mode=1 before scan)].
+    /// On real hardware 0x7130 answers in ~15-25 ms; a 2 s timeout is treated as non-fatal so historical replay logs
+    /// captured without 0x3130 still succeed.
+    pub fn wrt_mode(&mut self, mode: u32) -> Result<Option<Edb>> {
+        let p = crate::payload::s2::wrt_mode(mode);
+        self.c.log.note(format!("WRT_MODE 0x3130 mode={mode} (16 bytes) [DATA vmware.log]"));
+        match self.c.request_timeout(ids::oid::GMB_MAIN, ec::WRT_MODE, p, 2_000) {
+            Ok(r) => {
+                let st = rd32(&r.payload, 4);
+                self.c.log.note(format!("WRT_MODE reply 0x7130 status {st}"));
+                if st != 0 { return Err(Error::Device(st)); }
+                Ok(Some(r))
+            }
+            Err(Error::Timeout) => {
+                self.c.log.note("WRT_MODE 0x3130: no 0x7130 reply within 2 s (continuing)");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 0.2.16: SK_B38A (0xb38a, 8 bytes): pass-through indication to sk0 (0x3301) sent right after INITIALIZE OK
+    /// (`docs/VMWARE_LOG_TRACE_DECODED.md` #90) [DATA]. No reply is expected.
+    pub fn sk_start_ind(&mut self) -> Result<()> {
+        let p = crate::payload::s2::sk_start_ind();
+        self.c.log.note("SK_B38A 0xb38a -> sk0 (0x3301): engine start indication after INITIALIZE [DATA vmware.log]");
+        self.c.send(ids::oid::GMB_MAIN, ec::SK_START_IND, p)
+    }
+
+    /// 0.2.17: SK_B389 (0xb389, 4 bytes): pass-through indication to sk0 (0x3301) to stop/idle engine
+    /// (`docs/VMWARE_LOG_TRACE_DECODED.md` #194) [DATA + CODE ScanMain 0x43e813]. No reply is expected.
+    pub fn sk_stop_ind(&mut self) -> Result<()> {
+        let p = crate::payload::s2::sk_stop_ind();
+        self.c.log.note("SK_B389 0xb389 -> sk0 (0x3301): engine stop/idle indication [DATA vmware.log]");
+        self.c.send(ids::oid::GMB_MAIN, ec::SK_STOP_IND, p)
+    }
+
+    /// 0.2.16: RTSCAN_EXECUTION 0x3107 (40 bytes) [DATA vmware.log #103]: starts real-time 121 x 181 8-bit strip
+    /// scanning during film intake (`Gsgb_FlgRealTimeScan = 1`). Must be paired with [`Self::rtscan_stop`].
+    pub fn rtscan_start(&mut self, cfg: &QuickScanConfig) -> Result<Edb> {
+        let p = cfg.payloads.get(&ec::RTSCAN_EXECUTION).cloned().unwrap_or_else(crate::payload::s2::rtscan_execution);
+        self.c.log.note("RTSCAN_EXECUTION 0x3107: start real-time strip scan (121x181) before film load [DATA vmware.log]");
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::RTSCAN_EXECUTION, p, 10_000)?;
+        let st = rd32(&r.payload, 4);
+        self.c.log.note(format!("RTSCAN_EXECUTION reply 0x7107 status {st}"));
+        if st != 0 { return Err(Error::Device(st)); }
+        Ok(r)
+    }
+
+    /// 0.2.16: GET_RTSCAN 0x3109 (4 bytes) [DATA vmware.log #105..#145]: poll for the next 121 x 181 strip buffer,
+    /// pulling and releasing it via DTM (`flag = 2`) when `status == 0` so the scanner's CMM buffer stays clear.
+    pub fn get_rtscan_and_pull(&mut self) -> Result<Option<Vec<u8>>> {
+        let p = self.payload(None, ec::GET_RTSCAN, 4);
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::GET_RTSCAN, p, 3_000)?;
+        let st = rd32(&r.payload, 4);
+        if st != 0 { return Ok(None); }
+        let tag = rd32(&r.payload, 8);
+        let nblocks = rd32(&r.payload, 12).max(1);
+        let alloc_sz = rd32(&r.payload, 16);
+        let actual_sz = rd32(&r.payload, 20);
+        if tag == 0 || alloc_sz == 0 { return Ok(None); }
+        self.c.log.note(format!("GET_RTSCAN 0x7109: pulling strip tag {tag:#010x} alloc {alloc_sz} actual {actual_sz}"));
+        let mut buf = Vec::with_capacity(alloc_sz as usize);
+        for i in 0..nblocks {
+            buf.extend(self.pull_tagged(tag, alloc_sz, nblocks, i, 10_000)?);
+        }
+        Ok(Some(buf))
+    }
+
+    /// 0.2.16: RTSCAN_COMPLETION 0x310a (4 bytes) [DATA vmware.log #150]: stops real-time strip scanning and clears
+    /// `Gsgb_FlgRealTimeScan` before `PRESCAN_EXECUTION 0x310c`.
+    pub fn rtscan_stop(&mut self) -> Result<Edb> {
+        let p = self.payload(None, ec::RTSCAN_COMPLETION, 4);
+        self.c.log.note("RTSCAN_COMPLETION 0x310a: stop real-time strip scan (clears Gsgb_FlgRealTimeScan) [DATA vmware.log]");
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::RTSCAN_COMPLETION, p, 10_000)?;
+        let st = rd32(&r.payload, 4);
+        self.c.log.note(format!("RTSCAN_COMPLETION reply 0x710a status {st}"));
+        if st != 0 { return Err(Error::Device(st)); }
+        Ok(r)
+    }
+
+    /// 0.2.16: FRAME_DECISION 0x311d (4 bytes) [DATA vmware.log #146-#149]: locks the loaded film frame position
+    /// (`DTC_FRM`, advancing carrier status `10 14 52 10 -> 10 18 72 10`) before `PRESCAN_EXECUTION 0x310c`.
+    pub fn frame_decision(&mut self) -> Result<Edb> {
+        let p = self.payload(None, ec::FRAME_DECISION, 4);
+        self.c.log.note("FRAME_DECISION 0x311d: lock frame position (carrier 5210 -> 7210, +0x0b 14 -> 18) [DATA vmware.log]");
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::FRAME_DECISION, p, 30_000)?;
+        let st = rd32(&r.payload, 4);
+        let desc = crate::status::frame_decision_reply(&r.payload).unwrap_or_else(|| format!("0x711d status {st} len {}", r.payload.len()));
+        self.c.log.note(desc);
+        if st != 0 { return Err(Error::Device(st)); }
+        let d = self.prescan_state_diag("after FRAME_DECISION 0x711d");
+        self.c.log.note(d);
+        Ok(r)
+    }
+
+    /// 0.2.16: AF_EXECUTION 0x3106 (28 bytes) [DATA vmware.log #185]: focus on `frame` after prescan completion.
+    pub fn af_execution(&mut self, frame: u32) -> Result<Edb> {
+        let p = crate::payload::s2::af_execution(frame);
+        self.c.log.note(format!("AF_EXECUTION 0x3106 frame {frame} [DATA vmware.log]"));
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::AF_EXECUTION, p, 60_000)?;
+        let st = rd32(&r.payload, 4);
+        self.c.log.note(format!("AF_EXECUTION reply 0x7106 status {st}"));
+        if st != 0 { return Err(Error::Device(st)); }
+        Ok(r)
+    }
+
+    /// 0.2.16: exact verified Fujifilm S2 film-intake sequence (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycles 8-10)
+    /// before `PRESCAN_EXECUTION 0x310c`:
+    /// 1. `WRT_MODE 0x3130` (`mode = 1`, scan ready) if `cfg.s2_mode_init`
+    /// 2. If `cfg.rtscan_intake`: `RTSCAN_EXECUTION 0x3107` -> `FRAME_EXECUTION 0x311b` (draining `GET_RTSCAN 0x3109`
+    ///    strip chunks over DTM while loading) -> `FRAME_DECISION 0x311d` -> `RTSCAN_COMPLETION 0x310a` (always sent
+    ///    on exit to clear `Gsgb_FlgRealTimeScan`).
+    /// 3. Else: `FRAME_EXECUTION 0x311b` -> `FRAME_DECISION 0x311d`.
+    pub fn intake_prepare_film(&mut self, cfg: &QuickScanConfig, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        if cfg.s2_mode_init {
+            let _ = self.wrt_mode(1)?;
+        }
+        if !cfg.rtscan_intake {
+            emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
+            self.frame_execution()?;
+            emit(Event::Step("FRAME_DECISION 0x311d: locking frame position before prescan".into()));
+            self.frame_decision()?;
+            return Ok(());
+        }
+        emit(Event::Step("RTSCAN_EXECUTION 0x3107: starting real-time strip scan for film intake".into()));
+        self.rtscan_start(cfg)?;
+        let res = (|| -> Result<()> {
+            // Optional initial poll before 0x311b, matching S2 #105/#106
+            let _ = self.get_rtscan_and_pull();
+            emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film (draining 0x3109 strip buffers)".into()));
+            let p = self.payload(None, ec::FRAME_EXECUTION, 4);
+            self.c.log.note("FRAME_EXECUTION 0x311b: load the film / enter the frame-search state (root state 1 -> 2)");
+            self.c.send(ids::oid::GMB_MAIN, ec::FRAME_EXECUTION, p)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let mut rt_pulled = 0u32;
+            let fe_reply = loop {
+                if let Some(i) = self.c.inbox.iter().position(|e| e.ec == 0x711b) {
+                    break self.c.inbox.remove(i).unwrap();
+                }
+                if std::time::Instant::now() > deadline {
+                    return Err(Error::Timeout);
+                }
+                // Drain any waiting EDBs briefly (0x711b / 0xb105) before polling GET_RTSCAN
+                match self.c.recv_timeout(40) {
+                    Ok(e) if e.ec == 0x711b => break e,
+                    Ok(e) => self.c.inbox.push_back(e),
+                    Err(Error::Timeout) => {}
+                    Err(e) => return Err(e),
+                }
+                if let Some(i) = self.c.inbox.iter().position(|e| e.ec == 0x711b) {
+                    break self.c.inbox.remove(i).unwrap();
+                }
+                if let Ok(Some(_)) = self.get_rtscan_and_pull() {
+                    rt_pulled += 1;
+                }
+            };
+            let st = rd32(&fe_reply.payload, 4);
+            if st != 0 {
+                self.c.log.note(format!("FRAME_EXECUTION 0x711b status {st}: the film was not loaded into the frame-search state"));
+                return Err(Error::Device(st));
+            }
+            self.c.log.note(format!("FRAME_EXECUTION reply 0x711b OK ({} bytes; drained {rt_pulled} RTSCAN strip chunk(s))", fe_reply.payload.len()));
+            // One final GET_RTSCAN drain after 0x711b, matching S2 #140-#145
+            if let Ok(Some(_)) = self.get_rtscan_and_pull() { rt_pulled += 1; }
+            let d = self.prescan_state_diag("after FRAME_EXECUTION 0x711b");
+            self.c.log.note(format!("{d} (total RTSCAN strips pulled: {rt_pulled})"));
+            emit(Event::Step("FRAME_DECISION 0x311d: locking frame position before prescan".into()));
+            self.frame_decision()?;
+            Ok(())
+        })();
+        // Always stop RTSCAN so Gsgb_FlgRealTimeScan is never left set in firmware [CODE + DATA]
+        emit(Event::Step("RTSCAN_COMPLETION 0x310a: stopping real-time strip scan".into()));
+        let stop_res = self.rtscan_stop();
+        res?;
+        stop_res?;
+        Ok(())
+    }
+
     /// 0.2.15 experiment: 0xb138 (8 bytes, mode word 0) as ScanMain's PI search sends it before the intake
     /// prescan [CODE ScanMain FUN_00414860]. The firmware only stores the mode word
     /// (Gsgb_RcvSpInd_EjectMode 0x75218) [CODE]; no reply is expected.
@@ -623,16 +868,24 @@ impl<T: Transport> Scanner<T> {
         } else {
             (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, 0x710cu16, ec::PRESCAN_CANCEL)
         };
-        let mut p = self.payload(Some(cfg), req, len);
+        let mut p = if !fast && !cfg.payloads.contains_key(&req) {
+            crate::payload::prescan::s2_default_135()
+        } else {
+            self.payload(Some(cfg), req, len)
+        };
         if fast && cfg.exp_intake_first_prescan && !cfg.payloads.contains_key(&req) && p.len() >= 8 {
             // ScanMain sets 0x3112 +4 to 1 (or 2) [CODE FUN_004169c0]; the 0.2.12 run sent +4 = 1 [DATA]
             p[4..8].copy_from_slice(&1u32.to_be_bytes());
         }
+        let prescan_dims = if !fast { crate::payload::prescan::dims_from_payload(&p) } else { None };
         // 0.2.14: the state the prescan is sent in (read-only)
         let d = self.prescan_state_diag(&format!("before {} {:#06x}", ec::name(req), req));
         self.c.log.note(d);
-        if p.len() > 4 && p[4..].iter().any(|&b| b != 0) { self.c.log.note(format!("{} payload carries non-zero fields", ec::name(req))); }
-        else { self.c.log.note(format!("{} payload: all fields zero (ScanMain fills scan-condition fields here; the firmware parser only stores them) [CODE fw 0x6fde0]", ec::name(req))); }
+        if p.len() > 4 && p[4..].iter().any(|&b| b != 0) {
+            self.c.log.note(format!("{} payload carries non-zero S2 fields (dims {:?})", ec::name(req), prescan_dims));
+        } else {
+            self.c.log.note(format!("{} payload: all fields zero", ec::name(req)));
+        }
         self.c.log.note(format!("{} {:#06x}: one request for the whole roll; the scanner advances the film itself and reports each frame", ec::name(req), req));
         self.c.send(ids::oid::GMB_MAIN, req, p)?;
         let mut out: Vec<(Edb, Block)> = vec![];
@@ -695,7 +948,7 @@ impl<T: Transport> Scanner<T> {
                 let end = c.as_ref().map_or(false, |c| c.is_film_end());
                 let n = out.len() as u32 + 1;
                 emit(Event::Step(format!("Prescan frame {n} (forward, scanner-advanced){}", if end { ": film-end flag set" } else { "" })));
-                let blk = self.fetch(&e, cfg, 60_000)?;
+                let blk = self.fetch_with_dims(&e, cfg, prescan_dims, 60_000)?;
                 out.push((e, blk));
                 deadline = std::time::Instant::now() + per_frame;
                 if end { end_seen = true; }
@@ -842,16 +1095,46 @@ impl<T: Transport> Scanner<T> {
     }
 
     /// Fine scan one frame; returns the FINESCAN response (0x7110).
+    /// 0.2.17: builds the ScanMain-verified 100-byte 135 full-frame payload (`finescan::s2_135`) unless
+    /// `--payload-file` overrides `0x3110` or `cfg.s2_mode_init` is false [CODE ScanMain 0x434be0].
     pub fn finescan(&mut self, cfg: &QuickScanConfig, frame: u32) -> Result<Edb> {
-        let mut p = self.payload(Some(cfg), ec::FINESCAN_EXECUTION, finescan::LEN);
-        p.resize(p.len().max(finescan::LEN), 0);
-        p[finescan::FRAME..finescan::FRAME + 4].copy_from_slice(&(frame as i32).to_be_bytes()); // [CODE]
-        let f = u32::from_be_bytes(p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].try_into().unwrap()) & !0x3c00;
-        p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].copy_from_slice(&(f | cfg.resolution.bit()).to_be_bytes()); // [CODE]
-        self.req(ec::FINESCAN_EXECUTION, p, 300_000)
+        let p = if !cfg.payloads.contains_key(&ec::FINESCAN_EXECUTION) && cfg.s2_mode_init {
+            let p = finescan::s2_135(frame, cfg.resolution as u32);
+            let (cw, ch) = finescan::ccd_dims_from_payload(&p).unwrap_or((finescan::DEFAULT_CCD_W as usize, finescan::DEFAULT_CCD_H as usize));
+            let (ow, oh) = finescan::output_dims(cfg.resolution as u32, cw as u32, ch as u32);
+            self.c.log.note(format!(
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mode {} (shots {}, flags {:#06x}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                cfg.resolution as u32, finescan::shots_for_mode(cfg.resolution as u32),
+                cfg.resolution.bit() | 0x0f, cw, ch, finescan::DEFAULT_CCD_X0, finescan::DEFAULT_CCD_Y0, ow, oh, finescan::DEFAULT_MAGNI
+            ));
+            p
+        } else {
+            let mut p = self.payload(Some(cfg), ec::FINESCAN_EXECUTION, finescan::LEN);
+            p.resize(p.len().max(finescan::LEN), 0);
+            p[finescan::FRAME..finescan::FRAME + 4].copy_from_slice(&(frame as i32).to_be_bytes()); // [CODE]
+            let f = u32::from_be_bytes(p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].try_into().unwrap()) & !0x3c00;
+            p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].copy_from_slice(&(f | cfg.resolution.bit()).to_be_bytes()); // [CODE]
+            p
+        };
+        let r = self.req(ec::FINESCAN_EXECUTION, p, 300_000)?;
+        let st = rd32(&r.payload, 4);
+        if st != 0 {
+            return Err(Error::Device(st));
+        }
+        Ok(r)
     }
 
-    pub fn eject(&mut self) -> Result<Edb> { let p = self.payload(None, ec::FILMEJECT, 4); self.req(ec::FILMEJECT, p, 60_000) }
+    pub fn eject(&mut self) -> Result<Edb> {
+        let p = self.payload(None, ec::FILMEJECT, 4);
+        self.c.log.note("FILMEJECT 0x3119: eject/rewind film strip [DATA vmware.log #191]");
+        let r = self.req(ec::FILMEJECT, p, 60_000)?;
+        let st = rd32(&r.payload, 4);
+        self.c.log.note(format!("FILMEJECT reply 0x7119 status {st}"));
+        if st != 0 { return Err(Error::Device(st)); }
+        let d = self.prescan_state_diag("after FILMEJECT 0x3119");
+        self.c.log.note(d);
+        Ok(r)
+    }
 
     fn wait_ec(&mut self, want: u16, ms: u32) -> Result<Edb> {
         if let Some(i) = self.c.inbox.iter().position(|e| e.ec == want) { return Ok(self.c.inbox.remove(i).unwrap()); }
@@ -877,9 +1160,10 @@ impl<T: Transport> Scanner<T> {
         for ch in [ids::lch_index::DTM_DATA_LOW, ids::lch_index::DTM_DATA_HIGH] {
             if let Some(b) = self.c.link.take_pending(ch) { return Ok(b); }
         }
-        let _ready = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 2000).ok(); // type 1 "ready", optional
+        let _ = self.c.link.take_pending(ids::lch_index::DTM_CTRL); // drain optional mock type-1 ready without stalling
         let tx = self.c.next_dtm_tx();
-        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, size, 1, 0, 1))?;
+        // Fujifilm S2 sends DTM op=4 immediately with flag=2 (no pre-read ready packet) [DATA vmware.log]
+        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, size, 1, 0, 2))?;
         let b = self.c.link.recv_timeout(ids::lch_index::DTM_DATA_LOW, timeout_ms)?;
         self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::release_req(tx, tag, 1, 0))?;
         let _ = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 2000); // type 5, optional
@@ -888,10 +1172,10 @@ impl<T: Transport> Scanner<T> {
 
     /// Read block `block` of `nblocks` of CMM block `tag` (`size` bytes each) and release it.
     pub fn pull_tagged(&mut self, tag: u32, size: u32, nblocks: u32, block: u32, timeout_ms: u32) -> Result<Vec<u8>> {
-        let _ready = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 500).ok(); // optional type 1
+        let _ = self.c.link.take_pending(ids::lch_index::DTM_CTRL); // drain optional mock type-1 ready without stalling
         let tx = self.c.next_dtm_tx();
-        self.c.log.note(format!("DTM read: tx {tx} tag {tag:#010x} size {size} block {}/{nblocks}", block + 1));
-        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, size, nblocks, block, 1))?;
+        self.c.log.note(format!("DTM read: tx {tx} tag {tag:#010x} size {size} block {}/{nblocks} flag 2", block + 1));
+        self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, size, nblocks, block, 2))?;
         let b = self.c.link.recv_timeout(ids::lch_index::DTM_DATA_LOW, timeout_ms)?;
         self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::release_req(tx, tag, nblocks, block))?;
         let _ = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 2000); // type 5
@@ -903,6 +1187,11 @@ impl<T: Transport> Scanner<T> {
     /// 0xb10e / 0xb115: tag + size from the [CODE] tag area (see `prescan.rs`), all blocks.
     /// Other replies: the MOCK-DEFINED `geom` offsets (size from the geometry) [ESTIMATE].
     pub fn fetch(&mut self, info: &Edb, cfg: &QuickScanConfig, timeout_ms: u32) -> Result<Block> {
+        self.fetch_with_dims(info, cfg, Some((crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT)), timeout_ms)
+    }
+
+    /// Like [`Self::fetch`], with optional `(w, h)` hint for real-hardware interleaved u16 LE RGB prescan blocks.
+    pub fn fetch_with_dims(&mut self, info: &Edb, cfg: &QuickScanConfig, raw_rgb16: Option<(usize, usize)>, timeout_ms: u32) -> Result<Block> {
         if let Some(c) = crate::prescan::Completion::decode(info.ec, &info.payload) {
             self.c.log.note(format!("prescan completion: {}", c.describe()));
             let Some(a) = c.image_area() else { return Err(Error::Refused(format!("no image block announced: {}", c.describe()))); };
@@ -910,14 +1199,56 @@ impl<T: Transport> Scanner<T> {
             let mut bytes = vec![];
             for i in 0..n { bytes.extend(self.pull_tagged(a.tag, a.size, n, i, timeout_ms)?); }
             let geom = cfg.geom_override.or(pgeom_from(&info.payload)).filter(|pi| bytes.len() >= pi.total_bytes());
-            return Ok(Block { bytes, geom, tag: a.tag });
+            return Ok(Block { bytes, geom, tag: a.tag, raw_rgb16, finescan_ccd: None });
         }
         let g = geom_from(&info.payload);
         let tag = g.map(|x| x.1).unwrap_or(0);
         let size = g.map(|x| x.0.total_bytes() as u32).unwrap_or(0); // [ESTIMATE] block size = packed frame size
         let bytes = self.pull_block_sized(tag, size, timeout_ms)?;
         let geom = cfg.geom_override.or(g.map(|x| x.0)).filter(|pi| bytes.len() >= pi.total_bytes());
-        Ok(Block { bytes, geom, tag })
+        Ok(Block { bytes, geom, tag, raw_rgb16: None, finescan_ccd: None })
+    }
+
+    /// 0.2.17: fetch a fine-scan `0x7110 FINESCAN_EXECUTION_RES` reply [CODE ScanMain 0x433880 + Ez2DtmApp 0x401bd0].
+    ///
+    /// On real hardware (and real-wire mock), `0x7110` carries two 7-word CMM TagAreas:
+    /// - **Area B (`+0x2c`, Image):** full-res 4-plane 3x10-bit packed fine-scan image (`nblocks = 1/2/4/8`).
+    /// - **Area A (`+0x10`, Rectify):** low-res `(ccd_w/8)x(ccd_h/4)` u16le RGB LUT image (`nblocks = 1`).
+    /// Both CMM areas are pulled and released via DTM (`flag = 2`) in the exact order ScanMain uses (Image first,
+    /// then Rectify) so firmware CMM buffers never leak across frames. Falls back to legacy mock `geom_from` when
+    /// Area B is absent.
+    pub fn fetch_finescan(&mut self, info: &Edb, cfg: &QuickScanConfig, ccd_dims: Option<(usize, usize)>, timeout_ms: u32) -> Result<Block> {
+        if let Some(fs) = crate::prescan::FineScanReply::decode(&info.payload) {
+            if fs.has_tag_areas() {
+                self.c.log.note(format!("finescan reply: {}", fs.describe()));
+                // 1. Pull Area B (Image), all nblocks (1/2/4/8 shots)
+                let n = fs.image.nblocks.max(1);
+                let mut bytes = Vec::with_capacity((fs.image.size as usize).saturating_mul(n as usize));
+                for i in 0..n {
+                    bytes.extend(self.pull_tagged(fs.image.tag, fs.image.size, n, i, timeout_ms)?);
+                }
+                // 2. Pull & release Area A (Rectify) so firmware CMM buffer is freed [CODE ScanMain 0x4343ff]
+                if fs.rectify.plausible() {
+                    let nr = fs.rectify.nblocks.max(1);
+                    let mut rect_bytes = 0usize;
+                    for i in 0..nr {
+                        rect_bytes += self.pull_tagged(fs.rectify.tag, fs.rectify.size, nr, i, timeout_ms)?.len();
+                    }
+                    self.c.log.note(format!("finescan area A (Rectify): pulled & released {rect_bytes} byte(s) (tag {:#010x})", fs.rectify.tag));
+                }
+                let geom = cfg.geom_override.filter(|pi| bytes.len() >= pi.total_bytes());
+                let finescan_ccd = if geom.is_some() {
+                    None
+                } else {
+                    ccd_dims.filter(|&(w, h)| {
+                        let pi = PackInfo { xsize: w, ysize: h, dummy: 0, planes: 4 };
+                        bytes.len() >= pi.total_bytes()
+                    })
+                };
+                return Ok(Block { bytes, geom, tag: fs.image.tag, raw_rgb16: None, finescan_ccd });
+            }
+        }
+        self.fetch_with_dims(info, cfg, None, timeout_ms)
     }
 }
 
@@ -958,10 +1289,9 @@ pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh:
         else { emit(Event::Step(c.describe())); }
         s.calib_level = Some(c.level()); s.calib_last = Some(c);
     }
-    // 0.2.13: FRAME_EXECUTION 0x311b first (see `frame_execution`); without it the firmware refuses the prescan
-    // (0.2.5 and 0.2.12 runs: 0x7112 status 1 + 0xb129 0x3201).
-    emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
-    s.frame_execution()?;
+    // 0.2.16: verified Fujifilm S2 intake sequence (WRT_MODE -> RTSCAN -> FRAME_EXECUTION + GET_RTSCAN ->
+    // FRAME_DECISION -> RTSCAN_COMPLETION) before PRESCAN_EXECUTION [DATA vmware.log Cycles 8-10].
+    s.intake_prepare_film(cfg, emit)?;
     if cfg.exp_intake_first_prescan { s.exp_intake_eject_mode()?; }
     let found = whole_roll_pass(s, cfg, sh, emit)?;
     let (m, cv) = &**sh;
@@ -996,7 +1326,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     }
     for (i, (_ind, pre)) in got.into_iter().enumerate() {
         let frame = i as u32 + 1;
-        match pre.geom.and_then(|pi| packed::unpack(&pre.bytes, &pi, true).ok()) {
+        match pre.decode_frame() {
             Some(img) => emit(Event::Prescan { frame, img }),
             None => emit(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len()))),
         }
@@ -1026,10 +1356,9 @@ pub fn prescan_roll_after_init<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScan
         else { emit(Event::Step(c.describe())); }
         s.calib_level = Some(c.level()); s.calib_last = Some(c);
     }
-    // 0.2.13: FRAME_EXECUTION 0x311b first (see `frame_execution`); without it the firmware refuses the prescan
-    // (0.2.5 and 0.2.12 runs: 0x7112 status 1 + 0xb129 0x3201).
-    emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
-    s.frame_execution()?;
+    // 0.2.16: verified Fujifilm S2 intake sequence (WRT_MODE -> RTSCAN -> FRAME_EXECUTION + GET_RTSCAN ->
+    // FRAME_DECISION -> RTSCAN_COMPLETION) before PRESCAN_EXECUTION [DATA vmware.log Cycles 8-10].
+    s.intake_prepare_film(cfg, emit)?;
     if cfg.exp_intake_first_prescan { s.exp_intake_eject_mode()?; }
     let found = whole_roll_pass(s, cfg, sh, emit)?;
     let (m, cv) = &**sh;
@@ -1051,7 +1380,15 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     let mut saved = 0;
     // 0.2.13: the frames found by the whole-roll prescan (pipeline length), last first
     let n_frames = m.lock().unwrap().frames.len() as u32;
-    let _ = cfg;
+    // 0.2.17: auto-focus on the last prescanned frame right before reverse-order fine scans
+    // (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycle 11 #185) [DATA + CODE ScanMain 0x41e66a].
+    if n_frames > 0 && cfg.af_before_finescan && cfg.s2_mode_init {
+        emit(Event::Step(format!("AF_EXECUTION 0x3106: auto-focus on frame {n_frames} before reverse fine scans")));
+        s.af_execution(n_frames)?;
+    }
+    let ccd_dims = cfg.payloads.get(&ec::FINESCAN_EXECUTION)
+        .and_then(|p| finescan::ccd_dims_from_payload(p))
+        .or_else(|| cfg.s2_mode_init.then_some((finescan::DEFAULT_CCD_W as usize, finescan::DEFAULT_CCD_H as usize)));
     for frame in (1..=n_frames).rev() {
         // wait until this frame is confirmed
         let mut announced = false;
@@ -1072,12 +1409,18 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         emit(Event::Step(format!("Fine scan frame {frame} ({}), reverse order", cfg.resolution.label())));
         let res = (|| -> Result<Vec<PathBuf>> {
             let r = s.finescan(cfg, frame)?;
-            let blk = s.fetch(&r, cfg, 300_000)?;
+            let blk = s.fetch_finescan(&r, cfg, ccd_dims, 300_000)?;
             let stem = output_stem(&cfg.out_dir, &cfg.roll, &date, frame, cfg.format.ext());
-            match blk.geom {
-                Some(pi) => {
-                    let f = packed::unpack(&blk.bytes, &pi, true)?;
-                    export::write_frame(&f, cfg, &stem, &pi, frame, adjust).map_err(Error::Io)
+            match blk.decode_frame() {
+                Some(f) => {
+                    let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: 3 });
+                    let mut paths = export::write_frame(&f, cfg, &stem, &pi, frame, adjust).map_err(Error::Io)?;
+                    if cfg.also_raw && blk.finescan_ccd.is_some() {
+                        let raw_bin = stem.with_extension("bin");
+                        std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
+                        paths.push(raw_bin);
+                    }
+                    Ok(paths)
                 }
                 None => {
                     let p = stem.with_extension("bin");

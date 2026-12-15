@@ -318,19 +318,32 @@ impl<T: Transport> ScannerController<T> {
     #[cfg(feature = "export")]
     pub fn fine_worker(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<usize> {
         self.require_hw("fine scan")?;
-        crate::scanflow::fine_worker(&mut self.scanner, cfg, sh, emit)
+        let r = crate::scanflow::fine_worker(&mut self.scanner, cfg, sh, emit);
+        if r.is_ok() && cfg.eject_at_end { self.roll_stage = RollStage::Idle; }
+        r
     }
 
-    /// Film present right now, from the session's state history: a 0xb11e / 0xb11f film indication, or
-    /// the latest carrier block reporting film status != 0 [CODE ScanMain FUN_0045e540]. Nothing sent.
+    /// Film present right now, from the session's state history evaluated in chronological order:
+    /// a 0xb11e / 0xb11f film indication means film is in, while a later 0xb105 carrier block reporting
+    /// no film (e.g. after `FILMEJECT 0x3119` and removing the strip) clears it so a second roll can
+    /// start in the same session without re-initialising [DATA vmware.log #197]. Nothing sent.
     pub fn film_present_now(&self) -> Option<String> {
-        let mut latest: Option<&crate::edb::Edb> = None;
+        let mut present: Option<String> = None;
         for e in &self.scanner.c.state_history {
-            if e.ec == ec::IND_FILM_135 || e.ec == ec::IND_FILM_240 { return Some(ec::name(e.ec).to_string()); }
-            if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 { latest = Some(e); }
+            if e.ec == ec::IND_FILM_135 || e.ec == ec::IND_FILM_240 {
+                present = Some(ec::name(e.ec).to_string());
+            } else if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 {
+                if let Some(c) = crate::status::CarrierStatus::decode(&e.payload[4..0x20]) {
+                    if c.film_in_carrier() {
+                        present = Some(format!("carrier block film status {}{}", c.film_status(),
+                            if c.afc_film_loaded() { " (firmware film-loaded flag)" } else { "" }));
+                    } else {
+                        present = None;
+                    }
+                }
+            }
         }
-        let c = latest.and_then(|e| crate::status::CarrierStatus::decode(&e.payload[4..0x20]))?;
-        if c.film_in_carrier() { Some(format!("carrier block film status {}{}", c.film_status(), if c.afc_film_loaded() { " (firmware film-loaded flag)" } else { "" })) } else { None }
+        present
     }
 
     /// Step 2 of the per-roll flow: record the export / scan settings for this roll. The Fujifilm UI asks
@@ -461,13 +474,79 @@ impl<T: Transport> ScannerController<T> {
         r
     }
 
-    /// FILMEJECT 0x3119 (payload layout [ESTIMATE], never tried on hardware).
+    /// 135 AFC carrier currently reports a non-zero film-state nibble (block+8 high nibble != 0, e.g.
+    /// 0xb = ejected strip sitting in exit sensor, 0x0 = empty) [DATA vmware.log #192 -> #197].
+    fn carrier_afc_film_active(&self) -> bool {
+        let mut latest: Option<&Edb> = None;
+        for e in &self.scanner.c.state_history { if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 { latest = Some(e); } }
+        latest.and_then(|e| crate::status::CarrierStatus::decode(&e.payload[4..0x20]))
+            .map_or(false, |c| c.kind() == 1 && c.film_state_nibble() != 0)
+    }
+
+    /// 0.2.19: wait (read-only on lch 0, servicing any scanner-initiated `0x3128 UPLOAD`s such as
+    /// `CyA...Aj.dat` / `CyA...Err.dat`) until the film carrier clears a serial-link error (`0x14b4`)
+    /// and reports ready (`0xb105` `cy = [12 01 10 04 02 10]`) after the operator removes and
+    /// re-seats the carrier [DATA vmware_recovery.log L2147-L2316].
+    /// Once ready, sends `0xb38a` (sk0 start indication) if `s2_mode_init` is true.
+    pub fn await_carrier_ready(&mut self, timeout_ms: u32, s2_mode_init: bool, prompt: &mut dyn FnMut(&str)) -> Result<Readiness> {
+        if self.phase != Phase::Initialized {
+            return Err(Error::Refused("await_carrier_ready: scanner must be initialised first".into()));
+        }
+        if let Some(rd) = self.readiness_now() {
+            if !rd.carrier_link_error && rd.carrier.map_or(false, |c| c.ready()) {
+                self.readiness = Some(rd.clone());
+                return Ok(rd);
+            }
+        }
+        prompt("CARRIER LINK ERROR (0x14b4): remove and firmly re-seat the film carrier (staying connected to service carrier uploads)...");
+        self.log().note(format!("CONTROLLER awaiting carrier re-seat recovery (up to {timeout_ms} ms; servicing 0x3128 uploads)"));
+        let t0 = std::time::Instant::now();
+        loop {
+            let _ = self.scanner.settle(200);
+            if let Some(rd) = self.readiness_now() {
+                if !rd.carrier_link_error && rd.carrier.map_or(false, |c| c.ready()) {
+                    self.log().note(format!("CONTROLLER carrier recovered after {} ms: {}", t0.elapsed().as_millis(), rd.summary()));
+                    if s2_mode_init {
+                        let _ = self.scanner.sk_start_ind();
+                    }
+                    self.readiness = Some(rd.clone());
+                    return Ok(rd);
+                }
+            }
+            if t0.elapsed().as_millis() as u64 >= timeout_ms as u64 {
+                let summary = self.readiness_now().map(|r| r.summary()).unwrap_or_default();
+                return Err(Error::Refused(format!("carrier did not recover within {} s ({summary}). Power-cycle the scanner, re-seat the carrier, and try again", timeout_ms / 1000)));
+            }
+        }
+    }
+
+    /// Wait (read-only) until the carrier reports no film (e.g. after `FILMEJECT 0x3119`, while the
+    /// operator pulls the ejected strip out before starting the next roll in the same session).
+    pub fn await_film_removed(&mut self, timeout_ms: u32, prompt: &mut dyn FnMut(&str)) -> Result<()> {
+        let _ = self.scanner.settle(200);
+        if self.film_present_now().is_none() && !self.carrier_afc_film_active() { return Ok(()); }
+        prompt("REMOVE EJECTED FILM to prepare for the next roll...");
+        self.log().note(format!("CONTROLLER awaiting film removal (up to {timeout_ms} ms) before next roll"));
+        let t0 = std::time::Instant::now();
+        while self.film_present_now().is_some() || self.carrier_afc_film_active() {
+            if t0.elapsed().as_millis() as u64 >= timeout_ms as u64 {
+                return Err(Error::Refused(format!("ejected film was not removed within {} s", timeout_ms / 1000)));
+            }
+            let _ = self.scanner.settle(200);
+        }
+        self.log().note(format!("CONTROLLER film removed after {} ms; scanner idle for next roll", t0.elapsed().as_millis()));
+        Ok(())
+    }
+
+    /// FILMEJECT 0x3119 (4 B -> 0x7119 8 B, returns gmb_root -> 1) [DATA vmware.log #191].
     pub fn eject(&mut self) -> Result<Edb> {
         self.require_hw("eject")?;
         if self.phase != Phase::Initialized { return Err(Error::Refused("eject: the scanner is not initialised".into())); }
         if self.readiness_now().map_or(false, |r| r.carrier_link_error) { return Err(Error::Refused("eject: carrier link error (0x14b4)".into())); }
         self.log().note("CONTROLLER eject FILMEJECT 0x3119");
-        self.scanner.eject()
+        let r = self.scanner.eject()?;
+        self.roll_stage = RollStage::Idle;
+        Ok(r)
     }
 
     /// Stop a running roll: sets the pipeline cancel flag (checked between frames). Sends nothing and

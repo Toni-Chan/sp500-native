@@ -151,6 +151,19 @@ fn packed10_roundtrip_and_layout() {
 }
 
 #[test]
+fn u16le_rgb_roundtrip_matches_real_prescan_size() {
+    let (w, h) = (payload::prescan::DEFAULT_WIDTH, payload::prescan::DEFAULT_HEIGHT);
+    let rgb: Vec<u16> = (0..w * h * 3).map(|i| (i % 1024) as u16).collect();
+    let f = packed::Frame10 { w, h, rgb: rgb.clone(), ir: None };
+    let bytes = packed::pack_u16le_rgb(&f);
+    assert_eq!(bytes.len(), payload::prescan::DEFAULT_BYTES);
+    assert_eq!(bytes.len(), 555_264);
+    let dec = packed::unpack_u16le_rgb(&bytes, w, h).unwrap();
+    assert_eq!((dec.w, dec.h, dec.ir), (w, h, None));
+    assert_eq!(dec.rgb, rgb);
+}
+
+#[test]
 fn routing_and_policy() {
     let mut c = session::EdbClient::with(mock::MockScanner::new(), safety::Policy::read_only(), capture::CaptureLog::memory());
     c.resolve_route(ids::oid::GMB_MAIN).unwrap();
@@ -386,4 +399,104 @@ fn unknown_scanner_request_is_logged_loudly_not_answered() {
     assert_eq!(got.ec, 0x3199, "delivered to the caller, not swallowed");
     assert_eq!(c.unhandled_requests, vec![(0x3201, 0x3101, 0x3199)]);
     assert!(c.log.lines().iter().any(|l| l.contains("!!! UNHANDLED scanner-initiated request 3201->3101 ec=3199")));
+}
+
+#[test]
+fn finescan_s2_135_payload_and_7110_reply_and_chidori_decode() {
+    use sp500_core::payload::{finescan, Reader};
+    use sp500_core::prescan::FineScanReply;
+
+    // Verify all 4 modes of 0x3110 s2_135 match ScanMain 0x434be0 / 0x45bb60 / 0x45bc10
+    for (mode, want_flags, want_shots, want_ow, want_oh) in [
+        (0u32, 0x040fu32, 1usize, 1751u32, 2599u32),
+        (1, 0x080f, 2, 1751, 2600),
+        (2, 0x100f, 4, 3502, 5198),
+        (3, 0x200f, 8, 3502, 5199),
+    ] {
+        let p = finescan::s2_135(6, mode);
+        assert_eq!(p.len(), finescan::LEN);
+        let r = Reader { b: &p };
+        assert_eq!(r.u16(0), Some(0x3101));
+        assert_eq!(r.u16(2), Some(0x3201));
+        assert_eq!(r.u32(finescan::FRAME), Some(6));
+        assert_eq!(r.u32(finescan::MODE_FLAGS), Some(want_flags));
+        assert_eq!(finescan::ccd_dims_from_payload(&p), Some((1752, 1300)));
+        assert_eq!(finescan::mode_from_payload(&p), Some(mode));
+        assert_eq!(finescan::shots_for_mode(mode), want_shots);
+        assert_eq!(r.u32(finescan::SEL_24), Some(1));
+        assert_eq!(r.i32(finescan::F4C), Some(876));
+        assert_eq!(r.i32(finescan::F50), Some(1300));
+        assert_eq!(r.u32(finescan::F54), Some(want_ow));
+        assert_eq!(r.u32(finescan::F58), Some(want_oh));
+        assert_eq!(r.u32(finescan::MAGNI), Some(58));
+        assert_eq!(r.u32(finescan::SUBSLOT), Some(0));
+    }
+
+    // Verify 76-byte 0x7110 FineScanReply decodes both TagArea A (Rectify) and TagArea B (Image)
+    let mut rep = vec![0u8; 0x4c];
+    rep[0..4].copy_from_slice(&[0x32, 0x01, 0x31, 0x01]);
+    rep[0x0c..0x10].copy_from_slice(&6u32.to_be_bytes());
+    rep[0x10..0x14].copy_from_slice(&0x0100_0031u32.to_be_bytes());
+    rep[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+    rep[0x18..0x1c].copy_from_slice(&423_792u32.to_be_bytes());
+    rep[0x2c..0x30].copy_from_slice(&0x0100_0030u32.to_be_bytes());
+    rep[0x30..0x34].copy_from_slice(&4u32.to_be_bytes());
+    rep[0x34..0x38].copy_from_slice(&12_147_200u32.to_be_bytes());
+    let fs = FineScanReply::decode(&rep).unwrap();
+    assert!(fs.has_tag_areas());
+    assert_eq!((fs.frame, fs.rectify.tag, fs.rectify.size, fs.image.tag, fs.image.nblocks, fs.image.size),
+               (6, 0x0100_0031, 423_792, 0x0100_0030, 4, 12_147_200));
+
+    // Verify 4-plane 3x10-bit fine-scan shot0 + chidori_1plane square-pixel reconstruction
+    let pi = packed::PackInfo { xsize: 12, ysize: 8, dummy: 0, planes: 4 };
+    let src = mock::MockScanner::synthetic_negative(12, 8, 2);
+    let raw = packed::pack(&src, &pi, true);
+    let out = packed::unpack_finescan_shot0(&raw, 12, 8, true).unwrap();
+    assert_eq!((out.w, out.h), (11, 15));
+    assert_eq!(out.rgb.len(), 11 * 15 * 3);
+    assert!(out.rgb.iter().all(|&v| v <= 1023));
+}
+
+#[test]
+fn lch_large_read_skips_trailing_zlp_from_512_aligned_transfer() {
+    use sp500_core::lch::{LchHeader, LchType};
+    use sp500_core::transport::{Pipe, Transport};
+    use std::collections::VecDeque;
+
+    struct ZlpTransport {
+        msg_in: VecDeque<Vec<u8>>,
+        data_in: VecDeque<Vec<u8>>,
+    }
+    impl Transport for ZlpTransport {
+        fn write(&mut self, _pipe: Pipe, data: &[u8], _timeout_ms: u32) -> sp500_core::Result<usize> { Ok(data.len()) }
+        fn read(&mut self, pipe: Pipe, max: usize, _timeout_ms: u32) -> sp500_core::Result<Vec<u8>> {
+            let q = match pipe { Pipe::MsgIn => &mut self.msg_in, Pipe::DataIn => &mut self.data_in, _ => unreachable!() };
+            let mut v = q.pop_front().ok_or(Error::Timeout)?;
+            v.truncate(max);
+            Ok(v)
+        }
+    }
+
+    // Transfer 1: exact multiple of 512 B (1024 B), followed by a USB 2.0 Bulk-IN ZLP (0 bytes)
+    // queued on EP 0x82, followed by Transfer 2 (500 B). Matches hardware 0.2.17 log line 1485.
+    let p1 = vec![0x5au8; 1024];
+    let p2 = vec![0x3cu8; 500];
+    let t = ZlpTransport {
+        msg_in: VecDeque::from([
+            LchHeader { lch: 2, kind: LchType::LargeAnnounce, seq: 14, len: p1.len() as u32 }.encode().to_vec(),
+            LchHeader { lch: 2, kind: LchType::LargeAnnounce, seq: 15, len: p2.len() as u32 }.encode().to_vec(),
+            LchHeader { lch: 2, kind: LchType::LargeAnnounce, seq: 16, len: 100 }.encode().to_vec(),
+        ]),
+        data_in: VecDeque::from([
+            p1.clone(),
+            vec![],     // trailing ZLP from Transfer 1
+            p2.clone(),
+            vec![],     // two consecutive 0-byte reads on Transfer 3 must still fail with Error::Short
+            vec![],
+        ]),
+    };
+    let mut link = session::LchLink::new(t);
+    assert_eq!(link.recv_timeout(2, 1000).unwrap(), p1);
+    assert_eq!(link.recv_timeout(2, 1000).unwrap(), p2);
+    assert!(matches!(link.recv_timeout(2, 1000), Err(Error::Short { need: 100, got: 0 })));
 }

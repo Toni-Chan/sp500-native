@@ -174,3 +174,45 @@ before. No API change.
   (+4 = 1) instead of 0x310c.
 - After a refused prescan the error text also lists the messages that followed (3 s listen) and the root state of
   any new 0xb105. The DIAG "block+9 high nibble" value is corrected.
+
+## 14. 0.2.16: Fujifilm S2 scanning sequence and real prescan image decoding
+
+- No bridge change is required. `QuickScanConfig` adds `rtscan_intake` (default `true`) and `s2_mode_init` (default `true`);
+  the desktop bridge inherits both defaults automatically.
+- `prepare` / `intake_prescan` now execute the verified Fujifilm S2 sequence from `docs/VMWARE_LOG_TRACE_DECODED.md`:
+  `WRT_MODE 0x3130` (mode 0 before INITIALIZE, mode 1 before scan), `0xb38a` after INITIALIZE, and
+  `RTSCAN_EXECUTION 0x3107` -> `FRAME_EXECUTION 0x311b` (+ `GET_RTSCAN 0x3109` DTM drain) -> `FRAME_DECISION 0x311d` ->
+  `RTSCAN_COMPLETION 0x310a` -> `PRESCAN_EXECUTION 0x310c` (verified 64-byte S2 payload: `241 x 384`, `mode_bits = 0x0f`).
+- DTM reads now use `flag = 2` (matching S2) and real hardware `555,264`-byte prescan blocks (`241 x 384` interleaved
+  16-bit LE 10-bit RGB) decode directly into `Frame10` thumbnails for both the CLI and desktop UI.
+- `sp500-probe roll` adds `--prescan-only` (saves decoded prescan thumbnails to `--out` and stops cleanly before fine scans),
+  `--no-rtscan`, and `--no-s2-mode`.
+
+## 15. 0.2.17: complete Fine Scan (`0x3110`/`0x7110`), AF (`0x3106`), `SCcore` honeycomb decode, and single Eject (`0x3119`)
+
+- No bridge change is required. `QuickScanConfig` adds `af_before_finescan` (default `true`); the desktop bridge inherits it.
+- `payload::finescan::s2_135(frame, mode)` sends the verified 100-byte `0x3110 FINESCAN_EXECUTION` payload for 135 full-frame
+  (ROI `148, 118, 1752 x 1300`, `magni = 58`, modes 0..3 = `1/2/4/8` shots).
+- `prescan::FineScanReply` decodes `0x7110` (76 B) including Area A (Rectify, `+0x10`) and Area B (Image, `+0x2c`).
+  `Scanner::fetch_finescan` pulls and releases all `nblocks` of Area B plus Area A via DTM (`flag = 2`) so the scanner's
+  CMM pool never leaks across frames.
+- `packed::chidori_1plane` / `packed::unpack_finescan_shot0` decode 4-plane (`[IR, B, G, R]`) 3x10-bit fine-scan shots into
+  `(ccd_w - 1) x (2*ccd_h - 1)` `Frame10` images (`1751 x 2599` for single-shot mode 0).
+- `ScannerController::fine_worker` runs `0x3106 AF_EXECUTION` once before reverse fine scans `N..1` (skip with `--no-af`),
+  writes `.bin` raw shot dumps alongside decoded outputs when `--raw` is set, and `sp500-probe roll` no longer sends a
+  duplicate `0x3119 FILMEJECT` after `fine_worker` already ejected.
+
+## 16. 0.2.18: USB Bulk-IN ZLP fix for 512-aligned fine-scan blocks & multi-roll session reuse
+
+- `session::LchLink::read_one` skips a leading 0-byte USB 2.0 Bulk-IN ZLP on `Pipe::DataIn` left behind by a preceding
+  512-byte-aligned transfer (such as `12,147,200`-byte fine-scan shots), fixing the `Error::Short` abort on Area A (Rectify).
+- `ScannerController::film_present_now` now tracks `state_history` chronologically so post-eject `0xb105` film-out clears a
+  previous roll's `0xb11e`; `ScannerController::await_film_removed` and `sp500-probe roll --loop` allow continuous multi-roll
+  scanning on one open session without re-running `PWRON` / `INITIALIZE`.
+
+## 17. 0.2.19: live carrier hot-seat recovery (`0x14b4`) without power-cycling
+
+- Added `ScannerController::await_carrier_ready(timeout_ms, s2_mode_init, prompt)`: when `prepare()` ends with a carrier
+  link error (`0x14b4`), keeps the USB link open and services the carrier's `0x3128 UPLOAD` files (`CyA...Aj.dat` /
+  `CyA...Err.dat`) when the operator removes and re-seats the carrier, waits for `0xb105` ready, and then sends `0xb38a`.
+- `sp500-probe roll` now waits in `await_carrier_ready` on `0x14b4` instead of exiting immediately.

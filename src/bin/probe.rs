@@ -47,6 +47,13 @@ USAGE:
                                        --insert-timeout, start the intake prescan anyway
   --warmup <sec>        (roll) read-only wait after readiness, like the Fujifilm warm-up (default 0;
                         or use --watch)
+  --prescan-only        (roll) stop cleanly after the intake prescan (saves decoded prescan thumbnails to
+                        --out and skips fine scans; optionally ejects with --eject)
+  --no-rtscan           (roll/scan/probe) skip the S2 RTSCAN bracket (0x3107/0x3109/0x310a) around 0x311b+0x311d
+  --no-s2-mode          (roll/scan/probe) skip the S2 mode setup (0x3130 WRT_MODE and 0xb38a sk0 start)
+  --no-af               (roll/scan) skip post-prescan AF_EXECUTION (0x3106) before reverse fine scans
+  --loop                (roll) stay connected after each roll (no re-init) and loop for the next strip
+                        (implies --eject; names rolls <roll>_1, <roll>_2, ... until Ctrl+C)
 
 OPTIONS:
   --listen <sec>        passive listen time (probe S3 default 3, linkup default 10)
@@ -94,14 +101,16 @@ struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<Pa
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
               quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
-              no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool }
+              no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool,
+              prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, loop_rolls: bool }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
                        quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
-                       no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false };
+                       no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false,
+                       prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, loop_rolls: false };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -114,6 +123,11 @@ fn parse() -> Result<Args, String> {
             "--dry-run" => a.dry_run = true,
             "--prescan-force" => a.prescan_force = true,
             "--force-prescan-on-timeout" => a.force_timeout = true,
+            "--prescan-only" => a.prescan_only = true,
+            "--no-rtscan" => a.no_rtscan = true,
+            "--no-s2-mode" => a.no_s2_mode = true,
+            "--no-af" => a.no_af = true,
+            "--loop" => { a.loop_rolls = true; a.eject = true; }
             // 0.2.15 experiment: intake with 0xb138 + FIRST_PRESCAN_EXECUTION 0x3112 instead of 0x310c
             "--exp-intake" => a.exp_intake = match val("--exp-intake")?.as_str() { "3112" => true, f => return Err(format!("unknown --exp-intake value {f} (only 3112)")) },
             "--no-carrier-init" => a.no_carrier_init = true,
@@ -305,7 +319,8 @@ fn main() {
     let scan_cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
                                      roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
-                                     carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake, ..Default::default() };
+                                     carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake,
+                                     rtscan_intake: !a.no_rtscan, s2_mode_init: !a.no_s2_mode, af_before_finescan: !a.no_af, ..Default::default() };
     let init_serial = init_params.as_ref().map(|f| f.serial);
     let arming = controller::Arming { allow_hw: policy.allow_hw, start_app: policy.allow_boot };
     let mut ctl = controller::ScannerController::new(Scanner::new(client), arming);
@@ -393,14 +408,21 @@ fn main() {
             }
             if let Some(rd) = &prep.readiness { println!("readiness: {}", rd.summary()); }
             if prep.readiness.as_ref().map_or(false, |r| r.carrier_link_error) {
-                println!("stopped at prepare: the scanner cannot talk to the film carrier (0x14b4). Nothing further is sent.\nSwitch the scanner off, remove and re-seat the carrier until it latches, switch on with NO film and start again.");
-                drop(ctl); finish(&log, false);
+                println!("\n==================================================");
+                let rec = ctl.await_carrier_ready(a.insert_timeout * 1000, scan_cfg.s2_mode_init, &mut |m| {
+                    println!("  >>> {m} <<<");
+                    println!("  waiting up to {} s for the carrier to be re-seated and recognised...", a.insert_timeout);
+                    let _ = std::io::stdout().flush();
+                });
+                println!("==================================================\n");
+                match rec {
+                    Ok(rd) => println!("carrier recovered: {}", rd.summary()),
+                    Err(e) => {
+                        println!("stopped at prepare: {e:?}");
+                        drop(ctl); finish(&log, false);
+                    }
+                }
             }
-            println!("--- configure: export / scan settings for this roll ---");
-            let cr = match ctl.configure(&scan_cfg) { Ok(c) => c, Err(e) => { println!("configure failed: {e:?}"); drop(ctl); finish(&log, false); } };
-            for x in &cr.settings { println!("  {x}"); }
-            println!("  sent to the scanner: nothing (these settings are applied on the PC)");
-            println!("\n==================================================");
             {
                 // 0.2.12: operator confirmation. Enter on stdin while waiting = "the film is in".
                 let fc = ctl.film_confirm_handle();
@@ -413,37 +435,75 @@ fn main() {
                     }
                 });
             }
-            let ins = ctl.await_film_insert_with(a.insert_timeout * 1000, &mut |m| { println!("  >>> {m} <<<"); println!("  waiting up to {} s ... if the film is taken in but nothing happens, press Enter to start the intake prescan", a.insert_timeout); let _ = std::io::stdout().flush(); }, a.force_timeout);
-            println!("==================================================\n");
-            match ins {
-                Ok(r) => println!("film detected ({}) after {:.1} s", r.detected_by, r.after_ms as f64 / 1000.0),
-                Err(e) => { println!("stopped before the intake prescan: {e:?}"); drop(ctl); finish(&log, false); }
-            }
-            let sh = scanflow::new_pipeline(scan_cfg.frames);
-            let emit = &mut |e: Event| match e {
-                Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
-                Event::Prescan { frame, img } => println!("  frame {frame}: intake prescan {}x{}", img.w, img.h),
-                Event::PrescanDone { frames } => println!("  intake prescan of {frames} frame(s) done; frames are taken in reverse order {frames}..1"),
-                Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
-                Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
-                Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                Event::FrameDone { .. } => {}
-                Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
-            };
             let mut ok = true;
-            match ctl.intake_prescan(&scan_cfg, &sh, emit) {
-                Ok(()) => {
-                    scanflow::confirm_all(&sh);
-                    match ctl.fine_worker(&scan_cfg, &sh, emit) { Ok(_) => {}, Err(e) => { println!("fine scan stopped: {e:?}"); ok = false; } }
-                    if ok && scan_cfg.eject_at_end { match ctl.eject() { Ok(_) => println!("film ejected"), Err(e) => { println!("eject: {e:?}"); ok = false; } } }
+            let mut roll_idx: u32 = 1;
+            loop {
+                let mut cur_cfg = scan_cfg.clone();
+                if a.loop_rolls {
+                    cur_cfg.roll = format!("{}_{roll_idx}", scan_cfg.roll);
+                    println!("\n================ ROLL #{roll_idx} ({}) ================", cur_cfg.roll);
                 }
-                Err(e) => { println!("intake prescan stopped: {e:?}"); ok = false; }
+                println!("--- configure: export / scan settings for this roll ---");
+                let cr = match ctl.configure(&cur_cfg) { Ok(c) => c, Err(e) => { println!("configure failed: {e:?}"); ok = false; break; } };
+                for x in &cr.settings { println!("  {x}"); }
+                println!("  sent to the scanner: nothing (these settings are applied on the PC)");
+                println!("\n==================================================");
+                let ins = ctl.await_film_insert_with(a.insert_timeout * 1000, &mut |m| { println!("  >>> {m} <<<"); println!("  waiting up to {} s ... if the film is taken in but nothing happens, press Enter to start the intake prescan", a.insert_timeout); let _ = std::io::stdout().flush(); }, a.force_timeout);
+                println!("==================================================\n");
+                match ins {
+                    Ok(r) => println!("film detected ({}) after {:.1} s", r.detected_by, r.after_ms as f64 / 1000.0),
+                    Err(e) => { println!("stopped before the intake prescan: {e:?}"); ok = false; break; }
+                }
+                let sh = scanflow::new_pipeline(cur_cfg.frames);
+                let prescan_only = a.prescan_only;
+                let pre_cfg = cur_cfg.clone();
+                let pre_date = sp500_core::export::local_date();
+                let emit = &mut |e: Event| match e {
+                    Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
+                    Event::Prescan { frame, img } => {
+                        println!("  frame {frame}: intake prescan {}x{}", img.w, img.h);
+                        if prescan_only {
+                            let _ = std::fs::create_dir_all(&pre_cfg.out_dir);
+                            let stem = scanflow::output_stem(&pre_cfg.out_dir, &format!("{}_prescan", pre_cfg.roll), &pre_date, frame, pre_cfg.format.ext());
+                            let pi = packed::PackInfo { xsize: img.w, ysize: img.h, dummy: 0, planes: 3 };
+                            match sp500_core::export::write_frame(&img, &pre_cfg, &stem, &pi, frame, sp500_core::render::Adjust::default()) {
+                                Ok(paths) => for p in paths { println!("    saved prescan {}", p.display()); },
+                                Err(err) => println!("    WARNING: could not save prescan frame {frame}: {err}"),
+                            }
+                        }
+                    }
+                    Event::PrescanDone { frames } => println!("  intake prescan of {frames} frame(s) done{}", if prescan_only { " (--prescan-only: stopping before fine scans)" } else { "; frames are taken in reverse order" }),
+                    Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
+                    Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
+                    Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
+                    Event::FrameDone { .. } => {}
+                    Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
+                };
+                match ctl.intake_prescan(&cur_cfg, &sh, emit) {
+                    Ok(()) => {
+                        if !prescan_only {
+                            scanflow::confirm_all(&sh);
+                            match ctl.fine_worker(&cur_cfg, &sh, emit) { Ok(_) => {}, Err(e) => { println!("fine scan stopped: {e:?}"); ok = false; } }
+                        } else if cur_cfg.eject_at_end {
+                            match ctl.eject() { Ok(_) => println!("film ejected"), Err(e) => { println!("eject: {e:?}"); ok = false; } }
+                        }
+                    }
+                    Err(e) => { println!("intake prescan stopped: {e:?}"); ok = false; }
+                }
+                if ctl.scanner.calib_requested {
+                    println!("\n*** The scanner reported that a calibration (white adjustment) is needed. ***");
+                    println!("Take the film out of the carrier, then run:  sp500-probe calibrate --allow-hw");
+                    println!("(the calibration is never started automatically)");
+                } else if let Some(c) = ctl.scanner.calibration_status() { println!("{}", c.describe()); }
+                if !ok || !a.loop_rolls { break; }
+                // Wait for operator to remove the ejected strip before prompting for the next roll
+                if let Err(e) = ctl.await_film_removed(a.insert_timeout * 1000, &mut |m| { println!("\n  >>> {m} <<<"); let _ = std::io::stdout().flush(); }) {
+                    println!("stopped between rolls: {e:?}");
+                    ok = false;
+                    break;
+                }
+                roll_idx += 1;
             }
-            if ctl.scanner.calib_requested {
-                println!("\n*** The scanner reported that a calibration (white adjustment) is needed. ***");
-                println!("Take the film out of the carrier, then run:  sp500-probe calibrate --allow-hw");
-                println!("(the calibration is never started automatically)");
-            } else if let Some(c) = ctl.scanner.calibration_status() { println!("{}", c.describe()); }
             drop(ctl); finish(&log, ok);
         }
         "calibrate" => {

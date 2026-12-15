@@ -79,6 +79,61 @@ impl Completion {
     }
 }
 
+/// Decoded `FINESCAN_EXECUTION_RES` (0x7110, 76 bytes = `0x4c`) [CODE ScanMain `CScnEvsPISend::Event_S963_R314` 0x433880].
+///
+/// Layout (big-endian on wire, 19 x u32 = 76 bytes):
+/// ```text
+/// +0x00 u16 src (0x3201) +0x02 u16 dst (0x3101)
+/// +0x04 u32 status       0 = OK
+/// +0x08 u32 w08
+/// +0x0c u32 frame        frame number
+/// +0x10 TagArea A (28 B) "Rectify" / PreFineCorrectImage ((ccd_w/8) x (ccd_h/4) x 6 u16le RGB, 1 block)
+/// +0x2c TagArea B (28 B) "Image" (4-plane 3x10-bit packed fine-scan image, nblocks = 1/2/4/8 shots)
+/// +0x48 u32 w48
+/// ```
+/// Both CMM tag areas must be pulled and released via DTM (`flag = 2`) so firmware CMM buffers do not leak.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FineScanReply {
+    pub status: u32,
+    pub w08: u32,
+    pub frame: i32,
+    pub rectify: TagArea,
+    pub image: TagArea,
+    pub w48: u32,
+}
+
+impl FineScanReply {
+    pub const LEN: usize = 0x4c;
+
+    pub fn decode(p: &[u8]) -> Option<Self> {
+        if p.len() < Self::LEN { return None; }
+        Some(Self {
+            status: be32(p, 4)?,
+            w08: be32(p, 8)?,
+            frame: be32(p, 0x0c)? as i32,
+            rectify: TagArea::decode(p, 0x10)?,
+            image: TagArea::decode(p, 0x2c)?,
+            w48: be32(p, 0x48)?,
+        })
+    }
+
+    /// True when the reply carries a real-hardware Image TagArea B at `+0x2c` (vs legacy mock `geom` offsets).
+    pub fn has_tag_areas(&self) -> bool { self.image.plausible() }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "FINESCAN_EXECUTION_RES 0x7110 status {} ({}), frame {}, w08 {:#x}, w48 {:#x}; area A (Rectify): {}; area B (Image): {}",
+            self.status,
+            if self.status == 0 { "OK" } else { "error" },
+            self.frame,
+            self.w08,
+            self.w48,
+            self.rectify.describe(),
+            self.image.describe()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

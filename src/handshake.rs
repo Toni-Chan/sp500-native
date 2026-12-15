@@ -382,8 +382,8 @@ pub fn run_s7<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOption
             } else {
                 let fast = o.scan.prescan_kind.fast_for(1);
                 let title = if fast { "FIRST_PRESCAN 0x3112 frame 1 + DTM image pull" } else { "PRESCAN 0x310c frame 1 + DTM image pull" };
-                // 0.2.13: FRAME_EXECUTION 0x311b first; in root state 1 (after INITIALIZE) the prescan is refused.
-                let fe = s.frame_execution();
+                // 0.2.16: run the verified S2 intake sequence (RTSCAN -> 0x311b -> 0x311d -> RTSCAN_COMPLETION) before prescan
+                let fe = s.intake_prepare_film(&o.scan, &mut |_| {});
                 let r = match fe.and_then(|_| s.prescan(&o.scan, 1, fast)) {
                     Ok(ind) => {
                         let comp = crate::prescan::Completion::decode(ind.ec, &ind.payload).map(|c| c.describe()).unwrap_or_else(|| format!("{} len {}", ec::name(ind.ec), ind.payload.len()));
@@ -391,8 +391,9 @@ pub fn run_s7<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOption
                             Ok(b) => {
                                 let dir = o.out_dir.clone().or_else(|| s.c.log.path().and_then(|p| p.parent().map(|d| d.to_path_buf()))).unwrap_or_else(|| ".".into());
                                 let saved = crate::upload::save(&dir, &format!("prescan_F01_tag{:08x}.bin", b.tag), &b.bytes).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("not saved: {e}"));
-                                StepResult { id: "S8", title, confidence: "low [CODE tag area; ESTIMATE payload]", outcome: Outcome::Ok,
-                                    detail: format!("{comp}\nblock {} bytes saved as {saved}; geometry {:?}\n{}", b.bytes.len(), b.geom, summarize_inbox(&mut s.c)) }
+                                let decoded = b.decode_frame().map(|f| format!("{}x{} (10-bit RGB)", f.w, f.h)).unwrap_or_else(|| "unknown".into());
+                                StepResult { id: "S8", title, confidence: "medium [DATA vmware.log + CODE tag area]", outcome: Outcome::Ok,
+                                    detail: format!("{comp}\nblock {} bytes saved as {saved}; geometry {:?}; decoded {decoded}\n{}", b.bytes.len(), b.geom, summarize_inbox(&mut s.c)) }
                             }
                             Err(e) => StepResult { id: "S8", title, confidence: "low", outcome: Outcome::Partial,
                                 detail: format!("prescan completed but the image pull failed: {e:?}\n{comp}\n{}", summarize_inbox(&mut s.c)) },

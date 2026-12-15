@@ -539,7 +539,7 @@ The zero payload worked. After it the unit's counters were intact, but its SetDa
 - `blk+0xc` is very probably the number of blocks [ESTIMATE].
 - Image blocks are allocated as `ceil(x/3)*4*y*planes` bytes for the 3×10-bit packed modes [CODE Gsgb_GetGazoArea], which matches the SCcore input format.
 - The geometry (x, y) is in the firmware's block header, **not** in the indication. On the host it is still UNKNOWN: blocks are saved raw and decoded later with `--geom`.
-- 0x7110 (FINESCAN reply, 0x4c bytes) carries no tag area [CODE]. How the fine-scan image is announced is still open.
+- 0x7110 (FINESCAN reply, 0x4c bytes) carries **two** 7-word CMM tag areas (`+0x10` Area A = Rectify, `+0x2c` Area B = Image; corrected in §3.23 [CODE + DATA]).
 
 **S8 plan (prescan of one frame):**
 
@@ -1272,3 +1272,157 @@ therefore **not established** [UNKNOWN].
   0x3112 with +4 = 1 (as the 0.2.12 run sent it) instead of 0x310c. Without the flag the sequence is unchanged.
   The fast-prescan state (root 4) does not handle FINESCAN 0x3110, so this flag is for finding the cause, not for
   a full roll [CODE].
+
+### 3.22 0.2.16: Fujifilm S2 USB trace decoded; scanning sequence & prescan image format fixed [DATA]
+
+A full USB capture of Fujifilm S2 software driving the SP500 through boot, carrier power-on, INITIALIZE, warm-up,
+calibration, film insertion, 6-frame prescan, fine scans and eject was decoded in
+[VMWARE_LOG_TRACE_DECODED.md](VMWARE_LOG_TRACE_DECODED.md) (`199/199` control frames, `217/217` bulk URBs) [DATA].
+This resolved every difference between our 0.2.15 sequence and the working Fujifilm sequence:
+
+- **Init / ready mode setup (Cycles 6-8)** [DATA]:
+  - After `0x3440` (`3810`/`1940`), S2 sends **`WRT_MODE 0x3130`** (`31 01 32 01 | 00000000 00000001 0001 0000`, 16 B)
+    -> `0x7130` (`status 0`) before `0x3102 INITIALIZE`.
+  - Immediately after `0x7102` (`status 0`), S2 sends **`0xb38a`** (`31 01 33 01 | 0001 0000`, 8 B, pass-through to `sk0`,
+    no reply).
+  - Before scanning (after warm-up/calibration), S2 sends **`WRT_MODE 0x3130`** with `mode = 1`
+    (`31 01 32 01 | 00000001 00000001 0001 0000`, 16 B) -> `0x7130` (`status 0`).
+- **Working intake -> prescan sequence (Cycles 9-11)** [DATA]:
+  1. Film inserted: `0xb105` `cy = [12 01 10 14 12 10]` -> `[12 01 10 14 32 10]`.
+  2. **`RTSCAN_EXECUTION 0x3107`** (40 B: `0x110, 1, 4, 6, 121, 181, 58, 7, 0`) -> `0x7107` (`status 0`).
+  3. **`FRAME_EXECUTION 0x311b`** (4 B) while polling **`GET_RTSCAN 0x3109`** (pulling `121 x 181` 8-bit strip chunks,
+     `21,904` B allocated / `21,901` B actual, via DTM) -> `0xb105` `gmb_root = 2, cy = [12 01 10 14 52 10]` -> `0x711b` (`status 0`).
+  4. **`FRAME_DECISION 0x311d`** (4 B) -> `0xb105` `cy = [12 01 10 14 72 10]` then **`[12 01 10 18 72 10]`**
+     (`+0x0b: 14 -> 18`, `+0x0c: 52 -> 72`) -> `0x711d` (`status 0, a=1, b=1, pos=0x4d`).
+  5. **`RTSCAN_COMPLETION 0x310a`** (4 B) -> `0x710a` (`status 0`, clears `Gsgb_FlgRealTimeScan`).
+  6. **`PRESCAN_EXECUTION 0x310c`** (64 B, **populated non-zero S2 payload**):
+     `job=0x207, w1=1, w2=8, w3=0, width=241 (0xf1), height=384 (0x180), 148, 30, 1752, 325, mode_bits=0x0f, 571, 30, 906, 325`.
+  7. Scanner immediately produces `N` x **`0xb10e IND_PRESCAN_COMPLETION`** (`555,264` B = `0x87900` each; `is_last_frame = 1`
+     at `+0x180` on the final frame) + `0xb11e IND_FILM_135` + `0x710c` (`status 0`).
+- **Real prescan image wire format & DTM `flag`** [DATA]:
+  - Every `0xb10e` DTM image block is raw **interleaved 16-bit little-endian RGB** holding **10-bit** values (`0..=1023`),
+    `241 x 384 x 6 = 555,264` bytes exact, with **no file header** (`+0x4c..+0x163` of `0xb10e` is 280 zero bytes).
+  - Every `DTM_READ_REQ` (`op = 4`) sent by S2 uses **`flag = 2`** (and never waits for a pre-read DTM type-1 packet).
+
+**0.2.16 changes**:
+- `payload::prescan::s2_default_135()`, `payload::s2::{wrt_mode, sk_start_ind, rtscan_execution, af_execution}` add the
+  verified S2 wire payloads.
+- `Scanner::carrier_power_on` sends `WRT_MODE (0)` after `0x3440`; `Scanner::initialize_raw` sends `0xb38a` after `0x7102` OK;
+  `Scanner::intake_prepare_film` executes `WRT_MODE (1)` -> `RTSCAN_EXECUTION` -> `FRAME_EXECUTION` (draining `GET_RTSCAN`) ->
+  `FRAME_DECISION` -> `RTSCAN_COMPLETION` (guaranteed even on error), followed by `PRESCAN_EXECUTION` with the S2 payload.
+- DTM reads (`session::handle_upload`, `Scanner::pull_block_sized`, `Scanner::pull_tagged`) use `flag = 2` without pre-read stalls.
+- `packed::unpack_u16le_rgb` and `Block::decode_frame` decode real `241 x 384` hardware prescan blocks into `Frame10` thumbnails.
+- CLI flags `--prescan-only` (save decoded prescan thumbnails to `--out` and stop before fine scans), `--no-rtscan`, and
+  `--no-s2-mode` added to `sp500-probe`.
+
+### 3.23 0.2.17: Hardware-verified 0.2.16 prescan + complete Fine Scan (`0x3110`/`0x7110`), AF (`0x3106`), `SCcore` honeycomb decode & Eject (`0x3119`) [DATA + CODE]
+
+**Hardware verification of 0.2.16 prescan (`sp500-roll-20261215-072130Z.log`)** [DATA]:
+- The 0.2.16 sequence (`WRT_MODE 0` -> `INITIALIZE` -> `0xb38a` -> `WRT_MODE 1` -> `RTSCAN_EXECUTION 0x3107` ->
+  `FRAME_EXECUTION 0x311b` -> `FRAME_DECISION 0x311d` -> `RTSCAN_COMPLETION 0x310a` -> `PRESCAN_EXECUTION 0x310c`)
+  succeeded cleanly on real SP500 hardware with 0 errors.
+- All 6 frames of a 135 negative strip completed (`0xb10e` x 6, `555,264` B each, `is_last_frame = 1` on F06),
+  `0xb11e IND_FILM_135` arrived, `0x710c` returned `status 0`, and all 6 decoded into `241 x 384` JPEGs.
+
+**Binary reverse-engineering of Fujifilm S2 (`ScanMain.exe`, `SCcore.dll`, `Ez2DtmApp.exe`)** [CODE + DATA]:
+- **`0x3106 AF_EXECUTION` (8 B)** (`ScanMain.exe` `0x41e66a`):
+  - Sent once after prescan completes and before reverse fine scans (`N..1`), matching `vmware.log` `#185`:
+    `[u16 src=0x3101, u16 dst=0x3201, u16 magni=58 (0x3a), u16 frames]`.
+  - Reply `0x7106` (12 B): `w[1]` (`+0x04`) = status, `w[2]` (`+0x08`) = focus result/value.
+- **`0x3110 FINESCAN_EXECUTION` (100 B = 25 u32)** (`CScnEvsPISend::RequestFineScan` `0x434be0`, `0x455520`, `0x458b70`, `0x45bb60`, `0x45bc10`):
+  - Optical geometry constants from `ScanMain.exe` `.rdata`: default magnification `0.584` (`magni = 58 = 0x3a`),
+    CCD center `(1024, 768)` on a `2048 x 1536` honeycomb sensor (`X = 131.5485 px/mm`, `Y = 65.7681 px/mm`, 2:1 pitch).
+  - Default 135 full-frame CCD ROI `(x0=148, y0=118, w=1752, h=1300)` matches `0x310c` (`148, 30*4, 1752, 325*4`):
+    - `+0x04`: `1` (135 carrier/kind)
+    - `+0x08`: `frame` (1-based, scanned in reverse `N..1`)
+    - `+0x0c`: `mode_bits = (1 << (10 + mode)) | 0x0f`:
+      - Mode 0 (`0x040f`): 1 shot, output `1751 x 2599`
+      - Mode 1 (`0x080f`): 2 shots, output `1751 x 2600`
+      - Mode 2 (`0x100f`): 4 shots, output `3502 x 5198` (matches `vmware.log` Cycle 12!)
+      - Mode 3 (`0x200f`): 8 shots, output `3502 x 5199`
+    - `+0x10`: `0` (crop/trim flag)
+    - `+0x14..+0x20`: `ccd_x0=148, ccd_y0=118, ccd_w=1752, ccd_h=1300`
+    - `+0x24`: `1` (full-frame)
+    - `+0x28..+0x48`: `0` (ICE/dust-removal off; optional ROI/LUT fields unused in standard full-frame)
+    - `+0x4c`: `round(1023.5 - x0) = 876` (offset X)
+    - `+0x50`: `round(1536.0 - 2*y0) = 1300` (offset Y)
+    - `+0x54..+0x58`: `out_w, out_h` (e.g. `1751, 2599` for mode 0; `3502, 5198` for mode 2)
+    - `+0x5c`: `magni = 58` (`0x3a`)
+    - `+0x60`: `0`
+- **`0x7110 FINESCAN_EXECUTION_RES` (76 B = 19 u32)** (`Event_S963_R314` `0x433880`, `Event_S964_R202` `0x433f70`, `Event_S965_I956` `0x434300`):
+  - `+0x04`: `status` (0 = OK)
+  - `+0x08`: `w08`
+  - `+0x0c`: `frame`
+  - `+0x10..+0x2b` (**Area A — Rectify**): standard 7-u32 CMM `TagArea`, `nblocks = 1`, size `(ccd_w/8) * (ccd_h/4) * 6`
+    (for `1752 x 1300`: `219 * 325 * 6` or `218 * 324 * 6 = 423,792 B = 25*16384 + 14192`, matching `vmware.log` `L221325` final URB!).
+  - `+0x2c..+0x47` (**Area B — Image**): standard 7-u32 CMM `TagArea`, `nblocks = shots` (`1/2/4/8`), `size` = **per-block**
+    size (`ceil(ccd_w / 3) * ccd_h * 16` B; for `1752 x 1300`: `584 * 1300 * 16 = 12,147,200 B` per shot).
+  - `+0x48`: `w48`
+  - Explains `vmware.log` Cycle 12's 30 DTM transfers across 6 frames: `4 Image shots + 1 Rectify = 5 DTM pulls/frame`.
+- **Multi-block DTM transfer (`Ez2DtmApp.exe` `0x401bd0`, `0x401d40`)** [CODE]:
+  - `TagArea.size` (`+0x08`) is the **per-block** byte size. For each `block = 1..=nblocks`, the host sends
+    `DTM_READ_REQ (op=4, flag=2)` for `(tag, size, nblocks, block)`, reads `size` bytes from lch 2, sends
+    `DTM_RELEASE_REQ (op=6)` for `(tag, block)`, and waits for `DTM_RELEASE_RES (op=5)`.
+  - Both Area B (all `nblocks` Image shots) **and** Area A (Rectify) must be pulled and released so the scanner's
+    CMM pool does not leak across frames.
+- **Fine-scan image wire format (`SCcore.dll` `doChidori_1plane` `0x10001000`, `0x10003d30`, `0x100030f0`)** [CODE]:
+  - Each shot block contains 4 sequential planes `[IR, B, G, R]` (each `ceil(ccd_w / 3) * 4 * ccd_h` bytes,
+    packed 3 x 10-bit LE pixels per `u32` word, bits `0..10`, `10..20`, `20..30`).
+  - `doChidori_1plane` reconstructs the 2:1 honeycomb CCD grid `(ccd_w, ccd_h)` into square pixels
+    `(ccd_w - 1, 2 * ccd_h - 1)` (`1751 x 2599` for `1752 x 1300` single shot): even rows interpolate horizontal
+    neighbors, odd rows interpolate vertical neighbors, preserving the hexagonal photosite layout.
+- **`0x3119 FILMEJECT` & `0xb389 SK_STOP_IND`** (`ScanMain.exe` `0x43e531`, `0x43e813`):
+  - `0x3119` (4 B) -> `0x7119` (8 B, `+0x04` status).
+  - `0xb389` (4 B `{0x3101, 0x3301}`) is the optional pass-through stop indication to `sk0` (counterpart to `0xb38a`).
+
+**0.2.17 changes**:
+- `payload::finescan::s2_135(frame, mode)` builds the verified 100-byte `0x3110` payload; `payload::s2::sk_stop_ind()` adds `0xb389`.
+- `prescan::FineScanReply` decodes `0x7110` (both Area A Rectify and Area B Image tag areas) and is wired into `status::describe_ec` alongside `0x7106`.
+- `packed::chidori_1plane` and `packed::unpack_finescan_shot0` decode 4-plane 3x10-bit fine-scan blocks into `(ccd_w - 1) x (2*ccd_h - 1)` `Frame10` images.
+- `Scanner::fetch_finescan` pulls & releases every shot block of Area B plus Area A (Rectify); `ScannerController::fine_worker` runs `0x3106 AF_EXECUTION` before reverse fine scans `N..1` (controlled by `QuickScanConfig::af_before_finescan`, default `true`, CLI `--no-af`), decodes shots, optionally writes `.bin` when `--raw` is set, and ejects once when `--eject` is set (fixing a duplicate eject in `probe.rs roll`).
+
+### 3.24 0.2.18: Hardware-verified `0x3106` AF + `0x3110`/`0x7110` Fine Scan + USB 2.0 Bulk-IN ZLP fix & multi-roll loop [DATA]
+
+**Hardware run of 0.2.17 (`sp500-roll-20261215-080524Z.log`)** [DATA]:
+- `0x3106 AF_EXECUTION` on frame 6 succeeded in 3.07 s (`0x7106 status 0, w08=0xfd`).
+- `0x3110 FINESCAN_EXECUTION` (100 B, Mode 0 1-shot) succeeded in 1.71 s:
+  - `0x7110 status 0, frame 6`:
+    - **Area A (Rectify):** `tag 0x01000023`, `size = 427,052` B (`0x6842c`, padded from `219 x 325 x 6 = 427,050` = `0x6842a`).
+    - **Area B (Image):** `tag 0x01000022`, `size = 12,147,200` B (`0xb95a00` = `584 x 1300 x 16`, exact byte match; 3x10-bit LE pixels verified directly from captured `EP 0x82` payload).
+- **Root cause of stop after Frame 6 Area B:** `12,147,200 = 23,725 * 512` is an exact multiple of the USB 2.0 High-Speed
+  Bulk `wMaxPacketSize` (512 B). The SP500 hardware terminated the transfer on `EP 0x82` with a **Zero-Length Packet (ZLP)**.
+  Because `LchLink::read_one` stopped reading once `body.len() == h.len`, that trailing ZLP stayed queued in `EP 0x82` and
+  arrived as `IN 82 0 ok` on the first read of Area A (`427,052` B), where `chunk.is_empty()` aborted with `Error::Short`.
+
+**0.2.18 changes**:
+- `session::LchLink::read_one` (`LchType::LargeAnnounce`) consumes at most one leading 0-byte USB Bulk-IN ZLP on `Pipe::DataIn`
+  when `body.is_empty()` (leaving real short reads / double-empty errors intact).
+- `controller::ScannerController::film_present_now` evaluates `state_history` chronologically so a post-eject `0xb105` film-out
+  clears an earlier roll's `0xb11e IND_FILM_135`; added `ScannerController::await_film_removed` and `sp500-probe roll --loop`
+  for multi-roll scanning on a single open session without re-sending `PWRON`/`INITIALIZE`.
+
+### 3.25 0.2.19: Hot-seat carrier link-error (`0x14b4`) recovery & full unthrottled S2 `0x3110`/`0x7110` capture [DATA]
+
+A second Fujifilm S2 USB trace (`vmware_recovery.log`, 98 MB, 0 throttled lines) captured both:
+1. **Hot-seat carrier recovery from `0x14b4` (`CmnFgComErr`) without power-cycling** [DATA]:
+   - On startup with `0x14b4` (`words [0000 0000 0040 0000 0030 0000 ffff 000e]`), S2 still runs `PWRON` ->
+     `0x3493` -> `0x3440` (`status 0x10`) -> `0x3130 WRT_MODE (0)` -> `0x3102 INITIALIZE` (`Luke_U_idfile.bin` -> `0x7102 status 0`).
+   - S2 does **not** send `0xb38a` yet and does **not** close USB; it stays connected and keeps reading lch 0.
+   - When the operator removes and re-seats the film carrier, the scanner automatically sends `0xb12a` (`0x15ee`),
+     then initiates two inline `0x3128 UPLOAD` requests (`CyA10605006Aj.dat` 388 B and `CyA10605006Err.dat` 2,272 B).
+   - **The host must stay connected to service those two `0x3128` uploads (`0x7128 status 0`)**; immediately after
+     the second `0x7128`, the scanner sends `0xb105` with `cy = [12 01 10 04 02 10]` (carrier ready, red error lamp
+     cleared), and S2 sends `0xb38a` (sk0 start) and proceeds normally.
+2. **Unthrottled S2 `0x3110`/`0x7110` (6 frames, Mode 2, 4-shot) verification** [DATA]:
+   - Confirms every offset of our 100-byte `0x3110` and 76-byte `0x7110` (Area A Rectify + Area B Image, Image
+     blocks `1..4` pulled first, then Area A Rectify).
+   - Reveals S2's per-frame RGB LED exposure parameters at `+0x28..+0x30` (e.g. `410, 763, 1138` on F06; `390, 740, 1056`
+     on F05) and flags `+0x3c/+0x44/+0x48 = 1`, echoed as exposure readbacks in `0x7110` `hdr60/64/68` (saved for
+     Milestone 3 color/exposure tuning).
+
+**0.2.19 changes**:
+- `Scanner::initialize_raw` defers `0xb38a` when `carrier_link_error_seen()` is true.
+- `ScannerController::await_carrier_ready` keeps the USB session open while servicing `0x3128` uploads until
+  `0xb105` reports the carrier ready (`!carrier_link_error && c.ready()`), then sends `0xb38a`.
+- `sp500-probe roll` now enters `await_carrier_ready` instead of exiting immediately on `0x14b4`, so removing and
+  re-seating the film carrier clears the error live just like Fujifilm S2.

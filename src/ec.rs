@@ -18,10 +18,10 @@ ecs! {
     POFFCHK = 0x3103, "POFFCHK", Some(4), Some(8);
     RUNNINGLOG = 0x3104, "RUNNINGLOG", Some(4), Some(0xb0);
     AF_EXECUTION = 0x3106, "AF_EXECUTION", Some(0x1c), Some(0xc);
-    RTSCAN_EXECUTION = 0x3107, "RTSCAN_EXECUTION", Some(0x28), None;
+    RTSCAN_EXECUTION = 0x3107, "RTSCAN_EXECUTION", Some(0x28), Some(8);
     RTSCAN_DENSCHG = 0x3108, "RTSCAN_DENSCHG", Some(0xc), None;
     GET_RTSCAN = 0x3109, "GET_RTSCAN", Some(4), Some(0x24);
-    RTSCAN_COMPLETION = 0x310a, "RTSCAN_COMPLETION", Some(4), None;
+    RTSCAN_COMPLETION = 0x310a, "RTSCAN_COMPLETION", Some(4), Some(8);
     MAG_MOVE = 0x310b, "MAG_MOVE", Some(8), None;
     PRESCAN_EXECUTION = 0x310c, "PRESCAN_EXECUTION", Some(0x40), Some(0x14);
     PRESCAN_CANCEL = 0x310d, "PRESCAN_CANCEL", Some(4), None;
@@ -33,8 +33,8 @@ ecs! {
     FIRST_REPRESCAN_EXECUTION = 0x3116, "FIRST_REPRESCAN_EXECUTION", Some(0x80), Some(0x1a4);
     FIRST_PRESCAN_COMPLETION = 0x3117, "FIRST_PRESCAN_COMPLETION", Some(0x10), Some(0x24);
     FIRST_FINESCAN_CANCEL = 0x3118, "FIRST_FINESCAN_CANCEL", Some(4), None;
-    FILMEJECT = 0x3119, "FILMEJECT", Some(4), None;
-    SCANNERCORRECT = 0x311a, "SCANNERCORRECT", Some(8), None;
+    FILMEJECT = 0x3119, "FILMEJECT", Some(4), Some(8);
+    SCANNERCORRECT = 0x311a, "SCANNERCORRECT", Some(8), Some(8);
     FRAME_EXECUTION = 0x311b, "FRAME_EXECUTION", Some(4), Some(0x1c);
     FRAME_CANCEL = 0x311c, "FRAME_CANCEL", Some(4), None;
     FRAME_DECISION = 0x311d, "FRAME_DECISION", Some(4), Some(0x14);
@@ -43,14 +43,17 @@ ecs! {
     REQ_3122 = 0x3122, "UNNAMED_3122", Some(0x28), None;
     REQ_3126 = 0x3126, "UNNAMED_3126", Some(0x24), None;
     CHANGE_MODE = 0x312b, "CHANGE_MODE", Some(8), None;
-    WRT_MODE = 0x3130, "WRT_MODE", Some(0x10), None;
+    WRT_MODE = 0x3130, "WRT_MODE", Some(0x10), Some(8);
     REPRESCAN_CANCEL = 0x3134, "REPRESCAN_CANCEL", Some(0xc), Some(0x10);
     FIRST_REPRESCAN_CANCEL = 0x3135, "FIRST_REPRESCAN_CANCEL", Some(0xc), Some(0x10);
     // ---- PC -> carrier CyMain 0x3401, sent like ScanMain: nn did 0x3201 (gmb_main), payload oids
     //      {0x3101, 0x3401}; gmb_main passes requests whose payload dst is not itself through [CODE
     //      ScanMain FUN_0043fa20 / FUN_0043fbd0; fw Gsgb_ChangeEvent_SgbRootStm pass-through count]. ----
     CY_VERSION_TABLE = 0x3493, "CY_VERSION_TABLE(carrier power-on)", Some(0x54), Some(0x14);
-    CY_AFC_FEED = 0x3440, "CY_AFC_FEED(135 feed lengths)", Some(0xc), None;
+    CY_AFC_FEED = 0x3440, "CY_AFC_FEED(135 feed lengths)", Some(0xc), Some(0x18);
+    // ---- PC -> gmb_main / sk0 pass-through indications observed in Fujifilm S2 captures [DATA] ----
+    SK_STOP_IND = 0xb389, "SK_B389(sk0 stop)", Some(4), None;
+    SK_START_IND = 0xb38a, "SK_B38A(sk0 start)", Some(8), None;
     // ---- maintenance object (0x3102) ----
     MNT_312C = 0x312c, "MNT_312C", None, None;
     MNT_312E = 0x312e, "MNT_312E", None, None;

@@ -571,3 +571,315 @@ fn default_intake_does_not_send_b138_or_first_prescan() {
     assert!(!sent(&c).iter().any(|l| l.contains("EC_B138")));
     assert_eq!(c.scanner.c.link.t.prescan_requests, vec![ec::PRESCAN_EXECUTION]);
 }
+
+// ---------------------------------------------------------------- 0.2.16: Fujifilm S2 trace fixes
+
+/// 0.2.16: default roll sequence matches Fujifilm S2 USB trace (`docs/VMWARE_LOG_TRACE_DECODED.md`):
+/// WRT_MODE (0) before INITIALIZE -> SK_B38A (0xb38a) after INITIALIZE -> WRT_MODE (1) ->
+/// RTSCAN_EXECUTION (0x3107) -> FRAME_EXECUTION (0x311b) + GET_RTSCAN (0x3109) ->
+/// FRAME_DECISION (0x311d) -> RTSCAN_COMPLETION (0x310a) -> PRESCAN_EXECUTION (0x310c, non-zero S2 payload),
+/// with DTM flag = 2 on every DTM_READ_REQ.
+#[test]
+fn s2_intake_sequence_matches_vmware_log_order_and_payloads() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let cf = cfg();
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).expect("S2 intake prescan");
+
+    let v = sent(&c);
+    let idx = |prefix: &str| v.iter().position(|l| l.starts_with(prefix)).unwrap_or_else(|| panic!("missing {prefix} in {v:?}"));
+    let ridx = |prefix: &str| v.iter().rposition(|l| l.starts_with(prefix)).unwrap_or_else(|| panic!("missing {prefix} in {v:?}"));
+
+    assert!(idx("<- CY_AFC_FEED") < idx("<- WRT_MODE "), "WRT_MODE(0) after 0x3440: {v:?}");
+    assert!(idx("<- WRT_MODE ") < idx("<- INITIALIZE "), "WRT_MODE(0) before INITIALIZE: {v:?}");
+    assert!(idx("<- INITIALIZE ") < idx("<- SK_B38A"), "0xb38a after INITIALIZE: {v:?}");
+    assert!(ridx("<- WRT_MODE ") < idx("<- RTSCAN_EXECUTION "), "WRT_MODE(1) before RTSCAN: {v:?}");
+    assert!(idx("<- RTSCAN_EXECUTION ") < idx("<- FRAME_EXECUTION "), "0x3107 before 0x311b: {v:?}");
+    assert!(idx("<- FRAME_EXECUTION ") < idx("<- FRAME_DECISION "), "0x311b before 0x311d: {v:?}");
+    assert!(idx("<- FRAME_DECISION ") < idx("<- RTSCAN_COMPLETION "), "0x311d before 0x310a: {v:?}");
+    assert!(idx("<- RTSCAN_COMPLETION ") < idx("<- PRESCAN_EXECUTION "), "0x310a before 0x310c: {v:?}");
+
+    let m = &c.scanner.c.link.t;
+    assert_eq!(m.wrt_modes, vec![0, 1]);
+    assert_eq!(m.sk_starts, 1);
+    assert_eq!(m.rtscan_starts, 1);
+    assert_eq!(m.rtscan_stops, 1);
+    assert!(!m.rtscan_active, "Gsgb_FlgRealTimeScan must be cleared before prescan");
+    assert_eq!(m.frame_executions, 1);
+    assert_eq!(m.frame_decisions, 1);
+    assert_eq!(m.prescan_payloads.len(), 1);
+    assert_eq!(m.prescan_payloads[0], sp500_core::payload::prescan::s2_default_135(), "0x310c must carry S2 non-zero payload");
+    assert!(!m.dtm_flags.is_empty());
+    assert!(m.dtm_flags.iter().all(|&fl| fl == 2), "all DTM op=4 reads must use flag=2: {:?}", m.dtm_flags);
+    assert_eq!(n(&c, "POFFCHK"), 0);
+}
+
+/// 0.2.16: sending PRESCAN_EXECUTION while RTSCAN is still active (`Gsgb_FlgRealTimeScan != 0`) is refused
+/// with status 1 + 0xb129 0x3201, matching firmware `m0_3e9s0p`.
+#[test]
+fn prescan_refused_if_rtscan_not_stopped() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let cf = cfg();
+    c.scanner.rtscan_start(&cf).unwrap();
+    c.scanner.frame_execution().unwrap();
+    c.scanner.frame_decision().unwrap();
+    let sh = scanflow::new_pipeline(3);
+    let err = c.scanner.prescan_whole_roll(&cf, false, &sh, &mut |_| {}).expect_err("must be refused while RTSCAN active");
+    assert!(format!("{err:?}").contains("0xb129 followed"), "{err:?}");
+    c.scanner.rtscan_stop().unwrap();
+    c.scanner.prescan_whole_roll(&cf, false, &sh, &mut |_| {}).expect("succeeds after 0x310a");
+}
+
+/// 0.2.16: real-hardware 0xb10e completions have 280 zero bytes at +0x4c..+0x164 (no mock pgeom) and deliver
+/// raw 241 x 384 interleaved 16-bit LE 10-bit RGB blocks (555,264 B). Verify they decode into Frame10 thumbnails.
+#[test]
+fn real_wire_241x384_prescan_decodes_without_pgeom() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut m = late_film().with_frames_on_strip(6);
+    m.real_wire_prescan = true;
+    let mut c = prepared(m);
+    let mut cf = cfg();
+    cf.frames = 6;
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(6);
+    let mut imgs = vec![];
+    let mut warns = vec![];
+    c.intake_prescan(&cf, &sh, &mut |e| match e {
+        scanflow::Event::Prescan { frame, img } => imgs.push((frame, img.w, img.h, img.rgb.len(), *img.rgb.iter().max().unwrap_or(&0))),
+        scanflow::Event::Warn(w) => warns.push(w),
+        _ => {}
+    }).expect("real-wire 6-frame prescan");
+    assert_eq!(imgs.len(), 6, "all 6 frames must decode into thumbnails; warns={warns:?}");
+    assert!(!warns.iter().any(|w| w.contains("geometry UNKNOWN")), "{warns:?}");
+    for (i, (f, w, h, rgb_len, maxv)) in imgs.into_iter().enumerate() {
+        assert_eq!((f, w, h, rgb_len), (i as u32 + 1, 241, 384, 241 * 384 * 3));
+        assert!(maxv <= 1023, "10-bit range exceeded: {maxv}");
+    }
+}
+
+/// 0.2.16: `--no-rtscan` (`rtscan_intake = false`) skips 0x3107/0x3109/0x310a but still runs 0x311b -> 0x311d -> 0x310c.
+#[test]
+fn no_rtscan_mode_still_sends_frame_decision_before_prescan() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let mut cf = cfg();
+    cf.rtscan_intake = false;
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).expect("no-rtscan intake");
+    let m = &c.scanner.c.link.t;
+    assert_eq!((m.rtscan_starts, m.rtscan_stops), (0, 0));
+    assert_eq!((m.frame_executions, m.frame_decisions), (1, 1));
+    let v = sent(&c);
+    let fe = v.iter().position(|l| l.starts_with("<- FRAME_EXECUTION ")).unwrap();
+    let fd = v.iter().position(|l| l.starts_with("<- FRAME_DECISION ")).unwrap();
+    let ps = v.iter().position(|l| l.starts_with("<- PRESCAN_EXECUTION ")).unwrap();
+    assert!(fe < fd && fd < ps, "{v:?}");
+}
+
+// ---------------------------------------------------------------- 0.2.17: fine scan (0x3110 / 0x7110), AF (0x3106), eject
+
+/// 0.2.17: full end-to-end real-wire roll: S2 intake -> 3x real-wire 241x384 prescan -> AF_EXECUTION (0x3106)
+/// on frame 3 -> reverse-order FINESCAN_EXECUTION (0x3110 Mode 2 4-shot) with 76-byte 0x7110 TagArea A (Rectify)
+/// + TagArea B (Image, 4 blocks) both pulled & released via DTM flag=2 -> FILMEJECT (0x3119), zero CMM leaks.
+#[test]
+fn real_wire_end_to_end_prescan_af_finescan_eject_releases_all_cmm_blocks() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut m = late_film().with_frames_on_strip(3);
+    m.real_wire_prescan = true;
+    m.real_wire_finescan = true;
+    m.real_wire_finescan_ccd = Some((24, 16)); // small CCD dims so 4-shot x 3 frames runs fast
+    let mut c = prepared(m);
+    let dir = std::env::temp_dir().join(format!("sp500-e2e-0217-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.roll = "e2e".into();
+    cf.frames = 3;
+    cf.resolution = scanflow::Resolution::Mode2; // 4-shot (matching vmware.log Cycle 12: 4 Image + 1 Rectify = 5 DTM/frame!)
+    cf.eject_at_end = true;
+    // Override CCD dims in 0x3110? Use s2_135 with patched CCD dims via payload_file or verify default 0x3110 first:
+    // Here we test default s2_135 (1752x1300) in payload test below, and pass 24x16 payload here so decode_frame matches!
+    let mut p3110 = sp500_core::payload::finescan::s2_135(0, 2);
+    p3110[0x1c..0x20].copy_from_slice(&24u32.to_be_bytes());
+    p3110[0x20..0x24].copy_from_slice(&16u32.to_be_bytes());
+    cf.payloads.insert(ec::FINESCAN_EXECUTION, p3110);
+
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).expect("intake prescan");
+    scanflow::confirm_all(&sh);
+    let mut fine_order = vec![];
+    let mut saved_paths = vec![];
+    let saved = c.fine_worker(&cf, &sh, &mut |e| match e {
+        scanflow::Event::FineStart { frame } => fine_order.push(frame),
+        scanflow::Event::Saved { path, .. } => saved_paths.push(path),
+        _ => {}
+    }).expect("fine worker + eject");
+
+    assert_eq!(saved, 3);
+    assert_eq!(fine_order, vec![3, 2, 1]);
+    let mock = &c.scanner.c.link.t;
+    assert_eq!(mock.af_executions, vec![3], "AF_EXECUTION 0x3106 sent once on last prescanned frame before fine scans");
+    assert_eq!(mock.fine_order, vec![3, 2, 1]);
+    assert_eq!(mock.order_violations, 0);
+    assert_eq!(mock.pending_blocks(), 0, "all Image + Rectify CMM buffers must be pulled and released");
+    assert!(mock.dtm_flags.iter().all(|&fl| fl == 2), "all DTM op=4 reads must use flag=2");
+    // 3 frames x (4 Image blocks + 1 Rectify block) = 15 fine-scan DTM reads, plus prescan + rtscan reads
+    assert!(mock.dtm_flags.len() >= 15 + 3, "expected multi-block Image + Rectify DTM reads, got {}", mock.dtm_flags.len());
+    // Decoded images saved (no raw .bin fallback!)
+    assert!(saved_paths.iter().any(|p| p.extension().and_then(|s| s.to_str()) == Some("jpg")), "{saved_paths:?}");
+    assert!(!saved_paths.iter().any(|p| p.extension().and_then(|s| s.to_str()) == Some("bin")), "should decode without .bin fallback: {saved_paths:?}");
+
+    let v = sent(&c);
+    let ps = v.iter().position(|l| l.starts_with("<- PRESCAN_EXECUTION ")).unwrap();
+    let af = v.iter().position(|l| l.starts_with("<- AF_EXECUTION ")).unwrap();
+    let fs = v.iter().position(|l| l.starts_with("<- FINESCAN_EXECUTION ")).unwrap();
+    let ej = v.iter().position(|l| l.starts_with("<- FILMEJECT ")).unwrap();
+    assert!(ps < af && af < fs && fs < ej, "order must be prescan -> AF -> finescan -> eject: {v:?}");
+    assert_eq!(n(&c, "FILMEJECT"), 1);
+    assert_eq!(n(&c, "POFFCHK"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 0.2.17: default `s2_135` 100-byte 0x3110 payload is sent when no payload override is given, and `--no-af`
+/// (`af_before_finescan = false`) skips 0x3106 while keeping reverse fine scan order.
+#[test]
+fn finescan_sends_verified_s2_135_payload_and_respects_no_af() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film().with_frames_on_strip(2));
+    let dir = std::env::temp_dir().join(format!("sp500-noaf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.resolution = scanflow::Resolution::Mode0;
+    cf.af_before_finescan = false;
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(2);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).unwrap();
+    scanflow::confirm_all(&sh);
+    c.fine_worker(&cf, &sh, &mut |_| {}).unwrap();
+
+    let mock = &c.scanner.c.link.t;
+    assert!(mock.af_executions.is_empty(), "--no-af must skip 0x3106");
+    assert_eq!(mock.finescan_payloads.len(), 2);
+    assert_eq!(mock.finescan_payloads[0], sp500_core::payload::finescan::s2_135(2, 0));
+    assert_eq!(mock.finescan_payloads[1], sp500_core::payload::finescan::s2_135(1, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 0.2.18: after FILMEJECT returns gmb_root -> 1 and carrier reports film-out (even though Roll 1's
+/// historical IND_FILM_135 is still in state_history), a second roll runs on the same session without
+/// re-sending PWRON or INITIALIZE.
+#[test]
+fn second_roll_after_eject_reuses_session_without_reinit() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut m = late_film().with_frames_on_strip(2);
+    m.real_wire_prescan = true;
+    m.real_wire_finescan = true;
+    m.real_wire_finescan_ccd = Some((24, 16));
+    let mut c = prepared(m);
+    let dir = std::env::temp_dir().join(format!("sp500-loop-0218-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.frames = 2;
+    cf.resolution = scanflow::Resolution::Mode0;
+    cf.eject_at_end = true;
+    let mut p3110 = sp500_core::payload::finescan::s2_135(0, 0);
+    p3110[0x1c..0x20].copy_from_slice(&24u32.to_be_bytes());
+    p3110[0x20..0x24].copy_from_slice(&16u32.to_be_bytes());
+    cf.payloads.insert(ec::FINESCAN_EXECUTION, p3110);
+
+    // Roll 1
+    cf.roll = "roll_1".into();
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh1 = scanflow::new_pipeline(2);
+    c.intake_prescan(&cf, &sh1, &mut |_| {}).unwrap();
+    scanflow::confirm_all(&sh1);
+    assert_eq!(c.fine_worker(&cf, &sh1, &mut |_| {}).unwrap(), 2);
+
+    // Carrier reports film removed; prepare MockScanner for Roll 2 insertion
+    c.await_film_removed(2000, &mut |_| {}).expect("film removed after eject");
+    assert!(c.film_present_now().is_none(), "Roll 1's historical IND_FILM_135 must not block Roll 2");
+    c.scanner.c.link.t.ready_for_next_roll();
+
+    // Roll 2 on the same session
+    cf.roll = "roll_2".into();
+    let cr2 = c.configure(&cf).unwrap();
+    assert!(!cr2.film_before_insert, "Roll 2 configure must see empty carrier");
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh2 = scanflow::new_pipeline(2);
+    c.intake_prescan(&cf, &sh2, &mut |_| {}).unwrap();
+    scanflow::confirm_all(&sh2);
+    assert_eq!(c.fine_worker(&cf, &sh2, &mut |_| {}).unwrap(), 2);
+
+    assert_eq!(n(&c, "PWRON"), 1, "PWRON must only run once across both rolls");
+    assert_eq!(n(&c, "INITIALIZE"), 1, "INITIALIZE must only run once across both rolls");
+    assert_eq!(n(&c, "FILMEJECT"), 2, "FILMEJECT runs once per roll");
+    assert_eq!(c.scanner.c.link.t.pending_blocks(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 0.2.19: hot-seat carrier recovery from `0x14b4` (`CmnFgComErr`) matching `vmware_recovery.log`:
+/// when a carrier link error is active after INITIALIZE, staying connected in `await_carrier_ready`
+/// services the carrier `0x3128 UPLOAD` (`CyA...Aj.dat`), waits for `0xb105` (`12 01 10 04 02 10`)
+/// to report the carrier ready, clears `carrier_link_error`, and sends `0xb38a` (sk0 start).
+#[test]
+fn carrier_link_error_recovers_on_reseat_and_services_upload() {
+    use sp500_core::edb::Edb;
+    use sp500_core::lch::{LchHeader, LchType};
+    use sp500_core::{ids, mock};
+
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let sk_before = c.scanner.c.link.t.sk_starts;
+
+    // 1. Simulate 0x14b4 + carrier link-error 0xb105 (words [0000 0000 0040 0000 0030 0000 ffff 000e])
+    let inject_edb = |mock: &mut mock::MockScanner, seq: u8, e: Edb| {
+        let enc = e.encode().unwrap();
+        let mut f = LchHeader { lch: 0, kind: LchType::Inline, seq, len: enc.len() as u32 }.encode().to_vec();
+        f.extend_from_slice(&enc);
+        mock.inject_msg(f);
+    };
+    let mut err_b105 = vec![0u8; 0x44];
+    err_b105[0..4].copy_from_slice(&[0x32, 0x01, 0x31, 0x01]);
+    err_b105[8..16].copy_from_slice(&[0x00, 0x40, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00]);
+    err_b105[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+    inject_edb(&mut c.scanner.c.link.t, 0x70, Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, err_b105));
+    inject_edb(&mut c.scanner.c.link.t, 0x71, Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x00, 0x14, 0xb4]));
+    let _ = c.scanner.settle(50);
+    assert!(c.readiness_now().unwrap().carrier_link_error, "link error must be active before re-seat");
+
+    // 2. Simulate operator re-seating the carrier: scanner sends 0xb12a clear + 0xb105 ready (12 01 10 04 02 10)
+    let mut ok_b105 = vec![0u8; 0x44];
+    ok_b105[0..4].copy_from_slice(&[0x32, 0x01, 0x31, 0x01]);
+    ok_b105[8..20].copy_from_slice(&[0x12, 0x01, 0x10, 0x04, 0x02, 0x10, 0x00, 0x00, 0xff, 0xff, 0x00, 0x0e]);
+    ok_b105[20..24].copy_from_slice(&[0x10, 0x60, 0x50, 0x06]);
+    ok_b105[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+    inject_edb(&mut c.scanner.c.link.t, 0x72, Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_CLEAR, vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x00, 0x15, 0xee]));
+    inject_edb(&mut c.scanner.c.link.t, 0x73, Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, ok_b105));
+
+    let mut prompted = false;
+    let rd = c.await_carrier_ready(2000, true, &mut |_| { prompted = true; }).expect("carrier must recover");
+    assert!(prompted, "must prompt operator to re-seat carrier");
+    assert!(!rd.carrier_link_error && rd.carrier.unwrap().ready(), "{}", rd.summary());
+    assert_eq!(c.scanner.c.link.t.sk_starts, sk_before + 1, "0xb38a sent once carrier is ready");
+}

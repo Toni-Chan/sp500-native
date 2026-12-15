@@ -82,3 +82,74 @@ pub fn pack(f: &Frame10, pi: &PackInfo, le: bool) -> Vec<u8> {
     }
     out
 }
+
+/// Unpack a raw interleaved 16-bit little-endian RGB image holding 10-bit codes (`0..=1023`), as delivered
+/// over DTM EP 0x82 by real SP500 hardware for 0xb10e prescans (`241 x 384 x 6 = 555,264` bytes, no file
+/// header) [DATA vmware.log Cycles 11 & 12].
+pub fn unpack_u16le_rgb(buf: &[u8], w: usize, h: usize) -> Result<Frame10> {
+    let need = w.checked_mul(h).and_then(|n| n.checked_mul(6)).ok_or(Error::BadHeader("image dimensions overflow"))?;
+    if buf.len() < need { return Err(Error::Short { need, got: buf.len() }); }
+    let n = w * h * 3;
+    let mut rgb = Vec::with_capacity(n);
+    for c in buf[..need].chunks_exact(2) {
+        let v = u16::from_le_bytes([c[0], c[1]]);
+        rgb.push(v.min(0x03ff));
+    }
+    Ok(Frame10 { w, h, rgb, ir: None })
+}
+
+/// Inverse of [`unpack_u16le_rgb`] (used by tests and real-wire mock mode).
+pub fn pack_u16le_rgb(f: &Frame10) -> Vec<u8> {
+    let mut out = Vec::with_capacity(f.w * f.h * 6);
+    for &v in &f.rgb {
+        out.extend_from_slice(&(v & 0x03ff).to_le_bytes());
+    }
+    out
+}
+
+/// Clean-room 1-plane honeycomb ("Chidori") reconstruction from raw CCD grid `(w, h)` to
+/// square-pixel `(w - 1, 2*h - 1)` [CODE SCcore.dll `doChidori_1plane` 0x10003d30 / 0x100030f0].
+///
+/// The SP500 CCD sensor has 2:1 X:Y photosite pitch (`131.55 px/mm` in X vs `65.77 px/mm` in Y);
+/// `doChidori_1plane` doubles the vertical axis so pixels become square (`(w-1) x (2*h-1)`).
+pub fn chidori_1plane(f: &Frame10) -> Frame10 {
+    if f.w < 2 || f.h < 2 { return f.clone(); }
+    let ow = f.w - 1;
+    let oh = f.h * 2 - 1;
+    let mut rgb = vec![0u16; ow * oh * 3];
+    for r in 0..f.h {
+        let even_y = r * 2;
+        for x in 0..ow {
+            let a = (r * f.w + x) * 3;
+            let b = (r * f.w + x + 1) * 3;
+            let o = (even_y * ow + x) * 3;
+            for c in 0..3 {
+                rgb[o + c] = ((f.rgb[a + c] as u32 + f.rgb[b + c] as u32) / 2).min(0x03ff) as u16;
+            }
+        }
+        if r + 1 < f.h {
+            let odd_y = r * 2 + 1;
+            for x in 0..ow {
+                let a = (r * f.w + x) * 3;
+                let b = (r * f.w + x + 1) * 3;
+                let c0 = ((r + 1) * f.w + x) * 3;
+                let d0 = ((r + 1) * f.w + x + 1) * 3;
+                let o = (odd_y * ow + x) * 3;
+                for ch in 0..3 {
+                    let s = f.rgb[a + ch] as u32 + f.rgb[b + ch] as u32
+                          + f.rgb[c0 + ch] as u32 + f.rgb[d0 + ch] as u32;
+                    rgb[o + ch] = ((s + 2) / 4).min(0x03ff) as u16;
+                }
+            }
+        }
+    }
+    Frame10 { w: ow, h: oh, rgb, ir: None }
+}
+
+/// Unpack shot 0 of a real-hardware 4-plane 3x10-bit packed fine-scan Image block (`ceil(ccd_w/3) * ccd_h * 16`
+/// bytes per shot) and reconstruct square pixels `(ccd_w - 1) x (2*ccd_h - 1)` [CODE ScanMain 0x435ab2 + SCcore.dll].
+pub fn unpack_finescan_shot0(buf: &[u8], ccd_w: usize, ccd_h: usize, le: bool) -> Result<Frame10> {
+    let pi = PackInfo { xsize: ccd_w, ysize: ccd_h, dummy: 0, planes: 4 };
+    let raw = unpack(buf, &pi, le)?;
+    Ok(chidori_1plane(&raw))
+}

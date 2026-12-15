@@ -50,6 +50,35 @@ pub struct MockScanner {
     pub refuse_prescan_status1_no_b129: bool,
     /// FRAME_DECISION 0x311d requests received.
     pub frame_decisions: usize,
+    /// 0.2.16: WRT_MODE 0x3130 mode words received (0 before INITIALIZE, 1 before scan).
+    pub wrt_modes: Vec<u32>,
+    /// 0.2.16: SK_B38A 0xb38a indications received.
+    pub sk_starts: usize,
+    /// 0.2.16: models firmware `Gsgb_FlgRealTimeScan` (set by 0x3107, cleared by 0x310a; refuses 0x310c if set).
+    pub rtscan_active: bool,
+    pub rtscan_starts: usize,
+    pub rtscan_stops: usize,
+    pub rtscan_pulls: usize,
+    /// 0.2.16: raw payloads received for PRESCAN_EXECUTION / FIRST_PRESCAN_EXECUTION (for tests).
+    pub prescan_payloads: Vec<Vec<u8>>,
+    /// 0.2.16: DTM `op=4` flag values received (S2 uses 2).
+    pub dtm_flags: Vec<u32>,
+    /// 0.2.16: when true, 0xb10e carries no mock `pgeom` (280 zero bytes) and stages real-hardware 241x384
+    /// interleaved u16 LE 10-bit RGB blocks (555,264 B) matching `docs/VMWARE_LOG_TRACE_DECODED.md` [DATA].
+    pub real_wire_prescan: bool,
+    /// 0.2.17: AF_EXECUTION 0x3106 frame numbers received (at payload `+0x10`).
+    pub af_executions: Vec<u32>,
+    /// 0.2.17: raw payloads received for FINESCAN_EXECUTION 0x3110 (for tests).
+    pub finescan_payloads: Vec<Vec<u8>>,
+    /// 0.2.17: SK_B389 0xb389 indications received.
+    pub sk_stops: usize,
+    /// 0.2.17: when true, 0x7110 returns real-hardware 76-byte layout with Area A (Rectify, `+0x10`) and
+    /// Area B (Image, `+0x2c`, `nblocks = 1/2/4/8` shots of 4-plane 3x10-bit packed data) [CODE ScanMain 0x433880].
+    pub real_wire_finescan: bool,
+    /// 0.2.17: optional override `(ccd_w, ccd_h)` when `real_wire_finescan` is true (keeps unit tests fast).
+    pub real_wire_finescan_ccd: Option<(usize, usize)>,
+    /// Multi-block CMM blocks keyed by `(tag, block_1based)`.
+    multi_blocks: HashMap<(u32, u32), Vec<u8>>,
     /// SCANNERCORRECT 0x311a requests received: mode word at +4.
     pub scanner_correct: Vec<u16>,
     /// sk0 calibration words reported in 0xb105: (+0x2c, +0x28).
@@ -119,7 +148,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -166,6 +195,14 @@ impl MockScanner {
     }
     /// True once any prescan request reached the mock.
     pub fn prescan_order_nonempty(&self) -> bool { !self.prescan_order.is_empty() }
+    /// Number of staged CMM blocks not yet released by DTM op=6 (0 = no leaked CMM buffers).
+    pub fn pending_blocks(&self) -> usize { self.blocks.len() + self.multi_blocks.len() }
+    /// Reset mock film-insertion state after an eject so a test can simulate inserting a second strip.
+    pub fn ready_for_next_roll(&mut self) {
+        self.film_inserted = false;
+        self.film_ejected = false;
+        self.carrier_pos = 0;
+    }
     /// Test hook: put a raw lch frame on the scanner->host message pipe.
     pub fn inject_msg(&mut self, frame: Vec<u8>) { self.msg_in.push_back(frame); }
 
@@ -250,6 +287,15 @@ impl MockScanner {
         self.blocks.insert(tag, packed::pack(&f, &pi, true));
         // DTM type 1 "data ready" {1, id, 0, 4, ch} [CODE format: fw GDTM_DataWriteReqFunc]
         self.queue(ids::lch_index::DTM_CTRL, dtm::encode(&[1, tag, 0, 4, 2]));
+        tag
+    }
+
+    /// Stage a real-wire prescan block: raw interleaved u16 LE 10-bit RGB (`w * h * 6` bytes, no file header,
+    /// no pre-read DTM type-1 packet) matching `docs/VMWARE_LOG_TRACE_DECODED.md` Cycle 11 [DATA].
+    fn stage_real_rgb16(&mut self, w: usize, h: usize, frame: u32) -> u32 {
+        let f = Self::synthetic_negative(w, h, frame);
+        let tag = self.next_tag; self.next_tag += 1;
+        self.blocks.insert(tag, packed::pack_u16le_rgb(&f));
         tag
     }
 
@@ -380,21 +426,69 @@ impl MockScanner {
                 self.reply(&e, resp(e.ec), 8, |_| {});
                 if self.film_on_init { self.reply(&e, ec::IND_FILM_135, 8, |_| {}); }
             }
+            ec::WRT_MODE => {
+                let mode = u32::from_be_bytes(e.payload.get(4..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
+                self.wrt_modes.push(mode);
+                self.reply(&e, resp(e.ec), 8, |_| {});
+            }
+            ec::SK_START_IND => {
+                self.sk_starts += 1;
+            }
+            ec::RTSCAN_EXECUTION => {
+                self.rtscan_active = true;
+                self.rtscan_starts += 1;
+                self.rtscan_pulls = 0;
+                self.reply(&e, resp(e.ec), 8, |_| {});
+            }
+            ec::GET_RTSCAN => {
+                if self.rtscan_active && self.frame_loaded && self.rtscan_pulls == 0 {
+                    self.rtscan_pulls += 1;
+                    let tag = self.next_tag; self.next_tag += 1;
+                    let alloc: u32 = 21_904; // 0x5590 = 121*181 + 3 B pad [DATA vmware.log]
+                    let actual: u32 = 21_901; // 0x558d
+                    self.blocks.insert(tag, vec![0xeeu8; alloc as usize]);
+                    self.reply(&e, resp(e.ec), 0x24, |p| {
+                        p[8..12].copy_from_slice(&tag.to_be_bytes());
+                        p[12..16].copy_from_slice(&1u32.to_be_bytes());
+                        p[16..20].copy_from_slice(&alloc.to_be_bytes());
+                        p[20..24].copy_from_slice(&actual.to_be_bytes());
+                    });
+                } else {
+                    self.reply(&e, resp(e.ec), 0x24, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                }
+            }
+            ec::RTSCAN_COMPLETION => {
+                self.rtscan_active = false;
+                self.rtscan_stops += 1;
+                self.reply(&e, resp(e.ec), 8, |_| {});
+            }
             ec::FRAME_EXECUTION => {
                 self.frame_executions += 1;
                 // root state 2 (m0_3e0s0p) also loads the film again [CODE]; modelled as OK
                 self.frame_loaded = true;
+                if self.carrier_block.len() >= 10 {
+                    self.carrier_block[7] = 0x14;
+                    self.carrier_block[8] = 0x52;
+                    self.carrier_block[9] = 0x10;
+                }
+                let cb = self.carrier_block.clone();
+                self.reply(&e, ec::IND_STATE, 0x44, |p| {
+                    p[4..0x20].copy_from_slice(&cb);
+                    p[0x38..0x3c].copy_from_slice(&2u32.to_be_bytes());
+                });
                 self.reply(&e, resp(e.ec), 0x1c, |_| {});
             }
-            ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if !self.frame_loaded => {
+            ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if !self.frame_loaded || self.rtscan_active => {
                 self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
                 self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[4..6].copy_from_slice(&0x3201u16.to_be_bytes()); p[6..8].copy_from_slice(&0x3201u16.to_be_bytes()); });
             }
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if self.refuse_prescan_status1_no_b129 => {
                 self.prescan_requests.push(e.ec);
+                self.prescan_payloads.push(e.payload.clone());
                 self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
             }
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION => {
+                self.prescan_payloads.push(e.payload.clone());
                 // 0.2.13: whole-roll prescan [CODE fw]: one 0x3112 (fast prescan, root 4) or 0x310c (normal prescan,
                 // root 3) makes the firmware prescan frame after frame, advancing with carrier NXT_PRS, and send one
                 // completion indication (0xb115 / 0xb10e) per frame; the reply (0x7112 / 0x710c, status 0) comes only
@@ -408,13 +502,30 @@ impl MockScanner {
                     self.prescan_requests.push(e.ec);
                     let n = self.frames_on_strip.max(1);
                     let pi = self.prescan;
+                    let real_wire = self.real_wire_prescan && !fast;
                     if fast { self.reply(&e, ec::IND_FIRST_BASEDENSITY, 0x2c, |_| {}); }
                     for f in 1..=n {
                         self.prescan_order.push(f);
                         self.carrier_pos = f;
-                        let tag = self.stage_block(pi, f);
-                        let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
-                        self.reply(&e, ind.0, ind.1, |p| { Self::put_prescan_area(p, pi, tag, size, f); if f == n { p[end_off..end_off + 4].copy_from_slice(&1u32.to_be_bytes()); } });
+                        if real_wire {
+                            let (w, h) = crate::payload::prescan::dims_from_payload(&e.payload)
+                                .unwrap_or((crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT));
+                            let tag = self.stage_real_rgb16(w, h, f);
+                            let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
+                            self.reply(&e, ind.0, ind.1, |p| {
+                                // Real hardware 0xb10e: tag area A populated, 280 bytes at +0x4c..+0x164 all zero [DATA]
+                                p[0x0c..0x10].copy_from_slice(&f.to_be_bytes());
+                                p[0x10..0x14].copy_from_slice(&tag.to_be_bytes());
+                                p[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+                                p[0x18..0x1c].copy_from_slice(&size.to_be_bytes());
+                                p[0x1c..0x20].copy_from_slice(&size.to_be_bytes());
+                                if f == n { p[end_off..end_off + 4].copy_from_slice(&1u32.to_be_bytes()); }
+                            });
+                        } else {
+                            let tag = self.stage_block(pi, f);
+                            let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
+                            self.reply(&e, ind.0, ind.1, |p| { Self::put_prescan_area(p, pi, tag, size, f); if f == n { p[end_off..end_off + 4].copy_from_slice(&1u32.to_be_bytes()); } });
+                        }
                     }
                     if fast && self.fast_prescan_stays_in_root4 { self.root_fast = true; }
                     self.reply(&e, resp(e.ec), 0x14, |_| {});
@@ -435,13 +546,36 @@ impl MockScanner {
                 self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
             }
             ec::FRAME_DECISION => {
-                // m0_3 event 2 (FRAME_DECISION 0x311d) -> carrier DTC_FRM; ScanMain's ScnEvsDecideFrame sends it after the
-                // prescan pass [CODE]. MOCK: back to the normal prescan state where FINESCAN is handled.
+                // m0_3 event 2 (FRAME_DECISION 0x311d) -> carrier DTC_FRM [DATA vmware.log #146-#149]:
+                // advances carrier status 10 14 52 10 -> 10 18 72 10 before PRESCAN_EXECUTION 0x310c.
                 self.frame_decisions += 1;
                 self.root_fast = false;
-                self.reply(&e, resp(e.ec), 0x14, |_| {});
+                if self.carrier_block.len() >= 10 {
+                    self.carrier_block[7] = 0x18;
+                    self.carrier_block[8] = 0x72;
+                    self.carrier_block[9] = 0x10;
+                }
+                let cb = self.carrier_block.clone();
+                self.reply(&e, ec::IND_STATE, 0x44, |p| {
+                    p[4..0x20].copy_from_slice(&cb);
+                    p[0x38..0x3c].copy_from_slice(&2u32.to_be_bytes());
+                });
+                self.reply(&e, resp(e.ec), 0x14, |p| {
+                    p[8..12].copy_from_slice(&1u32.to_be_bytes());
+                    p[12..16].copy_from_slice(&1u32.to_be_bytes());
+                    p[16..20].copy_from_slice(&0x4du32.to_be_bytes());
+                });
+            }
+            ec::AF_EXECUTION => {
+                let frame = u32::from_be_bytes(e.payload.get(0x10..0x14).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
+                self.af_executions.push(frame);
+                self.reply(&e, resp(e.ec), 0x0c, |_| {});
+            }
+            ec::SK_STOP_IND => {
+                self.sk_stops += 1;
             }
             ec::FINESCAN_EXECUTION => {
+                self.finescan_payloads.push(e.payload.clone());
                 let rd = |o: usize| u32::from_be_bytes(e.payload.get(o..o + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
                 let frame = rd(crate::payload::finescan::FRAME);
                 if frame > self.carrier_pos { self.order_violations += 1; self.log.push(format!("MOCK order violation: fine {frame} > carrier {}", self.carrier_pos)); }
@@ -450,17 +584,54 @@ impl MockScanner {
                 if self.fine_delay_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(self.fine_delay_ms)); }
                 let flags = rd(crate::payload::finescan::MODE_FLAGS);
                 let mode = [0x400, 0x800, 0x1000, 0x2000].iter().position(|b| flags & b != 0).unwrap_or(1) as u32;
-                let pi = fine_geom(mode);
-                let tag = self.stage_block(pi, frame);
-                self.reply(&e, resp(e.ec), 0x4c, |p| Self::put_geom(p, pi, tag, frame));
+                if self.real_wire_finescan {
+                    // Real-hardware 0x7110 (76 B): Area A (Rectify) at +0x10 and Area B (Image) at +0x2c [CODE ScanMain 0x433880]
+                    let (cw, ch) = self.real_wire_finescan_ccd
+                        .or_else(|| crate::payload::finescan::ccd_dims_from_payload(&e.payload))
+                        .unwrap_or((crate::payload::finescan::DEFAULT_CCD_W as usize, crate::payload::finescan::DEFAULT_CCD_H as usize));
+                    let shots = crate::payload::finescan::shots_for_mode(mode) as u32;
+                    let pi = PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 };
+                    let shot_bytes = packed::pack(&Self::synthetic_negative(cw, ch, frame), &pi, true);
+                    let per_block_sz = shot_bytes.len() as u32;
+                    let rect_tag = self.next_tag; self.next_tag += 1;
+                    let img_tag = self.next_tag; self.next_tag += 1;
+                    let (rw, rh) = ((cw / 8).max(1), (ch / 4).max(1));
+                    let rect_bytes = packed::pack_u16le_rgb(&Self::synthetic_negative(rw, rh, frame));
+                    let rect_sz = rect_bytes.len() as u32;
+                    self.blocks.insert(rect_tag, rect_bytes);
+                    for b in 1..=shots {
+                        self.multi_blocks.insert((img_tag, b), shot_bytes.clone());
+                    }
+                    self.reply(&e, resp(e.ec), 0x4c, |p| {
+                        p[0x0c..0x10].copy_from_slice(&frame.to_be_bytes());
+                        // Area A (+0x10): Rectify
+                        p[0x10..0x14].copy_from_slice(&rect_tag.to_be_bytes());
+                        p[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+                        p[0x18..0x1c].copy_from_slice(&rect_sz.to_be_bytes());
+                        p[0x1c..0x20].copy_from_slice(&rect_sz.to_be_bytes());
+                        // Area B (+0x2c): Image
+                        p[0x2c..0x30].copy_from_slice(&img_tag.to_be_bytes());
+                        p[0x30..0x34].copy_from_slice(&shots.to_be_bytes());
+                        p[0x34..0x38].copy_from_slice(&per_block_sz.to_be_bytes());
+                        p[0x38..0x3c].copy_from_slice(&per_block_sz.to_be_bytes());
+                    });
+                } else {
+                    let pi = fine_geom(mode);
+                    let tag = self.stage_block(pi, frame);
+                    self.reply(&e, resp(e.ec), 0x4c, |p| Self::put_geom(p, pi, tag, frame));
+                }
             }
             ec::FILMEJECT => {
                 self.frame_loaded = false; self.root_fast = false;
                 self.film_ejected = true; // MOCK: the film stays out; the insert prompt does not re-insert it
                 if self.carrier_block.len() >= 7 { self.carrier_block[4] &= !0xc0; self.carrier_block[6] &= 0xf0; }
+                if self.carrier_block.len() >= 9 { self.carrier_block[7] = 0x04; self.carrier_block[8] = 0x02; }
                 self.reply(&e, resp(e.ec), 8, |_| {});
                 let cb = self.carrier_block.clone();
-                self.reply(&e, ec::IND_STATE, 0x44, |p| p[4..0x20].copy_from_slice(&cb));
+                self.reply(&e, ec::IND_STATE, 0x44, |p| {
+                    p[4..0x20].copy_from_slice(&cb);
+                    p[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+                });
             }
             ec::SCANNERCORRECT => {
                 let mode = u16::from_be_bytes(e.payload.get(4..6).and_then(|s| s.try_into().ok()).unwrap_or([0; 2]));
@@ -477,12 +648,21 @@ impl MockScanner {
         let w = dtm::decode(body);
         self.log.push(format!("<- DTM {w:x?}"));
         match w.first().copied() {
-            Some(4) if w.len() >= 8 => { // read request: tag at word 4
+            Some(4) if w.len() >= 8 => { // read request: tag at word 4, block(1-based) at word 7, flag at word 9
+                if let Some(&fl) = w.get(9) { self.dtm_flags.push(fl); }
                 if self.upload_withhold_data && w[4] == 0x0100_0001 { return; }
-                if let Some(b) = self.blocks.get(&w[4]).cloned() { self.queue(ids::lch_index::DTM_DATA_LOW, b); }
+                let blk = w[7];
+                if let Some(b) = self.multi_blocks.get(&(w[4], blk)).cloned() {
+                    self.queue(ids::lch_index::DTM_DATA_LOW, b);
+                } else if let Some(b) = self.blocks.get(&w[4]).cloned() {
+                    self.queue(ids::lch_index::DTM_DATA_LOW, b);
+                }
             }
-            Some(6) if w.len() >= 5 => { // release: reply type 5 "read done"
-                self.blocks.remove(&w[4]);
+            Some(6) if w.len() >= 7 => { // release: tag at word 4, block(1-based) at word 6
+                let blk = w[6];
+                if self.multi_blocks.remove(&(w[4], blk)).is_none() {
+                    self.blocks.remove(&w[4]);
+                }
                 self.queue(ids::lch_index::DTM_CTRL, dtm::encode(&[5, w[1], 0, 4, w[4]]));
             }
             _ => {}
