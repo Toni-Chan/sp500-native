@@ -4,9 +4,10 @@ use crate::bridge::{
     parse_carrier, parse_film, parse_format, parse_prescan_kind, parse_resolution, AppState,
     BackendKind, ConfigDto, MockScenario, Phase, RollStageDto, SnapshotDto, StatusKind,
 };
-use crate::imaging::{self, AdjustDto, AdjustMetricsDto};
+use crate::imaging::{self, AdjustDto, AdjustMetricsDto, FrontierParamsDto};
 use serde::Serialize;
-use sp500_core::render::Adjust;
+use sp500_core::packed::IrScratchStrength;
+use sp500_core::render::{Adjust, FrontierParams};
 use sp500_core::scanflow::{self, FrameState};
 use std::path::PathBuf;
 use tauri::ipc::Response;
@@ -61,6 +62,8 @@ pub fn update_config(
                 || cfg.camera != g.cfg.meta.camera
                 || cfg.lens != g.cfg.meta.lens
                 || cfg.film_stock != g.cfg.meta.film_stock
+                || cfg.auto_lightexp != g.cfg.auto_lightexp
+                || IrScratchStrength::from_str_opt(&cfg.ir_scratch).unwrap_or(g.cfg.ir_scratch) != g.cfg.ir_scratch
                 || (!cfg.roll_folder.trim().is_empty() && cfg.roll_folder.trim() != cur_folder)
                 || (!cfg.out_dir.trim().is_empty() && PathBuf::from(cfg.out_dir.trim()) != g.cfg.out_dir);
             if job_changed {
@@ -94,6 +97,10 @@ pub fn update_config(
             g.cfg.meta.lens = cfg.lens;
             g.cfg.meta.film_stock = cfg.film_stock;
             g.cfg.meta.use_roll_subfolder = cfg.use_roll_subfolder;
+            g.cfg.auto_lightexp = cfg.auto_lightexp;
+            if let Some(ir) = IrScratchStrength::from_str_opt(&cfg.ir_scratch) {
+                g.cfg.ir_scratch = ir;
+            }
             let auto_name = g.cfg.meta.default_folder_name(&date, &g.cfg.roll);
             let rf = cfg.roll_folder.trim();
             if rf.is_empty() || rf == auto_name || rf == prev_auto_name {
@@ -260,6 +267,36 @@ pub fn set_frame_adjust(
 }
 
 #[tauri::command]
+pub fn set_frame_frontier(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    frame: u32,
+    frontier: FrontierParamsDto,
+) -> Result<FrontierParamsDto, String> {
+    let fp: FrontierParams = frontier.into();
+    let (sh, adj) = {
+        let mut g = state.inner.lock().unwrap();
+        let slot = g
+            .frames
+            .iter_mut()
+            .find(|s| s.frame == frame)
+            .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
+        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        }
+        slot.frontier = fp;
+        slot.state = FrameState::Adjusting;
+        let adj = slot.adjust;
+        (g.shared.clone(), adj)
+    };
+    if let Some(sh) = sh {
+        scanflow::mark_adjusting_with_frontier(&sh, frame, adj, fp);
+    }
+    state.emit_snapshot(&app);
+    Ok(fp.into())
+}
+
+#[tauri::command]
 pub fn apply_adjust_to_remaining(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -288,20 +325,51 @@ pub fn apply_adjust_to_remaining(
 }
 
 #[tauri::command]
+pub fn apply_grade_to_remaining(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    adjust: AdjustDto,
+    frontier: FrontierParamsDto,
+) -> Result<u32, String> {
+    let adj: Adjust = adjust.into();
+    let fp: FrontierParams = frontier.into();
+    let (sh, editable) = {
+        let mut g = state.inner.lock().unwrap();
+        let mut editable = vec![];
+        for slot in g.frames.iter_mut() {
+            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                slot.adjust = adj;
+                slot.frontier = fp;
+                slot.state = FrameState::Adjusting;
+                editable.push(slot.frame);
+            }
+        }
+        (g.shared.clone(), editable)
+    };
+    if let Some(sh) = sh {
+        for &f in &editable {
+            scanflow::mark_adjusting_with_frontier(&sh, f, adj, fp);
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(editable.len() as u32)
+}
+
+#[tauri::command]
 pub fn confirm_frame(
     app: AppHandle,
     state: State<'_, AppState>,
     frame: u32,
 ) -> Result<ConfirmResultDto, String> {
-    let (sh, adj) = {
+    let (sh, adj, fp) = {
         let g = state.inner.lock().unwrap();
-        let adj = g
+        let (adj, fp) = g
             .frames
             .iter()
             .find(|s| s.frame == frame)
-            .map(|s| s.adjust)
-            .unwrap_or_default();
-        (g.shared.clone(), adj)
+            .map(|s| (s.adjust, s.frontier))
+            .unwrap_or_else(|| (Adjust::default(), g.cfg.frontier));
+        (g.shared.clone(), adj, fp)
     };
     let Some(sh) = sh else {
         return Ok(ConfirmResultDto {
@@ -309,8 +377,8 @@ pub fn confirm_frame(
             next_frame: None,
         });
     };
-    // Call `scanflow::confirm` outside `state.inner` lock.
-    let ok = scanflow::confirm(&sh, frame, adj);
+    // Call `scanflow::confirm_with_frontier` outside `state.inner` lock.
+    let ok = scanflow::confirm_with_frontier(&sh, frame, adj, fp);
     let next_frame = if ok {
         let mut g = state.inner.lock().unwrap();
         if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
@@ -354,17 +422,17 @@ pub fn confirm_frame(
 pub fn confirm_all_remaining(app: AppHandle, state: State<'_, AppState>) -> u32 {
     let (sh, to_sync) = {
         let g = state.inner.lock().unwrap();
-        let list: Vec<(u32, Adjust)> = g
+        let list: Vec<(u32, Adjust, FrontierParams)> = g
             .frames
             .iter()
             .filter(|s| matches!(s.state, FrameState::Prescanned | FrameState::Adjusting))
-            .map(|s| (s.frame, s.adjust))
+            .map(|s| (s.frame, s.adjust, s.frontier))
             .collect();
         (g.shared.clone(), list)
     };
     let Some(sh) = sh else { return 0 };
-    for (f, adj) in to_sync {
-        scanflow::mark_adjusting(&sh, f, adj);
+    for (f, adj, fp) in to_sync {
+        scanflow::mark_adjusting_with_frontier(&sh, f, adj, fp);
     }
     let n = scanflow::confirm_all(&sh);
     if n > 0 {
@@ -386,16 +454,18 @@ pub fn render_frame_buffer(
     state: State<'_, AppState>,
     frame: u32,
     adjust: Option<AdjustDto>,
+    frontier: Option<FrontierParamsDto>,
     neutral: Option<bool>,
 ) -> Result<Response, String> {
-    let (img, film, eff_adj) = {
+    let (img, film, eff_adj, eff_fp) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let img = slot.img.clone().ok_or("Frame not prescanned yet")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
-        (img, g.cfg.film, eff_adj)
+        let eff_fp: FrontierParams = frontier.map(Into::into).unwrap_or(slot.frontier);
+        (img, g.cfg.film, eff_adj, eff_fp)
     };
-    let bytes = imaging::render_binary(&img, film, eff_adj, neutral.unwrap_or(false));
+    let bytes = imaging::render_binary_with_frontier(&img, film, eff_adj, eff_fp, neutral.unwrap_or(false));
     Ok(Response::new(bytes))
 }
 
@@ -419,8 +489,10 @@ pub fn pick_output_folder(app: AppHandle, state: State<'_, AppState>) -> Option<
     let path_str = picked.display().to_string();
     {
         let mut g = state.inner.lock().unwrap();
-        if !g.busy && g.phase != Phase::Adjusting {
+        if !g.busy && !matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
             g.cfg.out_dir = picked;
+            g.cfg.meta.roll_id = scanflow::next_roll_id(&g.cfg.out_dir);
+            g.cfg.meta.folder_override = None;
         }
     }
     state.emit_snapshot(&app);

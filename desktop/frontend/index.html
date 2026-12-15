@@ -204,12 +204,30 @@
             <div class="field">
               <label for="sel-resolution">Fine-Scan Mode</label>
               <select id="sel-resolution">
-                <option value="Mode0">Mode 0 — Base (0x0400)</option>
-                <option value="Mode1" selected>Mode 1 — Standard (0x0800)</option>
-                <option value="Mode2">Mode 2 — High (0x1000)</option>
-                <option value="Mode3">Mode 3 — Maximum (0x2000)</option>
+                <option value="Mode0">Mode 0 — Base (~1751×2599, 1-shot)</option>
+                <option value="Mode1" selected>Mode 1 — Standard (~1751×2600, 2-shot)</option>
+                <option value="Mode2">Mode 2 — High (~3502×5198, 4-shot)</option>
+                <option value="Mode3">Mode 3 — Maximum (8-shot)</option>
               </select>
             </div>
+
+            <div class="field">
+              <label>IR Dust &amp; Scratch Removal</label>
+              <div class="segmented segmented-full" id="grp-ir" role="radiogroup" aria-label="IR dust removal strength">
+                <button type="button" class="seg-btn" data-ir="off" aria-checked="false">Off</button>
+                <button type="button" class="seg-btn" data-ir="low" aria-checked="false">Low</button>
+                <button type="button" class="seg-btn" data-ir="normal" aria-checked="true">Normal</button>
+                <button type="button" class="seg-btn" data-ir="high" aria-checked="false">High</button>
+              </div>
+            </div>
+
+            <label class="toggle-row compact">
+              <span class="toggle-copy">
+                <strong>Auto LED Exposure (FineKoryo)</strong>
+                <small>Per-frame 0x3110 LED + PreFine LUT</small>
+              </span>
+              <input type="checkbox" id="chk-auto-exp" class="switch" checked />
+            </label>
           </section>
 
           <!-- Output Section -->
@@ -555,19 +573,19 @@
                 <div class="option-grid option-grid-4" id="setup-res-grid" role="radiogroup" aria-label="Output resolution">
                   <button type="button" class="opt-tile" data-setup-res="Mode0" aria-checked="false">
                     <strong>Mode 0</strong>
-                    <small>Base (0x0400)</small>
+                    <small>~1751×2599 (1-shot)</small>
                   </button>
                   <button type="button" class="opt-tile" data-setup-res="Mode1" aria-checked="true">
                     <strong>Mode 1</strong>
-                    <small>Standard (0x0800)</small>
+                    <small>~1751×2600 (2-shot)</small>
                   </button>
                   <button type="button" class="opt-tile" data-setup-res="Mode2" aria-checked="false">
                     <strong>Mode 2</strong>
-                    <small>High (0x1000)</small>
+                    <small>~3502×5198 (4-shot)</small>
                   </button>
                   <button type="button" class="opt-tile" data-setup-res="Mode3" aria-checked="false">
                     <strong>Mode 3</strong>
-                    <small>Maximum (0x2000)</small>
+                    <small>Maximum (8-shot)</small>
                   </button>
                 </div>
               </div>
@@ -624,6 +642,27 @@
                     <button type="button" class="seg-btn" data-setup-format="Tiff16" aria-checked="false">TIFF 16</button>
                     <button type="button" class="seg-btn" data-setup-format="Png" aria-checked="false">PNG</button>
                   </div>
+                </div>
+              </div>
+
+              <div class="setup-grid-2">
+                <div class="field">
+                  <label>IR Dust &amp; Scratch Removal</label>
+                  <div class="segmented segmented-full" id="grp-setup-ir" role="radiogroup" aria-label="IR dust removal">
+                    <button type="button" class="seg-btn" data-setup-ir="off" aria-checked="false">Off</button>
+                    <button type="button" class="seg-btn" data-setup-ir="low" aria-checked="false">Low</button>
+                    <button type="button" class="seg-btn" data-setup-ir="normal" aria-checked="true">Normal</button>
+                    <button type="button" class="seg-btn" data-setup-ir="high" aria-checked="false">High</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label class="toggle-row compact" style="margin-top:16px;">
+                    <span class="toggle-copy">
+                      <strong>Auto LED Exposure</strong>
+                      <small>FineKoryo + PreFine LUT</small>
+                    </span>
+                    <input type="checkbox" id="chk-setup-auto-exp" class="switch" checked />
+                  </label>
                 </div>
               </div>
 
@@ -810,13 +849,137 @@
               <span class="dr-b" id="dr-b">B +0.000</span>
             </div>
 
-            <!-- Copy / Paste / Sync Batch Actions -->
+            <!-- Copy / Paste / Hold / Sync Batch Actions -->
             <div class="batch-strip">
-              <button type="button" id="btn-copy-adj" class="btn btn-subtle btn-xs" title="Copy frame adjustment (Ctrl/Cmd+C)">Copy</button>
-              <button type="button" id="btn-paste-adj" class="btn btn-subtle btn-xs" disabled title="Paste copied adjustment (Ctrl/Cmd+V)">Paste</button>
-              <button type="button" id="btn-apply-remaining" class="btn btn-subtle btn-xs" title="Apply this frame's C/M/Y/D to all unconfirmed frames">Apply Rest</button>
+              <button type="button" id="btn-copy-adj" class="btn btn-subtle btn-xs" title="Copy frame grade (Ctrl/Cmd+C)">Copy</button>
+              <button type="button" id="btn-paste-adj" class="btn btn-subtle btn-xs" disabled title="Paste copied grade (Ctrl/Cmd+V)">Paste</button>
+              <button type="button" id="btn-hold-grade" class="btn btn-subtle btn-xs" title="Frontier Hold: carry this frame's grade onto the next frame on Confirm">Hold</button>
+              <button type="button" id="btn-apply-remaining" class="btn btn-subtle btn-xs" title="Apply this frame's full grade to all unconfirmed frames">Apply Rest</button>
             </div>
             <div id="clipboard-hint" class="clipboard-hint mono hidden"></div>
+          </section>
+
+          <!-- Frontier Image Intelligence: Scene Light-Weighting, Tone, Hyper-Tone, Sharpness, Saturation, Orientation -->
+          <section class="frontier-card" id="frontier-card">
+            <div class="section-title">
+              <span>Frontier Look &amp; Tone</span>
+              <button type="button" id="btn-reset-frontier" class="link-btn" title="Reset Frontier look &amp; tone controls to Standard">Reset</button>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label>Scene Light-Weighting</label>
+                <span class="mono muted" id="lbl-fr-scene">normal</span>
+              </div>
+              <div class="segmented segmented-full" id="grp-fr-scene" role="radiogroup" aria-label="Scene light weighting">
+                <button type="button" class="seg-btn" data-fr-scene="normal" aria-checked="true">Normal</button>
+                <button type="button" class="seg-btn" data-fr-scene="cloudy" aria-checked="false">Cloudy</button>
+                <button type="button" class="seg-btn" data-fr-scene="backlight" aria-checked="false">Back-lt</button>
+                <button type="button" class="seg-btn" data-fr-scene="strobe" aria-checked="false">Strobe</button>
+              </div>
+            </div>
+
+            <div class="fr-grid-2">
+              <div class="field">
+                <label for="sel-fr-tone">Tone Curve</label>
+                <select id="sel-fr-tone">
+                  <option value="standard">Standard</option>
+                  <option value="all-soft">All Soft</option>
+                  <option value="soft">Soft</option>
+                  <option value="hard">Hard</option>
+                  <option value="all-hard">All Hard</option>
+                  <option value="highlight-soft">Highlight Soft</option>
+                  <option value="highlight-hard">Highlight Hard</option>
+                  <option value="shadow-soft">Shadow Soft</option>
+                  <option value="shadow-hard">Shadow Hard</option>
+                  <option value="rp-tone">RP Tone</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="sel-fr-channel">Film Channel</label>
+                <select id="sel-fr-channel">
+                  <option value="fuji">Fuji (Frontier)</option>
+                  <option value="kodak">Kodak (Warm)</option>
+                  <option value="standard">Standard</option>
+                  <option value="slide">Slide (E-6)</option>
+                  <option value="bw">B&amp;W</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="fr-slider-row">
+              <div class="field-head">
+                <label for="rng-fr-hi">Highlight Contrast</label>
+                <span id="lbl-fr-hi" class="mono muted">0</span>
+              </div>
+              <input type="range" id="rng-fr-hi" min="-10" max="10" step="1" value="0" />
+            </div>
+
+            <div class="fr-slider-row">
+              <div class="field-head">
+                <label for="rng-fr-sh">Shadow Contrast</label>
+                <span id="lbl-fr-sh" class="mono muted">0</span>
+              </div>
+              <input type="range" id="rng-fr-sh" min="-10" max="10" step="1" value="0" />
+            </div>
+
+            <div class="fr-slider-row">
+              <div class="field-head">
+                <label for="rng-fr-sat">Saturation (Vivid)</label>
+                <span id="lbl-fr-sat" class="mono muted">0</span>
+              </div>
+              <input type="range" id="rng-fr-sat" min="-9" max="9" step="1" value="0" />
+            </div>
+
+            <div class="fr-slider-row">
+              <div class="field-head">
+                <label for="rng-fr-sharp">Hyper-Sharpness</label>
+                <span id="lbl-fr-sharp" class="mono muted">Normal (0)</span>
+              </div>
+              <input type="range" id="rng-fr-sharp" min="-3" max="3" step="1" value="0" />
+            </div>
+
+            <div class="fr-grid-2">
+              <div class="field">
+                <label for="sel-fr-ht">Hyper-Tone</label>
+                <select id="sel-fr-ht">
+                  <option value="auto">Auto</option>
+                  <option value="off">Off</option>
+                  <option value="low">Low</option>
+                  <option value="normal">Normal</option>
+                  <option value="high">High</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="sel-fr-mono">Monotone</label>
+                <select id="sel-fr-mono">
+                  <option value="off">Color (Off)</option>
+                  <option value="bw">B&amp;W</option>
+                  <option value="sepia1">Sepia 1</option>
+                  <option value="sepia2">Sepia 2</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="fr-toggles-row">
+              <label class="fr-chip-toggle">
+                <input type="checkbox" id="chk-fr-awb-high" />
+                <span>High AWB</span>
+              </label>
+              <label class="fr-chip-toggle">
+                <input type="checkbox" id="chk-fr-skin" checked />
+                <span>Skin Weight</span>
+              </label>
+            </div>
+
+            <div class="fr-rot-row">
+              <span class="fr-rot-label">Orientation <span id="lbl-fr-rot" class="mono muted">0°</span></span>
+              <div class="fr-rot-btns">
+                <button type="button" id="btn-fr-rot-ccw" class="btn btn-subtle btn-xs" title="Rotate 90° CCW (persisted to export)">↺ 90°</button>
+                <button type="button" id="btn-fr-rot-cw" class="btn btn-subtle btn-xs" title="Rotate 90° CW (persisted to export)">↻ 90°</button>
+                <button type="button" id="btn-fr-rot-180" class="btn btn-subtle btn-xs" title="Rotate 180° (persisted to export)">180°</button>
+              </div>
+            </div>
           </section>
 
           <!-- Interactive Tactile Frontier Keypad (keyctrltbl.csv) -->

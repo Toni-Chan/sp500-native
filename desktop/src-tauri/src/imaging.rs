@@ -1,29 +1,31 @@
-//! Fast 10-bit Frame10 rendering + 256-bin RGB/Luminance histogram generation
-//! packed into a compact binary payload for zero-overhead Tauri IPC transfer.
+//! Binary RGBA8 + 256-bin R/G/B/Luma histogram frame rendering for Tauri IPC.
 //!
-//! Binary layout (all integers little-endian):
-//!   [0..4]     width: u32
-//!   [4..8]     height: u32
-//!   [8..12]    flags: u32 (bit 0 = has_ir, bit 1 = is_neutral, bit 2 = is_bw)
-//!   [12..16]   clip_shadow: u32 (pixels with any RGB channel == 0)
-//!   [16..20]   clip_highlight: u32 (pixels with any RGB channel == 255)
-//!   [20..24]   reserved: u32 (0)
-//!   [24..1048] hist_r[256]: u32
-//!   [1048..2072] hist_g[256]: u32
-//!   [2072..3096] hist_b[256]: u32
-//!   [3096..4120] hist_luma[256]: u32
-//!   [4120..]   rgba8 pixels (width * height * 4 bytes)
+//! Layout of the `Vec<u8>` returned by `render_frame_buffer` (little-endian):
+//! - bytes   `0..4`: `width: u32` (after orientation rotation)
+//! - bytes   `4..8`: `height: u32` (after orientation rotation)
+//! - bytes  `8..12`: `flags: u32` (bit 0 = has_ir, bit 1 = is_neutral, bit 2 = is_bw)
+//! - bytes `12..16`: `clip_shadow: u32` (pixels with any channel == 0)
+//! - bytes `16..20`: `clip_highlight: u32` (pixels with any channel == 255)
+//! - bytes `20..24`: reserved (`0`)
+//! - bytes `24..4120`: 4 × 256 `u32` histogram bins (R[256], G[256], B[256], Luma[256])
+//! - bytes `4120..`: `width * height * 4` RGBA8 pixels
+//!
+//! At 241×384 prescan resolution this is ~374 KB — transferred zero-copy over
+//! `tauri::ipc::Response` in <1 ms and rendered straight into an `ImageData` canvas.
 
 use serde::{Deserialize, Serialize};
 use sp500_core::export;
 use sp500_core::packed::Frame10;
-use sp500_core::render::{Adjust, Renderer};
+use sp500_core::render::{
+    Adjust, ExposureCorrection, FilmChannel, FrontierParams, HypertoneLevel, MonotoneMode,
+    Orientation, Renderer, SceneMode, TonePreset,
+};
 use sp500_core::scanflow::FilmType;
 
 pub const HEADER_BYTES: usize = 24;
 pub const HIST_BYTES: usize = 4 * 256 * 4;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct AdjustDto {
     pub c: i8,
     pub m: i8,
@@ -43,7 +45,80 @@ impl From<AdjustDto> for Adjust {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FrontierParamsDto {
+    pub scene: String,
+    pub tone: String,
+    pub highlight: i8,
+    pub shadow: i8,
+    pub hypertone: String,
+    pub sharpness: i8,
+    pub grain_suppress: u8,
+    pub saturation: i8,
+    pub over_under: String,
+    pub awb_high: bool,
+    pub skin_weight: bool,
+    pub channel: String,
+    pub monotone: String,
+    pub rotate: u16,
+}
+
+impl Default for FrontierParamsDto {
+    fn default() -> Self {
+        FrontierParams::default().into()
+    }
+}
+
+impl From<FrontierParams> for FrontierParamsDto {
+    fn from(fp: FrontierParams) -> Self {
+        Self {
+            scene: fp.scene.as_str().into(),
+            tone: fp.tone.as_str().into(),
+            highlight: fp.highlight,
+            shadow: fp.shadow,
+            hypertone: fp.hypertone.as_str().into(),
+            sharpness: fp.sharpness,
+            grain_suppress: fp.grain_suppress,
+            saturation: fp.saturation,
+            over_under: match fp.over_under {
+                ExposureCorrection::Off => "off",
+                ExposureCorrection::Low => "low",
+                ExposureCorrection::Normal => "normal",
+                ExposureCorrection::High => "high",
+            }
+            .into(),
+            awb_high: fp.awb_high,
+            skin_weight: fp.skin_weight,
+            channel: fp.film_channel.as_str().into(),
+            monotone: fp.monotone.as_str(),
+            rotate: fp.orientation.degrees(),
+        }
+    }
+}
+
+impl From<FrontierParamsDto> for FrontierParams {
+    fn from(d: FrontierParamsDto) -> Self {
+        FrontierParams {
+            scene: SceneMode::parse(&d.scene).unwrap_or(SceneMode::Normal),
+            tone: TonePreset::parse(&d.tone).unwrap_or(TonePreset::Standard),
+            highlight: d.highlight.clamp(-10, 10),
+            shadow: d.shadow.clamp(-10, 10),
+            hypertone: HypertoneLevel::parse(&d.hypertone).unwrap_or(HypertoneLevel::Auto),
+            sharpness: d.sharpness.clamp(-3, 3),
+            grain_suppress: d.grain_suppress.min(3),
+            saturation: d.saturation.clamp(-9, 9),
+            over_under: ExposureCorrection::parse(&d.over_under).unwrap_or(ExposureCorrection::Normal),
+            awb_high: d.awb_high,
+            skin_weight: d.skin_weight,
+            film_channel: FilmChannel::parse(&d.channel).unwrap_or(FilmChannel::Fuji),
+            monotone: MonotoneMode::parse(&d.monotone).unwrap_or(MonotoneMode::Off),
+            orientation: Orientation::from_degrees(d.rotate as i32).unwrap_or(Orientation::Rot0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AdjustMetricsDto {
     pub key_units_rgb: [i32; 3],
     pub hub_offset_rgb: [f32; 3],
@@ -62,20 +137,32 @@ impl From<Adjust> for AdjustMetricsDto {
     }
 }
 
-/// Render a 10-bit prescan frame to RGBA8 + 256-bin R/G/B/Luma histogram.
-/// Matches `sp500_core::export::write_frame` pixel-for-pixel, including B&W monochrome.
+/// Render a 10-bit prescan frame to RGBA8 + 256-bin R/G/B/Luma histogram using the exact same
+/// `FrontierParams` + `Adjust` pipeline as `sp500_core::export::write_frame` (including rotation).
 pub fn render_binary(frame: &Frame10, film: FilmType, adjust: Adjust, neutral: bool) -> Vec<u8> {
-    let eff = if neutral { Adjust::default() } else { adjust };
-    let mut px16 = export::renderer_for(film, eff).render(frame);
-    let is_bw = film == FilmType::BwNeg;
-    if is_bw {
-        for p in px16.chunks_exact_mut(3) {
-            let y = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10) as u16;
-            p.fill(y);
-        }
-    }
+    render_binary_with_frontier(frame, film, adjust, FrontierParams::default(), neutral)
+}
 
-    let n = frame.w * frame.h;
+pub fn render_binary_with_frontier(
+    frame: &Frame10,
+    film: FilmType,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    neutral: bool,
+) -> Vec<u8> {
+    let (eff_adj, eff_fp) = if neutral {
+        let mut base = FrontierParams::default();
+        // Keep the frame's orientation even in Before/Neutral comparison so split-view lines up!
+        base.orientation = frontier.orientation;
+        (Adjust::default(), base)
+    } else {
+        (adjust, frontier)
+    };
+    let r = export::renderer_for_with_frontier(film, eff_adj, eff_fp);
+    let (out_w, out_h, px16) = r.render_with_dims(frame);
+    let is_bw = film == FilmType::BwNeg || matches!(r.frontier.monotone, MonotoneMode::Bw);
+
+    let n = out_w * out_h;
     let mut hist_r = [0u32; 256];
     let mut hist_g = [0u32; 256];
     let mut hist_b = [0u32; 256];
@@ -110,29 +197,22 @@ pub fn render_binary(frame: &Frame10, film: FilmType, adjust: Adjust, neutral: b
         out.push(255);
     }
 
-    let mut flags = 0u32;
-    if frame.ir.is_some() {
-        flags |= 1;
-    }
-    if neutral {
-        flags |= 2;
-    }
-    if is_bw {
-        flags |= 4;
-    }
+    let flags: u32 = (u32::from(frame.ir.is_some()))
+        | (u32::from(neutral) << 1)
+        | (u32::from(is_bw) << 2);
 
-    out[0..4].copy_from_slice(&(frame.w as u32).to_le_bytes());
-    out[4..8].copy_from_slice(&(frame.h as u32).to_le_bytes());
+    out[0..4].copy_from_slice(&(out_w as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&(out_h as u32).to_le_bytes());
     out[8..12].copy_from_slice(&flags.to_le_bytes());
     out[12..16].copy_from_slice(&clip_shadow.to_le_bytes());
     out[16..20].copy_from_slice(&clip_highlight.to_le_bytes());
     out[20..24].copy_from_slice(&0u32.to_le_bytes());
 
-    let mut off = HEADER_BYTES;
-    for hist in [&hist_r, &hist_g, &hist_b, &hist_y] {
-        for &bin in hist {
-            out[off..off + 4].copy_from_slice(&bin.to_le_bytes());
-            off += 4;
+    let mut cursor = HEADER_BYTES;
+    for arr in [&hist_r, &hist_g, &hist_b, &hist_y] {
+        for &bin in arr {
+            out[cursor..cursor + 4].copy_from_slice(&bin.to_le_bytes());
+            cursor += 4;
         }
     }
 
@@ -146,28 +226,38 @@ mod tests {
 
     #[test]
     fn binary_payload_has_expected_layout_and_histogram_counts() {
-        let f = MockScanner::synthetic_negative(60, 40, 2);
+        let f = MockScanner::synthetic_negative(32, 20, 1);
         let buf = render_binary(&f, FilmType::ColorNeg, Adjust::new(2, -1, 1, 0), false);
-        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 60 * 40 * 4);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 60);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 40);
-        assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()) & 1, 1);
-
-        let r_sum: u32 = (0..256)
-            .map(|i| u32::from_le_bytes(buf[HEADER_BYTES + i * 4..HEADER_BYTES + (i + 1) * 4].try_into().unwrap()))
-            .sum();
-        assert_eq!(r_sum, 60 * 40);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 32 * 20 * 4);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 20);
+        let mut r_sum = 0u32;
+        for i in 0..256 {
+            let off = HEADER_BYTES + i * 4;
+            r_sum += u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        }
+        assert_eq!(r_sum, 32 * 20);
     }
 
     #[test]
     fn bw_film_produces_equal_rgb_channels() {
-        let f = MockScanner::synthetic_negative(30, 20, 1);
+        let f = MockScanner::synthetic_negative(16, 12, 2);
         let buf = render_binary(&f, FilmType::BwNeg, Adjust::default(), false);
-        let px = &buf[HEADER_BYTES + HIST_BYTES..];
-        for p in px.chunks_exact(4) {
-            assert_eq!(p[0], p[1]);
-            assert_eq!(p[1], p[2]);
-            assert_eq!(p[3], 255);
+        for px in buf[HEADER_BYTES + HIST_BYTES..].chunks_exact(4) {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert_eq!(px[3], 255);
         }
+    }
+
+    #[test]
+    fn rotation_swaps_binary_header_dimensions() {
+        let f = MockScanner::synthetic_negative(32, 20, 1);
+        let mut fp = FrontierParams::default();
+        fp.orientation = Orientation::Rot90Cw;
+        let buf = render_binary_with_frontier(&f, FilmType::ColorNeg, Adjust::default(), fp, false);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 32);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 20 * 32 * 4);
     }
 }

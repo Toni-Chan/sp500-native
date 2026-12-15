@@ -1639,3 +1639,68 @@ kbd {
   border: 1px solid var(--border-default);
   color: var(--text-primary);
 }
+
+/* Phase C: Frontier Look & Tone Inspector Card */
+.frontier-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.frontier-card.disabled {
+  opacity: 0.48;
+  pointer-events: none;
+}
+.fr-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.fr-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.fr-slider-row input[type="range"] {
+  width: 100%;
+  margin: 0;
+}
+.fr-toggles-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.fr-chip-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.fr-rot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+.fr-rot-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.fr-rot-btns {
+  display: flex;
+  gap: 4px;
+}
+#btn-hold-grade.active {
+  background: var(--accent-amber-dim);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+}

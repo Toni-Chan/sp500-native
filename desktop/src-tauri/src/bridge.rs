@@ -4,7 +4,7 @@
 //! forward prescan, and pipelined reverse fine-scan behavior identical to
 //! `sp500-core` without modifying any backend source files.
 
-use crate::imaging::{AdjustDto, AdjustMetricsDto};
+use crate::imaging::{AdjustDto, AdjustMetricsDto, FrontierParamsDto};
 use serde::{Deserialize, Serialize};
 use sp500_core::capture::{CaptureLog, Logged};
 use sp500_core::controller::{Arming, ScannerController};
@@ -12,7 +12,7 @@ use sp500_core::handshake::{Outcome, ProbeOptions, StepResult};
 use sp500_core::idfile::IdFile;
 use sp500_core::nn::Stage;
 use sp500_core::packed::Frame10;
-use sp500_core::render::Adjust;
+use sp500_core::render::{Adjust, FrontierParams};
 use sp500_core::safety::Policy;
 use sp500_core::scanflow::{
     self, Carrier, Event, FilmType, Format, FrameState, PrescanKind, QuickScanConfig, Readiness,
@@ -123,9 +123,14 @@ pub struct ConfigDto {
     pub effective_out_dir: String,
     #[serde(default = "default_true")]
     pub use_roll_subfolder: bool,
+    #[serde(default = "default_ir")]
+    pub ir_scratch: String,
+    #[serde(default = "default_true")]
+    pub auto_lightexp: bool,
 }
 
 fn default_true() -> bool { true }
+fn default_ir() -> String { "normal".into() }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StepResultDto {
@@ -232,6 +237,7 @@ pub struct FrameDto {
     pub height: usize,
     pub has_ir: bool,
     pub adjust: AdjustDto,
+    pub frontier: FrontierParamsDto,
     pub metrics: AdjustMetricsDto,
     pub outputs: Vec<String>,
     pub error: Option<String>,
@@ -285,6 +291,7 @@ pub struct FrameSlotData {
     pub frame: u32,
     pub img: Option<Frame10>,
     pub adjust: Adjust,
+    pub frontier: FrontierParams,
     pub state: FrameState,
     pub outputs: Vec<String>,
     pub error: Option<String>,
@@ -561,6 +568,8 @@ impl AppState {
             default_roll_folder,
             effective_out_dir,
             use_roll_subfolder: g.cfg.meta.use_roll_subfolder,
+            ir_scratch: g.cfg.ir_scratch.label().to_ascii_lowercase(),
+            auto_lightexp: g.cfg.auto_lightexp,
         };
 
         // IMPORTANT: Never lock `g.shared` (sh.0) here!
@@ -600,6 +609,7 @@ impl AppState {
                 height,
                 has_ir,
                 adjust: slot.adjust.into(),
+                frontier: slot.frontier.into(),
                 metrics: slot.adjust.into(),
                 outputs: slot.outputs.clone(),
                 error: slot.error.clone(),
@@ -1026,10 +1036,12 @@ impl AppState {
                                         slot.img = Some(img);
                                         slot.state = FrameState::Prescanned;
                                     } else {
+                                        let default_fp = g.cfg.frontier;
                                         g.frames.push(FrameSlotData {
                                             frame,
                                             img: Some(img),
                                             adjust: Adjust::default(),
+                                            frontier: default_fp,
                                             state: FrameState::Prescanned,
                                             outputs: vec![],
                                             error: None,
@@ -1541,6 +1553,7 @@ mod tests {
                                     frame,
                                     img: Some(img),
                                     adjust: Adjust::default(),
+                                    frontier: FrontierParams::default(),
                                     state: FrameState::Prescanned,
                                     outputs: vec![],
                                     error: None,
@@ -1618,6 +1631,7 @@ mod tests {
                     frame: f,
                     img: None,
                     adjust: Adjust::default(),
+                    frontier: FrontierParams::default(),
                     state: FrameState::Prescanned,
                     outputs: vec![],
                     error: None,

@@ -374,6 +374,9 @@ impl FrameState {
 pub struct FrameSlot {
     pub state: FrameState,
     pub adjust: Adjust,
+    /// Optional per-frame Frontier color/tone/scene/Hyper-Tone/sharpness/rotation recipe.
+    /// When `Some`, overrides `cfg.frontier` when exporting this frame in `fine_worker`.
+    pub frontier: Option<crate::render::FrontierParams>,
     pub outputs: Vec<PathBuf>,
     pub error: Option<String>,
     /// Per-frame prescan exposure & histogram anchor signature (`FineKoryo` -> `0x3110` + `PreFineLut`).
@@ -395,7 +398,7 @@ pub struct Pipeline {
 pub type Shared = Arc<(Mutex<Pipeline>, Condvar)>;
 
 pub fn new_pipeline(n: u32) -> Shared {
-    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), outputs: vec![], error: None, prescan_sig: None }).collect();
+    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None }).collect();
     Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false }), Condvar::new()))
 }
 
@@ -412,12 +415,37 @@ pub fn confirm(sh: &Shared, frame: u32, adjust: Adjust) -> bool {
     cv.notify_all();
     true
 }
+/// Operator confirms a frame with both DCMY `Adjust` and per-frame `FrontierParams`.
+pub fn confirm_with_frontier(sh: &Shared, frame: u32, adjust: Adjust, frontier: crate::render::FrontierParams) -> bool {
+    let (m, cv) = &**sh;
+    let mut g = m.lock().unwrap();
+    if !g.prescan_done { return false; }
+    let Some(slot) = g.frames.get_mut(frame as usize - 1) else { return false };
+    if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) { return false; }
+    slot.adjust = adjust;
+    slot.frontier = Some(frontier);
+    slot.state = FrameState::Queued;
+    cv.notify_all();
+    true
+}
 /// The operator is working on a frame (selected / sliders moved) but has not confirmed it.
 pub fn mark_adjusting(sh: &Shared, frame: u32, adjust: Adjust) {
     let (m, _) = &**sh;
     let mut g = m.lock().unwrap();
     if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
         if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) { slot.state = FrameState::Adjusting; slot.adjust = adjust; }
+    }
+}
+/// Update both DCMY `Adjust` and per-frame `FrontierParams` while adjusting.
+pub fn mark_adjusting_with_frontier(sh: &Shared, frame: u32, adjust: Adjust, frontier: crate::render::FrontierParams) {
+    let (m, _) = &**sh;
+    let mut g = m.lock().unwrap();
+    if let Some(slot) = g.frames.get_mut(frame as usize - 1) {
+        if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+            slot.state = FrameState::Adjusting;
+            slot.adjust = adjust;
+            slot.frontier = Some(frontier);
+        }
     }
 }
 /// "Accept all as-is": confirm every frame not yet confirmed, highest frame number first.
@@ -1521,7 +1549,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         let (m, _) = &**sh;
         let mut g = m.lock().unwrap();
         // pipeline sized to the frames found; slots beyond them (if the UI pre-created some) are marked Done
-        while g.frames.len() < got.len() { g.frames.push(FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), outputs: vec![], error: None, prescan_sig: None }); }
+        while g.frames.len() < got.len() { g.frames.push(FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None }); }
         // slots the UI pre-created beyond the frames found are dropped, so the reverse fine scans start at
         // the last frame actually found
         if got.len() < g.frames.len() { g.frames.truncate(got.len()); }
@@ -1609,7 +1637,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     for frame in (1..=n_frames).rev() {
         // wait until this frame is confirmed
         let mut announced = false;
-        let (adjust, prescan_sig) = {
+        let (adjust, slot_frontier, prescan_sig) = {
             let mut g = m.lock().unwrap();
             loop {
                 if g.cancel { g.finished = true; emit(Event::Warn("Cancelled".into())); return Ok(saved); }
@@ -1620,7 +1648,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             g.waiting_for = None;
             g.scanning = Some(frame);
             g.frames[frame as usize - 1].state = FrameState::Scanning;
-            (g.frames[frame as usize - 1].adjust, g.frames[frame as usize - 1].prescan_sig.clone())
+            (g.frames[frame as usize - 1].adjust, g.frames[frame as usize - 1].frontier, g.frames[frame as usize - 1].prescan_sig.clone())
         };
         let lightexp = if cfg.auto_lightexp {
             prescan_sig.as_ref().map(|sig| sig.lightexp).unwrap_or(crate::expcorr::FineExposure::ZERO)
@@ -1653,7 +1681,9 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                         }
                     }
                     let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } });
-                    let mut paths = export::write_frame(&f, cfg, &stem, &pi, frame, adjust).map_err(Error::Io)?;
+                    let mut frame_cfg = cfg.clone();
+                    if let Some(fp) = slot_frontier { frame_cfg.frontier = fp; }
+                    let mut paths = export::write_frame(&f, &frame_cfg, &stem, &pi, frame, adjust).map_err(Error::Io)?;
                     if cfg.also_raw && blk.finescan_ccd.is_some() {
                         let raw_bin = stem.with_extension("bin");
                         std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;

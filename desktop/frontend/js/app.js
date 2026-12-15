@@ -46,6 +46,8 @@ const ui = {
   lblFilenamePreview: $("lbl-filename-preview"),
   selCarrier: $("sel-carrier"),
   selResolution: $("sel-resolution"),
+  chkAutoExp: $("chk-auto-exp"),
+  chkSetupAutoExp: $("chk-setup-auto-exp"),
   rowJpegQuality: $("row-jpeg-quality"),
   rngJpegQuality: $("rng-jpeg-quality"),
   lblJpegQuality: $("lbl-jpeg-quality"),
@@ -163,9 +165,33 @@ const ui = {
   drB: $("dr-b"),
   btnCopyAdj: $("btn-copy-adj"),
   btnPasteAdj: $("btn-paste-adj"),
+  btnHoldGrade: $("btn-hold-grade"),
   btnApplyRemaining: $("btn-apply-remaining"),
   clipboardHint: $("clipboard-hint"),
   btnConfirmFrame: $("btn-confirm-frame"),
+
+  // Phase C: Frontier Look & Tone Inspector
+  frontierCard: $("frontier-card"),
+  btnResetFrontier: $("btn-reset-frontier"),
+  lblFrScene: $("lbl-fr-scene"),
+  selFrTone: $("sel-fr-tone"),
+  selFrChannel: $("sel-fr-channel"),
+  rngFrHi: $("rng-fr-hi"),
+  lblFrHi: $("lbl-fr-hi"),
+  rngFrSh: $("rng-fr-sh"),
+  lblFrSh: $("lbl-fr-sh"),
+  rngFrSat: $("rng-fr-sat"),
+  lblFrSat: $("lbl-fr-sat"),
+  rngFrSharp: $("rng-fr-sharp"),
+  lblFrSharp: $("lbl-fr-sharp"),
+  selFrHt: $("sel-fr-ht"),
+  selFrMono: $("sel-fr-mono"),
+  chkFrAwbHigh: $("chk-fr-awb-high"),
+  chkFrSkin: $("chk-fr-skin"),
+  lblFrRot: $("lbl-fr-rot"),
+  btnFrRotCcw: $("btn-fr-rot-ccw"),
+  btnFrRotCw: $("btn-fr-rot-cw"),
+  btnFrRot180: $("btn-fr-rot-180"),
 
   // Bottom Drawer
   drawer: $("drawer"),
@@ -197,6 +223,7 @@ const appState = {
   viewMode: "loupe", // "loupe" | "contact"
   contactPage: 0,
   clipboard: null,
+  holdGrade: false,
   drawerOpen: false,
   drawerTab: "log",
   logFilter: "all",
@@ -219,6 +246,36 @@ const loupe = new LoupeController({
 });
 
 /* ---------------- Helpers ---------------- */
+
+function defaultFrontier() {
+  return {
+    scene: "normal",
+    tone: "standard",
+    highlight: 0,
+    shadow: 0,
+    hypertone: "auto",
+    sharpness: 0,
+    grain_suppress: 2,
+    saturation: 0,
+    over_under: "normal",
+    awb_high: false,
+    skin_weight: true,
+    channel: "fuji",
+    monotone: "off",
+    rotate: 0,
+  };
+}
+
+function getFrameFrontier(f) {
+  return f && f.frontier ? { ...defaultFrontier(), ...f.frontier } : defaultFrontier();
+}
+
+function formatSharpness(v) {
+  const n = Number(v) || 0;
+  if (n <= -3) return "Off (-3)";
+  if (n === 0) return "Normal (0)";
+  return n > 0 ? `High +${n}` : `Low ${n}`;
+}
 
 function clampAdj(v) {
   return Math.max(-10, Math.min(10, Math.round(v)));
@@ -337,6 +394,8 @@ function readConfigFromDom() {
     roll_folder: ui.inpRollFolder ? ui.inpRollFolder.value : (cur.roll_folder || ""),
     roll_id: cur.roll_id || 1,
     use_roll_subfolder: cur.use_roll_subfolder !== false,
+    ir_scratch: document.querySelector('[data-ir][aria-checked="true"]')?.dataset.ir || cur.ir_scratch || "normal",
+    auto_lightexp: ui.chkAutoExp ? ui.chkAutoExp.checked : (cur.auto_lightexp !== false),
     frames: Math.max(1, Number(ui.inpMockFrames.value) || cur.frames || 6),
     eject_at_end: ui.chkEject.checked,
     out_dir: ui.inpOutDir.value,
@@ -366,8 +425,9 @@ function pushConfigUpdate(immediate = false) {
   }
 }
 
-function frameCacheKey(film, adj) {
-  return `${film}:${adj.c},${adj.m},${adj.y},${adj.d}`;
+function frameCacheKey(film, adj, frontier = null) {
+  const fp = frontier ? { ...defaultFrontier(), ...frontier } : defaultFrontier();
+  return `${film}:${adj.c},${adj.m},${adj.y},${adj.d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
 }
 
 /* ---------------- Frame Image Rendering ---------------- */
@@ -378,18 +438,20 @@ async function ensureFrameRendered(frame, force = false) {
   if (!f || !f.has_image) return null;
 
   const film = snap.config.film;
-  const key = frameCacheKey(film, f.adjust);
+  const fp = getFrameFrontier(f);
+  const key = frameCacheKey(film, f.adjust, fp);
   const cached = appState.thumbCache.get(frame);
   if (!force && cached && cached.key === key) {
     return cached.data;
   }
   try {
-    const graded = await api.renderFrame(frame, f.adjust, false);
+    const graded = await api.renderFrame(frame, f.adjust, false, fp);
     appState.thumbCache.set(frame, { key, data: graded });
+    const neutralKey = `${film}:${fp.rotate}`;
     const cachedNeutral = appState.neutralCache.get(frame);
-    if (!cachedNeutral || cachedNeutral.film !== film) {
-      const neutral = await api.renderFrame(frame, null, true);
-      appState.neutralCache.set(frame, { film, data: neutral });
+    if (!cachedNeutral || cachedNeutral.film !== neutralKey) {
+      const neutral = await api.renderFrame(frame, null, true, fp);
+      appState.neutralCache.set(frame, { film: neutralKey, data: neutral });
     }
     return graded;
   } catch (err) {
@@ -408,8 +470,10 @@ async function refreshSelectedFrameDisplay(forceRender = false) {
     return;
   }
 
-  const key = `${f.frame}|${frameCacheKey(snap.config.film, f.adjust)}|${f.state}|${loupe.showBefore}`;
-  if (!forceRender && appState.displayedKey === key && appState.thumbCache.get(f.frame)?.key === frameCacheKey(snap.config.film, f.adjust)) {
+  const fp = getFrameFrontier(f);
+  const fKey = frameCacheKey(snap.config.film, f.adjust, fp);
+  const key = `${f.frame}|${fKey}|${f.state}|${loupe.showBefore}`;
+  if (!forceRender && appState.displayedKey === key && appState.thumbCache.get(f.frame)?.key === fKey) {
     return;
   }
 
@@ -434,7 +498,7 @@ async function renderAllStaleThumbs() {
   let changed = false;
   for (const f of snap.frames) {
     if (!f.has_image) continue;
-    const key = frameCacheKey(film, f.adjust);
+    const key = frameCacheKey(film, f.adjust, getFrameFrontier(f));
     const cached = appState.thumbCache.get(f.frame);
     if (!cached || cached.key !== key) {
       await ensureFrameRendered(f.frame, true);
@@ -464,7 +528,8 @@ async function applyAdjustToSelected(nextAdj) {
   // Optimistic local state update for instant 60fps UI feedback
   const frameNum = f.frame;
   const film = snap.config.film;
-  const key = frameCacheKey(film, clamped);
+  const fp = getFrameFrontier(f);
+  const key = frameCacheKey(film, clamped, fp);
   f.adjust = clamped;
   f.state = "adjusting";
   f.state_label = "adjusting";
@@ -473,11 +538,11 @@ async function applyAdjustToSelected(nextAdj) {
   try {
     const [metrics, graded] = await Promise.all([
       api.setFrameAdjust(frameNum, clamped),
-      api.renderFrame(frameNum, clamped, false),
+      api.renderFrame(frameNum, clamped, false, fp),
     ]);
     // Only apply if this adjustment is still the latest requested for this frame
     const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
-    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust) !== key) {
+    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest)) !== key) {
       return;
     }
     latest.metrics = metrics;
@@ -497,6 +562,62 @@ async function applyAdjustToSelected(nextAdj) {
   }
 }
 
+async function applyFrontierToSelected(patch) {
+  const snap = appState.snap;
+  const f = getSelectedFrameDto();
+  if (!snap || !isFrameEditable(f)) return;
+
+  const nextFp = { ...getFrameFrontier(f), ...patch };
+  const frameNum = f.frame;
+  const film = snap.config.film;
+  const adj = f.adjust;
+  const key = frameCacheKey(film, adj, nextFp);
+  f.frontier = nextFp;
+  f.state = "adjusting";
+  f.state_label = "adjusting";
+  updateFrontierControls(f);
+
+  try {
+    const neutralKey = `${film}:${nextFp.rotate}`;
+    const needNeutral = appState.neutralCache.get(frameNum)?.film !== neutralKey;
+    const [savedFp, graded, neutral] = await Promise.all([
+      api.setFrameFrontier(frameNum, nextFp),
+      api.renderFrame(frameNum, adj, false, nextFp),
+      needNeutral ? api.renderFrame(frameNum, null, true, nextFp) : Promise.resolve(null),
+    ]);
+    const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
+    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest)) !== key) {
+      return;
+    }
+    latest.frontier = savedFp;
+    appState.thumbCache.set(frameNum, { key, data: graded });
+    if (neutral) appState.neutralCache.set(frameNum, { film: neutralKey, data: neutral });
+
+    if (appState.selectedFrame === frameNum) {
+      appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}`;
+      const curNeutral = appState.neutralCache.get(frameNum)?.data || graded;
+      loupe.setFrameData({ graded, neutral: curNeutral, frameMeta: latest });
+      drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? curNeutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
+    }
+    renderFilmstripView();
+    if (appState.viewMode === "contact") renderContactView();
+  } catch (err) {
+    console.error("set_frame_frontier failed:", err);
+  }
+}
+
+function rotateSelectedFrame(deltaDeg) {
+  const f = getSelectedFrameDto();
+  if (!isFrameEditable(f)) {
+    // Fallback to client-side view rotation if frame is already locked
+    loupe.rotate(deltaDeg);
+    return;
+  }
+  const fp = getFrameFrontier(f);
+  const nextDeg = ((fp.rotate + deltaDeg) % 360 + 360) % 360;
+  applyFrontierToSelected({ rotate: nextDeg });
+}
+
 function bumpChannel(chan, delta) {
   const f = getSelectedFrameDto();
   if (!isFrameEditable(f)) return;
@@ -513,9 +634,26 @@ function resetChannel(chan) {
 
 async function confirmFrameByNum(frameNum) {
   try {
+    const prevFrame = appState.snap?.frames.find((x) => x.frame === frameNum);
+    const heldAdj = appState.holdGrade && prevFrame ? { ...prevFrame.adjust } : null;
+    const heldFp = appState.holdGrade && prevFrame ? getFrameFrontier(prevFrame) : null;
+
     const res = await api.confirmFrame(frameNum);
     if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
       selectFrame(res.next_frame);
+      if (heldAdj && heldFp) {
+        await Promise.all([
+          api.setFrameAdjust(res.next_frame, heldAdj),
+          api.setFrameFrontier(res.next_frame, heldFp),
+        ]);
+        const nxt = appState.snap?.frames.find((x) => x.frame === res.next_frame);
+        if (nxt) {
+          nxt.adjust = heldAdj;
+          nxt.frontier = heldFp;
+          updateInspectorPanel();
+          refreshSelectedFrameDisplay(true);
+        }
+      }
     }
   } catch (err) {
     console.error("confirm_frame failed:", err);
@@ -659,6 +797,30 @@ function updateDensityReadout(metrics) {
   ui.drB.textContent = `B ${fmt(metrics.density_rgb[2])}`;
 }
 
+function updateFrontierControls(f) {
+  if (!ui.frontierCard) return;
+  const fp = getFrameFrontier(f);
+  if (ui.lblFrScene) ui.lblFrScene.textContent = fp.scene;
+  document.querySelectorAll("[data-fr-scene]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.frScene === fp.scene));
+  });
+  if (ui.selFrTone) ui.selFrTone.value = fp.tone;
+  if (ui.selFrChannel) ui.selFrChannel.value = fp.channel;
+  if (ui.rngFrHi) ui.rngFrHi.value = String(fp.highlight);
+  if (ui.lblFrHi) ui.lblFrHi.textContent = formatSigned(fp.highlight);
+  if (ui.rngFrSh) ui.rngFrSh.value = String(fp.shadow);
+  if (ui.lblFrSh) ui.lblFrSh.textContent = formatSigned(fp.shadow);
+  if (ui.rngFrSat) ui.rngFrSat.value = String(fp.saturation);
+  if (ui.lblFrSat) ui.lblFrSat.textContent = formatSigned(fp.saturation);
+  if (ui.rngFrSharp) ui.rngFrSharp.value = String(fp.sharpness);
+  if (ui.lblFrSharp) ui.lblFrSharp.textContent = formatSharpness(fp.sharpness);
+  if (ui.selFrHt) ui.selFrHt.value = fp.hypertone;
+  if (ui.selFrMono) ui.selFrMono.value = fp.monotone;
+  if (ui.chkFrAwbHigh) ui.chkFrAwbHigh.checked = Boolean(fp.awb_high);
+  if (ui.chkFrSkin) ui.chkFrSkin.checked = fp.skin_weight !== false;
+  if (ui.lblFrRot) ui.lblFrRot.textContent = `${fp.rotate || 0}°`;
+}
+
 function updateInspectorControls(f) {
   const adj = f ? f.adjust : { c: 0, m: 0, y: 0, d: 0 };
   updateBipolarTrack("c", adj.c);
@@ -666,6 +828,7 @@ function updateInspectorControls(f) {
   updateBipolarTrack("y", adj.y);
   updateBipolarTrack("d", adj.d);
   updateDensityReadout(f?.metrics);
+  updateFrontierControls(f);
 }
 
 function updateInspectorPanel() {
@@ -680,6 +843,7 @@ function updateInspectorPanel() {
     ui.inspFrameState.textContent = "Idle";
     ui.inspLockNotice.classList.add("hidden");
     ui.gradingCard.classList.add("disabled");
+    if (ui.frontierCard) ui.frontierCard.classList.add("disabled");
     ui.keypadCard.classList.add("disabled");
     ui.btnConfirmFrame.disabled = true;
     updateInspectorControls(null);
@@ -702,6 +866,7 @@ function updateInspectorPanel() {
 
   ui.inspLockNotice.classList.toggle("hidden", !locked);
   ui.gradingCard.classList.toggle("disabled", !editable);
+  if (ui.frontierCard) ui.frontierCard.classList.toggle("disabled", !editable);
   ui.keypadCard.classList.toggle("disabled", !editable);
   ui.btnConfirmFrame.disabled = !editable;
   ui.btnPasteAdj.disabled = !editable || !appState.clipboard;
@@ -945,6 +1110,14 @@ function updateRollSetupStage(snap) {
     b.setAttribute("aria-checked", String(b.dataset.setupFormat === cfg.format));
     b.disabled = locked;
   });
+  document.querySelectorAll("[data-setup-ir]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupIr === (cfg.ir_scratch || "normal")));
+    b.disabled = locked || cfg.film === "BwNeg";
+  });
+  if (ui.chkSetupAutoExp) {
+    ui.chkSetupAutoExp.checked = cfg.auto_lightexp !== false;
+    ui.chkSetupAutoExp.disabled = locked;
+  }
   if (document.activeElement !== ui.inpSetupOutdir) ui.inpSetupOutdir.value = cfg.out_dir;
   ui.inpSetupOutdir.disabled = locked;
   ui.btnSetupBrowse.disabled = locked;
@@ -1296,6 +1469,14 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   ui.selCarrier.disabled = lockedJob;
   ui.selResolution.value = cfg.resolution;
   ui.selResolution.disabled = lockedJob;
+  document.querySelectorAll("[data-ir]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.ir === (cfg.ir_scratch || "normal")));
+    b.disabled = lockedJob || cfg.film === "BwNeg";
+  });
+  if (ui.chkAutoExp) {
+    ui.chkAutoExp.checked = cfg.auto_lightexp !== false;
+    ui.chkAutoExp.disabled = lockedJob;
+  }
 
   document.querySelectorAll("[data-format]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.format === cfg.format));
@@ -1349,7 +1530,7 @@ function applySnapshot(snap) {
 
   ui.version.textContent = `v${snap.version}`;
 
-  const lockedJob = snap.busy || snap.phase === "adjusting";
+  const lockedJob = Boolean(snap.roll_settings_locked) || snap.busy || snap.phase === "adjusting";
   syncFormFromConfig(snap.config, lockedJob, snap.busy);
 
   // Connect button & LED
@@ -1443,7 +1624,7 @@ function applySnapshot(snap) {
   const hasStale = snap.frames.some((f) => {
     if (!f.has_image) return false;
     const c = appState.thumbCache.get(f.frame);
-    return !c || c.key !== frameCacheKey(film, f.adjust);
+    return !c || c.key !== frameCacheKey(film, f.adjust, getFrameFrontier(f));
   });
   if (hasStale) {
     renderAllStaleThumbs().then(() => refreshSelectedFrameDisplay(false));
@@ -1579,6 +1760,30 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   });
+  document.querySelectorAll("[data-ir]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-ir]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b === btn))
+      );
+      pushConfigUpdate(true);
+    });
+  });
+  document.querySelectorAll("[data-setup-ir]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.setupIr;
+      document.querySelectorAll("[data-ir]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.ir === val))
+      );
+      pushConfigUpdate(true);
+    });
+  });
+  if (ui.chkAutoExp) ui.chkAutoExp.addEventListener("change", () => pushConfigUpdate(true));
+  if (ui.chkSetupAutoExp) {
+    ui.chkSetupAutoExp.addEventListener("change", () => {
+      if (ui.chkAutoExp) ui.chkAutoExp.checked = ui.chkSetupAutoExp.checked;
+      pushConfigUpdate(true);
+    });
+  }
 
   // Form change bindings
   [
@@ -1733,10 +1938,10 @@ function bindEvents() {
   ui.btnPrepare.addEventListener("click", () => api.prepareScanner(0));
   ui.btnBrowseOut.addEventListener("click", () => api.pickOutputFolder());
   ui.btnOpenOut.addEventListener("click", () => {
-    if (appState.snap) api.openFolder(appState.snap.config.out_dir);
+    if (appState.snap) api.openFolder(appState.snap.config.effective_out_dir || appState.snap.config.out_dir);
   });
   ui.btnOutputsOpenDir.addEventListener("click", () => {
-    if (appState.snap) api.openFolder(appState.snap.config.out_dir);
+    if (appState.snap) api.openFolder(appState.snap.config.effective_out_dir || appState.snap.config.out_dir);
   });
   ui.btnOpenLogDir.addEventListener("click", () => {
     if (appState.snap?.log_path) api.openFolder(appState.snap.log_path);
@@ -1836,8 +2041,8 @@ function bindEvents() {
       loupe.setZoom(btn.dataset.zoom === "fit" ? "fit" : Number(btn.dataset.zoom));
     });
   });
-  ui.btnRotateCcw.addEventListener("click", () => loupe.rotate(-90));
-  ui.btnRotateCw.addEventListener("click", () => loupe.rotate(90));
+  ui.btnRotateCcw.addEventListener("click", () => rotateSelectedFrame(-90));
+  ui.btnRotateCw.addEventListener("click", () => rotateSelectedFrame(90));
 
   document.querySelectorAll("[data-surround]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1856,25 +2061,70 @@ function bindEvents() {
     renderContactView();
   });
 
-  // Inspector actions
+  // Inspector actions (DCMY + Frontier Look & Tone)
   ui.btnResetFrame.addEventListener("click", () => {
     applyAdjustToSelected({ c: 0, m: 0, y: 0, d: 0 });
   });
+  if (ui.btnResetFrontier) {
+    ui.btnResetFrontier.addEventListener("click", () => {
+      applyFrontierToSelected(defaultFrontier());
+    });
+  }
+  document.querySelectorAll("[data-fr-scene]").forEach((btn) => {
+    btn.addEventListener("click", () => applyFrontierToSelected({ scene: btn.dataset.frScene }));
+  });
+  if (ui.selFrTone) ui.selFrTone.addEventListener("change", () => applyFrontierToSelected({ tone: ui.selFrTone.value }));
+  if (ui.selFrChannel) ui.selFrChannel.addEventListener("change", () => applyFrontierToSelected({ channel: ui.selFrChannel.value }));
+  if (ui.selFrHt) ui.selFrHt.addEventListener("change", () => applyFrontierToSelected({ hypertone: ui.selFrHt.value }));
+  if (ui.selFrMono) ui.selFrMono.addEventListener("change", () => applyFrontierToSelected({ monotone: ui.selFrMono.value }));
+  if (ui.chkFrAwbHigh) ui.chkFrAwbHigh.addEventListener("change", () => applyFrontierToSelected({ awb_high: ui.chkFrAwbHigh.checked }));
+  if (ui.chkFrSkin) ui.chkFrSkin.addEventListener("change", () => applyFrontierToSelected({ skin_weight: ui.chkFrSkin.checked }));
+  if (ui.rngFrHi) {
+    ui.rngFrHi.addEventListener("input", () => applyFrontierToSelected({ highlight: Number(ui.rngFrHi.value) }));
+    ui.rngFrHi.addEventListener("dblclick", () => applyFrontierToSelected({ highlight: 0 }));
+  }
+  if (ui.rngFrSh) {
+    ui.rngFrSh.addEventListener("input", () => applyFrontierToSelected({ shadow: Number(ui.rngFrSh.value) }));
+    ui.rngFrSh.addEventListener("dblclick", () => applyFrontierToSelected({ shadow: 0 }));
+  }
+  if (ui.rngFrSat) {
+    ui.rngFrSat.addEventListener("input", () => applyFrontierToSelected({ saturation: Number(ui.rngFrSat.value) }));
+    ui.rngFrSat.addEventListener("dblclick", () => applyFrontierToSelected({ saturation: 0 }));
+  }
+  if (ui.rngFrSharp) {
+    ui.rngFrSharp.addEventListener("input", () => applyFrontierToSelected({ sharpness: Number(ui.rngFrSharp.value) }));
+    ui.rngFrSharp.addEventListener("dblclick", () => applyFrontierToSelected({ sharpness: 0 }));
+  }
+  if (ui.btnFrRotCcw) ui.btnFrRotCcw.addEventListener("click", () => rotateSelectedFrame(-90));
+  if (ui.btnFrRotCw) ui.btnFrRotCw.addEventListener("click", () => rotateSelectedFrame(90));
+  if (ui.btnFrRot180) ui.btnFrRot180.addEventListener("click", () => rotateSelectedFrame(180));
+
+  if (ui.btnHoldGrade) {
+    ui.btnHoldGrade.addEventListener("click", () => {
+      appState.holdGrade = !appState.holdGrade;
+      ui.btnHoldGrade.classList.toggle("active", appState.holdGrade);
+      ui.btnHoldGrade.textContent = appState.holdGrade ? "Hold ●" : "Hold";
+    });
+  }
+
   ui.btnCopyAdj.addEventListener("click", () => {
     const f = getSelectedFrameDto();
     if (!f) return;
-    appState.clipboard = { ...f.adjust };
+    const fp = getFrameFrontier(f);
+    appState.clipboard = { adjust: { ...f.adjust }, frontier: fp };
     ui.btnPasteAdj.disabled = !isFrameEditable(f);
-    ui.clipboardHint.textContent = `Copied: C${formatSigned(f.adjust.c)} M${formatSigned(f.adjust.m)} Y${formatSigned(f.adjust.y)} D${formatSigned(f.adjust.d)}`;
+    ui.clipboardHint.textContent = `Copied: C${formatSigned(f.adjust.c)} M${formatSigned(f.adjust.m)} Y${formatSigned(f.adjust.y)} D${formatSigned(f.adjust.d)} · ${fp.scene}/${fp.tone} ${fp.rotate}°`;
     ui.clipboardHint.classList.remove("hidden");
   });
-  ui.btnPasteAdj.addEventListener("click", () => {
-    if (appState.clipboard) applyAdjustToSelected(appState.clipboard);
+  ui.btnPasteAdj.addEventListener("click", async () => {
+    if (!appState.clipboard) return;
+    await applyAdjustToSelected(appState.clipboard.adjust);
+    await applyFrontierToSelected(appState.clipboard.frontier);
   });
   ui.btnApplyRemaining.addEventListener("click", async () => {
     const f = getSelectedFrameDto();
     if (!f) return;
-    const count = await api.applyAdjustToRemaining(f.adjust);
+    const count = await api.applyGradeToRemaining(f.adjust, getFrameFrontier(f));
     if (count > 0) {
       await renderAllStaleThumbs();
       refreshSelectedFrameDisplay(true);
@@ -1933,6 +2183,7 @@ function bindKeyboardShortcuts() {
       Digit3: ["3", "d", 1], Numpad3: ["3", "d", 1],
       Digit1: ["1", "d", -1], Numpad1: ["1", "d", -1],
       Digit2: ["2", "d", 0], Numpad2: ["2", "d", 0],
+      Digit0: ["0", "d", -3], Numpad0: ["0", "d", -3],
     };
 
     if (keypadMap[e.code]) {

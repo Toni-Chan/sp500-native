@@ -75,11 +75,13 @@ export const api = {
   resetRoll: () => invoke("reset_roll"),
   watchScanner: (durationMs = 5000) => invoke("watch_scanner", { durationMs }),
   setFrameAdjust: (frame, adjust) => invoke("set_frame_adjust", { frame, adjust }),
+  setFrameFrontier: (frame, frontier) => invoke("set_frame_frontier", { frame, frontier }),
   applyAdjustToRemaining: (adjust) => invoke("apply_adjust_to_remaining", { adjust }),
+  applyGradeToRemaining: (adjust, frontier) => invoke("apply_grade_to_remaining", { adjust, frontier }),
   confirmFrame: (frame) => invoke("confirm_frame", { frame }),
   confirmAllRemaining: () => invoke("confirm_all_remaining"),
-  renderFrame: async (frame, adjust = null, neutral = false) => {
-    const raw = await invoke("render_frame_buffer", { frame, adjust, neutral });
+  renderFrame: async (frame, adjust = null, neutral = false, frontier = null) => {
+    const raw = await invoke("render_frame_buffer", { frame, adjust, frontier, neutral });
     return parseFrameBinary(raw);
   },
   getLogs: (limit = 400) => invoke("get_logs", { limit }),
