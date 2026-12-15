@@ -38,7 +38,7 @@ pub fn update_config(
 ) -> Result<SnapshotDto, String> {
     {
         let mut g = state.inner.lock().unwrap();
-        let locked_job = g.busy || g.phase == Phase::Adjusting;
+        let locked_job = g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting);
         // Safety & backend flags allowed when not busy
         if !g.busy {
             g.backend = cfg.backend;
@@ -49,7 +49,24 @@ pub fn update_config(
             g.cfg.prescan_force = cfg.prescan_force;
             g.cfg.carrier_init = cfg.carrier_init;
         }
-        if !locked_job {
+        if locked_job {
+            let cur_date = sp500_core::export::local_date();
+            let cur_folder = g.cfg.meta.resolved_folder_name(&cur_date, &g.cfg.roll);
+            let job_changed = parse_carrier(&cfg.carrier) != g.cfg.carrier
+                || parse_film(&cfg.film) != g.cfg.film
+                || parse_resolution(&cfg.resolution) != g.cfg.resolution
+                || parse_format(&cfg.format) != g.cfg.format
+                || cfg.also_raw != g.cfg.also_raw
+                || cfg.roll != g.cfg.roll
+                || cfg.camera != g.cfg.meta.camera
+                || cfg.lens != g.cfg.meta.lens
+                || cfg.film_stock != g.cfg.meta.film_stock
+                || (!cfg.roll_folder.trim().is_empty() && cfg.roll_folder.trim() != cur_folder)
+                || (!cfg.out_dir.trim().is_empty() && PathBuf::from(cfg.out_dir.trim()) != g.cfg.out_dir);
+            if job_changed {
+                return Err("Roll settings and output folder are locked from prescan until all frames finish exporting.".into());
+            }
+        } else {
             g.cfg.carrier = parse_carrier(&cfg.carrier);
             g.cfg.film = parse_film(&cfg.film);
             g.cfg.resolution = parse_resolution(&cfg.resolution);
@@ -62,7 +79,27 @@ pub fn update_config(
             g.cfg.eject_at_end = cfg.eject_at_end;
             let trimmed = cfg.out_dir.trim();
             if !trimmed.is_empty() {
-                g.cfg.out_dir = PathBuf::from(trimmed);
+                let next_dir = PathBuf::from(trimmed);
+                if next_dir != g.cfg.out_dir {
+                    g.cfg.out_dir = next_dir;
+                    g.cfg.meta.roll_id = scanflow::next_roll_id(&g.cfg.out_dir);
+                }
+            }
+            let date = sp500_core::export::local_date();
+            let prev_auto_name = g.cfg.meta.default_folder_name(&date, &g.cfg.roll);
+            if cfg.roll_id >= 1 {
+                g.cfg.meta.roll_id = cfg.roll_id;
+            }
+            g.cfg.meta.camera = cfg.camera;
+            g.cfg.meta.lens = cfg.lens;
+            g.cfg.meta.film_stock = cfg.film_stock;
+            g.cfg.meta.use_roll_subfolder = cfg.use_roll_subfolder;
+            let auto_name = g.cfg.meta.default_folder_name(&date, &g.cfg.roll);
+            let rf = cfg.roll_folder.trim();
+            if rf.is_empty() || rf == auto_name || rf == prev_auto_name {
+                g.cfg.meta.folder_override = None;
+            } else {
+                g.cfg.meta.folder_override = Some(rf.to_string());
             }
             g.cfg.afc_feed = (
                 cfg.afc_feed_full.clamp(3600, 4000),

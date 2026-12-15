@@ -107,7 +107,25 @@ pub struct ConfigDto {
     pub afc_feed_half: u16,
     pub payload_file: Option<String>,
     pub payload_count: usize,
+    #[serde(default)]
+    pub roll_id: u32,
+    #[serde(default)]
+    pub camera: String,
+    #[serde(default)]
+    pub lens: String,
+    #[serde(default)]
+    pub film_stock: String,
+    #[serde(default)]
+    pub roll_folder: String,
+    #[serde(default)]
+    pub default_roll_folder: String,
+    #[serde(default)]
+    pub effective_out_dir: String,
+    #[serde(default = "default_true")]
+    pub use_roll_subfolder: bool,
 }
+
+fn default_true() -> bool { true }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StepResultDto {
@@ -235,6 +253,7 @@ pub struct SnapshotDto {
     pub initialized: bool,
     pub ready_for_prescan: bool,
     pub busy: bool,
+    pub roll_settings_locked: bool,
     pub phase: Phase,
     pub roll_stage: RollStageDto,
     pub insert_prompt: Option<String>,
@@ -447,6 +466,8 @@ impl AppState {
         if let Some(o) = std::env::var_os("SP500_GUI_OUT") {
             cfg.out_dir = PathBuf::from(o);
         }
+        cfg.meta.use_roll_subfolder = true;
+        cfg.meta.roll_id = scanflow::next_roll_id(&cfg.out_dir);
         let backend = if std::env::var("SP500_GUI_BACKEND")
             .map(|v| v == "usb")
             .unwrap_or(false)
@@ -504,6 +525,11 @@ impl AppState {
 
     pub fn snapshot(&self) -> SnapshotDto {
         let g = self.inner.lock().unwrap();
+        let date = sp500_core::export::local_date();
+        let default_roll_folder = g.cfg.meta.default_folder_name(&date, &g.cfg.roll);
+        let roll_folder = g.cfg.meta.resolved_folder_name(&date, &g.cfg.roll);
+        let effective_out_dir = g.cfg.effective_out_dir(&date).display().to_string();
+        let roll_settings_locked = g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting);
         let config = ConfigDto {
             backend: g.backend,
             mock_scenario: g.mock_scenario,
@@ -527,6 +553,14 @@ impl AppState {
             afc_feed_half: g.cfg.afc_feed.1,
             payload_file: g.payload_file.clone(),
             payload_count: g.cfg.payloads.len(),
+            roll_id: g.cfg.meta.roll_id.max(1),
+            camera: g.cfg.meta.camera.clone(),
+            lens: g.cfg.meta.lens.clone(),
+            film_stock: g.cfg.meta.film_stock.clone(),
+            roll_folder,
+            default_roll_folder,
+            effective_out_dir,
+            use_roll_subfolder: g.cfg.meta.use_roll_subfolder,
         };
 
         // IMPORTANT: Never lock `g.shared` (sh.0) here!
@@ -584,6 +618,7 @@ impl AppState {
             initialized: g.initialized,
             ready_for_prescan: g.ready_for_prescan,
             busy: g.busy,
+            roll_settings_locked,
             phase: g.phase,
             roll_stage: g.roll_stage,
             insert_prompt: g.insert_prompt.clone(),
@@ -1084,18 +1119,26 @@ impl AppState {
                                     g.insert_prompt = None;
                                     g.phase = Phase::Finished;
                                     g.roll_stage = RollStageDto::Complete;
+                                    let done_date = sp500_core::export::local_date();
+                                    let goal_dir = cfg.effective_out_dir(&done_date);
                                     let summary = RollCompleteDto {
-                                        roll: cfg.roll.clone(),
+                                        roll: cfg.meta.resolved_folder_name(&done_date, &cfg.roll),
                                         saved,
-                                        out_dir: cfg.out_dir.display().to_string(),
+                                        out_dir: goal_dir.display().to_string(),
                                         file_count: g.saved_files.len(),
                                         ejected: cfg.eject_at_end,
                                     };
                                     g.last_roll_summary = Some(summary.clone());
                                     roll_complete_ev = Some(summary);
+                                    // Roll fully output: auto-increment roll ID & clear one-off folder override
+                                    // so the next roll offers a fresh incrementing folder name and unlocked settings.
+                                    let next_id = scanflow::next_roll_id(&g.cfg.out_dir)
+                                        .max(cfg.meta.roll_id.saturating_add(1));
+                                    g.cfg.meta.roll_id = next_id;
+                                    g.cfg.meta.folder_override = None;
                                     g.status = format!(
-                                        "Roll complete — {saved} frame(s) written to {}",
-                                        cfg.out_dir.display()
+                                        "Roll complete — {saved} frame(s) written to {} (next roll R{next_id:03} ready to configure)",
+                                        goal_dir.display()
                                     );
                                     g.status_kind = StatusKind::Ok;
                                 }

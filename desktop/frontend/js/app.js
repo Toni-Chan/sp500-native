@@ -38,6 +38,11 @@ const ui = {
   workbench: document.querySelector(".workbench"),
   jobLockBadge: $("job-lock-badge"),
   inpRoll: $("inp-roll"),
+  inpCamera: $("inp-camera"),
+  inpLens: $("inp-lens"),
+  inpFilmStock: $("inp-film-stock"),
+  inpRollFolder: $("inp-roll-folder"),
+  lblRollFolderHint: $("lbl-roll-folder-hint"),
   lblFilenamePreview: $("lbl-filename-preview"),
   selCarrier: $("sel-carrier"),
   selResolution: $("sel-resolution"),
@@ -111,6 +116,10 @@ const ui = {
   setupReadyPill: $("setup-ready-pill"),
   setupErrorCallout: $("setup-error-callout"),
   inpSetupRoll: $("inp-setup-roll"),
+  inpSetupCamera: $("inp-setup-camera"),
+  inpSetupLens: $("inp-setup-lens"),
+  inpSetupFilmStock: $("inp-setup-film-stock"),
+  inpSetupRollFolder: $("inp-setup-roll-folder"),
   inpSetupOutdir: $("inp-setup-outdir"),
   btnSetupBrowse: $("btn-setup-browse"),
   lblSetupPreview: $("lbl-setup-preview"),
@@ -322,6 +331,12 @@ function readConfigFromDom() {
     jpeg_quality: Number(ui.rngJpegQuality.value),
     also_raw: ui.chkAlsoRaw.checked,
     roll: ui.inpRoll.value,
+    camera: ui.inpCamera ? ui.inpCamera.value : (cur.camera || ""),
+    lens: ui.inpLens ? ui.inpLens.value : (cur.lens || ""),
+    film_stock: ui.inpFilmStock ? ui.inpFilmStock.value : (cur.film_stock || ""),
+    roll_folder: ui.inpRollFolder ? ui.inpRollFolder.value : (cur.roll_folder || ""),
+    roll_id: cur.roll_id || 1,
+    use_roll_subfolder: cur.use_roll_subfolder !== false,
     frames: Math.max(1, Number(ui.inpMockFrames.value) || cur.frames || 6),
     eject_at_end: ui.chkEject.checked,
     out_dir: ui.inpOutDir.value,
@@ -879,7 +894,7 @@ function updateInitScreen(snap) {
 
 function updateRollSetupStage(snap) {
   const cfg = snap.config;
-  const locked = snap.busy || snap.phase === "adjusting";
+  const locked = Boolean(snap.roll_settings_locked) || snap.busy || snap.phase === "adjusting";
 
   // Ready badge
   if (snap.carrier?.ready) {
@@ -909,6 +924,23 @@ function updateRollSetupStage(snap) {
   });
   if (document.activeElement !== ui.inpSetupRoll) ui.inpSetupRoll.value = cfg.roll;
   ui.inpSetupRoll.disabled = locked;
+  if (ui.inpSetupCamera) {
+    if (document.activeElement !== ui.inpSetupCamera) ui.inpSetupCamera.value = cfg.camera || "";
+    ui.inpSetupCamera.disabled = locked;
+  }
+  if (ui.inpSetupLens) {
+    if (document.activeElement !== ui.inpSetupLens) ui.inpSetupLens.value = cfg.lens || "";
+    ui.inpSetupLens.disabled = locked;
+  }
+  if (ui.inpSetupFilmStock) {
+    if (document.activeElement !== ui.inpSetupFilmStock) ui.inpSetupFilmStock.value = cfg.film_stock || "";
+    ui.inpSetupFilmStock.disabled = locked;
+  }
+  if (ui.inpSetupRollFolder) {
+    if (document.activeElement !== ui.inpSetupRollFolder) ui.inpSetupRollFolder.value = cfg.roll_folder || cfg.default_roll_folder || "";
+    ui.inpSetupRollFolder.placeholder = cfg.default_roll_folder || "Auto: R001_YYYYMMDD_...";
+    ui.inpSetupRollFolder.disabled = locked;
+  }
   document.querySelectorAll("[data-setup-format]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.setupFormat === cfg.format));
     b.disabled = locked;
@@ -1233,6 +1265,28 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   ui.jobLockBadge.classList.toggle("hidden", !lockedJob);
   if (document.activeElement !== ui.inpRoll) ui.inpRoll.value = cfg.roll;
   ui.inpRoll.disabled = lockedJob;
+  if (ui.inpCamera) {
+    if (document.activeElement !== ui.inpCamera) ui.inpCamera.value = cfg.camera || "";
+    ui.inpCamera.disabled = lockedJob;
+  }
+  if (ui.inpLens) {
+    if (document.activeElement !== ui.inpLens) ui.inpLens.value = cfg.lens || "";
+    ui.inpLens.disabled = lockedJob;
+  }
+  if (ui.inpFilmStock) {
+    if (document.activeElement !== ui.inpFilmStock) ui.inpFilmStock.value = cfg.film_stock || "";
+    ui.inpFilmStock.disabled = lockedJob;
+  }
+  if (ui.inpRollFolder) {
+    if (document.activeElement !== ui.inpRollFolder) ui.inpRollFolder.value = cfg.roll_folder || cfg.default_roll_folder || "";
+    ui.inpRollFolder.placeholder = cfg.default_roll_folder || "Auto: R001_YYYYMMDD_...";
+    ui.inpRollFolder.disabled = lockedJob;
+  }
+  if (ui.lblRollFolderHint) {
+    ui.lblRollFolderHint.textContent = lockedJob
+      ? `Locked until all frames finish exporting → ${cfg.effective_out_dir || cfg.out_dir}`
+      : `Roll R${String(cfg.roll_id || 1).padStart(3, "0")} goal: ${cfg.effective_out_dir || cfg.out_dir}`;
+  }
 
   document.querySelectorAll("[data-film]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.film === cfg.film));
@@ -1277,7 +1331,8 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
 
   const cleanRoll = (cfg.roll || "roll").replace(/[^a-zA-Z0-9_-]/g, "_") || "roll";
   const rawPart = cfg.also_raw ? " + _raw.tif" : "";
-  ui.lblFilenamePreview.textContent = `${cleanRoll}_${localDateStamp()}_F01.${formatExt(cfg.format)}${rawPart} + .json`;
+  const folderPart = cfg.roll_folder ? `${cfg.roll_folder}/` : "";
+  ui.lblFilenamePreview.textContent = `${folderPart}${cleanRoll}_${localDateStamp()}_F01.${formatExt(cfg.format)}${rawPart} + .json`;
 }
 
 function applySnapshot(snap) {
@@ -1539,9 +1594,9 @@ function bindEvents() {
     ui.chkCarrierInit,
   ].forEach((el) => el.addEventListener("change", () => pushConfigUpdate(true)));
 
-  [ui.inpRoll, ui.inpMockFrames, ui.inpOutDir, ui.inpAfcFull, ui.inpAfcHalf].forEach((el) =>
-    el.addEventListener("input", () => pushConfigUpdate(false))
-  );
+  [ui.inpRoll, ui.inpCamera, ui.inpLens, ui.inpFilmStock, ui.inpRollFolder, ui.inpMockFrames, ui.inpOutDir, ui.inpAfcFull, ui.inpAfcHalf]
+    .filter(Boolean)
+    .forEach((el) => el.addEventListener("input", () => pushConfigUpdate(false)));
   ui.rngJpegQuality.addEventListener("input", () => {
     ui.lblJpegQuality.textContent = `${ui.rngJpegQuality.value}%`;
     pushConfigUpdate(false);
@@ -1611,6 +1666,40 @@ function bindEvents() {
     ui.inpRoll.value = ui.inpSetupRoll.value;
     pushConfigUpdate(false);
   });
+  if (ui.inpSetupCamera) {
+    ui.inpSetupCamera.addEventListener("input", () => {
+      ui.inpCamera.value = ui.inpSetupCamera.value;
+      // Clear custom folder override when camera changes so default folder updates live
+      if (ui.inpRollFolder && ui.inpRollFolder.value === (appState.snap?.config.default_roll_folder || "")) {
+        ui.inpRollFolder.value = "";
+      }
+      pushConfigUpdate(false);
+    });
+  }
+  if (ui.inpSetupLens) {
+    ui.inpSetupLens.addEventListener("input", () => {
+      ui.inpLens.value = ui.inpSetupLens.value;
+      if (ui.inpRollFolder && ui.inpRollFolder.value === (appState.snap?.config.default_roll_folder || "")) {
+        ui.inpRollFolder.value = "";
+      }
+      pushConfigUpdate(false);
+    });
+  }
+  if (ui.inpSetupFilmStock) {
+    ui.inpSetupFilmStock.addEventListener("input", () => {
+      ui.inpFilmStock.value = ui.inpSetupFilmStock.value;
+      if (ui.inpRollFolder && ui.inpRollFolder.value === (appState.snap?.config.default_roll_folder || "")) {
+        ui.inpRollFolder.value = "";
+      }
+      pushConfigUpdate(false);
+    });
+  }
+  if (ui.inpSetupRollFolder) {
+    ui.inpSetupRollFolder.addEventListener("input", () => {
+      ui.inpRollFolder.value = ui.inpSetupRollFolder.value;
+      pushConfigUpdate(false);
+    });
+  }
   document.querySelectorAll("[data-setup-format]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const val = btn.dataset.setupFormat;

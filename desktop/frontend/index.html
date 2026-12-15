@@ -159,7 +159,28 @@
             <div class="field">
               <label for="inp-roll">Roll Name</label>
               <input type="text" id="inp-roll" value="roll" placeholder="e.g. portra400_tokyo" spellcheck="false" />
-              <div id="lbl-filename-preview" class="field-hint mono">roll_YYYYMMDD_F01.jpg + .json</div>
+              <div id="lbl-filename-preview" class="field-hint mono">R001_YYYYMMDD_roll/roll_YYYYMMDD_F01.jpg + .json</div>
+            </div>
+
+            <div class="field">
+              <label for="inp-camera">Camera (EXIF &amp; Folder)</label>
+              <input type="text" id="inp-camera" value="" placeholder="e.g. Contax G2, Nikon FM2" spellcheck="false" />
+            </div>
+
+            <div class="field">
+              <label for="inp-lens">Lens (EXIF &amp; Folder)</label>
+              <input type="text" id="inp-lens" value="" placeholder="e.g. Planar 45mm f/2" spellcheck="false" />
+            </div>
+
+            <div class="field">
+              <label for="inp-film-stock">Film Stock (Optional)</label>
+              <input type="text" id="inp-film-stock" value="" placeholder="e.g. Kodak Portra 400" spellcheck="false" />
+            </div>
+
+            <div class="field">
+              <label for="inp-roll-folder">Roll Folder Name</label>
+              <input type="text" id="inp-roll-folder" class="mono" value="" placeholder="Auto: R001_YYYYMMDD_..." spellcheck="false" />
+              <div id="lbl-roll-folder-hint" class="field-hint mono">Auto-increments R001, R002… after each roll</div>
             </div>
 
             <div class="field">
@@ -571,7 +592,29 @@
 
               <div class="setup-grid-2">
                 <div class="field">
-                  <label for="inp-setup-roll">Roll Name</label>
+                  <label for="inp-setup-camera">Camera (EXIF &amp; Folder)</label>
+                  <input type="text" id="inp-setup-camera" value="" placeholder="e.g. Contax G2" spellcheck="false" />
+                </div>
+                <div class="field">
+                  <label for="inp-setup-lens">Lens (EXIF &amp; Folder)</label>
+                  <input type="text" id="inp-setup-lens" value="" placeholder="e.g. Planar 45mm f/2" spellcheck="false" />
+                </div>
+              </div>
+
+              <div class="setup-grid-2">
+                <div class="field">
+                  <label for="inp-setup-film-stock">Film Stock (Optional)</label>
+                  <input type="text" id="inp-setup-film-stock" value="" placeholder="e.g. Portra 400" spellcheck="false" />
+                </div>
+                <div class="field">
+                  <label for="inp-setup-roll-folder">Roll Folder Name</label>
+                  <input type="text" id="inp-setup-roll-folder" class="mono" value="" placeholder="Auto: R001_YYYYMMDD_..." spellcheck="false" />
+                </div>
+              </div>
+
+              <div class="setup-grid-2">
+                <div class="field">
+                  <label for="inp-setup-roll">File Prefix (Roll Name)</label>
                   <input type="text" id="inp-setup-roll" value="roll" placeholder="e.g. portra400_01" spellcheck="false" />
                 </div>
                 <div class="field">

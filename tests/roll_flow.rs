@@ -921,3 +921,54 @@ fn carrier_link_error_recovers_on_reseat_and_services_upload() {
     assert!(!rd.carrier_link_error && rd.carrier.unwrap().ready(), "{}", rd.summary());
     assert_eq!(c.scanner.c.link.t.sk_starts, sk_before + 1, "0xb38a sent once carrier is ready");
 }
+
+/// 0.2.24: once prescan begins/finishes, `configure` refuses changes to scan settings or output folder
+/// until `fine_worker` completes writing all frames into the goal folder; afterwards `configure` unlocks
+/// and accepts the next roll's incremented folder and metadata.
+#[test]
+fn roll_settings_locked_after_prescan_until_all_frames_exported() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film().with_frames_on_strip(2));
+    let dir = std::env::temp_dir().join(format!("sp500-rolllock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.resolution = scanflow::Resolution::Mode0;
+    cf.meta.use_roll_subfolder = true;
+    cf.meta.roll_id = scanflow::next_roll_id(&dir);
+    cf.meta.camera = "Contax G2".into();
+    cf.meta.lens = "Planar 45mm f/2".into();
+
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(2);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).unwrap();
+
+    // After prescan is done, attempting to change settings or folder must be refused!
+    let mut cf_changed = cf.clone();
+    cf_changed.meta.camera = "Leica M6".into();
+    let err = c.configure(&cf_changed).unwrap_err();
+    assert!(format!("{err:?}").contains("locked"), "configure must be locked after prescan: {err:?}");
+
+    // Export all frames into goal folder -> unlocks configure for next roll
+    scanflow::confirm_all(&sh);
+    let saved = c.fine_worker(&cf, &sh, &mut |_| {}).unwrap();
+    assert_eq!(saved, 2);
+
+    // Goal subfolder must exist with incrementing roll ID, camera & lens, and next_roll_id == 2
+    let date = sp500_core::export::local_date();
+    let goal = cf.effective_out_dir(&date);
+    assert!(goal.is_dir(), "roll goal folder must be created: {}", goal.display());
+    assert!(goal.file_name().unwrap().to_string_lossy().contains("R001_"));
+    assert!(goal.file_name().unwrap().to_string_lossy().contains("Contax_G2"));
+    assert!(goal.file_name().unwrap().to_string_lossy().contains("Planar_45mm_f2"));
+    assert_eq!(scanflow::next_roll_id(&dir), 2);
+
+    // Now configure succeeds for Roll 2!
+    cf_changed.meta.roll_id = scanflow::next_roll_id(&dir);
+    assert!(c.configure(&cf_changed).is_ok(), "configure must unlock once all frames finish exporting");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

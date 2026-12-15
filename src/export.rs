@@ -1,11 +1,14 @@
-//! File output: JPEG (quality), PNG 8-bit, TIFF 16-bit, optional raw TIFF + JSON sidecar.
-//! Written straight to the chosen folder; no temp job folder, no print job.
+//! File output: JPEG (with EXIF 2.32 APP1), PNG 8-bit, TIFF 16-bit (with EXIF IFD),
+//! optional raw 16-bit TIFF (with EXIF IFD) + JSON sidecar.
+//! Written straight to the roll's chosen goal folder; no temp job folder, no print job.
+use crate::exif::{inject_jpeg_exif, ExifInfo};
 use crate::packed::{Frame10, PackInfo};
 use crate::render::{Adjust, FrontierParams, MonotoneMode, Renderer, SimplePositive};
 use crate::scanflow::{FilmType, Format, QuickScanConfig};
 use std::path::{Path, PathBuf};
 
 pub fn local_date() -> String { chrono::Local::now().format("%Y%m%d").to_string() }
+pub fn local_exif_datetime() -> String { chrono::Local::now().format("%Y:%m:%d %H:%M:%S").to_string() }
 
 pub fn renderer_for(film: FilmType, adjust: Adjust) -> SimplePositive {
     renderer_for_with_frontier(film, adjust, FrontierParams::default())
@@ -34,29 +37,84 @@ pub fn renderer_for_with_frontier(film: FilmType, adjust: Adjust, mut frontier: 
 pub fn to8(px16: &[u16]) -> Vec<u8> { px16.iter().map(|&v| (v >> 8) as u8).collect() }
 
 pub fn write_image(path: &Path, w: usize, h: usize, px16: &[u16], fmt: Format, quality: u8, desc: &str) -> Result<(), String> {
+    write_image_with_exif(path, w, h, px16, fmt, quality, desc, None)
+}
+
+pub fn write_image_with_exif(
+    path: &Path,
+    w: usize,
+    h: usize,
+    px16: &[u16],
+    fmt: Format,
+    quality: u8,
+    desc: &str,
+    exif: Option<&ExifInfo>,
+) -> Result<(), String> {
     match fmt {
         Format::Tiff16 => {
             let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-            crate::tiff::write_rgb16(std::io::BufWriter::new(f), w as u32, h as u32, px16, desc).map_err(|e| e.to_string())
+            let bw = std::io::BufWriter::new(f);
+            if let Some(ex) = exif {
+                crate::tiff::write_rgb16_with_exif(bw, w as u32, h as u32, px16, ex).map_err(|e| e.to_string())
+            } else {
+                crate::tiff::write_rgb16(bw, w as u32, h as u32, px16, desc).map_err(|e| e.to_string())
+            }
         }
         Format::Png => image::save_buffer(path, &to8(px16), w as u32, h as u32, image::ColorType::Rgb8).map_err(|e| e.to_string()),
         Format::Jpeg => {
-            let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), quality.clamp(1, 100));
-            enc.encode(&to8(px16), w as u32, h as u32, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())
+            let mut buf = Vec::with_capacity((w * h) / 2);
+            {
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+                enc.encode(&to8(px16), w as u32, h as u32, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+            }
+            if let Some(ex) = exif {
+                let with_exif = inject_jpeg_exif(&buf, ex);
+                std::fs::write(path, with_exif).map_err(|e| e.to_string())
+            } else {
+                std::fs::write(path, buf).map_err(|e| e.to_string())
+            }
         }
     }
 }
 
-/// Write the rendered positive, the JSON sidecar (always) and the optional raw TIFF.
+fn json_esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Write the rendered positive (with EXIF 2.32 metadata), the JSON sidecar (always), and the optional raw TIFF.
 /// `frame` is the original frame number on the roll (1-based), whatever the scan order was.
 /// Returns the paths written (image first).
 pub fn write_frame(f: &Frame10, cfg: &QuickScanConfig, stem: &Path, pi: &PackInfo, frame: u32, adjust: Adjust) -> Result<Vec<PathBuf>, String> {
     let r = renderer_for_with_frontier(cfg.film, adjust, cfg.frontier);
     let (out_w, out_h, px) = r.render_with_dims(f);
+    let date = local_date();
+    let dt = local_exif_datetime();
+    let roll_folder = cfg.meta.resolved_folder_name(&date, &cfg.roll);
+    let exif = ExifInfo::for_scan(
+        out_w as u32,
+        out_h as u32,
+        &cfg.meta.camera,
+        &cfg.meta.lens,
+        &cfg.meta.film_stock,
+        cfg.film.label(),
+        &roll_folder,
+        frame,
+        &r.name(),
+        dt.clone(),
+    );
+
     let mut out = vec![];
     let main = stem.with_extension(cfg.format.ext());
-    write_image(&main, out_w, out_h, &px, cfg.format, cfg.jpeg_quality, &format!("sp500-native frame {frame}; renderer {} [ESTIMATE]", r.name()))?;
+    write_image_with_exif(
+        &main,
+        out_w,
+        out_h,
+        &px,
+        cfg.format,
+        cfg.jpeg_quality,
+        &format!("sp500-native frame {frame}; renderer {} [ESTIMATE]", r.name()),
+        Some(&exif),
+    )?;
     out.push(main.clone());
     let (ku, ho, dd) = (adjust.key_units_rgb(), adjust.hub_offset_rgb(), adjust.density_rgb());
     let mut raw_name = String::from("null");
@@ -67,12 +125,28 @@ pub fn write_frame(f: &Frame10, cfg: &QuickScanConfig, stem: &Path, pi: &PackInf
         // so standard 16-bit TIFF viewers & RAW editors display them at proper brightness instead of
         // 6 stops dark (1023/65535 = 1.56%); exact 10-bit code is losslessly recovered via `u16 >> 6`.
         let scaled: Vec<u16> = f.rgb.iter().map(|&v| { let c = v & 0x3ff; (c << 6) | (c >> 4) }).collect();
-        crate::tiff::write_rgb16(
+        let mut raw_exif = ExifInfo::for_scan(
+            f.w as u32,
+            f.h as u32,
+            &cfg.meta.camera,
+            &cfg.meta.lens,
+            &cfg.meta.film_stock,
+            cfg.film.label(),
+            &roll_folder,
+            frame,
+            "raw-10bit-log-density",
+            dt,
+        );
+        raw_exif.description = format!(
+            "sp500-native raw 10-bit log-density ((v<<6)|(v>>4)) | {}",
+            raw_exif.description
+        );
+        crate::tiff::write_rgb16_with_exif(
             std::io::BufWriter::new(f16),
             f.w as u32,
             f.h as u32,
             &scaled,
-            "sp500-native raw: 10-bit scanner log-density codes scaled to 16-bit ((v<<6)|(v>>4); raw 10-bit = u16>>6), RGB",
+            &raw_exif,
         ).map_err(|e| e.to_string())?;
         raw_name = format!("\"{}\"", raw.file_name().unwrap().to_string_lossy());
         out.push(raw);
@@ -83,11 +157,17 @@ pub fn write_frame(f: &Frame10, cfg: &QuickScanConfig, stem: &Path, pi: &PackInf
         "  \"width\": {},\n  \"height\": {},\n  \"pack\": {{\"xsize\": {}, \"ysize\": {}, \"dummy\": {}, \"planes\": {}}},\n",
         "  \"raw_sample_bits\": 10,\n  \"raw_stored_as\": \"uint16, 10-bit code scaled to 16-bit ((v << 6) | (v >> 4); exact 10-bit = u16 >> 6)\",\n  \"raw_encoding\": \"log/density-like; ~256 codes per 1.0 D in Normal mode [DATA]\",\n",
         "  \"raw_channel_order\": \"R,G,B from planes 3,2,1 [ESTIMATE naming]\",\n  \"ir_plane\": {},\n  \"honeycomb_interpolated\": false,\n",
+        "  \"exif\": {{\"make\": \"{}\", \"model\": \"{}\", \"lens_make\": {}, \"lens_model\": {}, \"camera\": \"{}\", \"lens\": \"{}\", \"film_stock\": \"{}\", \"roll_id\": {}, \"roll_folder\": \"{}\", \"datetime\": \"{}\", \"scanner\": \"FUJI PHOTO FILM CO., LTD. SP-500\"}},\n",
         "  \"adjust\": {{\"c\": {}, \"m\": {}, \"y\": {}, \"d\": {}, \"range\": [-10, 10], \"key_units_rgb\": [{}, {}, {}], \"hub_offset_codes_rgb\": [{:.2}, {:.2}, {:.2}], \"density_D_rgb\": [{:.4}, {:.4}, {:.4}], \"sent_to_scanner\": false}},\n",
         "  \"frontier\": {{\"scene\": \"{}\", \"tone\": \"{}\", \"highlight\": {}, \"shadow\": {}, \"hypertone\": \"{}\", \"sharpness\": {}, \"grain_suppress\": {}, \"saturation\": {}, \"awb_high\": {}, \"skin_weight\": {}, \"channel\": \"{}\", \"monotone\": \"{}\", \"rotate\": {}}},\n",
         "  \"renderer\": \"{}\",\n",
         "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
         frame, main.file_name().unwrap().to_string_lossy(), raw_name, out_w, out_h, pi.xsize, pi.ysize, pi.dummy, pi.planes, f.ir.is_some(),
+        json_esc(&exif.make), json_esc(&exif.model),
+        exif.lens_make.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
+        exif.lens_model.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
+        json_esc(cfg.meta.camera.trim()), json_esc(cfg.meta.lens.trim()), json_esc(cfg.meta.film_stock.trim()),
+        cfg.meta.roll_id.max(1), json_esc(&roll_folder), json_esc(&exif.datetime),
         adjust.c, adjust.m, adjust.y, adjust.d, ku[0], ku[1], ku[2], ho[0], ho[1], ho[2], dd[0], dd[1], dd[2],
         fp.scene.as_str(), fp.tone.as_str(), fp.highlight, fp.shadow, fp.hypertone.as_str(), fp.sharpness, fp.grain_suppress, fp.saturation, fp.awb_high, fp.skin_weight, fp.film_channel.as_str(), fp.monotone.as_str(), fp.orientation.degrees(),
         r.name().replace('"', "'"), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));

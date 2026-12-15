@@ -315,11 +315,12 @@ impl<T: Transport> ScannerController<T> {
     }
 
     /// Reverse-order fine scan of confirmed frames (after `prescan_roll`).
+    /// Unlocks `roll_stage -> Idle` once all frames of the roll finish outputting to the goal folder.
     #[cfg(feature = "export")]
     pub fn fine_worker(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<usize> {
         self.require_hw("fine scan")?;
         let r = crate::scanflow::fine_worker(&mut self.scanner, cfg, sh, emit);
-        if r.is_ok() && cfg.eject_at_end { self.roll_stage = RollStage::Idle; }
+        if r.is_ok() { self.roll_stage = RollStage::Idle; }
         r
     }
 
@@ -356,18 +357,32 @@ impl<T: Transport> ScannerController<T> {
         if self.phase != Phase::Initialized {
             return Err(Error::Refused("configure: prepare the scanner first (power on, carrier power-on, INITIALIZE)".into()));
         }
+        if matches!(self.roll_stage, RollStage::WaitingForFilm | RollStage::FilmIn | RollStage::IntakePrescanned) {
+            return Err(Error::Refused(
+                "configure: roll settings and output folder are locked once prescan begins until all frames finish exporting".into()
+            ));
+        }
         // drain anything already received, without sending
         let _ = self.scanner.settle(0);
         let film = self.film_present_now();
         self.film_before_insert = film.is_some();
         self.roll_cfg = Some(cfg.clone());
         self.roll_stage = RollStage::Configured;
-        let settings = vec![
+        #[cfg(feature = "export")]
+        let goal_dir = cfg.effective_out_dir(&crate::export::local_date());
+        #[cfg(not(feature = "export"))]
+        let goal_dir = cfg.out_dir.clone();
+        let mut settings = vec![
+            format!("roll ID R{:03}", cfg.meta.roll_id.max(1)),
             format!("carrier {}", cfg.carrier.label()), format!("film {}", cfg.film.label()),
             format!("resolution {}", cfg.resolution.label()), format!("output {}", cfg.format.label()),
             format!("JPEG quality {}", cfg.jpeg_quality), format!("also raw {}", cfg.also_raw),
-            format!("frames {}", cfg.frames), format!("roll {}", cfg.roll), format!("output folder {}", cfg.out_dir.display()),
+            format!("frames {}", cfg.frames), format!("roll {}", cfg.roll),
+            format!("output folder {}", goal_dir.display()),
         ];
+        if !cfg.meta.camera.trim().is_empty() { settings.push(format!("camera {}", cfg.meta.camera.trim())); }
+        if !cfg.meta.lens.trim().is_empty() { settings.push(format!("lens {}", cfg.meta.lens.trim())); }
+        if !cfg.meta.film_stock.trim().is_empty() { settings.push(format!("film stock {}", cfg.meta.film_stock.trim())); }
         self.log().note(format!("CONTROLLER configure: {} ; nothing sent to the scanner (settings are host-side){}", settings.join(", "),
             film.as_ref().map(|f| format!("; FILM ALREADY PRESENT before the insert slot ({f})")).unwrap_or_default()));
         Ok(ConfigureReport { settings, sent: vec![], film_before_insert: self.film_before_insert })

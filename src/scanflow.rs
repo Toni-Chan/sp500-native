@@ -100,6 +100,135 @@ impl Format {
     pub fn label(self) -> &'static str { match self { Self::Jpeg => "JPEG (8-bit)", Self::Tiff16 => "TIFF 16-bit", Self::Png => "PNG 8-bit" } }
 }
 
+/// Per-roll photographic & folder metadata (camera, lens, film stock, incrementing roll ID, and
+/// optional custom roll subfolder name). Embedded into EXIF + JSON sidecars and used to generate
+/// the default per-roll output folder name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollMeta {
+    /// 1-based incrementing roll number (`R001`, `R002`, ...).
+    pub roll_id: u32,
+    /// Camera body used to shoot this roll (e.g. `"Contax G2"`, `"Nikon FM2"`).
+    pub camera: String,
+    /// Lens used to shoot this roll (e.g. `"Carl Zeiss Planar 45mm f/2"`).
+    pub lens: String,
+    /// Optional film stock name (e.g. `"Kodak Portra 400"`, `"Fuji Pro 400H"`).
+    pub film_stock: String,
+    /// Optional explicit roll folder name; when `None` or blank, auto-generated from
+    /// `roll_id`, date, camera, lens, and film stock / roll name.
+    pub folder_override: Option<String>,
+    /// When `true`, write frames into `out_dir/<roll_folder>/` instead of directly into `out_dir/`.
+    pub use_roll_subfolder: bool,
+}
+
+impl Default for RollMeta {
+    fn default() -> Self {
+        Self {
+            roll_id: 1,
+            camera: String::new(),
+            lens: String::new(),
+            film_stock: String::new(),
+            folder_override: None,
+            use_roll_subfolder: false,
+        }
+    }
+}
+
+/// Sanitize a camera/lens/folder token into clean, cross-platform filesystem characters.
+pub fn sanitize_folder_token(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for c in s.trim().chars() {
+        let keep = c.is_ascii_alphanumeric() || c == '-' || c == '.';
+        if keep {
+            out.push(c);
+            prev_sep = false;
+        } else if c == '/' || c == '\\' {
+            // Drop lens aperture slash ("f/2" -> "f2") without inserting an ugly underscore
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    out.trim_matches(|c| c == '_' || c == '-' || c == '.').to_string()
+}
+
+/// Scan `base_dir` for existing subdirectories carrying an incrementing `R<NNN>` roll ID
+/// (e.g. `R001_20261215_...` or `20261215_R002_...`) and return `max_id + 1` (minimum `1`).
+pub fn next_roll_id(base_dir: &std::path::Path) -> u32 {
+    let mut max_id = 0u32;
+    let Ok(rd) = std::fs::read_dir(base_dir) else { return 1; };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue; };
+        if !ft.is_dir() { continue; }
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let bytes = tok.as_bytes();
+            if bytes.len() >= 2 && (bytes[0] == b'R' || bytes[0] == b'r') && bytes[1..].iter().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = tok[1..].parse::<u32>() {
+                    max_id = max_id.max(n);
+                }
+            }
+        }
+    }
+    max_id.saturating_add(1).max(1)
+}
+
+impl RollMeta {
+    /// Default folder name for this roll: `R{roll_id:03}_{YYYYMMDD}[_{camera}][_{lens}][_{film_stock}]`.
+    pub fn default_folder_name(&self, date: &str, roll_name: &str) -> String {
+        let id = self.roll_id.max(1);
+        let mut parts = vec![format!("R{id:03}"), date.to_string()];
+        let cam = sanitize_folder_token(&self.camera);
+        let lns = sanitize_folder_token(&self.lens);
+        let stk = sanitize_folder_token(&self.film_stock);
+        let rn = sanitize_folder_token(roll_name);
+        if !cam.is_empty() { parts.push(cam); }
+        if !lns.is_empty() { parts.push(lns); }
+        if !stk.is_empty() { parts.push(stk); }
+        if parts.len() == 2 && !rn.is_empty() {
+            parts.push(rn);
+        } else if !rn.is_empty() && !rn.eq_ignore_ascii_case("roll") && !parts.iter().any(|p| p.eq_ignore_ascii_case(&rn)) {
+            parts.push(rn);
+        }
+        parts.join("_")
+    }
+
+    /// Resolved folder name (using `folder_override` if non-empty, else `default_folder_name`).
+    pub fn resolved_folder_name(&self, date: &str, roll_name: &str) -> String {
+        if let Some(ov) = &self.folder_override {
+            let clean = sanitize_folder_token(ov);
+            if !clean.is_empty() { return clean; }
+        }
+        self.default_folder_name(date, roll_name)
+    }
+}
+
+#[cfg(test)]
+mod roll_meta_tests {
+    use super::*;
+
+    #[test]
+    fn default_folder_includes_roll_id_camera_and_lens_and_increments() {
+        let m = RollMeta {
+            roll_id: 1,
+            camera: "Contax G2".into(),
+            lens: "Planar 45mm f/2".into(),
+            film_stock: "Portra 400".into(),
+            folder_override: None,
+            use_roll_subfolder: true,
+        };
+        assert_eq!(m.default_folder_name("20261215", "roll"), "R001_20261215_Contax_G2_Planar_45mm_f2_Portra_400");
+
+        let dir = std::env::temp_dir().join(format!("sp500-rollid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("R001_20261215_Contax_G2")).unwrap();
+        std::fs::create_dir_all(dir.join("R003_20261215_Leica_M6")).unwrap();
+        assert_eq!(next_roll_id(&dir), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QuickScanConfig {
     pub carrier: Carrier,
@@ -159,6 +288,19 @@ pub struct QuickScanConfig {
     /// 0.2.23: Phase B Frontier color, tone, scene light-weighting, Hyper-Tone, Hyper-Sharpness,
     /// monotone, and orientation controls (host-side only; identical on prescan & fine scan).
     pub frontier: crate::render::FrontierParams,
+    /// 0.2.24: Roll EXIF metadata (camera, lens, film stock), incrementing roll ID, and roll folder naming.
+    pub meta: RollMeta,
+}
+impl QuickScanConfig {
+    /// Target output directory for this roll: `out_dir/<roll_folder>` when `meta.use_roll_subfolder`
+    /// is enabled, otherwise `out_dir` directly.
+    pub fn effective_out_dir(&self, date: &str) -> PathBuf {
+        if self.meta.use_roll_subfolder {
+            self.out_dir.join(self.meta.resolved_folder_name(date, &self.roll))
+        } else {
+            self.out_dir.clone()
+        }
+    }
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
@@ -168,7 +310,8 @@ impl Default for QuickScanConfig {
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
                exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true,
                auto_lightexp: true, ir_scratch: packed::IrScratchStrength::Normal,
-               frontier: crate::render::FrontierParams::default() }
+               frontier: crate::render::FrontierParams::default(),
+               meta: RollMeta::default() }
     }
 }
 
@@ -1447,8 +1590,9 @@ pub fn prescan_roll_after_init<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScan
 #[cfg(feature = "export")]
 pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<usize> {
     use crate::export;
-    std::fs::create_dir_all(&cfg.out_dir).map_err(|e| Error::Io(e.to_string()))?;
     let date = export::local_date();
+    let goal_dir = cfg.effective_out_dir(&date);
+    std::fs::create_dir_all(&goal_dir).map_err(|e| Error::Io(e.to_string()))?;
     let (m, cv) = &**sh;
     let mut saved = 0;
     // 0.2.13: the frames found by the whole-roll prescan (pipeline length), last first
@@ -1492,7 +1636,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         let res = (|| -> Result<Vec<PathBuf>> {
             let r = s.finescan_with_exp(cfg, frame, lightexp)?;
             let blk = s.fetch_finescan(&r, cfg, ccd_dims, 300_000)?;
-            let stem = output_stem(&cfg.out_dir, &cfg.roll, &date, frame, cfg.format.ext());
+            let stem = output_stem(&goal_dir, &cfg.roll, &date, frame, cfg.format.ext());
             match blk.decode_frame_with_ir(eff_ir) {
                 Some((mut f, ir_stats)) => {
                     if eff_ir != packed::IrScratchStrength::Off {

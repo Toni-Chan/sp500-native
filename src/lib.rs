@@ -18,6 +18,7 @@ pub mod transport;
 pub mod mock;
 pub mod decode;
 pub mod expcorr;
+pub mod exif;
 pub mod tiff;
 pub mod calib;
 pub mod session;

@@ -112,6 +112,12 @@ OPTIONS:
   --monotone off|bw|sepia1|sepia2|C,M,Y    monotone / sepia / custom CMY (-99..99) toning
   --rotate 0|90|180|270      lossless clockwise image rotation (default 0)
   --cmyd <C,M,Y,D>           operator Frontier C/M/Y/D keys in -10..10 (e.g. 0,0,0,-1)
+  --camera <name>            taking camera body for EXIF & default roll folder (e.g. 'Contax G2')
+  --lens <name>              taking lens for EXIF & default roll folder (e.g. 'Planar 45mm f/2')
+  --film-stock <name>        film stock name for EXIF & default roll folder (e.g. 'Portra 400')
+  --roll-folder <name>       custom output subfolder name for this roll (overrides R001_YYYYMMDD_...)
+  --roll-id <n>              starting incrementing roll ID (default: auto-detected next R001.. in --out)
+  --no-roll-subfolder        write frames directly into --out instead of --out/<roll_folder>/
   --prescan-kind first-then-normal|normal|fast   which prescan request (default first-then-normal)
   --exp-intake 3112     experiment: after 0x311b send 0xb138 then FIRST_PRESCAN 0x3112 (+4 = 1) instead of 0x310c
   --geom <xsize,ysize,dummy,planes>   image geometry override for decoding blocks
@@ -124,7 +130,9 @@ struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<Pa
               no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool,
               prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, loop_rolls: bool,
               ir: packed::IrScratchStrength, no_auto_exp: bool,
-              frontier: sp500_core::render::FrontierParams, adjust: sp500_core::render::Adjust }
+              frontier: sp500_core::render::FrontierParams, adjust: sp500_core::render::Adjust,
+              camera: String, lens: String, film_stock: String, roll_folder: Option<String>,
+              roll_id: Option<u32>, no_roll_subfolder: bool }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
@@ -134,7 +142,9 @@ fn parse() -> Result<Args, String> {
                        no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false,
                        prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, loop_rolls: false,
                        ir: packed::IrScratchStrength::Normal, no_auto_exp: false,
-                       frontier: sp500_core::render::FrontierParams::default(), adjust: sp500_core::render::Adjust::default() };
+                       frontier: sp500_core::render::FrontierParams::default(), adjust: sp500_core::render::Adjust::default(),
+                       camera: String::new(), lens: String::new(), film_stock: String::new(), roll_folder: None,
+                       roll_id: None, no_roll_subfolder: false };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -175,6 +185,12 @@ fn parse() -> Result<Args, String> {
                 if v.len() != 4 { return Err("--cmyd needs C,M,Y,D (4 integers in -10..10)".into()); }
                 a.adjust = sp500_core::render::Adjust::new(v[0], v[1], v[2], v[3]);
             }
+            "--camera" => a.camera = val("--camera")?,
+            "--lens" => a.lens = val("--lens")?,
+            "--film-stock" => a.film_stock = val("--film-stock")?,
+            "--roll-folder" => a.roll_folder = Some(val("--roll-folder")?),
+            "--roll-id" => a.roll_id = Some(val("--roll-id")?.parse().map_err(|_| "bad --roll-id")?),
+            "--no-roll-subfolder" => a.no_roll_subfolder = true,
             "--loop" => { a.loop_rolls = true; a.eject = true; }
             // 0.2.15 experiment: intake with 0xb138 + FIRST_PRESCAN_EXECUTION 0x3112 instead of 0x310c
             "--exp-intake" => a.exp_intake = match val("--exp-intake")?.as_str() { "3112" => true, f => return Err(format!("unknown --exp-intake value {f} (only 3112)")) },
@@ -307,7 +323,16 @@ fn main() {
         if let Err(e) = std::fs::create_dir_all(&out_dir) { eprintln!("cannot create {}: {e}", out_dir.display()); std::process::exit(1); }
         let stem_name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rerender".into());
         let stem = out_dir.join(&stem_name);
-        let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, out_dir, frontier: a.frontier, ..Default::default() };
+        let roll_id = a.roll_id.unwrap_or(1);
+        let meta = scanflow::RollMeta {
+            roll_id,
+            camera: a.camera.clone(),
+            lens: a.lens.clone(),
+            film_stock: a.film_stock.clone(),
+            folder_override: a.roll_folder.clone(),
+            use_roll_subfolder: false,
+        };
+        let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, out_dir, frontier: a.frontier, meta, ..Default::default() };
         match sp500_core::export::write_frame(&frame, &cfg, &stem, &pi, 1, a.adjust) {
             Ok(paths) => { for p in paths { println!("wrote {}", p.display()); } }
             Err(e) => { eprintln!("render failed: {e}"); std::process::exit(1); }
@@ -410,12 +435,21 @@ fn main() {
         log.note(format!("INITIALIZE parameters from ID file of unit {} (ScanMain-style echo): {}", f.serial, capture::hex(&p)));
         payloads.insert(sp500_core::ec::INITIALIZE, p);
     }
-    let scan_cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
+    let init_roll_id = a.roll_id.unwrap_or_else(|| scanflow::next_roll_id(&a.out));
+    let roll_meta = scanflow::RollMeta {
+        roll_id: init_roll_id,
+        camera: a.camera.clone(),
+        lens: a.lens.clone(),
+        film_stock: a.film_stock.clone(),
+        folder_override: a.roll_folder.clone(),
+        use_roll_subfolder: a.cmd == "roll" && !a.no_roll_subfolder,
+    };
+    let mut scan_cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
                                      roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
                                      carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake,
                                      rtscan_intake: !a.no_rtscan, s2_mode_init: !a.no_s2_mode, af_before_finescan: !a.no_af,
-                                     auto_lightexp: !a.no_auto_exp, ir_scratch: a.ir, frontier: a.frontier, ..Default::default() };
+                                     auto_lightexp: !a.no_auto_exp, ir_scratch: a.ir, frontier: a.frontier, meta: roll_meta, ..Default::default() };
     let init_serial = init_params.as_ref().map(|f| f.serial);
     let arming = controller::Arming { allow_hw: policy.allow_hw, start_app: policy.allow_boot };
     let mut ctl = controller::ScannerController::new(Scanner::new(client), arming);
@@ -518,27 +552,36 @@ fn main() {
                     }
                 }
             }
+            let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+            let prompting_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             {
-                // 0.2.12: operator confirmation. Enter on stdin while waiting = "the film is in".
+                // 0.2.12 / 0.2.24: single stdin reader; Enter during film wait confirms film,
+                // while lines entered between rolls adjust next-roll settings and folder name.
                 let fc = ctl.film_confirm_handle();
+                let p_flag = prompting_next.clone();
                 std::thread::spawn(move || {
                     use std::io::BufRead;
                     let stdin = std::io::stdin();
                     for line in stdin.lock().lines() {
-                        if line.is_err() { break; }
-                        if fc.confirm() { println!("  film confirmed by Enter"); let _ = std::io::Write::flush(&mut std::io::stdout()); }
+                        let Ok(s) = line else { break; };
+                        if p_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ = line_tx.send(s);
+                        } else if fc.confirm() {
+                            println!("  film confirmed by Enter");
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                        }
                     }
                 });
             }
             let mut ok = true;
-            let mut roll_idx: u32 = 1;
             loop {
-                let mut cur_cfg = scan_cfg.clone();
+                let date = sp500_core::export::local_date();
+                let goal_dir = scan_cfg.effective_out_dir(&date);
+                let cur_cfg = scan_cfg.clone();
                 if a.loop_rolls {
-                    cur_cfg.roll = format!("{}_{roll_idx}", scan_cfg.roll);
-                    println!("\n================ ROLL #{roll_idx} ({}) ================", cur_cfg.roll);
+                    println!("\n================ ROLL R{:03} -> {} ================", cur_cfg.meta.roll_id.max(1), goal_dir.display());
                 }
-                println!("--- configure: export / scan settings for this roll ---");
+                println!("--- configure: export / scan settings for this roll (locked once prescan starts) ---");
                 let cr = match ctl.configure(&cur_cfg) { Ok(c) => c, Err(e) => { println!("configure failed: {e:?}"); ok = false; break; } };
                 for x in &cr.settings { println!("  {x}"); }
                 println!("  sent to the scanner: nothing (these settings are applied on the PC)");
@@ -553,15 +596,16 @@ fn main() {
                 let prescan_only = a.prescan_only;
                 let pre_cfg = cur_cfg.clone();
                 let pre_date = sp500_core::export::local_date();
+                let pre_dir = pre_cfg.effective_out_dir(&pre_date);
                 let emit = &mut |e: Event| match e {
                     Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
                     Event::Prescan { frame, img } => {
                         println!("  frame {frame}: intake prescan {}x{}", img.w, img.h);
                         if prescan_only {
-                            let _ = std::fs::create_dir_all(&pre_cfg.out_dir);
-                            let stem = scanflow::output_stem(&pre_cfg.out_dir, &format!("{}_prescan", pre_cfg.roll), &pre_date, frame, pre_cfg.format.ext());
+                            let _ = std::fs::create_dir_all(&pre_dir);
+                            let stem = scanflow::output_stem(&pre_dir, &format!("{}_prescan", pre_cfg.roll), &pre_date, frame, pre_cfg.format.ext());
                             let pi = packed::PackInfo { xsize: img.w, ysize: img.h, dummy: 0, planes: 3 };
-                            match sp500_core::export::write_frame(&img, &pre_cfg, &stem, &pi, frame, sp500_core::render::Adjust::default()) {
+                            match sp500_core::export::write_frame(&img, &pre_cfg, &stem, &pi, frame, a.adjust) {
                                 Ok(paths) => for p in paths { println!("    saved prescan {}", p.display()); },
                                 Err(err) => println!("    WARNING: could not save prescan frame {frame}: {err}"),
                             }
@@ -572,7 +616,7 @@ fn main() {
                     Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                     Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
                     Event::FrameDone { .. } => {}
-                    Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
+                    Event::Done { saved } => println!("done: {saved} frame(s) saved to {}", pre_dir.display()), Event::Failed(m) => println!("FAILED: {m}"),
                 };
                 match ctl.intake_prescan(&cur_cfg, &sh, emit) {
                     Ok(()) => {
@@ -591,13 +635,72 @@ fn main() {
                     println!("(the calibration is never started automatically)");
                 } else if let Some(c) = ctl.scanner.calibration_status() { println!("{}", c.describe()); }
                 if !ok || !a.loop_rolls { break; }
-                // Wait for operator to remove the ejected strip before prompting for the next roll
+                // Wait for operator to remove the ejected strip before offering next-roll settings
                 if let Err(e) = ctl.await_film_removed(a.insert_timeout * 1000, &mut |m| { println!("\n  >>> {m} <<<"); let _ = std::io::stdout().flush(); }) {
                     println!("stopped between rolls: {e:?}");
                     ok = false;
                     break;
                 }
-                roll_idx += 1;
+                // Advance incrementing roll ID and clear one-off folder override
+                scan_cfg.meta.roll_id = scanflow::next_roll_id(&scan_cfg.out_dir).max(scan_cfg.meta.roll_id.saturating_add(1));
+                scan_cfg.meta.folder_override = None;
+                // Offer the operator a chance to adjust scan settings & output folder name before locking the next roll
+                prompting_next.store(true, std::sync::atomic::Ordering::SeqCst);
+                while line_rx.try_recv().is_ok() {}
+                let mut quit_loop = false;
+                loop {
+                    let next_date = sp500_core::export::local_date();
+                    let next_goal = scan_cfg.effective_out_dir(&next_date);
+                    println!("\n--- Next Roll R{:03} Ready (settings unlocked until prescan) ---", scan_cfg.meta.roll_id);
+                    println!("  folder : {}", next_goal.display());
+                    println!("  camera : {} | lens: {} | film-stock: {}",
+                        if scan_cfg.meta.camera.is_empty() { "(none)" } else { &scan_cfg.meta.camera },
+                        if scan_cfg.meta.lens.is_empty() { "(none)" } else { &scan_cfg.meta.lens },
+                        if scan_cfg.meta.film_stock.is_empty() { "(none)" } else { &scan_cfg.meta.film_stock });
+                    println!("  scan   : {} | {} | {} | IR={} | scene={} | rotate={} | raw={}",
+                        scan_cfg.film.label(), scan_cfg.resolution.label(), scan_cfg.format.label(),
+                        scan_cfg.ir_scratch.label(), scan_cfg.frontier.scene.as_str(),
+                        scan_cfg.frontier.orientation.degrees(), scan_cfg.also_raw);
+                    print!("Press Enter to start roll R{:03}, or edit (camera=... lens=... stock=... folder=... mode=0..3 film=neg|pos|bw format=jpg|tif|png scene=... rotate=0|90|180|270 ir=... raw=on|off, or 'q' to stop): ", scan_cfg.meta.roll_id);
+                    let _ = std::io::stdout().flush();
+                    let Ok(line) = line_rx.recv() else { quit_loop = true; break; };
+                    let t = line.trim();
+                    if t.is_empty() { break; }
+                    if matches!(t.to_ascii_lowercase().as_str(), "q" | "quit" | "exit") { quit_loop = true; break; }
+                    if let Some((k, v)) = t.split_once('=') {
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = v.trim();
+                        match key.as_str() {
+                            "camera" => scan_cfg.meta.camera = val.to_string(),
+                            "lens" => scan_cfg.meta.lens = val.to_string(),
+                            "stock" | "film-stock" => scan_cfg.meta.film_stock = val.to_string(),
+                            "folder" => scan_cfg.meta.folder_override = if val.is_empty() { None } else { Some(val.to_string()) },
+                            "roll" => scan_cfg.roll = if val.is_empty() { "roll".into() } else { val.to_string() },
+                            "mode" => if let Ok(m) = val.parse::<usize>() { scan_cfg.resolution = Resolution::ALL[m.min(3)]; } else { println!("  invalid mode"); },
+                            "film" => match val.to_ascii_lowercase().as_str() {
+                                "neg" => scan_cfg.film = FilmType::ColorNeg,
+                                "pos" => scan_cfg.film = FilmType::ColorPos,
+                                "bw" => scan_cfg.film = FilmType::BwNeg,
+                                _ => println!("  use film=neg|pos|bw"),
+                            },
+                            "format" => match val.to_ascii_lowercase().as_str() {
+                                "jpg" | "jpeg" => scan_cfg.format = Format::Jpeg,
+                                "tif" | "tiff" => scan_cfg.format = Format::Tiff16,
+                                "png" => scan_cfg.format = Format::Png,
+                                _ => println!("  use format=jpg|tif|png"),
+                            },
+                            "scene" => match sp500_core::render::SceneMode::parse(val) { Ok(s) => scan_cfg.frontier.scene = s, Err(e) => println!("  {e}") },
+                            "rotate" => match val.parse::<i32>().ok().and_then(|d| sp500_core::render::Orientation::from_degrees(d).ok()) { Some(o) => scan_cfg.frontier.orientation = o, None => println!("  use rotate=0|90|180|270") },
+                            "ir" => match packed::IrScratchStrength::from_str_opt(val) { Some(s) => scan_cfg.ir_scratch = s, None => println!("  use ir=off|low|normal|high") },
+                            "raw" => scan_cfg.also_raw = matches!(val.to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                            _ => println!("  unknown key '{key}'"),
+                        }
+                    } else {
+                        println!("  enter key=value (e.g. camera=Contax G2), Enter to start, or q to stop");
+                    }
+                }
+                prompting_next.store(false, std::sync::atomic::Ordering::SeqCst);
+                if quit_loop { break; }
             }
             drop(ctl); finish(&log, ok);
         }
