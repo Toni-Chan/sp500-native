@@ -552,3 +552,38 @@ fn rtc_1021_timestamp_encoding_and_clock_replies() {
                (nn::pc::RTCSRV, ids::oid::RTCSRV, 0x5126, 20));
     assert_eq!(&sent[2].payload[..8], &[0x30, 0x21, 0x30, 0x00, 0, 0, 0, 0]);
 }
+
+#[test]
+fn raw_tiff_scales_10bit_to_full_16bit_and_negative_curve_has_rich_blacks() {
+    let mut rgb = Vec::with_capacity(64 * 3);
+    for i in 0..64u16 {
+        let v = (i * 1023) / 63;
+        rgb.extend_from_slice(&[v, v, v]);
+    }
+    let f = packed::Frame10 { w: 8, h: 8, rgb, ir: None };
+    let pi = packed::PackInfo { xsize: 8, ysize: 8, dummy: 0, planes: 3 };
+    let out = render::Renderer::render(&render::SimplePositive::for_negative(), &f);
+    // Low density (~10% of span) must stay rich/dark (not washed out to >30% like naive t^(1/2.2) on log data)
+    let low = out[6 * 3] as f32 / 65535.0;
+    let mid = out[32 * 3] as f32 / 65535.0;
+    let hi = out[62 * 3] as f32 / 65535.0;
+    assert!(low < 0.22, "shadow too lifted/washy: {low:.3}");
+    assert!((0.40..=0.65).contains(&mid), "midtone out of range: {mid:.3}");
+    assert!(hi > 0.92, "highlight too dim: {hi:.3}");
+
+    // Export raw TIFF and verify 10-bit values are scaled to full 16-bit (0..65535) and lossless via >> 6
+    let dir = std::env::temp_dir().join("sp500_raw_tiff_scale_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = scanflow::QuickScanConfig { format: scanflow::Format::Png, also_raw: true, out_dir: dir.clone(), ..Default::default() };
+    let paths = sp500_core::export::write_frame(&f, &cfg, &dir.join("test_F01"), &pi, 1, render::Adjust::default()).unwrap();
+    let raw_tif = paths.iter().find(|p| p.to_string_lossy().ends_with("_raw.tif")).unwrap();
+    let tif_bytes = std::fs::read(raw_tif).unwrap();
+    let pixel_bytes = &tif_bytes[tif_bytes.len() - 64 * 6..];
+    let first = u16::from_le_bytes([pixel_bytes[0], pixel_bytes[1]]);
+    let last = u16::from_le_bytes([pixel_bytes[63 * 6], pixel_bytes[63 * 6 + 1]]);
+    assert_eq!(first, 0);
+    assert_eq!(last, 65535);
+    assert_eq!(last >> 6, 1023);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1445,3 +1445,14 @@ Analysis of all 11 hardware `0x14b4` failures across `0.2.5`–`0.2.19` revealed
   with `0x5126` (8 B request prefix + 12 B timestamp), matching Fujifilm S2 (`vmware.log` `#31/#46/#48/#52/#53/#58` and
   `vmware_recovery.log` `L2022`) byte-for-byte; classified `Class::ReadOnly` in `safety.rs`.
 - `OrderedReplay` ignores unscripted host `0x9021 {0x1021,0}` / `0x5120` / `0x5126` frames so historical log replay tests remain aligned.
+
+### 3.27 0.2.21: Hardware-verified full 6-frame roll + Frontier density rendering & 16-bit raw TIFF scaling [DATA + CODE]
+
+Hardware run `sp500-roll-20261215-085519Z.log` (`0.2.20`) completed the entire roll end-to-end with zero errors:
+- `0x1021` RTC sync answered `0x3021`, `0x3c01`, and `0x3401 CyMain` (immediately after `PWRON`); zero `0x14b4` link errors.
+- Auto-length prescan (6/6 frames) -> `0x3106` AF -> reverse-order fine scan (`F06..F01`, all 6 × `12,147,200` B Image + `427,052` B Rectify, ZLP cleanly consumed) -> `0x3119` eject.
+
+**0.2.21 rendering & raw export fixes**:
+- `src/export.rs`: `*_raw.tif` now scales 10-bit sensor log-density codes (`0..=1023`) to full 16-bit (`(v << 6) | (v >> 4)`, `0..=65535`, lossless recovery via `u16 >> 6`) so raw TIFFs display at proper brightness instead of 6 stops dark (`1023/65535 = 1.56%`).
+- `src/render.rs`: Replaced the double-lifted `t^(1/2.2)` curve on log-density data (which caused milky/washed-out shadows) with a Frontier-style density pipeline: generic SP500 Nega `FFPF` matrix + `INPUT_1DLUT_2` in density space, interior `0.3%..99.7%` levels, inverse-chroma-weighted neutral midtone balance, per-channel C/M/Y/D `Adjust`, and a Hurter-Driffield photographic paper curve (`density_span = 2.35`, `shoulder_k = 0.30`) -> sRGB OETF.
+- `src/bin/probe.rs`: Added offline `sp500-probe rerender <scan.bin> [--raw]` command to re-render saved fine-scan or prescan `.bin` blocks without re-scanning film.

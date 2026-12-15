@@ -28,6 +28,9 @@ USAGE:
   sp500-probe idfile <upload-Luke_U_idfile.bin> [--compare <other.bin>]
                                        decode the unit ID file the scanner uploads during INITIALIZE
                                        (offline; the file is unit-specific - do not publish it)
+  sp500-probe rerender <scan.bin> [--out <dir>] [--format jpg|tif|png] [--raw] [--film neg|pos|bw]
+                                       re-render a saved raw fine-scan (.bin) or prescan (.bin) offline
+                                       using the current rendering pipeline (opens no USB device)
   sp500-probe calibrate --allow-hw     scanner calibration / white adjustment (SCANNERCORRECT 0x311a,
                                        mode 1). Refused unless --allow-hw and the carrier reports no film.
   sp500-probe scan   [opts] --allow-hw quick scan: prescan roll forward, then fine scan N..1 (moves hardware)
@@ -217,6 +220,32 @@ fn main() {
                     d.vid, d.pid, d.bus, d.addr, d.speed, d.usb_version, d.class, d.manufacturer.unwrap_or_default(), d.product.unwrap_or_default()); }
             }
             Err(e) => { eprintln!("list failed: {e:?}"); std::process::exit(1); }
+        }
+        return;
+    }
+    if a.cmd == "rerender" {
+        let Some(f) = &a.file else { eprintln!("rerender needs a .bin file path"); std::process::exit(2); };
+        let bytes = match std::fs::read(f) { Ok(b) => b, Err(e) => { eprintln!("cannot read {}: {e}", f.display()); std::process::exit(1); } };
+        let (frame, pi) = if bytes.len() == sp500_core::payload::prescan::DEFAULT_BYTES {
+            let fr = packed::unpack_u16le_rgb(&bytes, sp500_core::payload::prescan::DEFAULT_WIDTH, sp500_core::payload::prescan::DEFAULT_HEIGHT)
+                .unwrap_or_else(|e| { eprintln!("prescan decode failed: {e:?}"); std::process::exit(1); });
+            let pi = packed::PackInfo { xsize: fr.w, ysize: fr.h, dummy: 0, planes: 3 };
+            (fr, pi)
+        } else {
+            let (cw, ch) = a.geom.map(|g| (g.xsize, g.ysize)).unwrap_or((1752, 1300));
+            let fr = packed::unpack_finescan_shot0(&bytes, cw, ch, true)
+                .unwrap_or_else(|e| { eprintln!("finescan decode ({cw}x{ch}) failed: {e:?}"); std::process::exit(1); });
+            let pi = packed::PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 };
+            (fr, pi)
+        };
+        let out_dir = if std::env::args().any(|x| x == "--out") { a.out.clone() } else { f.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| a.out.clone()) };
+        if let Err(e) = std::fs::create_dir_all(&out_dir) { eprintln!("cannot create {}: {e}", out_dir.display()); std::process::exit(1); }
+        let stem_name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "rerender".into());
+        let stem = out_dir.join(&stem_name);
+        let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, out_dir, ..Default::default() };
+        match sp500_core::export::write_frame(&frame, &cfg, &stem, &pi, 1, sp500_core::render::Adjust::default()) {
+            Ok(paths) => { for p in paths { println!("wrote {}", p.display()); } }
+            Err(e) => { eprintln!("render failed: {e}"); std::process::exit(1); }
         }
         return;
     }

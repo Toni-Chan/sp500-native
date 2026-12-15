@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "sp500-core"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "chrono",
  "image",
@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "sp500-desktop"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "rfd",
  "serde",

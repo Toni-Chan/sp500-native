@@ -44,14 +44,24 @@ pub fn write_frame(f: &Frame10, cfg: &QuickScanConfig, stem: &Path, pi: &PackInf
     if cfg.also_raw {
         let raw = PathBuf::from(format!("{}_raw.tif", stem.display()));
         let f16 = std::fs::File::create(&raw).map_err(|e| e.to_string())?;
-        crate::tiff::write_rgb16(std::io::BufWriter::new(f16), f.w as u32, f.h as u32, &f.rgb, "sp500-native raw: unscaled 10-bit scanner codes, RGB (channel naming [ESTIMATE]), honeycomb rows not interpolated").map_err(|e| e.to_string())?;
+        // Scale 10-bit sensor codes (0..=1023) to full 16-bit range (0..=65535) via bit replication
+        // so standard 16-bit TIFF viewers & RAW editors display them at proper brightness instead of
+        // 6 stops dark (1023/65535 = 1.56%); exact 10-bit code is losslessly recovered via `u16 >> 6`.
+        let scaled: Vec<u16> = f.rgb.iter().map(|&v| { let c = v & 0x3ff; (c << 6) | (c >> 4) }).collect();
+        crate::tiff::write_rgb16(
+            std::io::BufWriter::new(f16),
+            f.w as u32,
+            f.h as u32,
+            &scaled,
+            "sp500-native raw: 10-bit scanner log-density codes scaled to 16-bit ((v<<6)|(v>>4); raw 10-bit = u16>>6), RGB",
+        ).map_err(|e| e.to_string())?;
         raw_name = format!("\"{}\"", raw.file_name().unwrap().to_string_lossy());
         out.push(raw);
     }
     let json = stem.with_extension("json");
     let j = format!(concat!("{{\n  \"schema\": \"sp500-native/frame/v1\",\n  \"frame\": {},\n  \"image\": \"{}\",\n  \"raw_tiff\": {},\n",
         "  \"width\": {},\n  \"height\": {},\n  \"pack\": {{\"xsize\": {}, \"ysize\": {}, \"dummy\": {}, \"planes\": {}}},\n",
-        "  \"raw_sample_bits\": 10,\n  \"raw_stored_as\": \"uint16, value = code (0..1023), not rescaled\",\n  \"raw_encoding\": \"log/density-like; ~256 codes per 1.0 D in Normal mode [ESTIMATE]\",\n",
+        "  \"raw_sample_bits\": 10,\n  \"raw_stored_as\": \"uint16, 10-bit code scaled to 16-bit ((v << 6) | (v >> 4); exact 10-bit = u16 >> 6)\",\n  \"raw_encoding\": \"log/density-like; ~256 codes per 1.0 D in Normal mode [DATA]\",\n",
         "  \"raw_channel_order\": \"R,G,B from planes 3,2,1 [ESTIMATE naming]\",\n  \"ir_plane\": {},\n  \"honeycomb_interpolated\": false,\n",
         "  \"adjust\": {{\"c\": {}, \"m\": {}, \"y\": {}, \"d\": {}, \"range\": [-10, 10], \"key_units_rgb\": [{}, {}, {}], \"hub_offset_codes_rgb\": [{:.2}, {:.2}, {:.2}], \"density_D_rgb\": [{:.4}, {:.4}, {:.4}], \"sent_to_scanner\": false}},\n  \"renderer\": \"{}\",\n",
         "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
