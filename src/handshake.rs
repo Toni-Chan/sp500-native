@@ -73,10 +73,10 @@ pub fn linkup<T: Transport>(c: &mut EdbClient<T>, listen_ms: u32, on_step: &mut 
     };
     let bad = r.outcome == Outcome::Failed; on_step(&r); out.push(r);
     if bad { return out; }
-    c.log.note("L2 route notify 0x9021 {0x3101,0}  (0002 -> 1053)");
-    let r = match c.notify_route(ids::oid::PC_SCANMAIN) {
-        Ok(()) => StepResult { id: "L2", title: "announce host object 0x3101 (0x9021 {3101,0}, 0002->1053)", confidence: "high [CODE+DATA: acked on 0.2.0 run]", outcome: Outcome::Ok, detail: String::new() },
-        Err(e) => StepResult { id: "L2", title: "announce host object 0x3101", confidence: "high", outcome: Outcome::Failed, detail: format!("{e:?}") },
+    c.log.note("L2 route notify 0x9021 {0x3101,0} + {0x1021,0}  (0002 -> 1053)");
+    let r = match c.notify_route(ids::oid::PC_SCANMAIN).and_then(|_| c.notify_route(crate::nn::pc::RTCSRV)) {
+        Ok(()) => StepResult { id: "L2", title: "announce host objects 0x3101 + 0x1021 (0x9021, 0002->1053)", confidence: "high [CODE+DATA: acked on hardware]", outcome: Outcome::Ok, detail: String::new() },
+        Err(e) => StepResult { id: "L2", title: "announce host objects 0x3101 + 0x1021", confidence: "high", outcome: Outcome::Failed, detail: format!("{e:?}") },
     };
     let bad = r.outcome == Outcome::Failed; on_step(&r); out.push(r);
     if bad { return out; }
@@ -136,10 +136,11 @@ pub fn run<T: Transport>(s: &mut crate::scanflow::Scanner<T>, o: &ProbeOptions, 
     let fatal = r.outcome == Outcome::Failed; push(r, &mut out);
     if fatal { return finish(out, on_step); }
 
-    // S4 route notify
-    c.log.note("S4 route notify 0x9021 {0x3101,0}");
-    let r = match c.notify_route(me).and_then(|_| c.listen(1000)) {
-        Ok(_) => StepResult { id: "S4", title: "route notify 0x9021 {0x3101,0} (nn routing, no device action)", confidence: "high [CODE format; DATA acked on hardware]",
+    // S4 route notify (announce both ScanMain 0x3101 and PC rtcsrv 0x1021 so CyMain's 0x1120 clock
+    // request during PWRON resolves immediately without NN_SEND_ERROR -> 0x14b4 [DATA])
+    c.log.note("S4 route notify 0x9021 {0x3101,0} + {0x1021,0}");
+    let r = match c.notify_route(me).and_then(|_| c.notify_route(crate::nn::pc::RTCSRV)).and_then(|_| c.listen(1000)) {
+        Ok(_) => StepResult { id: "S4", title: "route notify 0x9021 {0x3101,0} + {0x1021,0} (nn routing, no device action)", confidence: "high [CODE format; DATA acked on hardware]",
                               outcome: Outcome::Ok, detail: format!("lch ack received for EDB\n{}", summarize_inbox(c)) },
         Err(e) => StepResult { id: "S4", title: "route notify 0x9021", confidence: "medium", outcome: Outcome::Failed,
                                detail: format!("{e:?}  (no lch ack: framing or endpoint problem; see capture log)") },

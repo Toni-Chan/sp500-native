@@ -25,7 +25,8 @@ pub fn classify(ec_: u16) -> Class {
         ec::LDR_1090 => Class::ReadOnly,
         ec::LDR_1077 | ec::LDR_TARGET_START => Class::Boot,
         // replies to scanner-initiated requests carry no action themselves [ESTIMATE]
-        0x7124 | 0x7125 | 0x7128 => Class::ReadOnly,
+        // 0x5120 / 0x5126 = PC rtcsrv (0x1021) wall-clock replies to 0x1120 / 0x1126 [DATA vmware.log]
+        0x5120 | 0x5126 | 0x7124 | 0x7125 | 0x7128 => Class::ReadOnly,
         _ => Class::Hardware,
     }
 }

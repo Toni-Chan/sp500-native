@@ -147,6 +147,8 @@ pub struct EdbClient<T: Transport> {
     pub unit_id4: Option<[u8; 4]>,
     /// How long to wait for the DTM data block of a scanner UPLOAD (the firmware's own timer is 15 s).
     pub upload_timeout_ms: u32,
+    /// Number of PC rtcsrv (`0x1021`) clock sync requests (`0x1120` / `0x1126`) answered [DATA vmware.log].
+    pub rtc_replies: u32,
     dtm_txid: u32,
 }
 
@@ -160,8 +162,8 @@ impl<T: Transport> EdbClient<T> {
     pub fn new(t: T) -> Self { Self::with(t, Policy { allow_hw: true, dry_run: false, allow_boot: true }, CaptureLog::memory()) }
     pub fn with(t: T, policy: Policy, log: CaptureLog) -> Self {
         Self { link: LchLink::new(t), inbox: VecDeque::new(), sid: ids::oid::PC_SCANMAIN, policy, log,
-               remote_oids: vec![], local_oids: vec![ids::oid::PC_SCANMAIN], send_errors: vec![], unanswered_resolves: Default::default(), loader_query: Default::default(), scanner_seq: None,
-               upload_dir: None, uploads: vec![], unhandled_requests: vec![], state_history: vec![], unit_id4: None, upload_timeout_ms: 12_000, dtm_txid: 1 }
+               remote_oids: vec![], local_oids: vec![ids::oid::PC_SCANMAIN, crate::nn::pc::RTCSRV], send_errors: vec![], unanswered_resolves: Default::default(), loader_query: Default::default(), scanner_seq: None,
+               upload_dir: None, uploads: vec![], unhandled_requests: vec![], state_history: vec![], unit_id4: None, upload_timeout_ms: 12_000, rtc_replies: 0, dtm_txid: 1 }
     }
 
     fn raw_send(&mut self, e: Edb) -> Result<()> {
@@ -197,8 +199,11 @@ impl<T: Transport> EdbClient<T> {
     /// Handle routing traffic; returns true if consumed.
     /// Resolve (0x1020/0x9020): answer 0x9021 {oid,0} (0002 -> 1053) for every oid we host; a
     /// request for 0xffff means "announce everything". Oids we do not host get no answer, exactly
-    /// like the fw router with no other gateway (fw FUN_000c2418) [CODE]. 0x1021 is the PC RTC
-    /// master the scanner's rtcsrv (-master=0x1021) looks for; we do not provide it [CODE].
+    /// like the fw router with no other gateway (fw FUN_000c2418) [CODE]. Since 0.2.20 we host
+    /// both `0x3101` (PC ScanMain) and `0x1021` (PC rtcsrv), because `CyMain (0x3401)` sends
+    /// `0x1120 CLOCK_REQ` to `0x1021` 1-2 ms after `PWRON`; leaving `0x1021` unanswered causes
+    /// `0x8020 NN_SEND_ERROR` after 4x1.01 s retries, which triggers `CyMain` `0x14b4` (`CmnFgComErr`)
+    /// exactly 1.7 ms later [DATA].
     fn infra(&mut self, e: &Edb) -> Result<bool> {
         let base = if edb::is_indication(e.ec) { e.ec & 0x3fff } else { e.ec };
         match base {
@@ -284,11 +289,17 @@ impl<T: Transport> EdbClient<T> {
     }
 
     /// Scanner-initiated requests. Returns true if consumed.
+    /// * 0x1120 / 0x1126 to 0x1021 (PC rtcsrv): reply with 0x5120 (12 B) / 0x5126 (20 B) current wall-clock
+    ///   time, matching Fujifilm S2 (`vmware.log` #31/#46/#48/#51/#53/#58) [DATA].
     /// * 0x3128 UPLOAD: fetch the block through DTM, save it, answer 0x7128 (see `upload.rs`).
     /// * any other request from a scanner application object: log loudly, remember it, and leave it in
     ///   the inbox. No generic "not supported" reply is sent: no such reply exists for arbitrary ECs [CODE],
     ///   and an invented reply could confuse the firmware state machine.
     fn service(&mut self, e: &Edb) -> Result<bool> {
+        if e.did == crate::nn::pc::RTCSRV && matches!(e.ec, ec::RTC_GET_TIME | ec::RTC_SYNC) {
+            self.handle_rtc(e)?;
+            return Ok(true);
+        }
         if e.ec == ec::UPLOAD && e.sid == ids::oid::GMB_MAIN {
             self.handle_upload(e)?;
             return Ok(true);
@@ -299,6 +310,32 @@ impl<T: Transport> EdbClient<T> {
             self.unhandled_requests.push((e.sid, e.did, e.ec));
         }
         Ok(false)
+    }
+
+    fn handle_rtc(&mut self, e: &Edb) -> Result<()> {
+        let resp_ec = edb::response_ec(e.ec);
+        self.policy.check(resp_ec).map_err(Error::Refused)?;
+        let ts = encode_rtc_now();
+        let payload = if e.ec == ec::RTC_SYNC {
+            // 0x5126 echoes the 8-byte request prefix followed by the 12-byte timestamp [DATA vmware.log #31/#46]
+            let mut p = Vec::with_capacity(20);
+            if e.payload.len() >= 8 {
+                p.extend_from_slice(&e.payload[..8]);
+            } else {
+                p.extend_from_slice(&e.payload);
+                p.resize(8, 0);
+            }
+            p.extend_from_slice(&ts);
+            p
+        } else {
+            // 0x5120 carries the 12-byte timestamp directly [DATA vmware.log #48/#53/#58]
+            ts.to_vec()
+        };
+        self.log.note(format!("RTC sync: answered {:04x}->1021 ec={:04x} {} with 1021->{:04x} ec={:04x} ({} bytes)",
+            e.sid, e.ec, ec::name(e.ec), e.sid, resp_ec, payload.len()));
+        self.raw_send(Edb::new(crate::nn::pc::RTCSRV, e.sid, resp_ec, payload))?;
+        self.rtc_replies += 1;
+        Ok(())
     }
 
     fn handle_upload(&mut self, e: &Edb) -> Result<()> {
@@ -433,4 +470,39 @@ impl<T: Transport> EdbClient<T> {
 impl Transport for Box<dyn Transport + Send> {
     fn write(&mut self, p: Pipe, d: &[u8], t: u32) -> Result<usize> { (**self).write(p, d, t) }
     fn read(&mut self, p: Pipe, m: usize, t: u32) -> Result<Vec<u8>> { (**self).read(p, m, t) }
+}
+
+/// Encode a Unix timestamp (seconds since 1970-01-01 00:00:00 UTC) into the 12-byte big-endian
+/// SP500 `rtcsrv` (`0x1021`) wire timestamp format observed in `vmware.log` (`#31/#46/#48/#52/#53/#58`)
+/// and `vmware_recovery.log` (`L2022`) [DATA]:
+/// `[year_hi, year_lo, month(1..12), day(1..31), wday(0=Sun..6=Sat), 0, 0, 0, hour, min, sec, 0]`.
+pub fn encode_rtc_timestamp_unix(secs: u64) -> [u8; 12] {
+    let days = (secs / 86_400) as i64;
+    let tod = (secs % 86_400) as u32;
+    let hour = (tod / 3600) as u8;
+    let min = ((tod % 3600) / 60) as u8;
+    let sec = (tod % 60) as u8;
+    let wday = (days + 4).rem_euclid(7) as u8; // 1970-01-01 was Thursday (4); 0=Sun..6=Sat
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let year = (y + if month <= 2 { 1 } else { 0 }) as u16;
+    let yb = year.to_be_bytes();
+    [yb[0], yb[1], month, day, wday, 0, 0, 0, hour, min, sec, 0]
+}
+
+/// Encode the current wall-clock time (UTC) in the 12-byte SP500 `rtcsrv` format.
+pub fn encode_rtc_now() -> [u8; 12] {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    encode_rtc_timestamp_unix(secs)
 }

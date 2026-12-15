@@ -500,3 +500,55 @@ fn lch_large_read_skips_trailing_zlp_from_512_aligned_transfer() {
     assert_eq!(link.recv_timeout(2, 1000).unwrap(), p2);
     assert!(matches!(link.recv_timeout(2, 1000), Err(Error::Short { need: 100, got: 0 })));
 }
+
+#[test]
+fn rtc_1021_timestamp_encoding_and_clock_replies() {
+    use sp500_core::capture::CaptureLog;
+    use sp500_core::edb::Edb;
+    use sp500_core::lch::{LchHeader, LchType};
+    use sp500_core::nn;
+    use sp500_core::replay::ReplayScanner;
+
+    // Cross-check exact wire bytes against vmware.log #48/#53 (2026-12-14 Mon 21:49:42)
+    // and vmware_recovery.log L2022 (2026-12-15 Tue 00:29:15) [DATA].
+    let unix_mon: u64 = 1_797_284_982; // 2026-12-14 21:49:42 UTC
+    assert_eq!(
+        session::encode_rtc_timestamp_unix(unix_mon),
+        [0x07, 0xea, 0x0c, 0x0e, 0x01, 0x00, 0x00, 0x00, 0x15, 0x31, 0x2a, 0x00]
+    );
+    let unix_tue: u64 = 1_797_294_555; // 2026-12-15 00:29:15 UTC
+    assert_eq!(
+        session::encode_rtc_timestamp_unix(unix_tue),
+        [0x07, 0xea, 0x0c, 0x0f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x1d, 0x0f, 0x00]
+    );
+
+    // Feed scanner 0x9020 [1021], CyMain 0x1120 -> 0x1021, and rtcsrv 0x1126 -> 0x1021 under read_only policy.
+    let wrap = |seq: u8, e: Edb| {
+        let enc = e.encode().unwrap();
+        let mut f = LchHeader { lch: 0, kind: LchType::Inline, seq, len: enc.len() as u32 }.encode().to_vec();
+        f.extend_from_slice(&enc);
+        f
+    };
+    let frames = vec![
+        wrap(1, Edb::new(nn::ROUTER, ids::oid::USB_GWAY, ec::NN_RESOLVE_ROUTE_IND, nn::encode_list(&[nn::pc::RTCSRV]))),
+        wrap(2, Edb::new(ids::oid::CY_MAIN, nn::pc::RTCSRV, ec::RTC_GET_TIME, vec![])),
+        wrap(3, Edb::new(ids::oid::RTCSRV, nn::pc::RTCSRV, ec::RTC_SYNC, vec![0x30, 0x21, 0x30, 0x00, 0, 0, 0, 0])),
+    ];
+    let mut c = session::EdbClient::with(ReplayScanner::new(frames), safety::Policy::read_only(), CaptureLog::memory());
+    c.listen(100).unwrap();
+    assert_eq!(c.rtc_replies, 2);
+    assert!(c.unhandled_requests.is_empty());
+
+    let sent: Vec<Edb> = c.link.t.written.iter()
+        .filter(|w| w.len() > 8 && w[1] == 1)
+        .map(|w| Edb::decode(&w[8..]).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 3);
+    assert_eq!((sent[0].sid, sent[0].did, sent[0].ec, sent[0].payload.as_slice()),
+               (nn::ROUTER, nn::pc::USBGWAY, ec::NN_NOTIFY_ROUTE_IND, &[0x10, 0x21, 0, 0][..]));
+    assert_eq!((sent[1].sid, sent[1].did, sent[1].ec, sent[1].payload.len()),
+               (nn::pc::RTCSRV, ids::oid::CY_MAIN, 0x5120, 12));
+    assert_eq!((sent[2].sid, sent[2].did, sent[2].ec, sent[2].payload.len()),
+               (nn::pc::RTCSRV, ids::oid::RTCSRV, 0x5126, 20));
+    assert_eq!(&sent[2].payload[..8], &[0x30, 0x21, 0x30, 0x00, 0, 0, 0, 0]);
+}

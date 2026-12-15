@@ -386,9 +386,10 @@ impl<T: Transport> Scanner<T> {
         Ok(r)
     }
 
-    /// Link-up: announce our oid and ask for the scanner's main object. Routing only.
+    /// Link-up: announce our oids (ScanMain 0x3101 + PC rtcsrv 0x1021) and ask for the scanner's main object. Routing only.
     pub fn link_up(&mut self) -> Result<bool> {
         self.c.notify_route(ids::oid::PC_SCANMAIN)?;
+        self.c.notify_route(crate::nn::pc::RTCSRV)?;
         self.c.resolve_route(ids::oid::GMB_MAIN)?;
         let _ = self.c.listen(1500)?;
         Ok(self.c.remote_oids.contains(&ids::oid::GMB_MAIN))

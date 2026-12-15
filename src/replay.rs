@@ -96,17 +96,35 @@ impl Transport for OrderedReplay {
                     // `released` points at the next host entry not yet sent: pass it and every
                     // scanner frame recorded after it, up to the following host entry.
                     let mut k = self.released;
-                    // 0.2.12: S6 no longer sends POFFCHK 0x3103 (it powers off a powered scanner). A recording
-                    // made by an older version has that request next: pass it and drop the scanner frames that
-                    // answered it, up to the following host entry, so the rest stays aligned.
-                    let sent_ec = Edb::decode(&data[8..]).map(|e| e.ec).ok();
-                    while k < self.script.len() && self.script[k].0 && host_ec(&self.script[k].1) == Some(crate::ec::POFFCHK) && sent_ec != Some(crate::ec::POFFCHK) {
-                        k += 1;
-                        while k < self.script.len() && !self.script[k].0 { self.pos = self.pos.max(k + 1); k += 1; }
+                    let sent_edb = Edb::decode(&data[8..]).ok();
+                    let sent_ec = sent_edb.as_ref().map(|e| e.ec);
+                    // 0.2.20: new host answers 0x1021 (PC rtcsrv) resolves/clock syncs. Historical captures
+                    // did not send those frames, so ack them without advancing the recorded host script.
+                    let unscripted_rtc = match sent_edb.as_ref() {
+                        Some(e) if matches!(e.ec, 0x5120 | 0x5126) => {
+                            host_ec(self.script.get(k).map(|x| x.1.as_slice()).unwrap_or(&[])) != Some(e.ec)
+                        }
+                        Some(e) if e.ec == ec::NN_NOTIFY_ROUTE_IND && nn::u16_list(&e.payload) == [nn::pc::RTCSRV] => {
+                            let next_is_rtc_notify = self.script.get(k)
+                                .filter(|x| x.0)
+                                .and_then(|x| Edb::decode(x.1.get(8..)?).ok())
+                                .map_or(false, |ne| ne.ec == ec::NN_NOTIFY_ROUTE_IND && nn::u16_list(&ne.payload) == [nn::pc::RTCSRV]);
+                            !next_is_rtc_notify
+                        }
+                        _ => false,
+                    };
+                    if !unscripted_rtc {
+                        // 0.2.12: S6 no longer sends POFFCHK 0x3103 (it powers off a powered scanner). A recording
+                        // made by an older version has that request next: pass it and drop the scanner frames that
+                        // answered it, up to the following host entry, so the rest stays aligned.
+                        while k < self.script.len() && self.script[k].0 && host_ec(&self.script[k].1) == Some(crate::ec::POFFCHK) && sent_ec != Some(crate::ec::POFFCHK) {
+                            k += 1;
+                            while k < self.script.len() && !self.script[k].0 { self.pos = self.pos.max(k + 1); k += 1; }
+                        }
+                        if k < self.script.len() && self.script[k].0 { k += 1; }
+                        while k < self.script.len() && !self.script[k].0 { k += 1; }
+                        self.released = k;
                     }
-                    if k < self.script.len() && self.script[k].0 { k += 1; }
-                    while k < self.script.len() && !self.script[k].0 { k += 1; }
-                    self.released = k;
                 }
             }
         }

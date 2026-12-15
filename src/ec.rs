@@ -87,6 +87,8 @@ ecs! {
     NN_RESOLVE_ROUTE = 0x1020, "NN_RESOLVE_ROUTE", None, None;
     NN_NOTIFY_ROUTE = 0x1021, "NN_NOTIFY_ROUTE", None, None;
     NN_1022 = 0x1022, "NN_1022", None, None;
+    RTC_GET_TIME = 0x1120, "RTC_GET_TIME", Some(0), Some(0xc);
+    RTC_SYNC = 0x1126, "RTC_SYNC", Some(8), Some(0x14);
     NN_RESOLVE_ROUTE_IND = 0x9020, "NN_RESOLVE_ROUTE(ind)", None, None;
     NN_NOTIFY_ROUTE_IND = 0x9021, "NN_NOTIFY_ROUTE(ind)", None, None;
     NN_FWD_EDB = 0x9022, "NN_FWD_EDB(local)", None, None;

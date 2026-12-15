@@ -109,7 +109,8 @@ fn replay_first_run_through_probe_steps() {
     assert!(r[2].detail.contains("LOADER"));
     let c = &s.c;
     assert_eq!(c.remote_oids, nn::SEEN_LOADER_ANNOUNCE.to_vec());
-    assert!(c.unanswered_resolves.get(&0x1021).copied().unwrap_or(0) >= 1);
+    // 0.2.20: 0x1021 (PC rtcsrv) is now hosted and answered via 0x9021 {1021,0}
+    assert!(!c.unanswered_resolves.contains_key(&0x1021));
     // everything we sent: only routing or 0x1090
     for w in &s.c.link.t.written {
         if w.len() > 8 && w[1] == 1 {
@@ -120,7 +121,7 @@ fn replay_first_run_through_probe_steps() {
         }
     }
     let notes = log.lines().join("\n");
-    assert!(notes.contains("PC RTC master"), "rtc note logged");
+    assert!(notes.contains("PC rtcsrv (RTC master)"), "rtc route answer logged");
 }
 
 #[test]
@@ -176,21 +177,28 @@ fn linkup_only_logs_and_answers_routing() {
     let r = handshake::linkup(&mut c, 200, &mut |_| {});
     assert!(r.iter().all(|x| x.outcome == Ok));
     assert!(r[2].detail.contains("LOADER"));
-    assert!(c.unanswered_resolves.contains_key(&0x1021));
+    // 0.2.20: 0x1021 (PC rtcsrv) is hosted and answered, not left unanswered
+    assert!(!c.unanswered_resolves.contains_key(&0x1021));
 }
 
 #[test]
 fn host_answers_resolve_for_its_own_object_only() {
-    // scanner router asks for 0x3101 (ours) and 0x1021 (not ours)
+    // scanner router asks for 0x3101 (ours), 0x1021 (ours since 0.2.20), 0x3800 (not ours), and 0xffff (all)
     let mut w = LogW::new();
     w.scanner(Edb::new(2, 0x3053, 0x9020, list(&[0x3101])));
     w.scanner(Edb::new(2, 0x3053, 0x9020, list(&[0x1021])));
+    w.scanner(Edb::new(2, 0x3053, 0x9020, list(&[0x3800])));
     w.scanner(Edb::new(2, 0x3053, 0x9020, list(&[0xffff])));
     let mut c = session::EdbClient::with(ReplayScanner::from_log(&w.s), safety::Policy::read_only(), CaptureLog::memory());
     c.listen(100).unwrap();
     let sent: Vec<Edb> = c.link.t.written.iter().filter(|w| w.len() > 8 && w[1] == 1).map(|w| Edb::decode(&w[8..]).unwrap()).collect();
-    assert_eq!(sent.len(), 2, "one answer for 0x3101, one for the full-announce request");
-    for e in sent { assert_eq!((e.sid, e.did, e.ec, e.payload), (2, 0x1053, 0x9021, vec![0x31, 0x01, 0, 0])); }
+    assert_eq!(sent.len(), 4, "answers for 0x3101, 0x1021, and both on 0xffff; none for 0x3800");
+    assert_eq!(sent[0].payload, vec![0x31, 0x01, 0, 0]);
+    assert_eq!(sent[1].payload, vec![0x10, 0x21, 0, 0]);
+    assert_eq!(sent[2].payload, vec![0x31, 0x01, 0, 0]);
+    assert_eq!(sent[3].payload, vec![0x10, 0x21, 0, 0]);
+    for e in sent { assert_eq!((e.sid, e.did, e.ec), (2, 0x1053, 0x9021)); }
+    assert_eq!(c.unanswered_resolves.get(&0x3800), Some(&1));
 }
 
 #[test]

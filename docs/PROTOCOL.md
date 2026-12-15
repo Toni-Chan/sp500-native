@@ -1426,3 +1426,22 @@ A second Fujifilm S2 USB trace (`vmware_recovery.log`, 98 MB, 0 throttled lines)
   `0xb105` reports the carrier ready (`!carrier_link_error && c.ready()`), then sends `0xb38a`.
 - `sp500-probe roll` now enters `await_carrier_ready` instead of exiting immediately on `0x14b4`, so removing and
   re-seating the film carrier clears the error live just like Fujifilm S2.
+
+### 3.26 0.2.20: Root cause of intermittent `0x14b4` during `PWRON` — missing PC `rtcsrv` (`0x1021`) [DATA]
+
+Analysis of all 11 hardware `0x14b4` failures across `0.2.5`–`0.2.19` revealed the exact root cause:
+- 1–2 ms after `PWRON 0x3101` arrives, `CyMain (0x3401)` sends **`0x1120 RTC_GET_TIME`** to **`0x1021` (PC `rtcsrv`)**
+  (captured verbatim in `vmware.log` Cycle 6 `#51`: `3401 -> 1021 ec=1120 mlen=0`, answered 5 ms later by `#53` `1021 -> 3401 ec=5120 mlen=12`).
+- Because `sp500-native` up to `0.2.19` did not host `0x1021`, the scanner's NN router broadcast 4× `0x9020 NN_RESOLVE_ROUTE [1021]`
+  retries (`r0..r3`, spaced by `1.0100 s`) and timed out `1.0100 s` after `r3`, delivering `0x8020 NN_SEND_ERROR` back to `CyMain`.
+- Across **all 11 hardware `0x14b4` logs** (even as `r3` varied across a 10.6 ms RTOS tick-phase spread from `+3.0210 s` to `+3.0316 s`),
+  the `CyMain` error burst (`0xb12a 15ee` → `0xb12a 15ed` → `0xb105 CmnFgComErr` → `0xb129 0x14b4`) started at
+  **`r3 + 1.0117 s ± 0.0002 s`** (1.7 ms after the `0x8020 NN_SEND_ERROR` timeout).
+
+**0.2.20 changes**:
+- `EdbClient` now hosts `0x1021` (`nn::pc::RTCSRV`) alongside `0x3101` (`PC_SCANMAIN`), announces `{0x1021, 0}` in S4 / L2 / `link_up`,
+  and answers `0x9020 [0x1021]` immediately.
+- `EdbClient::service` answers `0x1120 RTC_GET_TIME` with `0x5120` (12 B big-endian wall-clock timestamp) and `0x1126 RTC_SYNC`
+  with `0x5126` (8 B request prefix + 12 B timestamp), matching Fujifilm S2 (`vmware.log` `#31/#46/#48/#52/#53/#58` and
+  `vmware_recovery.log` `L2022`) byte-for-byte; classified `Class::ReadOnly` in `safety.rs`.
+- `OrderedReplay` ignores unscripted host `0x9021 {0x1021,0}` / `0x5120` / `0x5126` frames so historical log replay tests remain aligned.
