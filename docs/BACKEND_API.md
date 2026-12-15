@@ -165,3 +165,12 @@ before. No API change.
   ("no 0xb129 followed" = explicit firmware refusal, "0xb129 followed" = request not handled), whether the firmware
   carrier refusal condition is TRUE, and the gmb root state and carrier block. The log has `DIAG ...` lines after
   0x711b, before the prescan and after a refusal.
+
+## 13. 0.2.15: prescan refusal diagnostics and opt-in intake experiment
+
+- No bridge change. `QuickScanConfig` has a new field `exp_intake_first_prescan` (default false); the desktop
+  bridge keeps the default.
+- The CLI accepts `--exp-intake 3112` (opt-in): after 0x311b the intake sends 0xb138 and FIRST_PRESCAN 0x3112
+  (+4 = 1) instead of 0x310c.
+- After a refused prescan the error text also lists the messages that followed (3 s listen) and the root state of
+  any new 0xb105. The DIAG "block+9 high nibble" value is corrected.

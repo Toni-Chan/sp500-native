@@ -127,13 +127,18 @@ pub struct QuickScanConfig {
     pub afc_feed: (u16, u16),
     /// How long to wait for the carrier's 0x7493 (carrier power + 1 s + version exchange).
     pub carrier_timeout_ms: u32,
+    /// 0.2.15 opt-in experiment (`--exp-intake 3112`): after FRAME_EXECUTION 0x311b, send the intake prescan the
+    /// way ScanMain's PI search does it: 0xb138 (eject mode 0, no reply) and then FIRST_PRESCAN_EXECUTION
+    /// 0x3112 with +4 = 1, instead of PRESCAN_EXECUTION 0x310c [CODE ScanMain FUN_00414860, FUN_004169c0].
+    pub exp_intake_first_prescan: bool,
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
         Self { carrier: Carrier::Strip135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, format: Format::Jpeg,
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
                eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
-               carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000 }
+               carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
+               exp_intake_first_prescan: false }
     }
 }
 
@@ -498,16 +503,24 @@ impl<T: Transport> Scanner<T> {
     ///   The 0.2.13 run got status 1 without 0xb129 while the carrier test evaluated false [DATA + CODE].
     fn diagnose_prescan_refusal(&mut self, req: u16) -> String {
         let mut b129: Vec<String> = vec![];
+        // 0.2.15: every message that follows the refusal, and the root state of any new 0xb105. The carrier
+        // refusal branch of m0_3e9s0p / m0_3e10s0p sets the root back to 1 [CODE]; the "not handled" paths do not.
+        let mut after: Vec<String> = vec![];
+        let mut new_root: Option<u32> = None;
         let t0 = std::time::Instant::now();
-        while t0.elapsed() < std::time::Duration::from_millis(1500) {
+        while t0.elapsed() < std::time::Duration::from_millis(3000) {
             match self.c.recv_timeout(300) {
                 Err(Error::Timeout) => continue,
                 Ok(e) => {
                     if e.ec == ec::IND_MSG_DISPLAY {
                         b129.push(crate::status::describe_ec(e.ec, &e.payload).unwrap_or_else(|| crate::capture::hex(&e.payload)));
-                    } else if e.ec != ec::IND_STATE {
-                        self.c.log.note(format!("after the prescan refusal: {}", crate::status::describe_ec(e.ec, &e.payload)
-                            .unwrap_or_else(|| format!("{} {:04x}->{:04x} len {}", ec::name(e.ec), e.sid, e.did, e.payload.len()))));
+                    }
+                    if e.ec == ec::IND_STATE && e.payload.len() >= 0x44 { new_root = Some(rd32(&e.payload, 0x38)); }
+                    if e.ec != ec::IND_MSG_DISPLAY {
+                        let d = crate::status::describe_ec(e.ec, &e.payload)
+                            .unwrap_or_else(|| format!("{} {:04x}->{:04x} len {}", ec::name(e.ec), e.sid, e.did, e.payload.len()));
+                        self.c.log.note(format!("after the prescan refusal: {d}"));
+                        after.push(format!("{} {:#06x}", ec::name(e.ec), e.ec));
                     }
                     self.c.inbox.push_back(e);
                 }
@@ -526,7 +539,13 @@ impl<T: Transport> Scanner<T> {
             Some(_) => "the firmware carrier refusal condition is false in the last carrier block",
             None => "no carrier block seen",
         };
-        let msg = format!("{class}; {cond}; {d}");
+        let root = match new_root {
+            Some(1) => "a new 0xb105 after the refusal shows gmb root state 1: consistent with the carrier refusal branch (status 1, root -> 1) [CODE m0_3e9s0p]".to_string(),
+            Some(st) => format!("a new 0xb105 after the refusal shows gmb root state {st}"),
+            None => "no new 0xb105 arrived after the refusal within 3 s, so the root state after the refusal is unknown".to_string(),
+        };
+        let lst = if after.is_empty() { "none".to_string() } else { after.join(", ") };
+        let msg = format!("{class}; {cond}; messages after the refusal (3 s): {lst}; {root}; {d}");
         self.c.log.note(format!("DIAG {} refusal: {msg}", ec::name(req)));
         msg
     }
@@ -573,6 +592,15 @@ impl<T: Transport> Scanner<T> {
         Ok(r)
     }
 
+    /// 0.2.15 experiment: 0xb138 (8 bytes, mode word 0) as ScanMain's PI search sends it before the intake
+    /// prescan [CODE ScanMain FUN_00414860]. The firmware only stores the mode word
+    /// (Gsgb_RcvSpInd_EjectMode 0x75218) [CODE]; no reply is expected.
+    pub fn exp_intake_eject_mode(&mut self) -> Result<()> {
+        let p = self.payload(None, 0xb138, 8);
+        self.c.log.note("EXPERIMENT --exp-intake 3112: sending 0xb138 (eject mode 0) before the intake prescan, as ScanMain's PI search does");
+        self.c.send(ids::oid::GMB_MAIN, 0xb138, p)
+    }
+
     /// 0.2.13: whole-roll prescan with ONE request, as the Fujifilm software does [CODE].
     ///
     /// After FRAME_EXECUTION 0x311b the firmware root is in state 2. One PRESCAN_EXECUTION 0x310c moves it
@@ -595,7 +623,11 @@ impl<T: Transport> Scanner<T> {
         } else {
             (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, 0x710cu16, ec::PRESCAN_CANCEL)
         };
-        let p = self.payload(Some(cfg), req, len);
+        let mut p = self.payload(Some(cfg), req, len);
+        if fast && cfg.exp_intake_first_prescan && !cfg.payloads.contains_key(&req) && p.len() >= 8 {
+            // ScanMain sets 0x3112 +4 to 1 (or 2) [CODE FUN_004169c0]; the 0.2.12 run sent +4 = 1 [DATA]
+            p[4..8].copy_from_slice(&1u32.to_be_bytes());
+        }
         // 0.2.14: the state the prescan is sent in (read-only)
         let d = self.prescan_state_diag(&format!("before {} {:#06x}", ec::name(req), req));
         self.c.log.note(d);
@@ -930,6 +962,7 @@ pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh:
     // (0.2.5 and 0.2.12 runs: 0x7112 status 1 + 0xb129 0x3201).
     emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
     s.frame_execution()?;
+    if cfg.exp_intake_first_prescan { s.exp_intake_eject_mode()?; }
     let found = whole_roll_pass(s, cfg, sh, emit)?;
     let (m, cv) = &**sh;
     m.lock().unwrap().prescan_done = true;
@@ -941,8 +974,11 @@ pub fn prescan_roll<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh:
 /// 0.2.13: one prescan request for the whole roll (see [`Scanner::prescan_whole_roll`]); emits `Prescan`
 /// for frames 1..N in the order the scanner reports them and sizes the pipeline to the N frames found.
 fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<u32> {
-    let fast = cfg.prescan_kind == PrescanKind::AllFast;
-    if fast {
+    let fast = cfg.prescan_kind == PrescanKind::AllFast || cfg.exp_intake_first_prescan;
+    if cfg.exp_intake_first_prescan {
+        s.c.log.note("EXPERIMENT --exp-intake 3112: whole-roll intake with FIRST_PRESCAN_EXECUTION 0x3112 (+4 = 1) instead of 0x310c, as ScanMain's PI search does [CODE ScanMain FUN_00414860]");
+        emit(Event::Step("Experiment: intake prescan with FIRST_PRESCAN_EXECUTION 0x3112".into()));
+    } else if fast {
         emit(Event::Warn("Prescan kind 'fast' (0x3112): the firmware's fast-prescan state does not handle FINESCAN 0x3110, so the fine scans may be refused. Use the default or 'normal' prescan.".into()));
     }
     emit(Event::Step(format!("Whole-roll prescan: one {} request; the scanner advances the film frame by frame until the end of the film",
@@ -994,6 +1030,7 @@ pub fn prescan_roll_after_init<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScan
     // (0.2.5 and 0.2.12 runs: 0x7112 status 1 + 0xb129 0x3201).
     emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
     s.frame_execution()?;
+    if cfg.exp_intake_first_prescan { s.exp_intake_eject_mode()?; }
     let found = whole_roll_pass(s, cfg, sh, emit)?;
     let (m, cv) = &**sh;
     m.lock().unwrap().prescan_done = true;

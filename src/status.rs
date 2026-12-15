@@ -208,11 +208,15 @@ impl CarrierStatus {
         let d4e8 = ((self.w[4] as u32) << 16) | self.w[5] as u32;
         (d4e4 >> 28) == 1 && ((d4e8 >> 20) & 0xf) != 1
     }
+    /// Carrier block +9 high nibble: the nibble the firmware prescan-refusal test compares with 1
+    /// ((DAT_0034d4e8 >> 20) & 0xf; word +8 bits 4..7) [CODE fw m0_3e9s0p]. 0.2.14 printed the low nibble of
+    /// block+8 here by mistake (2 for `5210`, while the real block+9 high nibble is 1).
+    pub fn refusal_nibble(&self) -> u16 { (self.w[4] >> 4) & 0xf }
     /// One-line diagnostic of the carrier block for the prescan: gmb root state is added by the caller.
     pub fn prescan_diag(&self) -> String {
         format!("carrier words [{}]; type nibble {}; block+6 high nibble {:x}; block+8 high nibble {:x}; block+9 high nibble {:x}; firmware prescan-refusal condition (AFC and block+9 high nibble != 1) {}",
             self.w.iter().map(|x| format!("{x:04x}")).collect::<Vec<_>>().join(" "), self.kind(),
-            self.w[3] >> 12, self.film_state_nibble(), (self.w[4] >> 8) & 0xf,
+            self.w[3] >> 12, self.film_state_nibble(), (self.w[4] >> 4) & 0xf,
             if self.fw_prescan_refusal_condition() { "TRUE" } else { "false" })
     }
     pub fn describe(&self) -> String {
@@ -306,9 +310,13 @@ mod carrier_tests {
         assert!(!loaded.fw_prescan_refusal_condition());
         assert_eq!(ins.film_state_nibble(), 3);
         assert_eq!(loaded.film_state_nibble(), 5);
+        // 0.2.15: the DIAG line prints the real block+9 high nibble (1 for `x210`), not the low nibble of block+8
+        assert_eq!(loaded.refusal_nibble(), 1);
+        assert!(loaded.prescan_diag().contains("block+9 high nibble 1"), "{}", loaded.prescan_diag());
         // AFC with block+9 high nibble 0: the firmware refuses the prescan [CODE fw m0_3e9s0p]
         let refused = mk([0, 0, 0x1201, 0x1014, 0x5200, 0, 0xffff, 0x000e]);
         assert!(refused.fw_prescan_refusal_condition());
+        assert_eq!(refused.refusal_nibble(), 0);
         // not an AFC (type nibble 2): the test does not apply
         let mfc = mk([0, 0, 0x2201, 0x1014, 0x5200, 0, 0xffff, 0x000e]);
         assert!(!mfc.fw_prescan_refusal_condition());

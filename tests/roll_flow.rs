@@ -494,3 +494,80 @@ fn prescan_refusal_with_b129_is_classified_as_not_handled() {
     assert!(msg.contains("0xb129 followed"), "{msg}");
     assert!(msg.contains("request not handled"), "{msg}");
 }
+
+/// 0.2.15: the 0.2.14 hardware run repeated the 0.2.13 result: 0x311b OK, root state 2, then
+/// PRESCAN_EXECUTION 0x310c answered 0x710c status 1 within ~2 ms, no 0xb10e, no 0xb129.
+#[test]
+fn hw_0_2_14_roll_log_prescan_refused_again_without_b129() {
+    let _serial = serial();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hw_run_0.2.14_roll.log");
+    let Ok(text) = std::fs::read_to_string(&p) else { eprintln!("skipped: private log not present"); return; };
+    assert!(!text.contains("ec=3103 POFFCHK"), "no POFFCHK");
+    assert!(text.contains("FRAME_EXECUTION reply 0x711b OK"));
+    assert!(text.contains("DIAG before PRESCAN_EXECUTION 0x310c: gmb root state 2"));
+    assert!(text.contains("12 01 10 14 52 10 00 00"), "carrier block after 0x311b");
+    assert!(text.contains("PRESCAN_EXECUTION reply 0x710c status 1 after 0 frame(s)"));
+    let after = text.split("ec=310c PRESCAN_EXECUTION len=64").nth(1).unwrap();
+    assert!(!after.contains("ec=b129"), "no 0xb129 after the refused 0x310c");
+    assert!(!after.contains("ec=b10e"), "no prescan completion");
+    assert!(!after.contains("ec=b105"), "no new state indication after the refusal");
+}
+
+/// 0.2.15: a refusal without 0xb129 lists the messages that followed and says that the root state
+/// after the refusal is unknown when no new 0xb105 arrived.
+#[test]
+fn prescan_refusal_lists_following_messages_and_root_state() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut m = late_film();
+    m.refuse_prescan_status1_no_b129 = true;
+    let mut c = prepared(m);
+    let cf = cfg();
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    let err = c.intake_prescan(&cf, &sh, &mut |_| {}).expect_err("prescan refused");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("messages after the refusal (3 s)"), "{msg}");
+    assert!(msg.contains("no new 0xb105 arrived after the refusal"), "{msg}");
+    assert_eq!(n(&c, "POFFCHK"), 0);
+}
+
+/// 0.2.15: the opt-in experiment sends 0xb138 and FIRST_PRESCAN_EXECUTION 0x3112 (not 0x310c) after
+/// 0x311b; without the flag the default sequence is unchanged.
+#[test]
+fn exp_intake_3112_sends_b138_then_first_prescan() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let mut cf = cfg();
+    cf.exp_intake_first_prescan = true;
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).expect("experimental intake prescan");
+    let v = sent(&c);
+    let fe = v.iter().position(|l| l.starts_with("<- FRAME_EXECUTION ")).expect("0x311b");
+    let b138 = v.iter().position(|l| l.contains("EC_B138")).expect("0xb138 sent");
+    let fp = v.iter().position(|l| l.starts_with("<- FIRST_PRESCAN_EXECUTION ")).expect("0x3112 sent");
+    assert!(fe < b138 && b138 < fp, "{v:?}");
+    assert!(v[b138].contains("len=8"), "{}", v[b138]);
+    assert_eq!(n(&c, "PRESCAN_EXECUTION"), 0, "no 0x310c in the experiment");
+    assert_eq!(c.scanner.c.link.t.prescan_requests, vec![ec::FIRST_PRESCAN_EXECUTION]);
+    assert_eq!(n(&c, "POFFCHK"), 0);
+}
+
+#[test]
+fn default_intake_does_not_send_b138_or_first_prescan() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let cf = cfg();
+    assert!(!cf.exp_intake_first_prescan);
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).expect("intake prescan");
+    assert!(!sent(&c).iter().any(|l| l.contains("EC_B138")));
+    assert_eq!(c.scanner.c.link.t.prescan_requests, vec![ec::PRESCAN_EXECUTION]);
+}

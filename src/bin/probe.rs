@@ -86,6 +86,7 @@ OPTIONS:
   --format jpg|tif|png (default jpg)  --quality <1-100> (default 92)  --raw
   --mode 0|1|2|3 (FINESCAN mode bit, default 1)  --film neg|pos|bw  --eject
   --prescan-kind first-then-normal|normal|fast   which prescan request (default first-then-normal)
+  --exp-intake 3112     experiment: after 0x311b send 0xb138 then FIRST_PRESCAN 0x3112 (+4 = 1) instead of 0x310c
   --geom <xsize,ysize,dummy,planes>   image geometry override for decoding blocks
 ";
 
@@ -93,12 +94,12 @@ struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<Pa
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
               quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
-              no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool }
+              no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool }
 
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
-                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal,
+                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
                        no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false };
     let mut it = std::env::args().skip(1);
@@ -113,6 +114,8 @@ fn parse() -> Result<Args, String> {
             "--dry-run" => a.dry_run = true,
             "--prescan-force" => a.prescan_force = true,
             "--force-prescan-on-timeout" => a.force_timeout = true,
+            // 0.2.15 experiment: intake with 0xb138 + FIRST_PRESCAN_EXECUTION 0x3112 instead of 0x310c
+            "--exp-intake" => a.exp_intake = match val("--exp-intake")?.as_str() { "3112" => true, f => return Err(format!("unknown --exp-intake value {f} (only 3112)")) },
             "--no-carrier-init" => a.no_carrier_init = true,
             "--watch" => a.watch = val("--watch")?.parse().map_err(|_| "bad --watch")?,
             "--insert-timeout" => a.insert_timeout = val("--insert-timeout")?.parse().map_err(|_| "bad --insert-timeout")?,
@@ -302,7 +305,7 @@ fn main() {
     let scan_cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
                                      roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
-                                     carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, ..Default::default() };
+                                     carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake, ..Default::default() };
     let init_serial = init_params.as_ref().map(|f| f.serial);
     let arming = controller::Arming { allow_hw: policy.allow_hw, start_app: policy.allow_boot };
     let mut ctl = controller::ScannerController::new(Scanner::new(client), arming);

@@ -1211,3 +1211,64 @@ therefore **not established** [UNKNOWN].
   refused explicitly", plus whether the carrier condition is TRUE. The error returned to the caller carries the same text.
 - To capture: the 0.2.14 log of the same `roll` run. A USB capture of the Fuji software scanning a 135 roll would
   show which prescan request and payload it sends after 0x311b.
+
+### 3.21 0.2.15: hardware run of 0.2.14 `roll`: PRESCAN_EXECUTION 0x310c refused again; deeper check of the refusal paths [DATA + CODE]
+
+**Run** (0.2.14, af17856, `roll --listen 5 --allow-hw --start-app --warmup 180 --insert-timeout 180`) [DATA]:
+
+- INSERT FILM NOW at 251.57 s; film detected (block+8 high nibble -> 3) at 257.99 s.
+- FRAME_EXECUTION 0x311b at 266.007 s. 0xb105 at 266.350 s: gmb root state **2**, carrier block `1201 1014 5210`.
+  0x711b status 0 at 266.352 s.
+- PRESCAN_EXECUTION 0x310c (64 bytes, all fields zero) at 266.356 s. 0x710c status **1** at 266.357 s (~1 ms).
+  Then only RTC route polls (0x9020) until USB closed at 268.09 s: no 0xb10e, no 0xb129, no further 0xb105.
+- The DIAG lines printed "block+9 high nibble 2". That was a display bug: `(w[4] >> 8) & 0xf` is the **low** nibble of
+  block+8. The real block+9 is 0x10, high nibble **1**. The condition itself used `(d4e8 >> 20) & 0xf` and its
+  result "false" was correct. Fixed in 0.2.15.
+- Host requests in the run: loader, RUNNINGLOG, PWRON, 0x3493, 0x3440, INITIALIZE, three 0x7128 answers, 0x311b,
+  0x310c. Nothing else.
+
+**Every status-1 path for 0x310c in root state 2** [CODE fw, raw disassembly of `m0_3e9s0p` 0x89130]:
+
+| sub-state (0x34f080) | path | reply | 0xb129 |
+|---|---|---|---|
+| 0 | AFC (d4e4 top nibble 1) and block+9 high nibble != 1 | 0x710c status 1, root -> 1, 0x34f074 = 0 | no |
+| 0 | else `Gsgb_FlgRealTimeScan` (0x1edbcc) != 0 | 0x710c status 1 | yes |
+| 0 | else start prescan: parse payload, FlgPreScan = 1, GetGazo, root -> 3 | no immediate reply | - |
+| 1 or 2 | `m0_3e9s1p` / `m0_3e9s2p` = `Gsgb_RcvMesError` | 0x710c status 1 | yes |
+
+- The handler reads only the carrier block copy and `Gsgb_FlgRealTimeScan`. It does not read the payload, the
+  0x3128 upload state, scan-condition globals or any "prescan parameter received" flag. The payload parser
+  `Gsgb_RcvSpReq_PRESCAN_EXECUTION` 0x6fde0 runs only on the start path and only stores fields [CODE].
+- `Gsgb_FlgRealTimeScan` is 0 in the image and is set only by the real-time-scan paths (0x3107 / RTSCAN replies).
+  We never sent 0x3107, and that path would add 0xb129 anyway [CODE].
+- Sub-state: 0x311b sets it to 1; the LOD_FLM reply handler `m0_3e12s1p` sets it back to 0 and then sends 0x711b.
+  So after 0x711b status 0 the sub-state is 0 [CODE].
+- Root routing: in root state 2, `m0e0s2p` sends 0x7128 to m0_8 and everything else to `m0_3if`; 0x310c is m0_3
+  event 9 [CODE]. The 0xb105 +0x38 word is `Gsgb_GetGmbState` = root state, 2 in the run [CODE + DATA].
+- The only writers of the carrier block copy are `Gsgb_RcvCyInd_STS` (and init). The copy is what 0xb105 +4 shows,
+  sent 6 ms before 0x310c [CODE + DATA].
+- The only sender of 0x710c status 1 without 0xb129 that can run in root state 2 sub-state 0 is the carrier
+  refusal branch. The carrier block says that branch is false. **The cause is still not established** [UNKNOWN].
+  Possibilities that the logs cannot rule out: the unit runs firmware that differs from the analysed image, or the
+  carrier block copy inside gmb differed from the 0xb105 copy [ESTIMATE].
+
+**ScanMain** [CODE]:
+- `CScnEvsNSearchPI::RequestPreScan2Gmb` `FUN_0041d430` builds 0x310c, 0x40 bytes: +4 cond[0], +8 cond[0x12],
+  +0xc..+0x18 cond[1..4], +0x1c..+0x28 cond[9..12], +0x2c `(DAT_00499b18 << 5) | DAT_00499b64`, +0x30..+0x3c from
+  the scan-condition object (+0x24..+0x30). Its callers are `FUN_0041a8f0` and `FUN_0041aa50`.
+- PI search `CScnEvsHSearchPI` `FUN_00414860` sends **0xb138** (8 bytes, mode 0) first, then AF 0x3106 or
+  FIRST_PRESCAN_EXECUTION 0x3112 (`FUN_004169c0`, 0xd4 bytes, +4 = 1 or 2). 0xb138 is only stored by
+  `Gsgb_RcvSpInd_EjectMode` 0x75218 [CODE fw]. 0x310c is used for later frames.
+- So our sequence (0x311b, 0x310c all zero) differs from the Fuji intake sequence (0x311b, then later 0xb138 and
+  0x3112 / 0x3106) [CODE]. But 0x3112 has the same carrier test and the same payload-independent start, so this
+  does not explain a status-1 refusal by itself [ESTIMATE]. No capture of the Fuji software scanning a roll is
+  available to confirm the real intake request.
+
+**0.2.15 changes**:
+- DIAG label fixed: "block+9 high nibble" now prints `(w[4] >> 4) & 0xf`.
+- After a refused prescan, listen (read-only) for 3 s instead of 1.5 s. The refusal text lists the messages that
+  followed and the root state of any new 0xb105: root 1 would fit the carrier refusal branch (root -> 1) [CODE].
+- Opt-in experiment `--exp-intake 3112`: after 0x311b, send 0xb138 (mode 0) and then FIRST_PRESCAN_EXECUTION
+  0x3112 with +4 = 1 (as the 0.2.12 run sent it) instead of 0x310c. Without the flag the sequence is unchanged.
+  The fast-prescan state (root 4) does not handle FINESCAN 0x3110, so this flag is for finding the cause, not for
+  a full roll [CODE].
