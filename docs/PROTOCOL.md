@@ -1156,3 +1156,58 @@ FIRST_PRESCAN_CANCEL 0x3113, never POFFCHK. `--prescan-kind fast` prints a warni
 - 0.2.13 decodes the level from every 0xb105, reports "calibration (white adjustment) is needed" in the roll flow, never
   runs it automatically, and adds `sp500-probe calibrate --allow-hw`, which sends 0x311a mode 1 only with --allow-hw and only
   if the latest carrier status has none of the film bits (block+4 & 0xc000) set and no film indication came after it.
+
+### 3.20 0.2.14: hardware run of 0.2.13 `roll`: 0x311b loaded the film, PRESCAN_EXECUTION 0x310c refused with status 1 and no 0xb129 [DATA + CODE]
+
+**Run** (user: "the film further advanced (before this the film wasn't advanced into the frame), but no scanning was conducted"):
+
+- INSERT FILM NOW at 245.55 s. 0xb105 carrier block `1201 1014 1210` at 250.95 s, then `1201 1014 3210` at 251.39 s
+  (block+8 high nibble -> 3). "film detected by carrier block+8 high nibble -> 3" at 251.56 s [DATA].
+- FRAME_EXECUTION 0x311b sent at 259.58 s. 0xb105 at 259.92 s: gmb root state **2**, carrier block `1201 1014 5210`
+  (block+8 high nibble 3 -> **5**). 0x711b at 259.925 s, 28 bytes, **status 0** [DATA]. So 0x311b worked: the firmware
+  root moved to state 2 and the carrier loaded the film (the user saw the film advance into the frame).
+- PRESCAN_EXECUTION 0x310c (64 bytes, all fields zero) sent at 259.93 s. 0x710c at 259.930 s (**~2 ms** later),
+  status **1**, position words 0. No 0xb10e, no 0xb115, no 0xb129, no further 0xb105. USB closed at 260.14 s [DATA].
+  Nothing stalled or timed out: the prescan was refused immediately.
+
+**Firmware paths that answer a prescan with status 1** [CODE fw]:
+- Not handled in the current state: `Gsgb_RcvMesError` 0x6e010 -> `Gsgb_SendErrorRes` -> 0x710c status 1 **and**
+  0xb129 0x3201 (the 0x310c case of `Gsgb_SendErrorRes` does not set the "answered" flag). In m0_3, 0x310c in
+  sub-state 1 or 2 (`m0_3e9s1p` / `m0_3e9s2p`) takes this path. This is what 0.2.5 and 0.2.12 got in root state 1.
+- Explicit refusal in root state 2, sub-state 0: `m0_3e9s0p` 0x89130 (0x310c) and `m0_3e10s0p` 0x892a0 (0x3112):
+  if `(DAT_0034d4e4 >> 28) == 1 && ((DAT_0034d4e8 >> 20) & 0xf) != 1` -> reply status 1, root -> 1, no 0xb129.
+  DAT_0034d4e4 / e8 = u32 at carrier block +4 / +8, the copy of the last carrier status (`Gsgb_RcvCyInd_STS`
+  copies it to 0x34d4e0; 0xb105 +4 carries the same copy, `Gsgb_SendSpInd_STATE`). The masks were checked in the
+  raw instructions (rlwinm MB/ME 0..3 and 8..11).
+- Otherwise, if `Gsgb_FlgRealTimeScan` != 0 -> `Gsgb_RcvMesError` (0xb129).
+
+**Evaluation on the 0.2.13 run** [DATA + CODE]: carrier block `1201 1014 5210`: type nibble 1 (AFC), block+9 = 0x10,
+high nibble 1, so the refusal condition is **false**. No 0xb129 followed. So the refusal is the explicit kind
+(status 1, no 0xb129), but its documented condition does not explain it. The cause of the 0.2.13 refusal is
+therefore **not established** [UNKNOWN].
+
+**Between 0x711b and the prescan** [CODE]:
+- Nothing is required from the host. ScanMain `CScnEvsSearchFrame` sends 0x311b and, on 0x711b, only reports back
+  to its caller (`FUN_0043c250` -> `FUN_0043d7b0`). No scanner command is sent in between.
+- FRAME_DECISION 0x311d is sent only on the separate UI request 0x1c0340 (event 0x459, `FUN_0043ce20`). 0x311d sets
+  m0_3 sub-state 1 (`m0_3e2s0p`, carrier DTC_FRM), where 0x310c would be "not handled" (+ 0xb129). So 0x311d is not
+  a precondition of the prescan.
+- The LOD_FLM reply handler `m0_3e12s1p` sets m0_3 sub-state back to 0 before sending 0x711b, so 0x310c reached
+  sub-state 0.
+- 0x311b = carrier LOD_FLM (load). The prescan itself moves the film on with carrier NXT_PRS. The carrier block+8
+  nibble 5 after the load is a new value (3 = film inserted); its meaning is UNKNOWN.
+- Prescan parameters: ScanMain `FUN_0041d430` fills the 0x310c fields from the scan conditions; the firmware parser
+  `Gsgb_RcvSpReq_PRESCAN_EXECUTION` 0x6fde0 only stores them and does not reject them. The all-zero payload is
+  unlikely to be the reason [ESTIMATE].
+- Which request the Fuji software uses for the intake prescan of a 135 roll (0x3112 from `HSearchPI`, or 0x310c from
+  `NSearchPI`) is still UNKNOWN. Both share the same refusal test in root state 2.
+
+**0.2.14 change: diagnostics only** (no change to the commands sent):
+- `DIAG after FRAME_EXECUTION 0x711b`, `DIAG before <prescan>`: gmb root state and carrier block, with type nibble,
+  block+6 / +8 / +9 high nibbles and the firmware refusal condition (TRUE / false).
+- The prescan payload is logged as all zero or not.
+- After a prescan reply with status != 0 and no frame: listen (read-only) for up to 1.5 s, then
+  `DIAG <prescan> refusal: ...` classifies it: "0xb129 followed ... request not handled" or "no 0xb129 followed ...
+  refused explicitly", plus whether the carrier condition is TRUE. The error returned to the caller carries the same text.
+- To capture: the 0.2.14 log of the same `roll` run. A USB capture of the Fuji software scanning a 135 roll would
+  show which prescan request and payload it sends after 0x311b.

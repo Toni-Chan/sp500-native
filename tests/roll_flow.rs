@@ -433,3 +433,64 @@ fn calibration_request_is_reported_and_runs_only_film_out_with_allow_hw() {
     c.scanner.scanner_correct(1, true).expect("film out and --allow-hw");
     assert_eq!(c.scanner.c.link.t.scanner_correct, vec![1]);
 }
+
+// ---------------------------------------------------------------- 0.2.13 hardware run / 0.2.14 diagnostics
+
+/// 0.2.13 roll run (private log, git-ignored): FRAME_EXECUTION 0x311b was answered 0x711b status 0 and the
+/// carrier block+8 high nibble went 3 -> 5; then PRESCAN_EXECUTION 0x310c was answered 0x710c status 1
+/// within ~2 ms, with no 0xb10e and no 0xb129 afterwards.
+#[test]
+fn hw_0_2_13_roll_log_frame_execution_ok_then_prescan_refused_without_b129() {
+    let _serial = serial();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hw_run_0.2.13_roll.log");
+    let Ok(text) = std::fs::read_to_string(&p) else { eprintln!("skipped: private log not present"); return; };
+    assert!(!text.contains("ec=3103 POFFCHK"), "no POFFCHK");
+    assert!(text.contains("FRAME_EXECUTION reply 0x711b OK"));
+    assert!(text.contains("12 01 10 14 52 10 00 00"), "carrier block after 0x311b: block+8 high nibble 5");
+    assert!(text.contains("PRESCAN_EXECUTION reply 0x710c status 1 after 0 frame(s)"));
+    assert!(!text.contains("ec=b10e"), "no prescan completion");
+    let after = text.split("ec=310c PRESCAN_EXECUTION len=64").nth(1).unwrap();
+    assert!(!after.contains("ec=b129"), "no 0xb129 after the refused 0x310c");
+}
+
+/// 0.2.14: a prescan refused with status 1 and no 0xb129 (as on the 0.2.13 run) is reported with the
+/// refusal class, the firmware carrier condition and the carrier block; nothing else is sent.
+#[test]
+fn prescan_refusal_without_b129_is_diagnosed() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut m = late_film();
+    m.refuse_prescan_status1_no_b129 = true;
+    let mut c = prepared(m);
+    let cf = cfg();
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    let err = c.intake_prescan(&cf, &sh, &mut |_| {}).expect_err("prescan refused");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("refused with status 1"), "{msg}");
+    assert!(msg.contains("no 0xb129 followed"), "{msg}");
+    let log = c.scanner.c.log.lines().join("\n");
+    assert!(log.contains("DIAG after FRAME_EXECUTION 0x711b"), "{log}");
+    assert!(log.contains("DIAG before PRESCAN_EXECUTION 0x310c"), "{log}");
+    assert!(log.contains("DIAG after the prescan refusal"), "{log}");
+    assert!(log.contains("firmware prescan-refusal condition"), "{log}");
+    assert_eq!(n(&c, "PRESCAN_CANCEL"), 0, "nothing to cancel after a refusal");
+    assert_eq!(n(&c, "POFFCHK"), 0);
+    assert_eq!(c.scanner.c.link.t.prescan_requests, vec![ec::PRESCAN_EXECUTION]);
+}
+
+/// 0.2.14: a prescan refused in root state 1 (no 0x311b) gets 0xb129 0x3201 and is classified as
+/// "request not handled".
+#[test]
+fn prescan_refusal_with_b129_is_classified_as_not_handled() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let cf = cfg();
+    let sh = scanflow::new_pipeline(3);
+    let err = c.scanner.prescan_whole_roll(&cf, false, &sh, &mut |_| {}).expect_err("refused in root state 1");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("0xb129 followed"), "{msg}");
+    assert!(msg.contains("request not handled"), "{msg}");
+}

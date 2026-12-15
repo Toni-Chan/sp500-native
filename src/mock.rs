@@ -45,6 +45,9 @@ pub struct MockScanner {
     /// MOCK: after a fast prescan the root stays in state 4, where FINESCAN 0x3110 is not handled [ESTIMATE].
     pub fast_prescan_stays_in_root4: bool,
     root_fast: bool,
+    /// 0.2.14 MOCK of the 0.2.13 hardware run: after FRAME_EXECUTION the prescan request is answered with
+    /// status 1 and NO 0xb129 (explicit refusal, not "request not handled"). Default false.
+    pub refuse_prescan_status1_no_b129: bool,
     /// FRAME_DECISION 0x311d requests received.
     pub frame_decisions: usize,
     /// SCANNERCORRECT 0x311a requests received: mode word at +4.
@@ -116,7 +119,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, scanner_correct: vec![], calib_words: (1, 1) }
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -386,6 +389,10 @@ impl MockScanner {
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if !self.frame_loaded => {
                 self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
                 self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[4..6].copy_from_slice(&0x3201u16.to_be_bytes()); p[6..8].copy_from_slice(&0x3201u16.to_be_bytes()); });
+            }
+            ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if self.refuse_prescan_status1_no_b129 => {
+                self.prescan_requests.push(e.ec);
+                self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
             }
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION => {
                 // 0.2.13: whole-roll prescan [CODE fw]: one 0x3112 (fast prescan, root 4) or 0x310c (normal prescan,

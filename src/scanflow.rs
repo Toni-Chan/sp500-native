@@ -489,6 +489,67 @@ impl<T: Transport> Scanner<T> {
         }
     }
 
+    /// 0.2.14: after a prescan reply with status != 0 and no frame, listen (read-only) for up to 1.5 s for
+    /// 0xb129 / 0xb105 and classify the refusal from the firmware paths [CODE]:
+    /// - status 1 + 0xb129 0x3201: request not handled in the current root state / sub-state
+    ///   (Gsgb_RcvMesError -> Gsgb_SendErrorRes). This is what the 0.2.5 and 0.2.12 runs got in root state 1.
+    /// - status 1 without 0xb129: the explicit refusal in m0_3e9s0p / m0_3e10s0p, whose only condition is the
+    ///   carrier test (AFC and block+9 high nibble != 1), or the real-time-scan path (which also reports 0x3201).
+    ///   The 0.2.13 run got status 1 without 0xb129 while the carrier test evaluated false [DATA + CODE].
+    fn diagnose_prescan_refusal(&mut self, req: u16) -> String {
+        let mut b129: Vec<String> = vec![];
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(1500) {
+            match self.c.recv_timeout(300) {
+                Err(Error::Timeout) => continue,
+                Ok(e) => {
+                    if e.ec == ec::IND_MSG_DISPLAY {
+                        b129.push(crate::status::describe_ec(e.ec, &e.payload).unwrap_or_else(|| crate::capture::hex(&e.payload)));
+                    } else if e.ec != ec::IND_STATE {
+                        self.c.log.note(format!("after the prescan refusal: {}", crate::status::describe_ec(e.ec, &e.payload)
+                            .unwrap_or_else(|| format!("{} {:04x}->{:04x} len {}", ec::name(e.ec), e.sid, e.did, e.payload.len()))));
+                    }
+                    self.c.inbox.push_back(e);
+                }
+                Err(_) => break,
+            }
+        }
+        let d = self.prescan_state_diag("after the prescan refusal");
+        self.c.log.note(d.clone());
+        let class = if b129.is_empty() {
+            "no 0xb129 followed: not the 'request not handled' path; the firmware refused the prescan explicitly (root state 2 refusal in m0_3e9s0p / m0_3e10s0p) [CODE]".to_string()
+        } else {
+            format!("0xb129 followed ({}): 'request not handled' in the current root state / sub-state [CODE Gsgb_RcvMesError]", b129.join("; "))
+        };
+        let cond = match self.latest_ind_state() {
+            Some((_, c)) if c.fw_prescan_refusal_condition() => "the firmware carrier refusal condition is TRUE in the last carrier block",
+            Some(_) => "the firmware carrier refusal condition is false in the last carrier block",
+            None => "no carrier block seen",
+        };
+        let msg = format!("{class}; {cond}; {d}");
+        self.c.log.note(format!("DIAG {} refusal: {msg}", ec::name(req)));
+        msg
+    }
+
+    /// 0.2.14: latest 0xb105 IND_STATE seen (state history first, then unread inbox), as
+    /// (gmb root state at +0x38, carrier block).
+    fn latest_ind_state(&self) -> Option<(u32, crate::status::CarrierStatus)> {
+        let pick = |it: &mut dyn Iterator<Item = &Edb>| -> Option<(u32, crate::status::CarrierStatus)> {
+            it.filter(|e| e.ec == ec::IND_STATE && e.payload.len() >= 0x44).last()
+                .and_then(|e| Some((rd32(&e.payload, 0x38), crate::status::CarrierStatus::decode(&e.payload[4..0x20])?)))
+        };
+        let a = pick(&mut self.c.state_history.iter());
+        let b = pick(&mut self.c.inbox.iter());
+        b.or(a)
+    }
+    /// 0.2.14 diagnostic line: gmb root state and carrier block with the firmware prescan-refusal test.
+    fn prescan_state_diag(&self, when: &str) -> String {
+        match self.latest_ind_state() {
+            Some((st, c)) => format!("DIAG {when}: gmb root state {st}; {}", c.prescan_diag()),
+            None => format!("DIAG {when}: no 0xb105 IND_STATE seen yet"),
+        }
+    }
+
     /// 0.2.13: FRAME_EXECUTION 0x311b (payload {src, dst} only, 4 bytes [CODE layouts]) before the intake
     /// prescan. After INITIALIZE the firmware root state machine is in state 1, which does not handle
     /// FIRST_PRESCAN_EXECUTION 0x3112 / PRESCAN_EXECUTION 0x310c (refused, status 1, 0xb129 0x3201). 0x311b makes
@@ -506,6 +567,9 @@ impl<T: Transport> Scanner<T> {
             return Err(Error::Device(st));
         }
         self.c.log.note(format!("FRAME_EXECUTION reply 0x711b OK ({} bytes)", r.payload.len()));
+        // 0.2.14: record the root state and carrier block right after the load (read-only)
+        let d = self.prescan_state_diag("after FRAME_EXECUTION 0x711b");
+        self.c.log.note(d);
         Ok(r)
     }
 
@@ -532,6 +596,11 @@ impl<T: Transport> Scanner<T> {
             (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, 0x710cu16, ec::PRESCAN_CANCEL)
         };
         let p = self.payload(Some(cfg), req, len);
+        // 0.2.14: the state the prescan is sent in (read-only)
+        let d = self.prescan_state_diag(&format!("before {} {:#06x}", ec::name(req), req));
+        self.c.log.note(d);
+        if p.len() > 4 && p[4..].iter().any(|&b| b != 0) { self.c.log.note(format!("{} payload carries non-zero fields", ec::name(req))); }
+        else { self.c.log.note(format!("{} payload: all fields zero (ScanMain fills scan-condition fields here; the firmware parser only stores them) [CODE fw 0x6fde0]", ec::name(req))); }
         self.c.log.note(format!("{} {:#06x}: one request for the whole roll; the scanner advances the film itself and reports each frame", ec::name(req), req));
         self.c.send(ids::oid::GMB_MAIN, req, p)?;
         let mut out: Vec<(Edb, Block)> = vec![];
@@ -578,7 +647,8 @@ impl<T: Transport> Scanner<T> {
                 if st != 0 {
                     if out.is_empty() {
                         self.c.log.note(format!("{} refused with status {st}: no prescan was started (nothing to cancel)", ec::name(req)));
-                        return Err(Error::Device(st));
+                        let why = self.diagnose_prescan_refusal(req);
+                        return Err(Error::Refused(format!("{} {:#06x} refused with status {st}: {why}", ec::name(req), req)));
                     }
                     emit(Event::Warn(format!("Prescan reply {:#06x} status {st} after {} frame(s)", e.ec, out.len())));
                 }

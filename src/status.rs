@@ -193,6 +193,28 @@ impl CarrierStatus {
     /// bits set counts as film in, whatever the carrier kind nibble says. 0.2.12 hardware block after the
     /// film was loaded: `d000 0100` (bits set, kind nibble 0) [DATA].
     pub fn film_maybe_in_carrier(&self) -> bool { self.w[2] & 0xc000 != 0 || self.afc_film_loaded() }
+    /// Carrier block +8 high nibble (AFC film-position / film-state nibble). 0x2 -> 0x3 when the film is
+    /// inserted [DATA 0.2.11/0.2.12/0.2.13 runs]; 0x3 -> 0x5 after FRAME_EXECUTION 0x311b loaded the film
+    /// [DATA 0.2.13 run]. The meaning of 5 is UNKNOWN.
+    pub fn film_state_nibble(&self) -> u16 { self.w[4] >> 12 }
+    /// The firmware's prescan refusal test in root state 2 [CODE fw m0_3e9s0p 0x89130 (0x310c) and
+    /// m0_3e10s0p 0x892a0 (0x3112); same test in Gsgb_RcvCyRes_DTC_FRM / NXT_PRS / RES_PRS]:
+    /// refuse (reply status 1, root -> 1) if (DAT_0034d4e4 >> 28) == 1 and ((DAT_0034d4e8 >> 20) & 0xf) != 1.
+    /// DAT_0034d4e4/e8 are u32 at carrier block +4 / +8 (copy of the last carrier status, Gsgb_RcvCyInd_STS).
+    /// So: AFC carrier (type nibble 1) and block+9 high nibble != 1. Every block seen on the hardware runs has
+    /// block+9 high nibble 1 (`x210`), so this test was false in the 0.2.13 run [DATA].
+    pub fn fw_prescan_refusal_condition(&self) -> bool {
+        let d4e4 = ((self.w[2] as u32) << 16) | self.w[3] as u32;
+        let d4e8 = ((self.w[4] as u32) << 16) | self.w[5] as u32;
+        (d4e4 >> 28) == 1 && ((d4e8 >> 20) & 0xf) != 1
+    }
+    /// One-line diagnostic of the carrier block for the prescan: gmb root state is added by the caller.
+    pub fn prescan_diag(&self) -> String {
+        format!("carrier words [{}]; type nibble {}; block+6 high nibble {:x}; block+8 high nibble {:x}; block+9 high nibble {:x}; firmware prescan-refusal condition (AFC and block+9 high nibble != 1) {}",
+            self.w.iter().map(|x| format!("{x:04x}")).collect::<Vec<_>>().join(" "), self.kind(),
+            self.w[3] >> 12, self.film_state_nibble(), (self.w[4] >> 8) & 0xf,
+            if self.fw_prescan_refusal_condition() { "TRUE" } else { "false" })
+    }
     pub fn describe(&self) -> String {
         if self.all_zero() { return "all zero (carrier has not reported: CyMain sent no status yet)".into(); }
         let mut v = vec![format!("type {} = {}", self.kind(), self.kind_name())];
@@ -273,6 +295,24 @@ mod carrier_tests {
         assert!(c.ready() && c.kind() == 1 && c.version_known());
         assert!(CarrierStatus::decode(&[0u8; 0x1c]).unwrap().all_zero());
         assert!(carrier_message(0x14b4).is_some());
+    }
+    #[test]
+    fn fw_prescan_refusal_condition_on_hardware_blocks() {
+        let mk = |w: [u16; 8]| { let mut b = vec![]; for x in w { b.extend_from_slice(&x.to_be_bytes()); } CarrierStatus::decode(&b).unwrap() };
+        // 0.2.13 run: block after the film was inserted, and after 0x311b loaded it [DATA]
+        let ins = mk([0, 0, 0x1201, 0x1014, 0x3210, 0, 0xffff, 0x000e]);
+        let loaded = mk([0, 0, 0x1201, 0x1014, 0x5210, 0, 0xffff, 0x000e]);
+        assert!(!ins.fw_prescan_refusal_condition());
+        assert!(!loaded.fw_prescan_refusal_condition());
+        assert_eq!(ins.film_state_nibble(), 3);
+        assert_eq!(loaded.film_state_nibble(), 5);
+        // AFC with block+9 high nibble 0: the firmware refuses the prescan [CODE fw m0_3e9s0p]
+        let refused = mk([0, 0, 0x1201, 0x1014, 0x5200, 0, 0xffff, 0x000e]);
+        assert!(refused.fw_prescan_refusal_condition());
+        // not an AFC (type nibble 2): the test does not apply
+        let mfc = mk([0, 0, 0x2201, 0x1014, 0x5200, 0, 0xffff, 0x000e]);
+        assert!(!mfc.fw_prescan_refusal_condition());
+        assert!(loaded.prescan_diag().contains("block+8 high nibble 5"));
     }
 }
 

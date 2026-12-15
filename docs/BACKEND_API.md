@@ -157,3 +157,11 @@ before. No API change.
   which may differ from the configured frame count. The desktop already creates frame slots from `Event::Prescan`.
 - A scanner calibration request is reported as `Event::Warn` text starting with "The scanner reports that a calibration
   (white adjustment) is needed". Nothing is sent for it. `sp500-probe calibrate --allow-hw` runs it with the film out.
+
+## 12. 0.2.14: prescan refusal diagnostics
+
+- No bridge change. The commands sent to the scanner are unchanged from 0.2.13.
+- If the intake prescan is refused (reply status != 0, no frame), the error text now includes the refusal class
+  ("no 0xb129 followed" = explicit firmware refusal, "0xb129 followed" = request not handled), whether the firmware
+  carrier refusal condition is TRUE, and the gmb root state and carrier block. The log has `DIAG ...` lines after
+  0x711b, before the prescan and after a refusal.
