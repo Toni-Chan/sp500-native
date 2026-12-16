@@ -27,6 +27,8 @@ fn sent(c: &Ctl) -> Vec<u16> {
 }
 const ALL: &[(&str, u16)] = &[("PWRON", ec::PWRON), ("INITIALIZE", ec::INITIALIZE), ("POFFCHK", ec::POFFCHK), ("RUNNINGLOG", ec::RUNNINGLOG),
     ("CY_VERSION_TABLE(carrier power-on)", ec::CY_VERSION_TABLE), ("CY_AFC_FEED(135 feed lengths)", ec::CY_AFC_FEED),
+    ("CY_FILM_ADJUST(carrier manual film shift)", ec::CY_FILM_ADJUST), ("FRAME_DECISION", ec::FRAME_DECISION),
+    ("RTSCAN_COMPLETION", ec::RTSCAN_COMPLETION),
     ("FIRST_PRESCAN_EXECUTION", ec::FIRST_PRESCAN_EXECUTION), ("PRESCAN_EXECUTION", ec::PRESCAN_EXECUTION), ("FILMEJECT", ec::FILMEJECT),
     ("SCANNERCORRECT", ec::SCANNERCORRECT)];
 fn count(v: &[u16], e: u16) -> usize { v.iter().filter(|&&x| x == e).count() }
@@ -214,4 +216,70 @@ fn startup_optional_white_calibration_runs_when_empty_and_skips_when_film_presen
     assert!(rep2.steps.iter().any(|s| s.id == "CALIB" && s.outcome == Outcome::Skipped));
     assert_eq!(count(&sent(&c2), ec::SCANNERCORRECT), 0);
 }
+
+#[test]
+fn manual_first_frame_positioning_activates_on_auto_search_failure_and_sends_b440_keys() {
+    let mut m = MockScanner::app().with_upload_demo().with_frames_on_strip(2);
+    m.film_on_init = false;
+    m.film_insert_after_prompt = Some(std::time::Duration::from_millis(20));
+    m.fail_auto_frame_search = true;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "{}", rep.summary);
+    let mut cf = cfg();
+    cf.frames = 2;
+    c.configure(&cf).expect("configure");
+    c.await_film_insert(5_000, &mut |_| {}).expect("film insert");
+
+    let sh = scanflow::new_pipeline(2);
+    let align = scanflow::new_frame_align();
+    let align_op = align.clone();
+    // Simulate operator receiving FrameAlignRequired, sending micro & frame shifts, then confirming
+    let saw_align = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_rtscan = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_align_cb = saw_align.clone();
+    let saw_rtscan_cb = saw_rtscan.clone();
+    let mut op_spawned = false;
+
+    c.intake_prescan_with_align(&cf, &sh, Some(&align), &mut |ev| match ev {
+        scanflow::Event::FrameAlignRequired { auto_failed, .. } => {
+            assert!(auto_failed, "expected auto_failed=true when 0x311b returns status 1");
+            saw_align_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            if !op_spawned {
+                op_spawned = true;
+                let a = align_op.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    scanflow::align_send_key(&a, scanflow::FilmAdjustKey::FrameFwd);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    scanflow::align_send_key(&a, scanflow::FilmAdjustKey::MicroBack);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    scanflow::align_send_key(&a, scanflow::FilmAdjustKey::Stop);
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    scanflow::align_confirm(&a);
+                });
+            }
+        }
+        scanflow::Event::RtScan { frame } => {
+            assert_eq!((frame.w, frame.h), (121, 181));
+            saw_rtscan_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        _ => {}
+    })
+    .expect("intake prescan with manual first-frame positioning");
+
+    assert!(saw_align.load(std::sync::atomic::Ordering::SeqCst), "must enter manual first-frame align");
+    assert!(saw_rtscan.load(std::sync::atomic::Ordering::SeqCst), "must pull live 121x181 RTSCAN strips");
+    let v = sent(&c);
+    assert_eq!(count(&v, ec::CY_FILM_ADJUST), 3, "must send 3 CY_FILM_ADJUST 0xb440 commands: {v:?}");
+    assert_eq!(count(&v, ec::FRAME_DECISION), 1, "must lock with FRAME_DECISION 0x311d after confirm");
+    assert_eq!(count(&v, ec::RTSCAN_COMPLETION), 1, "must stop RTSCAN 0x310a before prescan");
+    assert_eq!(c.scanner.c.link.t.film_adjust_keys, vec![[0, 0, 2, 0], [0, 2, 0, 0], [1, 1, 1, 1]]);
+    assert!(sh.0.lock().unwrap().roll_base.is_some(), "whole-roll prescan must compute RollBaseDensity");
+}
+
 

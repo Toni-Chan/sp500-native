@@ -290,6 +290,10 @@ pub struct QuickScanConfig {
     pub frontier: crate::render::FrontierParams,
     /// 0.2.24: Roll EXIF metadata (camera, lens, film stock), incrementing roll ID, and roll folder naming.
     pub meta: RollMeta,
+    /// 0.3.3: Pause after `FRAME_EXECUTION 0x311b` in live `RTSCAN` manual first-frame positioning mode
+    /// (`0xb440 CY_FILM_ADJUST`) before locking with `FRAME_DECISION 0x311d`. When `false`, manual positioning
+    /// still activates automatically if `FRAME_EXECUTION 0x311b` fails to auto-detect frame 1.
+    pub manual_first_frame: bool,
 }
 impl QuickScanConfig {
     /// Target output directory for this roll: `out_dir/<roll_folder>` when `meta.use_roll_subfolder`
@@ -311,7 +315,8 @@ impl Default for QuickScanConfig {
                exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true,
                auto_lightexp: true, ir_scratch: packed::IrScratchStrength::Normal,
                frontier: crate::render::FrontierParams::default(),
-               meta: RollMeta::default() }
+               meta: RollMeta::default(),
+               manual_first_frame: false }
     }
 }
 
@@ -334,10 +339,149 @@ pub fn load_payload_file(text: &str) -> std::result::Result<HashMap<u16, Vec<u8>
     Ok(m)
 }
 
+/// Exact SP500 135AFC carrier manual film-positioning actions (`0xb440 CY_FILM_ADJUST`)
+/// [CODE LukeCtrl.dll 0x10001680..0x100018cb + ScanMain.exe 0x43d880 + CYA25.cbf 0xe2ce..0xe3ae].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilmAdjustKey {
+    /// Key 0 (`[0x02, 0, 0, 0]` -> motor `0x44`): minute forward micro-shift (single inching step).
+    MicroFwd,
+    /// Key 1 (`[0, 0x02, 0, 0]` -> motor `0x41`): minute reverse micro-shift (single inching step).
+    MicroBack,
+    /// Key 2 (`[0, 0, 0x02, 0]` -> motor `0x48`): frame-level forward shift.
+    FrameFwd,
+    /// Key 3 (`[0, 0, 0, 0x02]` -> motor `0x42`): frame-level reverse shift.
+    FrameBack,
+    /// `LukeCtrl::clearCarrierKey` (`[0, 0, 0, 0]`): release active key.
+    Release,
+    /// `LukeCtrl::filmStop` (`[1, 1, 1, 1]` -> motor `0x32`): immediate motor stop.
+    Stop,
+}
+
+impl FilmAdjustKey {
+    /// 4-byte key state payload placed at bytes `+4..+8` of the 8-byte `0xb440` EDB
+    /// (`[0x31, 0x01, 0x34, 0x01, k0, k1, k2, k3]`).
+    /// Value `0x02` executes one discrete step and auto-clears in `CYA25.cbf @0xe3a2`.
+    pub fn key_bytes(self) -> [u8; 4] {
+        match self {
+            Self::MicroFwd => [0x02, 0x00, 0x00, 0x00],
+            Self::MicroBack => [0x00, 0x02, 0x00, 0x00],
+            Self::FrameFwd => [0x00, 0x00, 0x02, 0x00],
+            Self::FrameBack => [0x00, 0x00, 0x00, 0x02],
+            Self::Release => [0x00, 0x00, 0x00, 0x00],
+            Self::Stop => [0x01, 0x01, 0x01, 0x01],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MicroFwd => "Micro Forward",
+            Self::MicroBack => "Micro Back",
+            Self::FrameFwd => "Frame Forward",
+            Self::FrameBack => "Frame Back",
+            Self::Release => "Release",
+            Self::Stop => "Stop",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "micro_fwd" | "micro-fwd" | "microfwd" | "right" | "fwd" => Some(Self::MicroFwd),
+            "micro_back" | "micro-back" | "microback" | "left" | "back" => Some(Self::MicroBack),
+            "frame_fwd" | "frame-fwd" | "framefwd" | "next" => Some(Self::FrameFwd),
+            "frame_back" | "frame-back" | "frameback" | "prev" => Some(Self::FrameBack),
+            "release" | "clear" => Some(Self::Release),
+            "stop" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded live strip frame from `GET_RTSCAN 0x3109` (`121 x 181 = 21,901 B` 8-bit greyscale
+/// negative density strip, padded to `21,904 B` on DTM) [DATA vmware.log].
+#[derive(Debug, Clone)]
+pub struct RtScanFrame {
+    pub w: usize,
+    pub h: usize,
+    pub luma: Vec<u8>,
+}
+
+impl RtScanFrame {
+    pub const DEFAULT_W: usize = 121;
+    pub const DEFAULT_H: usize = 181;
+    pub const DEFAULT_PIXELS: usize = Self::DEFAULT_W * Self::DEFAULT_H;
+
+    pub fn from_dtm_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() >= Self::DEFAULT_PIXELS {
+            Some(Self {
+                w: Self::DEFAULT_W,
+                h: Self::DEFAULT_H,
+                luma: bytes[..Self::DEFAULT_PIXELS].to_vec(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameAlignAction {
+    Shift(FilmAdjustKey),
+    MaskPress(bool),
+    Confirm,
+    Cancel,
+}
+
+#[derive(Debug, Default)]
+pub struct FrameAlignChannel {
+    pub active: bool,
+    pub queue: std::collections::VecDeque<FrameAlignAction>,
+    pub latest_frame: Option<RtScanFrame>,
+}
+
+pub type FrameAlignShared = Arc<(Mutex<FrameAlignChannel>, Condvar)>;
+
+pub fn new_frame_align() -> FrameAlignShared {
+    Arc::new((Mutex::new(FrameAlignChannel::default()), Condvar::new()))
+}
+
+pub fn align_send_key(al: &FrameAlignShared, key: FilmAdjustKey) {
+    let (m, cv) = &**al;
+    m.lock().unwrap().queue.push_back(FrameAlignAction::Shift(key));
+    cv.notify_all();
+}
+
+pub fn align_mask_press(al: &FrameAlignShared, press: bool) {
+    let (m, cv) = &**al;
+    m.lock().unwrap().queue.push_back(FrameAlignAction::MaskPress(press));
+    cv.notify_all();
+}
+
+pub fn align_confirm(al: &FrameAlignShared) {
+    let (m, cv) = &**al;
+    m.lock().unwrap().queue.push_back(FrameAlignAction::Confirm);
+    cv.notify_all();
+}
+
+pub fn align_cancel(al: &FrameAlignShared) {
+    let (m, cv) = &**al;
+    m.lock().unwrap().queue.push_back(FrameAlignAction::Cancel);
+    cv.notify_all();
+}
+
+pub fn align_latest_rtscan(al: &FrameAlignShared) -> Option<RtScanFrame> {
+    al.0.lock().unwrap().latest_frame.clone()
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     Step(String),
     Warn(String),
+    /// Manual first-frame positioning is active (`0xb440` + live `RTSCAN`), either because
+    /// `FRAME_EXECUTION 0x311b` could not auto-detect frame 1 (`auto_failed = true`) or the
+    /// operator requested manual alignment.
+    FrameAlignRequired { reason: String, auto_failed: bool },
+    /// Live 8-bit greyscale strip frame pulled from `GET_RTSCAN 0x3109` during film alignment.
+    RtScan { frame: RtScanFrame },
     /// Forward prescan finished for this frame (arrives in order 1..N).
     Prescan { frame: u32, img: Frame10 },
     PrescanDone { frames: u32 },
@@ -394,12 +538,14 @@ pub struct Pipeline {
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
     pub finished: bool,
+    /// Roll-level clear film-base density & channel slope ratios computed across all prescanned frames.
+    pub roll_base: Option<crate::render::RollBaseDensity>,
 }
 pub type Shared = Arc<(Mutex<Pipeline>, Condvar)>;
 
 pub fn new_pipeline(n: u32) -> Shared {
     let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None }).collect();
-    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false }), Condvar::new()))
+    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false, roll_base: None }), Condvar::new()))
 }
 
 /// Operator confirms a frame (Enter): it joins the fine-scan queue. Only possible once the whole
@@ -977,18 +1123,60 @@ impl<T: Transport> Scanner<T> {
         Ok(r)
     }
 
-    /// 0.2.16: exact verified Fujifilm S2 film-intake sequence (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycles 8-10)
+    /// 0.3.3: `CY_FILM_ADJUST 0xb440` (8 bytes) sent via `gmb_main (0x3201)` pass-through to
+    /// `CyMain (0x3401)`: `[0x31, 0x01, 0x34, 0x01, k0, k1, k2, k3]`
+    /// [CODE ScanMain::ScnEvsFilmAdjust 0x43d880 + LukeCtrl.dll 0x10001730 + CYA25.cbf 0xe2ce].
+    pub fn film_adjust(&mut self, key: FilmAdjustKey) -> Result<()> {
+        let kb = key.key_bytes();
+        let mut p = Vec::with_capacity(8);
+        p.extend_from_slice(&ids::oid::PC_SCANMAIN.to_be_bytes());
+        p.extend_from_slice(&ids::oid::CY_MAIN.to_be_bytes());
+        p.extend_from_slice(&kb);
+        self.c.log.note(format!(
+            "CY_FILM_ADJUST 0xb440 -> CyMain 0x3401: {} ({:02x} {:02x} {:02x} {:02x})",
+            key.label(), kb[0], kb[1], kb[2], kb[3]
+        ));
+        self.c.send(ids::oid::GMB_MAIN, ec::CY_FILM_ADJUST, p)
+    }
+
+    /// 0.3.3: `CY_FLM_PRS 0x340b` (8 bytes) mask press (`press=true`) / release (`press=false`)
+    /// [CODE ScanMain::ScnEvsMaskPrsRls 0x43d410].
+    pub fn mask_press(&mut self, press: bool) -> Result<Edb> {
+        let mut p = Vec::with_capacity(8);
+        p.extend_from_slice(&ids::oid::PC_SCANMAIN.to_be_bytes());
+        p.extend_from_slice(&ids::oid::CY_MAIN.to_be_bytes());
+        p.extend_from_slice(&(if press { 1u16 } else { 0u16 }).to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        self.c.log.note(format!("CY_FLM_PRS 0x340b -> CyMain 0x3401: press={press}"));
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_FLM_PRS, p, 15_000)?;
+        let st = rd32(&r.payload, 4);
+        self.c.log.note(format!("CY_FLM_PRS reply {:#06x} status {st}", r.ec));
+        if st != 0 { return Err(Error::Device(st)); }
+        Ok(r)
+    }
+
+    /// 0.2.16 / 0.3.3: exact verified Fujifilm S2 film-intake sequence (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycles 8-10)
     /// before `PRESCAN_EXECUTION 0x310c`:
     /// 1. `WRT_MODE 0x3130` (`mode = 1`, scan ready) if `cfg.s2_mode_init`
-    /// 2. If `cfg.rtscan_intake`: `RTSCAN_EXECUTION 0x3107` -> `FRAME_EXECUTION 0x311b` (draining `GET_RTSCAN 0x3109`
-    ///    strip chunks over DTM while loading) -> `FRAME_DECISION 0x311d` -> `RTSCAN_COMPLETION 0x310a` (always sent
-    ///    on exit to clear `Gsgb_FlgRealTimeScan`).
-    /// 3. Else: `FRAME_EXECUTION 0x311b` -> `FRAME_DECISION 0x311d`.
+    /// 2. `RTSCAN_EXECUTION 0x3107` -> `FRAME_EXECUTION 0x311b` (draining `GET_RTSCAN 0x3109` strip chunks over DTM)
+    /// 3. If `cfg.manual_first_frame` OR (`FRAME_EXECUTION 0x711b` returned non-zero status because frame 1 was not
+    ///    auto-detected), AND `align` is `Some`: enter interactive manual first-frame positioning (`0xb440` + live
+    ///    `GET_RTSCAN` 121x181 strip view) until the operator confirms (`FRAME_DECISION 0x311d`) or cancels.
+    /// 4. `FRAME_DECISION 0x311d` -> `RTSCAN_COMPLETION 0x310a` (always sent on exit to clear `Gsgb_FlgRealTimeScan`).
     pub fn intake_prepare_film(&mut self, cfg: &QuickScanConfig, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        self.intake_prepare_film_with_align(cfg, None, emit)
+    }
+
+    pub fn intake_prepare_film_with_align(
+        &mut self,
+        cfg: &QuickScanConfig,
+        align: Option<&FrameAlignShared>,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<()> {
         if cfg.s2_mode_init {
             let _ = self.wrt_mode(1)?;
         }
-        if !cfg.rtscan_intake {
+        if !cfg.rtscan_intake && !cfg.manual_first_frame {
             emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
             self.frame_execution()?;
             emit(Event::Step("FRAME_DECISION 0x311d: locking frame position before prescan".into()));
@@ -1013,7 +1201,6 @@ impl<T: Transport> Scanner<T> {
                 if std::time::Instant::now() > deadline {
                     return Err(Error::Timeout);
                 }
-                // Drain any waiting EDBs briefly (0x711b / 0xb105) before polling GET_RTSCAN
                 match self.c.recv_timeout(40) {
                     Ok(e) if e.ec == 0x711b => break e,
                     Ok(e) => self.c.inbox.push_back(e),
@@ -1023,20 +1210,103 @@ impl<T: Transport> Scanner<T> {
                 if let Some(i) = self.c.inbox.iter().position(|e| e.ec == 0x711b) {
                     break self.c.inbox.remove(i).unwrap();
                 }
-                if let Ok(Some(_)) = self.get_rtscan_and_pull() {
+                if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
                     rt_pulled += 1;
+                    if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes(&bytes)) {
+                        al.0.lock().unwrap().latest_frame = Some(frame.clone());
+                        emit(Event::RtScan { frame });
+                    }
                 }
             };
             let st = rd32(&fe_reply.payload, 4);
-            if st != 0 {
-                self.c.log.note(format!("FRAME_EXECUTION 0x711b status {st}: the film was not loaded into the frame-search state"));
-                return Err(Error::Device(st));
+            let auto_failed = st != 0;
+            if auto_failed {
+                self.c.log.note(format!("FRAME_EXECUTION 0x711b status {st}: scanner could not auto-find first frame"));
+                if align.is_none() {
+                    return Err(Error::Device(st));
+                }
+            } else {
+                self.c.log.note(format!("FRAME_EXECUTION reply 0x711b OK ({} bytes; drained {rt_pulled} RTSCAN strip chunk(s))", fe_reply.payload.len()));
             }
-            self.c.log.note(format!("FRAME_EXECUTION reply 0x711b OK ({} bytes; drained {rt_pulled} RTSCAN strip chunk(s))", fe_reply.payload.len()));
-            // One final GET_RTSCAN drain after 0x711b, matching S2 #140-#145
-            if let Ok(Some(_)) = self.get_rtscan_and_pull() { rt_pulled += 1; }
+            // Pull one live strip right after 0x711b (matching S2 #140-#145)
+            if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
+                rt_pulled += 1;
+                if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes(&bytes)) {
+                    al.0.lock().unwrap().latest_frame = Some(frame.clone());
+                    emit(Event::RtScan { frame });
+                }
+            }
             let d = self.prescan_state_diag("after FRAME_EXECUTION 0x711b");
             self.c.log.note(format!("{d} (total RTSCAN strips pulled: {rt_pulled})"));
+
+            // Interactive manual first-frame positioning loop (if auto-search failed OR operator requested manual align)
+            if let Some(al) = align {
+                if auto_failed || cfg.manual_first_frame {
+                    let reason = if auto_failed {
+                        format!("Scanner could not auto-detect Frame 1 (0x711b status {st}). Use arrow keys to position the first frame, then press Enter to confirm.")
+                    } else {
+                        "Manual first-frame alignment active. Use arrow keys (←/→ micro, Shift+←/→ frame) to align Frame 1, then press Enter to confirm.".into()
+                    };
+                    al.0.lock().unwrap().active = true;
+                    emit(Event::FrameAlignRequired { reason: reason.clone(), auto_failed });
+                    emit(Event::Step(format!("Manual first-frame positioning: {reason}")));
+                    let mut last_poll = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                    let mut confirmed = false;
+                    loop {
+                        let next_act = {
+                            let (m, cv) = &**al;
+                            let mut g = m.lock().unwrap();
+                            if g.queue.is_empty() {
+                                let (g2, _) = cv.wait_timeout(g, std::time::Duration::from_millis(90)).unwrap();
+                                g = g2;
+                            }
+                            g.queue.pop_front()
+                        };
+                        let mut shifted = false;
+                        match next_act {
+                            Some(FrameAlignAction::Shift(key)) => {
+                                let _ = self.film_adjust(key);
+                                shifted = true;
+                            }
+                            Some(FrameAlignAction::MaskPress(press)) => {
+                                let _ = self.mask_press(press);
+                                shifted = true;
+                            }
+                            Some(FrameAlignAction::Confirm) => {
+                                confirmed = true;
+                                break;
+                            }
+                            Some(FrameAlignAction::Cancel) => {
+                                let _ = self.film_adjust(FilmAdjustKey::Stop);
+                                break;
+                            }
+                            None => {}
+                        }
+                        // Drain unsolicited state indications without blocking
+                        while let Ok(e) = self.c.recv_timeout(5) {
+                            if e.ec == ec::IND_STATE { self.note_calibration(&e, emit); }
+                            else { self.c.inbox.push_back(e); }
+                        }
+                        if shifted || last_poll.elapsed() >= std::time::Duration::from_millis(180) {
+                            if shifted {
+                                std::thread::sleep(std::time::Duration::from_millis(80));
+                            }
+                            if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
+                                if let Some(frame) = RtScanFrame::from_dtm_bytes(&bytes) {
+                                    al.0.lock().unwrap().latest_frame = Some(frame.clone());
+                                    emit(Event::RtScan { frame });
+                                }
+                            }
+                            last_poll = std::time::Instant::now();
+                        }
+                    }
+                    al.0.lock().unwrap().active = false;
+                    if !confirmed {
+                        return Err(Error::Refused("First-frame alignment cancelled by operator".into()));
+                    }
+                }
+            }
+
             emit(Event::Step("FRAME_DECISION 0x311d: locking frame position before prescan".into()));
             self.frame_decision()?;
             Ok(())
@@ -1564,6 +1834,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         // the last frame actually found
         if got.len() < g.frames.len() { g.frames.truncate(got.len()); }
     }
+    let mut decoded_prescans: Vec<Frame10> = Vec::with_capacity(got.len());
     for (i, (_ind, pre)) in got.into_iter().enumerate() {
         let frame = i as u32 + 1;
         let sig = match pre.decode_frame() {
@@ -1573,6 +1844,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?})",
                     sig.lightexp.r, sig.lightexp.g, sig.lightexp.b, sig.p_min, sig.p_ave
                 ));
+                decoded_prescans.push(img.clone());
                 emit(Event::Prescan { frame, img });
                 Some(sig)
             }
@@ -1587,6 +1859,18 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         slot.state = FrameState::Prescanned;
         slot.prescan_sig = sig;
     }
+    // 0.3.3: Estimate roll-level clear film-base density & channel gamma balance (`CalculateBaseDensity`)
+    if cfg.film == FilmType::ColorNeg && !decoded_prescans.is_empty() {
+        let refs: Vec<&Frame10> = decoded_prescans.iter().collect();
+        if let Some(rb) = crate::render::RollBaseDensity::estimate_from_prescans(&refs, true, 1.08) {
+            s.c.log.note(format!(
+                "Roll BaseDensity (CalculateBaseDensity, {} frame(s)): base_dippa=[{:.1}, {:.1}, {:.1}] slope_ratio=[{:.3}, {:.3}, {:.3}]",
+                refs.len(), rb.base_dippa[0], rb.base_dippa[1], rb.base_dippa[2],
+                rb.slope_ratio[0], rb.slope_ratio[1], rb.slope_ratio[2]
+            ));
+            sh.0.lock().unwrap().roll_base = Some(rb);
+        }
+    }
     if found == 0 { emit(Event::Warn("No prescan frame was received".into())); }
     else if found != cfg.frames { emit(Event::Step(format!("{found} frame(s) found on the roll (the configured frame count was {})", cfg.frames))); }
     if s.calib_requested {
@@ -1598,6 +1882,17 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
 /// The prescan part of [`prescan_roll`] for a scanner that `controller::ScannerController::prepare`
 /// already powered on, carrier-initialised and initialised: readiness gate, then frames 1..N forward.
 pub fn prescan_roll_after_init<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<()> {
+    prescan_roll_after_init_with_align(s, cfg, sh, None, emit)
+}
+
+/// Like [`prescan_roll_after_init`], with optional interactive manual first-frame positioning channel (`0xb440` + live `RTSCAN`).
+pub fn prescan_roll_after_init_with_align<T: Transport>(
+    s: &mut Scanner<T>,
+    cfg: &QuickScanConfig,
+    sh: &Shared,
+    align: Option<&FrameAlignShared>,
+    emit: &mut dyn FnMut(Event),
+) -> Result<()> {
     emit(Event::Step(format!("Quick scan: {} / {} / {} -> {}", cfg.carrier.label(), cfg.film.label(), cfg.format.label(), cfg.out_dir.display())));
     emit(Event::Step(format!("Waiting for the scanner to report carrier / film (up to {} s)", (cfg.settle_ms + cfg.film_wait_ms) / 1000)));
     let rd = s.prescan_preflight(cfg)?;
@@ -1610,9 +1905,8 @@ pub fn prescan_roll_after_init<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScan
         else { emit(Event::Step(c.describe())); }
         s.calib_level = Some(c.level()); s.calib_last = Some(c);
     }
-    // 0.2.16: verified Fujifilm S2 intake sequence (WRT_MODE -> RTSCAN -> FRAME_EXECUTION + GET_RTSCAN ->
-    // FRAME_DECISION -> RTSCAN_COMPLETION) before PRESCAN_EXECUTION [DATA vmware.log Cycles 8-10].
-    s.intake_prepare_film(cfg, emit)?;
+    // 0.2.16 / 0.3.3: verified Fujifilm S2 intake sequence + interactive manual first-frame positioning
+    s.intake_prepare_film_with_align(cfg, align, emit)?;
     if cfg.exp_intake_first_prescan { s.exp_intake_eject_mode()?; }
     let found = whole_roll_pass(s, cfg, sh, emit)?;
     let (m, cv) = &**sh;
@@ -1693,7 +1987,8 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } });
                     let mut frame_cfg = cfg.clone();
                     if let Some(fp) = slot_frontier { frame_cfg.frontier = fp; }
-                    let mut paths = export::write_frame(&f, &frame_cfg, &stem, &pi, frame, adjust).map_err(Error::Io)?;
+                    let roll_base = m.lock().unwrap().roll_base;
+                    let mut paths = export::write_frame_with_base(&f, &frame_cfg, &stem, &pi, frame, adjust, roll_base).map_err(Error::Io)?;
                     if cfg.also_raw && blk.finescan_ccd.is_some() {
                         let raw_bin = stem.with_extension("bin");
                         std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;

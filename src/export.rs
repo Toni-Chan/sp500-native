@@ -3,7 +3,7 @@
 //! Written straight to the roll's chosen goal folder; no temp job folder, no print job.
 use crate::exif::{inject_jpeg_exif, ExifInfo};
 use crate::packed::{Frame10, PackInfo};
-use crate::render::{Adjust, FrontierParams, MonotoneMode, Renderer, SimplePositive};
+use crate::render::{Adjust, FrontierParams, MonotoneMode, Renderer, RollBaseDensity, SimplePositive};
 use crate::scanflow::{FilmType, Format, QuickScanConfig};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,16 @@ pub fn renderer_for(film: FilmType, adjust: Adjust) -> SimplePositive {
     renderer_for_with_frontier(film, adjust, FrontierParams::default())
 }
 
-pub fn renderer_for_with_frontier(film: FilmType, adjust: Adjust, mut frontier: FrontierParams) -> SimplePositive {
+pub fn renderer_for_with_frontier(film: FilmType, adjust: Adjust, frontier: FrontierParams) -> SimplePositive {
+    renderer_for_with_base(film, adjust, frontier, None)
+}
+
+pub fn renderer_for_with_base(
+    film: FilmType,
+    adjust: Adjust,
+    mut frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+) -> SimplePositive {
     let base = match film {
         FilmType::ColorPos => {
             if frontier.film_channel == crate::render::FilmChannel::Fuji {
@@ -31,7 +40,7 @@ pub fn renderer_for_with_frontier(film: FilmType, adjust: Adjust, mut frontier: 
         }
         FilmType::ColorNeg => SimplePositive::for_negative(),
     };
-    base.with_adjust(adjust).with_frontier(frontier)
+    base.with_adjust(adjust).with_frontier(frontier).with_roll_base(roll_base)
 }
 
 pub fn to8(px16: &[u16]) -> Vec<u8> { px16.iter().map(|&v| (v >> 8) as u8).collect() }
@@ -85,7 +94,19 @@ fn json_esc(s: &str) -> String {
 /// `frame` is the original frame number on the roll (1-based), whatever the scan order was.
 /// Returns the paths written (image first).
 pub fn write_frame(f: &Frame10, cfg: &QuickScanConfig, stem: &Path, pi: &PackInfo, frame: u32, adjust: Adjust) -> Result<Vec<PathBuf>, String> {
-    let r = renderer_for_with_frontier(cfg.film, adjust, cfg.frontier);
+    write_frame_with_base(f, cfg, stem, pi, frame, adjust, None)
+}
+
+pub fn write_frame_with_base(
+    f: &Frame10,
+    cfg: &QuickScanConfig,
+    stem: &Path,
+    pi: &PackInfo,
+    frame: u32,
+    adjust: Adjust,
+    roll_base: Option<RollBaseDensity>,
+) -> Result<Vec<PathBuf>, String> {
+    let r = renderer_for_with_base(cfg.film, adjust, cfg.frontier, roll_base);
     let (out_w, out_h, px) = r.render_with_dims(f);
     let date = local_date();
     let dt = local_exif_datetime();

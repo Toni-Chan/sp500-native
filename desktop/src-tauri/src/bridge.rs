@@ -12,7 +12,7 @@ use sp500_core::handshake::{Outcome, ProbeOptions, StepResult};
 use sp500_core::idfile::IdFile;
 use sp500_core::nn::Stage;
 use sp500_core::packed::Frame10;
-use sp500_core::render::{Adjust, FrontierParams};
+use sp500_core::render::{Adjust, FrontierParams, RollBaseDensity};
 use sp500_core::safety::Policy;
 use sp500_core::scanflow::{
     self, Carrier, Event, FilmType, Format, FrameState, PrescanKind, QuickScanConfig, Readiness,
@@ -43,6 +43,7 @@ pub enum MockScenario {
     ResumedSession,
     LoaderStage,
     CarrierLinkError,
+    ManualFrameAlign,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +62,7 @@ pub enum RollStageDto {
     Preparing,
     WaitingForFilm,
     FilmIn,
+    AligningFrame,
     Prescanning,
     Adjusting,
     Complete,
@@ -130,6 +132,8 @@ pub struct ConfigDto {
     pub ir_scratch: String,
     #[serde(default = "default_true")]
     pub auto_lightexp: bool,
+    #[serde(default)]
+    pub manual_first_frame: bool,
 }
 
 fn default_true() -> bool { true }
@@ -269,6 +273,9 @@ pub struct SnapshotDto {
     pub phase: Phase,
     pub roll_stage: RollStageDto,
     pub insert_prompt: Option<String>,
+    pub align_prompt: Option<String>,
+    pub align_auto_failed: bool,
+    pub roll_base_estimated: bool,
     pub prescan_resolution: Option<String>,
     pub last_roll_summary: Option<RollCompleteDto>,
     pub status: String,
@@ -322,6 +329,9 @@ pub struct BridgeInner {
     pub phase: Phase,
     pub roll_stage: RollStageDto,
     pub insert_prompt: Option<String>,
+    pub align_prompt: Option<String>,
+    pub align_auto_failed: bool,
+    pub roll_base: Option<RollBaseDensity>,
     pub last_roll_summary: Option<RollCompleteDto>,
     pub status: String,
     pub status_kind: StatusKind,
@@ -347,6 +357,8 @@ pub struct AppState {
     pub inner: Arc<Mutex<BridgeInner>>,
     /// 0.2.12: operator confirmation that the film is in (used while waiting for film).
     pub film_confirm: Arc<sp500_core::controller::FilmConfirm>,
+    /// 0.3.3: interactive manual first-frame positioning channel (`0xb440` + live `RTSCAN`).
+    pub frame_align: scanflow::FrameAlignShared,
 }
 
 fn log_dir() -> PathBuf {
@@ -515,6 +527,9 @@ impl AppState {
             phase: Phase::Idle,
             roll_stage: RollStageDto::Idle,
             insert_prompt: None,
+            align_prompt: None,
+            align_auto_failed: false,
+            roll_base: None,
             last_roll_summary: None,
             status: "Ready to connect".into(),
             status_kind: StatusKind::Info,
@@ -539,6 +554,7 @@ impl AppState {
             log,
             inner: Arc::new(Mutex::new(inner)),
             film_confirm: Arc::new(Default::default()),
+            frame_align: scanflow::new_frame_align(),
         }
     }
 
@@ -583,6 +599,7 @@ impl AppState {
             use_roll_subfolder: g.cfg.meta.use_roll_subfolder,
             ir_scratch: g.cfg.ir_scratch.label().to_ascii_lowercase(),
             auto_lightexp: g.cfg.auto_lightexp,
+            manual_first_frame: g.cfg.manual_first_frame,
         };
 
         // IMPORTANT: Never lock `g.shared` (sh.0) here!
@@ -648,6 +665,9 @@ impl AppState {
             phase: g.phase,
             roll_stage: g.roll_stage,
             insert_prompt: g.insert_prompt.clone(),
+            align_prompt: g.align_prompt.clone(),
+            align_auto_failed: g.align_auto_failed,
+            roll_base_estimated: g.roll_base.is_some(),
             prescan_resolution,
             last_roll_summary: g.last_roll_summary.clone(),
             status: g.status.clone(),
@@ -791,11 +811,13 @@ impl AppState {
         let log = self.log.clone();
         let inner = self.inner.clone();
         let film_confirm = self.film_confirm.clone();
+        let frame_align = self.frame_align.clone();
         let state_for_auto = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
             film_confirm: film_confirm.clone(),
+            frame_align: frame_align.clone(),
         };
 
         *dev.lock().unwrap() = None;
@@ -827,6 +849,15 @@ impl AppState {
                                 .with_upload_demo()
                                 .with_fine_delay(mock_fine_ms);
                             m.carrier_link_error = true;
+                            m
+                        }
+                        MockScenario::ManualFrameAlign => {
+                            let mut m = mock::MockScanner::app()
+                                .with_upload_demo()
+                                .with_fine_delay(mock_fine_ms);
+                            m.film_on_init = false;
+                            m.film_insert_after_prompt = Some(std::time::Duration::from_millis(1200));
+                            m.fail_auto_frame_search = true;
                             m
                         }
                     };
@@ -1043,11 +1074,25 @@ impl AppState {
         let log = self.log.clone();
         let inner = self.inner.clone();
         let film_confirm = self.film_confirm.clone();
+        let frame_align = self.frame_align.clone();
+        {
+            let mut al = frame_align.0.lock().unwrap();
+            al.active = false;
+            al.queue.clear();
+            al.latest_frame = None;
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.align_prompt = None;
+            g.align_auto_failed = false;
+            g.roll_base = None;
+        }
         let state_ref = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
             film_confirm: film_confirm.clone(),
+            frame_align: frame_align.clone(),
         };
 
         std::thread::spawn(move || {
@@ -1065,6 +1110,7 @@ impl AppState {
                     s.scanner.c.policy.allow_hw = allow;
                     let mut handle_event = |e: Event| {
                         let mut frame_ready: Option<u32> = None;
+                        let mut rtscan_ready = false;
                         let mut auto_demo_frames: Option<u32> = None;
                         let mut roll_complete_ev: Option<RollCompleteDto> = None;
                         {
@@ -1079,10 +1125,22 @@ impl AppState {
                                     g.status = format!("Warning: {msg}");
                                     g.status_kind = StatusKind::Warn;
                                 }
+                                Event::FrameAlignRequired { reason, auto_failed } => {
+                                    g.insert_prompt = None;
+                                    g.roll_stage = RollStageDto::AligningFrame;
+                                    g.align_prompt = Some(reason.clone());
+                                    g.align_auto_failed = auto_failed;
+                                    g.status = reason;
+                                    g.status_kind = if auto_failed { StatusKind::Warn } else { StatusKind::Info };
+                                }
+                                Event::RtScan { .. } => {
+                                    rtscan_ready = true;
+                                }
                                 Event::Prescan { frame, img } => {
                                     g.insert_prompt = None;
+                                    g.align_prompt = None;
+                                    g.align_auto_failed = false;
                                     g.roll_stage = RollStageDto::Prescanning;
-                                    let img = img.crop_135_prescan_active();
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.img = Some(img);
                                         slot.state = FrameState::Prescanned;
@@ -1099,16 +1157,26 @@ impl AppState {
                                         });
                                         g.frames.sort_by_key(|s| s.frame);
                                     }
+                                    if g.cfg.film == FilmType::ColorNeg {
+                                        let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, 1.08);
+                                    }
                                     frame_ready = Some(frame);
                                 }
                                 Event::PrescanDone { frames } => {
                                     g.insert_prompt = None;
+                                    g.align_prompt = None;
+                                    g.align_auto_failed = false;
                                     g.phase = Phase::Adjusting;
                                     g.roll_stage = RollStageDto::Adjusting;
                                     for slot in &mut g.frames {
                                         if slot.state == FrameState::Pending {
                                             slot.state = FrameState::Prescanned;
                                         }
+                                    }
+                                    if g.cfg.film == FilmType::ColorNeg {
+                                        let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, 1.08);
                                     }
                                     let found = if g.frames.is_empty() {
                                         frames as usize
@@ -1246,6 +1314,10 @@ impl AppState {
                                 }
                             }
                         }
+                        if rtscan_ready {
+                            let _ = app.emit("sp500:rtscan-frame", true);
+                            return;
+                        }
                         if let Some(f) = frame_ready {
                             let _ = app.emit("sp500:prescan-frame", f);
                         }
@@ -1301,7 +1373,7 @@ impl AppState {
                         if s.roll_stage != RollStage::FilmIn && s.roll_stage != RollStage::IntakePrescanned {
                             let inner2 = inner.clone();
                             let app2 = app.clone();
-                            let st2 = Self { dev: dev.clone(), log: log.clone(), inner: inner.clone(), film_confirm: film_confirm.clone() };
+                            let st2 = Self { dev: dev.clone(), log: log.clone(), inner: inner.clone(), film_confirm: film_confirm.clone(), frame_align: frame_align.clone() };
                             s.film_confirm = film_confirm.clone();
                             let fi = s.await_film_insert(insert_timeout_ms, &mut |m| {
                                 let mut g = inner2.lock().unwrap();
@@ -1322,7 +1394,7 @@ impl AppState {
                             }
                             state_ref.emit_snapshot(&app);
                         }
-                        if s.roll_stage == RollStage::IntakePrescanned { Ok(()) } else { s.intake_prescan(&cfg, &sh, &mut handle_event) }
+                        if s.roll_stage == RollStage::IntakePrescanned { Ok(()) } else { s.intake_prescan_with_align(&cfg, &sh, Some(&frame_align), &mut handle_event) }
                     })();
                     // Pull fresh telemetry (Unit ID file uploaded during INITIALIZE + carrier state)
                     {
@@ -1390,11 +1462,13 @@ impl AppState {
         let log = self.log.clone();
         let inner = self.inner.clone();
         let film_confirm = self.film_confirm.clone();
+        let frame_align = self.frame_align.clone();
         let state_ref = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
             film_confirm: film_confirm.clone(),
+            frame_align,
         };
 
         std::thread::spawn(move || {
@@ -1513,11 +1587,13 @@ impl AppState {
         let log = self.log.clone();
         let inner = self.inner.clone();
         let film_confirm = self.film_confirm.clone();
+        let frame_align = self.frame_align.clone();
         let state_ref = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
             film_confirm,
+            frame_align,
         };
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
@@ -1586,11 +1662,13 @@ impl AppState {
         let log = self.log.clone();
         let inner = self.inner.clone();
         let film_confirm = self.film_confirm.clone();
+        let frame_align = self.frame_align.clone();
         let state_ref = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
             film_confirm,
+            frame_align,
         };
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
@@ -1643,11 +1721,13 @@ impl AppState {
         let log = self.log.clone();
         let inner = self.inner.clone();
         let film_confirm = self.film_confirm.clone();
+        let frame_align = self.frame_align.clone();
         let state_ref = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
             film_confirm: film_confirm.clone(),
+            frame_align,
         };
 
         std::thread::spawn(move || {
@@ -1732,6 +1812,7 @@ mod tests {
                 log: log.clone(),
                 inner: inner.clone(),
                 film_confirm: Arc::new(Default::default()),
+                frame_align: scanflow::new_frame_align(),
             };
             let mut emit = |e: Event| {
                 {

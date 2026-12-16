@@ -18,9 +18,9 @@ use sp500_core::export;
 use sp500_core::packed::Frame10;
 use sp500_core::render::{
     Adjust, ExposureCorrection, FilmChannel, FrontierParams, HypertoneLevel, MonotoneMode,
-    Orientation, Renderer, SceneMode, TonePreset,
+    Orientation, Renderer, RollBaseDensity, SceneMode, TonePreset,
 };
-use sp500_core::scanflow::FilmType;
+use sp500_core::scanflow::{FilmType, RtScanFrame};
 
 pub const HEADER_BYTES: usize = 24;
 pub const HIST_BYTES: usize = 4 * 256 * 4;
@@ -150,6 +150,19 @@ pub fn render_binary_with_frontier(
     frontier: FrontierParams,
     neutral: bool,
 ) -> Vec<u8> {
+    render_binary_with_base(frame, film, adjust, frontier, None, neutral)
+}
+
+/// Render a 10-bit prescan frame with optional roll-level `RollBaseDensity` auto-correction
+/// (`CalculateBaseDensity`) so preview color & contrast match the final output 1:1.
+pub fn render_binary_with_base(
+    frame: &Frame10,
+    film: FilmType,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    neutral: bool,
+) -> Vec<u8> {
     let active = frame.crop_135_prescan_active();
     let (eff_adj, eff_fp) = if neutral {
         let mut base = FrontierParams::default();
@@ -159,7 +172,7 @@ pub fn render_binary_with_frontier(
     } else {
         (adjust, frontier)
     };
-    let r = export::renderer_for_with_frontier(film, eff_adj, eff_fp);
+    let r = export::renderer_for_with_base(film, eff_adj, eff_fp, roll_base);
     let (out_w, out_h, px16) = r.render_with_dims(&active);
     let is_bw = film == FilmType::BwNeg || matches!(r.frontier.monotone, MonotoneMode::Bw);
 
@@ -220,6 +233,51 @@ pub fn render_binary_with_frontier(
     out
 }
 
+/// Encode a live `121 x 181` `GET_RTSCAN 0x3109` greyscale film strip into a tiny binary RGBA8 buffer
+/// (`[w: u32 LE][h: u32 LE][RGBA8 pixels]`) for instant canvas drawing during manual first-frame positioning.
+/// Auto-stretches interior film contrast so inter-frame gaps and exposed image edges stand out clearly.
+pub fn render_rtscan_binary(frame: &RtScanFrame) -> Vec<u8> {
+    let n = frame.w * frame.h;
+    let mut out = Vec::with_capacity(8 + n * 4);
+    out.extend_from_slice(&(frame.w as u32).to_le_bytes());
+    out.extend_from_slice(&(frame.h as u32).to_le_bytes());
+    // Compute 2nd..98th percentile inside the film track (excluding outer 12px metal mask) for crisp live view
+    let mut hist = [0u32; 256];
+    let mut total = 0u32;
+    let x0 = (frame.w / 10).min(12);
+    let x1 = frame.w.saturating_sub(x0);
+    for y in 0..frame.h {
+        let row = y * frame.w;
+        for x in x0..x1 {
+            let v = frame.luma[row + x];
+            hist[v as usize] += 1;
+            total += 1;
+        }
+    }
+    let pct = |p: f32| -> u8 {
+        if total == 0 { return 0; }
+        let target = (total as f32 * p) as u32;
+        let mut acc = 0u32;
+        for (i, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc >= target { return i as u8; }
+        }
+        255
+    };
+    let lo = pct(0.02) as f32;
+    let hi = (pct(0.98) as f32).max(lo + 16.0);
+    let inv = 255.0 / (hi - lo);
+    for &v in &frame.luma[..n] {
+        // Higher negative density in RTSCAN = brighter positive scene tone
+        let g = ((v as f32 - lo) * inv).clamp(0.0, 255.0).round() as u8;
+        out.push(g);
+        out.push(g);
+        out.push(g);
+        out.push(255);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,8 +324,8 @@ mod tests {
     fn prescan_241x384_is_cropped_to_active_35mm_frame_for_preview() {
         let f = MockScanner::synthetic_negative(241, 384, 1);
         let buf = render_binary(&f, FilmType::ColorNeg, Adjust::default(), false);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 224);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 332);
-        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 224 * 332 * 4);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 218);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 326);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 218 * 326 * 4);
     }
 }

@@ -31,10 +31,18 @@ pub struct Frame10 { pub w: usize, pub h: usize, pub rgb: Vec<u16>, pub ir: Opti
 
 impl Frame10 {
     /// Active 35mm image window inside a raw SP500 135 full-gate prescan (`241 x 384`):
-    /// excludes the opaque metal carrier mask (left 0..7, right 232..240, top 0..23, bottom 356..383)
+    /// excludes the opaque metal carrier mask (left 0..10, right 229..240, top 0..27, bottom 354..383)
     /// and top/bottom carrier notches measured across real SP500 hardware prescans [DATA].
-    /// Result `224 x 332` (aspect `1 : 1.482`) matches the `1751 x 2599` / `3502 x 5198` (`1 : 1.484`) fine scan.
-    pub const PRESCAN_135_ACTIVE_RECT: (usize, usize, usize, usize) = (8, 24, 224, 332);
+    /// Result `218 x 326` (aspect `1 : 1.495`) matches the `1751 x 2599` / `3502 x 5198` (`1 : 1.484`) fine scan
+    /// cleanly even with +/-3 px carrier alignment tolerance.
+    pub const PRESCAN_135_ACTIVE_RECT: (usize, usize, usize, usize) = (11, 28, 218, 326);
+
+    /// True if this frame has the raw uncropped SP500 135 full-gate prescan geometry (`241 x 384`).
+    pub fn is_raw_135_prescan(&self) -> bool {
+        self.w == crate::payload::prescan::DEFAULT_WIDTH
+            && self.h == crate::payload::prescan::DEFAULT_HEIGHT
+            && self.rgb.len() >= self.w * self.h * 3
+    }
 
     /// Crop a sub-rectangle `(x0, y0, cw, ch)` cleanly from this frame (clamped to bounds).
     pub fn crop(&self, x0: usize, y0: usize, cw: usize, ch: usize) -> Frame10 {
@@ -709,7 +717,7 @@ mod tests {
             }
         }
         let cropped = f.crop_135_prescan_active();
-        assert_eq!((cropped.w, cropped.h), (224, 332));
+        assert_eq!((cropped.w, cropped.h), (218, 326));
         // Zero carrier-mask 1023 pixels remain anywhere inside the cropped active 35mm window
         assert!(cropped.rgb.iter().all(|&v| v < 1000));
     }

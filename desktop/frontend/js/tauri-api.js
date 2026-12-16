@@ -64,6 +64,20 @@ export function parseFrameBinary(raw) {
   };
 }
 
+export function parseRtScanBinary(raw) {
+  const buf = raw instanceof ArrayBuffer
+    ? raw
+    : raw?.buffer instanceof ArrayBuffer
+      ? raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)
+      : new Uint8Array(raw).buffer;
+  const dv = new DataView(buf);
+  const width = dv.getUint32(0, true);
+  const height = dv.getUint32(4, true);
+  const pixelBytes = new Uint8ClampedArray(buf, 8, width * height * 4);
+  const imageData = new ImageData(new Uint8ClampedArray(pixelBytes), width, height);
+  return { width, height, imageData };
+}
+
 export const api = {
   getSnapshot: () => invoke("get_snapshot"),
   updateConfig: (cfg) => invoke("update_config", { cfg }),
@@ -71,6 +85,13 @@ export const api = {
   disconnect: () => invoke("disconnect_scanner"),
   prepareScanner: (watchMs = 0) => invoke("prepare_scanner", { watchMs }),
   startRoll: () => invoke("start_roll"),
+  shiftFilm: (key) => invoke("shift_film", { key }),
+  confirmFirstFrame: () => invoke("confirm_first_frame"),
+  cancelFirstFrame: () => invoke("cancel_first_frame"),
+  getRtScanFrame: async () => {
+    const raw = await invoke("get_rtscan_buffer");
+    return parseRtScanBinary(raw);
+  },
   cancelRoll: () => invoke("cancel_roll"),
   ejectFilm: () => invoke("eject_film"),
   calibrateScanner: () => invoke("calibrate_scanner"),

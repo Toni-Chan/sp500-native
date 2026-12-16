@@ -441,6 +441,133 @@ pub trait Renderer {
     fn name(&self) -> String;
 }
 
+/// Roll-level clear film-base density and channel gamma balance, mirroring Frontier
+/// `ScanMain::CalculateBaseDensity` (`0x45c180` / `0x45c410`, 1.0% clear-base percentile across
+/// the roll) + `FdiaSetup` `BLSL` film-stock slope balance [CODE].
+///
+/// On color negative film, every frame on the roll shares the same physical orange mask + LED
+/// clear base at fixed prescan exposure. Anchoring prescan rendering to `RollBaseDensity` prevents
+/// per-frame color-dominant scenes (e.g. green foliage or blue sky) from mis-stretching individual
+/// RGB channels and causing dark or off-color previews.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RollBaseDensity {
+    /// Clear film-base density in `DippA` space `(R, G, B)` at fixed prescan LED exposure.
+    pub base_dippa: [f32; 3],
+    /// Roll-wide relative channel contrast slope `(R, G, B)` normalized to mean = 1.0 (clamped `0.90..=1.10`).
+    pub slope_ratio: [f32; 3],
+    /// True when `base_dippa` was estimated from fixed-exposure prescans (anchoring prescan frames directly);
+    /// false when derived from `FineKoryo`-compensated fine scans (where only `slope_ratio` applies).
+    pub anchor_prescan_base: bool,
+}
+
+impl RollBaseDensity {
+    /// Estimate roll clear film-base density and channel slope ratios from one or more prescan frames
+    /// (raw `241 x 384` full-gate frames or already-cropped frames) [CODE `CalculateBaseDensity`].
+    pub fn estimate_from_prescans(frames: &[&Frame10], nega_profile: bool, color_boost: f32) -> Option<Self> {
+        if frames.is_empty() {
+            return None;
+        }
+        let mut hists_interior = [[0.0f64; 2048]; 3];
+        let mut tot_interior = 0.0f64;
+        let mut hists_gap = [[0.0f64; 2048]; 3];
+        let mut tot_gap = 0.0f64;
+
+        for &raw in frames {
+            if raw.w < 16 || raw.h < 16 || raw.rgb.len() < raw.w * raw.h * 3 {
+                continue;
+            }
+            // If this is a raw 241x384 SP500 full-gate prescan, sample the clear inter-frame film-base
+            // strip just outside the top/bottom active gate (excluding the center black notch & white rails).
+            if raw.is_raw_135_prescan() {
+                for y in (10..19).chain(364..374) {
+                    let row = y * raw.w;
+                    for x in 24..216 {
+                        let i = (row + x) * 3;
+                        let r0 = (raw.rgb[i] & 0x3ff) as f32;
+                        let g0 = (raw.rgb[i + 1] & 0x3ff) as f32;
+                        let b0 = (raw.rgb[i + 2] & 0x3ff) as f32;
+                        // Clear unexposed C-41 film base sits roughly in 40..420 raw 10-bit codes;
+                        // reject black carrier notches (< 28) and bright white carrier mask (> 460).
+                        if r0 < 28.0 || g0 < 28.0 || b0 < 28.0 || r0 > 460.0 || g0 > 460.0 || b0 > 460.0 {
+                            continue;
+                        }
+                        let dp = input_dippa(r0, g0, b0, nega_profile, color_boost);
+                        for c in 0..3 {
+                            let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
+                            hists_gap[c][bin] += 1.0;
+                        }
+                        tot_gap += 1.0;
+                    }
+                }
+            }
+
+            let active = raw.crop_135_prescan_active();
+            let bx = (active.w / 25).max(1);
+            let by = (active.h / 25).max(1);
+            let step = ((active.w.max(active.h) / 180).max(1)).min(4);
+            for y in (by..active.h.saturating_sub(by)).step_by(step) {
+                let row = y * active.w;
+                for x in (bx..active.w.saturating_sub(bx)).step_by(step) {
+                    let i = (row + x) * 3;
+                    let r0 = (active.rgb[i] & 0x3ff) as f32;
+                    let g0 = (active.rgb[i + 1] & 0x3ff) as f32;
+                    let b0 = (active.rgb[i + 2] & 0x3ff) as f32;
+                    if (r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
+                        || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
+                        || r0 > 960.0
+                        || g0 > 960.0
+                        || b0 > 960.0
+                    {
+                        continue;
+                    }
+                    let dp = input_dippa(r0, g0, b0, nega_profile, color_boost);
+                    for c in 0..3 {
+                        let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
+                        hists_interior[c][bin] += 1.0;
+                    }
+                    tot_interior += 1.0;
+                }
+            }
+        }
+
+        if tot_interior < 64.0 {
+            return None;
+        }
+
+        let mut base_dippa = [0.0f32; 3];
+        let mut span = [1.0f32; 3];
+        for c in 0..3 {
+            let p_int_lo = percentile_hist_f64(&hists_interior[c], tot_interior, 0.8);
+            let p_int_hi = percentile_hist_f64(&hists_interior[c], tot_interior, 98.5);
+            // Frontier `CalculateBaseDensity`: 1.0% clear-base floor in inter-frame strip when available,
+            // blended conservatively with the roll-wide dark floor so base is never above true shadows.
+            base_dippa[c] = if tot_gap >= 120.0 {
+                let p_gap = percentile_hist_f64(&hists_gap[c], tot_gap, 10.0);
+                p_gap.min(p_int_lo + 12.0).max(p_int_lo - 40.0)
+            } else {
+                p_int_lo
+            };
+            span[c] = (p_int_hi - base_dippa[c]).max(30.0);
+        }
+
+        let avg_span = (span[0] + span[1] + span[2]) / 3.0;
+        let mut slope_ratio = [1.0f32; 3];
+        if avg_span > 35.0 {
+            for c in 0..3 {
+                // Blend 50% toward roll-wide measured channel slope, tightly clamped to +/-8%
+                let raw_r = (span[c] / avg_span).clamp(0.84, 1.16);
+                slope_ratio[c] = (1.0 + 0.50 * (raw_r - 1.0)).clamp(0.92, 1.08);
+            }
+        }
+
+        Some(Self {
+            base_dippa,
+            slope_ratio,
+            anchor_prescan_base: true,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SimplePositive {
     pub invert: bool,
@@ -448,10 +575,10 @@ pub struct SimplePositive {
     pub hi_pct: f32,
     pub gamma: f32,
     pub adjust: Adjust,
-    /// Effective density span (decades) for negative density -> linear print light conversion.
+    /// Effective Hurter-Driffield photographic paper contrast steepness (`k`, ~4.8..5.6 for Frontier S2).
     /// `0.0` disables the Hurter-Driffield print curve and uses `t^(1/gamma)` directly.
     pub density_span: f32,
-    /// Photographic paper highlight-shoulder compression `k` (`L*(1+k)/(L+k)`).
+    /// Additional highlight-shoulder softness (`0.0` = standard Frontier Crystal Archive paper shoulder).
     pub shoulder_k: f32,
     /// Inverse-chroma-weighted neutral midtone balance strength (`0.0..=1.0`, negatives only).
     pub wb_strength: f32,
@@ -459,6 +586,8 @@ pub struct SimplePositive {
     pub nega_profile: bool,
     /// Mild density-space chroma separation before operator C/M/Y/D `Adjust` (`1.0` = neutral).
     pub color_boost: f32,
+    /// Optional roll-level clear film-base calibration (`CalculateBaseDensity`).
+    pub roll_base: Option<RollBaseDensity>,
     /// Phase B Frontier color, scene light-weighting, tone, Hyper-Tone, sharpness & orientation recipe.
     pub frontier: FrontierParams,
 }
@@ -479,15 +608,16 @@ impl SimplePositive {
     pub fn for_negative() -> Self {
         Self {
             invert: false,
-            lo_pct: 0.30,
-            hi_pct: 99.70,
+            lo_pct: 0.35,
+            hi_pct: 99.65,
             gamma: 2.2,
             adjust: Adjust::default(),
-            density_span: 2.35,
-            shoulder_k: 0.30,
-            wb_strength: 0.78,
+            density_span: 5.20,
+            shoulder_k: 0.0,
+            wb_strength: 0.80,
             nega_profile: true,
-            color_boost: 1.10,
+            color_boost: 1.08,
+            roll_base: None,
             frontier: FrontierParams::neutral(),
         }
     }
@@ -511,6 +641,7 @@ impl SimplePositive {
             wb_strength: 0.0,
             nega_profile: false,
             color_boost: 1.0,
+            roll_base: None,
             frontier: fp,
         }
     }
@@ -525,6 +656,37 @@ impl SimplePositive {
     }
     pub fn with_adjust(mut self, a: Adjust) -> Self { self.adjust = a; self }
     pub fn with_frontier(mut self, fp: FrontierParams) -> Self { self.frontier = fp.clamped(); self }
+    pub fn with_roll_base(mut self, rb: Option<RollBaseDensity>) -> Self { self.roll_base = rb; self }
+}
+
+/// Authentic Frontier photographic print-paper Hurter–Driffield sensitometric S-curve:
+/// Maps normalized negative exposure `t in [0, 1]` through paper print density
+/// `D_print(t) = D_max / (1 + exp(k * (t - t0)))`, converts to linear print reflectance
+/// `R = 10^(-D_print)` normalized cleanly over `[0, 1]`, and applies `srgb_oetf(R)`.
+/// Delivers deep, clean photographic toe blacks, crisp Frontier midtone contrast (~1.38 gamma),
+/// and silky paper-white highlight rolloff without milky shadow lift.
+#[inline]
+fn frontier_hd_paper_srgb(t: f32, k: f32, extra_shoulder: f32) -> f32 {
+    const D_MAX: f32 = 2.40;
+    const T0: f32 = 0.31;
+    let k = k.clamp(2.5, 8.0);
+    let r_of = |x: f32| -> f32 {
+        let d = D_MAX / (1.0 + (k * (x - T0)).exp());
+        10.0_f32.powf(-d)
+    };
+    let r0 = r_of(0.0);
+    let r1 = r_of(1.0);
+    let mut r = ((r_of(t.clamp(0.0, 1.0)) - r0) / (r1 - r0).max(1e-6)).clamp(0.0, 1.0);
+    // Optional upper-highlight shoulder softening (for Backlight/Strobe/HighlightSoft/Overexposed frames):
+    // acts strictly above mid-grey so deep shadow blacks remain untouched.
+    if extra_shoulder > 1e-4 && r > 0.35 {
+        let u = (r - 0.35) / 0.65;
+        let k_s = (1.0 / extra_shoulder.clamp(0.01, 2.0)).max(0.5);
+        let u_soft = u * (1.0 + 1.0 / k_s) / (u + 1.0 / k_s);
+        let blend = (extra_shoulder * 0.55).clamp(0.0, 0.75);
+        r = (0.35 + 0.65 * (u * (1.0 - blend) + u_soft * blend)).clamp(0.0, 1.0);
+    }
+    srgb_oetf(r)
 }
 
 #[inline(always)]
@@ -830,11 +992,13 @@ fn apply_hypertone(px: &mut [u16], w: usize, h: usize, shadow_lift: f32, hi_comp
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
             if lum <= 1e-5 { continue; }
 
-            // Shadow lift acts where local background is dark (< 0.50); highlight recovery where bright (> 0.55)
-            let sh_w = ((0.50 - local_y) / 0.50).clamp(0.0, 1.0);
-            let hi_w = ((local_y - 0.55) / 0.45).clamp(0.0, 1.0);
-            let exp_bias = shadow_lift * sh_w * sh_w * (1.0 - lum) * 0.70
-                - hi_compress * hi_w * hi_w * lum * 0.42;
+            // Shadow lift acts where local background is dark (< 0.45); protect true deep blacks (< 0.07)
+            // so Hyper-Tone opens shadow detail without lifting blacks into milky grey.
+            let sh_w = ((0.45 - local_y) / 0.45).clamp(0.0, 1.0);
+            let hi_w = ((local_y - 0.58) / 0.42).clamp(0.0, 1.0);
+            let black_protect = (lum / 0.08).clamp(0.0, 1.0);
+            let exp_bias = shadow_lift * sh_w * sh_w * (1.0 - lum) * black_protect * 0.65
+                - hi_compress * hi_w * hi_w * lum * 0.40;
             if exp_bias.abs() < 1e-4 { continue; }
 
             let new_lum = (lum + exp_bias).clamp(0.0, 1.0);
@@ -1039,13 +1203,16 @@ impl Renderer for SimplePositive {
         let is_neg = !self.invert;
 
         // Pass 1: Subsampled interior Setup analysis (~300x450 grid — identical statistics on prescan & Mode 2!)
-        let (bx, by) = if f.w >= 100 && f.h >= 100 { (f.w / 50, f.h / 50) } else { (0, 0) };
+        // Skip outer 4% border on real frames so slightly misaligned carrier mask edges never poison histograms.
+        let (bx, by) = if f.w >= 100 && f.h >= 100 { (f.w / 25, f.h / 25) } else { (0, 0) };
         let step = ((f.w.max(f.h) / 360).max(1)).min(8);
 
         let mut hists_full = [[0.0f64; 2048]; 3];
         let mut hists_subj = [[0.0f64; 2048]; 3];
+        let mut hists_raw = [[0.0f64; 2048]; 3];
         let mut tot_full = 0.0f64;
         let mut tot_subj = 0.0f64;
+        let mut tot_raw = 0.0f64;
 
         let cx_f = f.w as f64 * 0.5;
         let cy_f = f.h as f64 * 0.5;
@@ -1069,34 +1236,99 @@ impl Renderer for SimplePositive {
 
                 for c in 0..3 {
                     let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
-                    hists_full[c][bin] += 1.0;
-                    hists_subj[c][bin] += w_subj;
+                    hists_raw[c][bin] += 1.0;
                 }
-                tot_full += 1.0;
-                tot_subj += w_subj;
+                tot_raw += 1.0;
+
+                // Reject opaque black carrier notches (< 22) and unexposed white carrier glare (> 840 all-ch or > 960 rail)
+                // on real-sized negative frames so carrier borders can never crush preview brightness.
+                let is_carrier_artifact = is_neg
+                    && f.w >= 100
+                    && f.h >= 100
+                    && ((r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
+                        || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
+                        || r0 > 960.0
+                        || g0 > 960.0
+                        || b0 > 960.0);
+                if !is_carrier_artifact {
+                    for c in 0..3 {
+                        let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
+                        hists_full[c][bin] += 1.0;
+                        hists_subj[c][bin] += w_subj;
+                    }
+                    tot_full += 1.0;
+                    tot_subj += w_subj;
+                }
             }
+        }
+        // Fallback if synthetic test frame consisted mostly of extreme rail values
+        if tot_full < tot_raw * 0.15 {
+            hists_full = hists_raw;
+            hists_subj = hists_raw;
+            tot_full = tot_raw;
+            tot_subj = tot_raw;
         }
 
         // Scene-aware percentile selection & metering blend (`Normal / Cloudy / Backlight / Strobe`).
         // Black point (`lo`) stays anchored to the full frame so dark subjects are never crushed to black,
         // while `hi` and midtone exposure follow the subject-weighted distribution.
         let (lo_pct, hi_pct, lo_subj_blend, hi_subj_blend) = match fp.scene {
-            SceneMode::Normal => (self.lo_pct, self.hi_pct, 0.10f32, 0.20f32),
-            SceneMode::Cloudy => ((self.lo_pct + 0.35).min(1.5), (self.hi_pct - 0.35).max(98.5), 0.15, 0.25),
+            SceneMode::Normal => (self.lo_pct, self.hi_pct, 0.08f32, 0.18f32),
+            SceneMode::Cloudy => ((self.lo_pct + 0.35).min(1.5), (self.hi_pct - 0.35).max(98.5), 0.12, 0.22),
             SceneMode::Backlight => (self.lo_pct, (self.hi_pct - 0.20).max(98.5), 0.0, 0.45),
-            SceneMode::Strobe => (self.lo_pct, 99.88, 0.05, 0.15),
+            SceneMode::Strobe => (self.lo_pct, 99.85, 0.05, 0.15),
         };
 
-        let mut lo = [0.0f32; 3];
-        let mut hi = [1.0f32; 3];
-        let mut med = [0.5f32; 3];
+        let mut frame_lo = [0.0f32; 3];
+        let mut frame_hi = [1.0f32; 3];
         for c in 0..3 {
             let lo_f = percentile_hist_f64(&hists_full[c], tot_full, lo_pct);
             let hi_f = percentile_hist_f64(&hists_full[c], tot_full, hi_pct);
             let lo_s = percentile_hist_f64(&hists_subj[c], tot_subj, lo_pct);
             let hi_s = percentile_hist_f64(&hists_subj[c], tot_subj, hi_pct);
-            lo[c] = lo_f * (1.0 - lo_subj_blend) + lo_s * lo_subj_blend;
-            hi[c] = (hi_f * (1.0 - hi_subj_blend) + hi_s * hi_subj_blend).max(lo[c] + 1.0);
+            frame_lo[c] = lo_f * (1.0 - lo_subj_blend) + lo_s * lo_subj_blend;
+            frame_hi[c] = (hi_f * (1.0 - hi_subj_blend) + hi_s * hi_subj_blend).max(frame_lo[c] + 1.0);
+        }
+
+        // Anchor black floor to roll clear film-base density (`CalculateBaseDensity`) on fixed-exposure prescans,
+        // and use a UNIFIED luminance density span across R/G/B (with tightly bounded +/-8% channel slope trim)
+        // so color-dominant scenes (foliage/sky/skin) never suffer 1.4-1.5x per-channel gain crossover!
+        let mut lo = frame_lo;
+        let mut hi = frame_hi;
+        if is_neg && self.nega_profile && f.w >= 64 && f.h >= 64 {
+            let slope_ratio = if let Some(rb) = self.roll_base {
+                if rb.anchor_prescan_base && f.w <= 320 {
+                    for c in 0..3 {
+                        // Anchor prescan floor cleanly to the roll's orange film base; allow only a gentle
+                        // positive lift when a high-key frame sits well above clear base.
+                        let lift = (frame_lo[c] - rb.base_dippa[c]).clamp(0.0, 55.0);
+                        lo[c] = rb.base_dippa[c] + 0.55 * lift;
+                    }
+                }
+                rb.slope_ratio
+            } else {
+                [1.0f32; 3]
+            };
+
+            let span_ch = [
+                (frame_hi[0] - lo[0]).max(15.0),
+                (frame_hi[1] - lo[1]).max(15.0),
+                (frame_hi[2] - lo[2]).max(15.0),
+            ];
+            // Luminance-weighted shared density span across the three film dye layers
+            let span_lum = (0.299 * span_ch[0] + 0.587 * span_ch[1] + 0.114 * span_ch[2]).max(15.0);
+            for c in 0..3 {
+                let target_span = span_lum * slope_ratio[c];
+                // Allow at most +/-10% per-channel deviation from the unified film span so highlight/white
+                // balance stays crisp without ever blowing up a sparse channel by 1.45x.
+                let dev = (span_ch[c] / target_span).clamp(0.90, 1.10);
+                let eff_span = target_span * (1.0 + 0.65 * (dev - 1.0));
+                hi[c] = (lo[c] + eff_span).max(lo[c] + 1.0);
+            }
+        }
+
+        let mut med = [0.5f32; 3];
+        for c in 0..3 {
             let m_s = percentile_hist_f64(&hists_subj[c], tot_subj, 50.0);
             med[c] = ((m_s - lo[c]) / (hi[c] - lo[c])).clamp(0.05, 0.95);
         }
@@ -1205,7 +1437,7 @@ impl Renderer for SimplePositive {
                 let ml = [w_lo[0] / wt_lo, w_lo[1] / wt_lo, w_lo[2] / wt_lo];
                 let ml_avg = (ml[0] + ml[1] + ml[2]) / 3.0;
                 for c in 0..3 {
-                    let shift = ((ml[c] - ml_avg) * 0.35 * wb_str as f64).clamp(-0.04, 0.04) as f32;
+                    let shift = ((ml[c] - ml_avg) * 0.50 * wb_str as f64).clamp(-0.055, 0.055) as f32;
                     lo[c] += shift * (hi[c] - lo[c]);
                 }
             }
@@ -1263,7 +1495,6 @@ impl Renderer for SimplePositive {
         let eff_shoulder = (self.shoulder_k + scene_shoulder_add + (-hi_ctrl).max(0.0) * 0.15).max(0.0);
 
         const LUT_N: usize = 4096;
-        let denom = if self.density_span > 0.0 { 10.0_f32.powf(self.density_span) - 1.0 } else { 1.0 };
         let mut luts = [[0.0f32; LUT_N]; 3];
         for c in 0..3 {
             let mg = mid_gamma[c] * scene_gamma;
@@ -1275,13 +1506,7 @@ impl Renderer for SimplePositive {
                     t = t.powf(mg);
                 }
                 let mut y = if self.density_span > 0.0 {
-                    let l_raw = (10.0_f32.powf(self.density_span * t) - 1.0) / denom;
-                    let l_paper = if eff_shoulder > 0.0 {
-                        l_raw * (1.0 + eff_shoulder) / (l_raw + eff_shoulder)
-                    } else {
-                        l_raw
-                    };
-                    srgb_oetf(l_paper)
+                    frontier_hd_paper_srgb(t, self.density_span, eff_shoulder)
                 } else {
                     t.powf(1.0 / self.gamma)
                 };
@@ -1333,13 +1558,14 @@ impl Renderer for SimplePositive {
             HypertoneLevel::Normal => (0.28, 0.24),
             HypertoneLevel::High => (0.42, 0.36),
             HypertoneLevel::Auto => {
-                // Engage smoothly when both shadows and highlights are heavily populated, or in Backlight/Strobe
-                let bimodal = (df.min(bf) * 4.0).clamp(0.0, 1.0);
-                let base_sh = 0.24 * bimodal;
-                let base_hi = 0.20 * bimodal;
+                // Only engage gently on genuinely extreme high-dynamic-range bimodal scenes
+                // (both deep shadows AND bright highlights heavily populated), never flattening normal photos!
+                let extreme = ((df.min(bf) - 0.18) * 3.5).clamp(0.0, 1.0);
+                let base_sh = 0.12 * extreme;
+                let base_hi = 0.10 * extreme;
                 match fp.scene {
-                    SceneMode::Backlight => (base_sh.max(0.28), base_hi.max(0.22)),
-                    SceneMode::Strobe => (base_sh.max(0.24), base_hi.max(0.30)),
+                    SceneMode::Backlight => (base_sh.max(0.26), base_hi.max(0.20)),
+                    SceneMode::Strobe => (base_sh.max(0.20), base_hi.max(0.28)),
                     _ => (base_sh, base_hi),
                 }
             }
@@ -1487,5 +1713,65 @@ mod tests {
         let bright_i = (16 * 64 + 54) * 3;
         assert!(lifted[dark_i + 1] > base[dark_i + 1] + 1500, "negative shadow must lift shadows");
         assert!((lifted[bright_i + 1] as i32 - base[bright_i + 1] as i32).abs() < 400, "shadow slider must leave highlights intact");
+    }
+
+    #[test]
+    fn frontier_hd_paper_curve_delivers_deep_toe_and_crisp_midtone_contrast() {
+        let y0 = frontier_hd_paper_srgb(0.0, 5.20, 0.0);
+        let y10 = frontier_hd_paper_srgb(0.10, 5.20, 0.0);
+        let y20 = frontier_hd_paper_srgb(0.20, 5.20, 0.0);
+        let y50 = frontier_hd_paper_srgb(0.50, 5.20, 0.0);
+        let y75 = frontier_hd_paper_srgb(0.75, 5.20, 0.0);
+        let y100 = frontier_hd_paper_srgb(1.0, 5.20, 0.0);
+        assert!(y0 < 1e-4 && (y100 - 1.0).abs() < 1e-4);
+        // Deep clean toe (not washed-out grey)
+        assert!(y10 < 0.09, "toe at t=0.10 should stay deep black, got {y10}");
+        assert!(y20 < 0.19, "shadow at t=0.20 should stay crisp, got {y20}");
+        // Luminous midtones with punchy photographic slope > 1.15 across [0.20..0.75]
+        assert!(y50 > 0.48 && y50 < 0.62, "mid-gray at t=0.50 should sit near 0.52..0.56, got {y50}");
+        let mid_slope = (y75 - y20) / 0.55;
+        assert!(mid_slope > 1.15, "midtone contrast slope must exceed 1.15, got {mid_slope}");
+    }
+
+    #[test]
+    fn roll_base_density_neutralizes_orange_mask_and_rejects_carrier_borders() {
+        // Build a synthetic 241x384 prescan with bright carrier rails (900), black notches (0),
+        // clear film-base gap (R=115, G=130, B=150), and a green-foliage-heavy interior (narrower R span).
+        let (w, h) = (241usize, 384usize);
+        let mut rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let (r, g, b) = if x < 10 || x >= 230 || y < 9 || y >= 375 {
+                    (900, 900, 900) // bright white metal carrier border
+                } else if (x >= 90 && x <= 150) && (y < 14 || y >= 370) {
+                    (2, 2, 2) // opaque black carrier notch
+                } else if y < 24 || y >= 360 {
+                    (115, 130, 150) // clear inter-frame orange film base
+                } else {
+                    let t = (x - 10) as f32 / 220.0;
+                    // Narrower R span (210) vs G/B (310), simulating foliage-rich scene
+                    (
+                        (125.0 + t * 210.0) as u16,
+                        (140.0 + t * 310.0) as u16,
+                        (165.0 + t * 310.0) as u16,
+                    )
+                };
+                rgb[i] = r; rgb[i + 1] = g; rgb[i + 2] = b;
+            }
+        }
+        let raw = Frame10 { w, h, rgb, ir: None };
+        let rb = RollBaseDensity::estimate_from_prescans(&[&raw], true, 1.08)
+            .expect("roll base density must be estimated");
+        assert!(rb.anchor_prescan_base);
+        for c in 0..3 {
+            assert!(rb.base_dippa[c] > 80.0 && rb.base_dippa[c] < 220.0, "base_dippa[{c}]={}", rb.base_dippa[c]);
+            assert!(rb.slope_ratio[c] >= 0.90 && rb.slope_ratio[c] <= 1.10);
+        }
+        let active = raw.crop_135_prescan_active();
+        let out = SimplePositive::for_frontier().with_roll_base(Some(rb)).render(&active);
+        // Bright interior pixels must reach clean luminous values (NOT crushed dark by carrier rails!)
+        let bright_px = ((active.h / 2) * active.w + (active.w - 15)) * 3;
+        assert!(out[bright_px + 1] > 45000, "carrier borders must not crush preview brightness: g={}", out[bright_px + 1]);
     }
 }

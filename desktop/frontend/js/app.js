@@ -47,8 +47,10 @@ const ui = {
   selCarrier: $("sel-carrier"),
   selResolution: $("sel-resolution"),
   chkAutoExp: $("chk-auto-exp"),
+  chkManualAlign: $("chk-manual-align"),
   chkSetupAutoExp: $("chk-setup-auto-exp"),
   chkSetupEject: $("chk-setup-eject"),
+  chkSetupManualAlign: $("chk-setup-manual-align"),
   btnEjectFilm: $("btn-eject-film"),
   rowJpegQuality: $("row-jpeg-quality"),
   rngJpegQuality: $("rng-jpeg-quality"),
@@ -134,6 +136,18 @@ const ui = {
   insertPromptText: $("insert-prompt-text"),
   insertSummaryPills: $("insert-summary-pills"),
   btnInsertCancel: $("btn-insert-cancel"),
+  alignFrameCard: $("align-frame-card"),
+  alignEyebrow: $("align-eyebrow"),
+  alignStatusPill: $("align-status-pill"),
+  alignPromptText: $("align-prompt-text"),
+  rtscanCanvas: $("rtscan-canvas"),
+  btnShiftFrameBack: $("btn-shift-frame-back"),
+  btnShiftMicroBack: $("btn-shift-micro-back"),
+  btnShiftStop: $("btn-shift-stop"),
+  btnShiftMicroFwd: $("btn-shift-micro-fwd"),
+  btnShiftFrameFwd: $("btn-shift-frame-fwd"),
+  btnAlignConfirm: $("btn-align-confirm"),
+  btnAlignCancel: $("btn-align-cancel"),
 
   loupeView: $("loupe-view"),
   contactView: $("contact-view"),
@@ -397,6 +411,7 @@ function readConfigFromDom() {
     use_roll_subfolder: cur.use_roll_subfolder !== false,
     ir_scratch: document.querySelector('[data-ir][aria-checked="true"]')?.dataset.ir || cur.ir_scratch || "normal",
     auto_lightexp: ui.chkAutoExp ? ui.chkAutoExp.checked : (cur.auto_lightexp !== false),
+    manual_first_frame: ui.chkManualAlign ? ui.chkManualAlign.checked : Boolean(cur.manual_first_frame),
     frames: Math.max(1, Number(ui.inpMockFrames.value) || cur.frames || 6),
     eject_at_end: ui.chkEject.checked,
     out_dir: ui.inpOutDir.value,
@@ -721,12 +736,16 @@ function updateViewportVisibility() {
   ui.contactView.classList.toggle("hidden", !hasFrames || appState.viewMode !== "contact");
 
   if (showSetup && snap) {
+    const isAligning = snap.roll_stage === "aligning_frame";
     const waitingOrIntaking =
       snap.roll_stage === "waiting_for_film" ||
       snap.roll_stage === "film_in" ||
       snap.roll_stage === "prescanning";
-    ui.setupConfigCard.classList.toggle("hidden", waitingOrIntaking);
+    ui.setupConfigCard.classList.toggle("hidden", waitingOrIntaking || isAligning);
     ui.insertFilmCard.classList.toggle("hidden", !waitingOrIntaking);
+    if (ui.alignFrameCard) {
+      ui.alignFrameCard.classList.toggle("hidden", !isAligning);
+    }
   }
 }
 
@@ -1126,6 +1145,10 @@ function updateRollSetupStage(snap) {
     ui.chkSetupEject.checked = Boolean(cfg.eject_at_end);
     ui.chkSetupEject.disabled = locked;
   }
+  if (ui.chkSetupManualAlign) {
+    ui.chkSetupManualAlign.checked = Boolean(cfg.manual_first_frame);
+    ui.chkSetupManualAlign.disabled = locked;
+  }
   if (document.activeElement !== ui.inpSetupOutdir) ui.inpSetupOutdir.value = cfg.out_dir;
   ui.inpSetupOutdir.disabled = locked;
   ui.btnSetupBrowse.disabled = locked;
@@ -1164,6 +1187,45 @@ function updateRollSetupStage(snap) {
     p.className = "pill pill-muted mono";
     p.textContent = text;
     ui.insertSummaryPills.appendChild(p);
+  }
+
+  // Manual First-Frame Alignment sub-card (0xb440 + live RTSCAN)
+  if (snap.roll_stage === "aligning_frame" && ui.alignPromptText) {
+    ui.alignPromptText.textContent =
+      snap.align_prompt ||
+      "Center Frame 1 inside the gate guides using keyboard arrows (←/→ micro, Shift+←/→ frame), then press Enter to confirm.";
+    if (ui.alignStatusPill) {
+      ui.alignStatusPill.textContent = snap.align_auto_failed ? "Auto-Find Missed" : "Manual Align";
+      ui.alignStatusPill.className = snap.align_auto_failed ? "pill pill-warn" : "pill pill-info";
+    }
+  }
+}
+
+let rtscanRenderBusy = false;
+async function refreshRtScanCanvas() {
+  if (rtscanRenderBusy || !ui.rtscanCanvas || appState.snap?.roll_stage !== "aligning_frame") return;
+  rtscanRenderBusy = true;
+  try {
+    const res = await api.getRtScanFrame();
+    // Raw RTSCAN strip is 121 (gate width) x 181 (film travel length); rotate 90° CCW to display horizontally (181x121)
+    const tmp = document.createElement("canvas");
+    tmp.width = res.width;
+    tmp.height = res.height;
+    tmp.getContext("2d").putImageData(res.imageData, 0, 0);
+
+    const canvas = ui.rtscanCanvas;
+    canvas.width = res.height;
+    canvas.height = res.width;
+    const ctx = canvas.getContext("2d");
+    ctx.save();
+    ctx.translate(0, canvas.height);
+    ctx.rotate(-Math.PI / 2);
+    ctx.drawImage(tmp, 0, 0);
+    ctx.restore();
+  } catch (_) {
+    // Live strip frame not ready yet
+  } finally {
+    rtscanRenderBusy = false;
   }
 }
 
@@ -1495,6 +1557,10 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
     ui.chkAutoExp.checked = cfg.auto_lightexp !== false;
     ui.chkAutoExp.disabled = lockedJob;
   }
+  if (ui.chkManualAlign) {
+    ui.chkManualAlign.checked = Boolean(cfg.manual_first_frame);
+    ui.chkManualAlign.disabled = lockedJob;
+  }
 
   document.querySelectorAll("[data-format]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.format === cfg.format));
@@ -1540,10 +1606,21 @@ function applySnapshot(snap) {
   appState.snap = snap;
   appState.lastPhase = snap.phase;
 
-  // Clear cached images if film type changed or roll reset
-  if (snap.frames.length === 0 || (prevFilm && prevFilm !== snap.config.film)) {
+  // Clear cached images if film type changed, roll reset, or whole-roll BaseDensity just finalized after prescan
+  const prescanJustFinished = prevPhase === "prescanning" && snap.phase === "adjusting";
+  if (snap.frames.length === 0 || (prevFilm && prevFilm !== snap.config.film) || prescanJustFinished) {
     appState.thumbCache.clear();
     appState.neutralCache.clear();
+  }
+  if (prescanJustFinished && snap.frames.length > 0) {
+    Promise.all(snap.frames.map((f) => ensureFrameRendered(f.frame, true))).then(() => {
+      renderFilmstripView();
+      if (appState.viewMode === "contact") renderContactView();
+      if (appState.selectedFrame !== null) refreshSelectedFrameDisplay(false);
+    });
+  }
+  if (snap.roll_stage === "aligning_frame") {
+    refreshRtScanCanvas();
   }
 
   ui.version.textContent = `v${snap.version}`;
@@ -1808,6 +1885,18 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   }
+  if (ui.chkManualAlign) {
+    ui.chkManualAlign.addEventListener("change", () => {
+      if (ui.chkSetupManualAlign) ui.chkSetupManualAlign.checked = ui.chkManualAlign.checked;
+      pushConfigUpdate(true);
+    });
+  }
+  if (ui.chkSetupManualAlign) {
+    ui.chkSetupManualAlign.addEventListener("change", () => {
+      if (ui.chkManualAlign) ui.chkManualAlign.checked = ui.chkSetupManualAlign.checked;
+      pushConfigUpdate(true);
+    });
+  }
 
   // Form change bindings
   [
@@ -1940,6 +2029,13 @@ function bindEvents() {
   ui.btnSetupBrowse.addEventListener("click", () => api.pickOutputFolder());
   ui.btnSetupStart.addEventListener("click", () => api.startRoll());
   ui.btnInsertCancel.addEventListener("click", () => api.cancelRoll());
+  if (ui.btnShiftFrameBack) ui.btnShiftFrameBack.addEventListener("click", () => api.shiftFilm("frame_back"));
+  if (ui.btnShiftMicroBack) ui.btnShiftMicroBack.addEventListener("click", () => api.shiftFilm("micro_back"));
+  if (ui.btnShiftStop) ui.btnShiftStop.addEventListener("click", () => api.shiftFilm("stop"));
+  if (ui.btnShiftMicroFwd) ui.btnShiftMicroFwd.addEventListener("click", () => api.shiftFilm("micro_fwd"));
+  if (ui.btnShiftFrameFwd) ui.btnShiftFrameFwd.addEventListener("click", () => api.shiftFilm("frame_fwd"));
+  if (ui.btnAlignConfirm) ui.btnAlignConfirm.addEventListener("click", () => api.confirmFirstFrame());
+  if (ui.btnAlignCancel) ui.btnAlignCancel.addEventListener("click", () => api.cancelFirstFrame());
 
   // Roll Actions
   ui.btnStartRoll.addEventListener("click", () => {
@@ -2177,6 +2273,46 @@ function bindKeyboardShortcuts() {
     }
     if (ui.shortcutsDialog.open) return;
 
+    // Dedicated keyboard transport controls during Manual First-Frame Positioning (`0xb440` + live RTSCAN)
+    if (appState.snap?.roll_stage === "aligning_frame") {
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        api.shiftFilm(e.shiftKey ? "frame_back" : "micro_back");
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        api.shiftFilm(e.shiftKey ? "frame_fwd" : "micro_fwd");
+        return;
+      }
+      if (e.key === "PageUp") {
+        e.preventDefault();
+        api.shiftFilm("frame_back");
+        return;
+      }
+      if (e.key === "PageDown") {
+        e.preventDefault();
+        api.shiftFilm("frame_fwd");
+        return;
+      }
+      if (e.code === "Space") {
+        e.preventDefault();
+        api.shiftFilm("stop");
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        api.confirmFirstFrame();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        api.cancelFirstFrame();
+        return;
+      }
+      return;
+    }
+
     // Copy / Paste adjustment
     if ((e.metaKey || e.ctrlKey) && !window.getSelection()?.toString()) {
       if (e.key.toLowerCase() === "c") {
@@ -2288,6 +2424,9 @@ async function init() {
   await listen("sp500:roll-complete", async () => {
     const snap = await api.getSnapshot();
     applySnapshot(snap);
+  });
+  await listen("sp500:rtscan-frame", async () => {
+    await refreshRtScanCanvas();
   });
   await listen("sp500:prescan-frame", async (frameNum) => {
     if (appState.snap?.phase === "prescanning") {

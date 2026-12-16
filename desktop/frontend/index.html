@@ -129,6 +129,7 @@
           <option value="resumed_session">Resumed Session (Already Initialized)</option>
           <option value="loader_stage">Loader Stage (Auto-Boot 0x1077)</option>
           <option value="carrier_link_error">Carrier Link Error (0x14b4 fault)</option>
+          <option value="manual_frame_align">Manual 1st-Frame Align (0x311b fallback)</option>
         </select>
       </div>
       <div class="field">
@@ -228,6 +229,14 @@
                 <small>Per-frame 0x3110 LED + PreFine LUT</small>
               </span>
               <input type="checkbox" id="chk-auto-exp" class="switch" checked />
+            </label>
+
+            <label class="toggle-row compact">
+              <span class="toggle-copy">
+                <strong>Manual 1st-Frame Align</strong>
+                <small>Pause for live gate + arrow keys (auto-opens if F01 fails)</small>
+              </span>
+              <input type="checkbox" id="chk-manual-align" class="switch" />
             </label>
           </section>
 
@@ -667,6 +676,13 @@
                     </span>
                     <input type="checkbox" id="chk-setup-eject" class="switch" checked />
                   </label>
+                  <label class="toggle-row compact" style="margin-top:6px;">
+                    <span class="toggle-copy">
+                      <strong>Manual 1st-frame align</strong>
+                      <small>Live gate + arrow keys (auto on F01 miss)</small>
+                    </span>
+                    <input type="checkbox" id="chk-setup-manual-align" class="switch" />
+                  </label>
                 </div>
               </div>
 
@@ -701,6 +717,57 @@
               <div id="insert-summary-pills" class="insert-summary-pills"></div>
               <div class="workflow-actions" style="justify-content:center;">
                 <button type="button" id="btn-insert-cancel" class="btn btn-danger btn-sm">Cancel Roll</button>
+              </div>
+            </div>
+
+            <!-- Sub-view 2C: Manual First-Frame Positioning (0xb440 + live RTSCAN 0x3109) -->
+            <div id="align-frame-card" class="workflow-card align-card hidden">
+              <div class="workflow-head">
+                <div>
+                  <span class="workflow-eyebrow" id="align-eyebrow">FIRST-FRAME ALIGNMENT • LIVE GATE (0xb440)</span>
+                  <h2>Find &amp; Align Frame 1</h2>
+                </div>
+                <span id="align-status-pill" class="pill pill-warn">Manual Position</span>
+              </div>
+
+              <p id="align-prompt-text" class="align-lead">
+                Center the first exposed frame inside the gate guides using keyboard arrows or buttons below, then press Enter to confirm and begin prescan.
+              </p>
+
+              <div class="rtscan-viewport">
+                <canvas id="rtscan-canvas" width="181" height="121"></canvas>
+                <div class="rtscan-guides" aria-hidden="true">
+                  <div class="rtscan-gate-box"></div>
+                  <div class="rtscan-center-line"></div>
+                </div>
+                <span class="rtscan-hud mono">LIVE RTSCAN 0x3109</span>
+              </div>
+
+              <div class="align-transport" role="group" aria-label="Film transport controls">
+                <button type="button" id="btn-shift-frame-back" class="btn btn-subtle btn-sm" title="Shift backward 1 frame (Shift+Left or PageUp)">
+                  ◀◀ Frame Back <kbd>Shift+←</kbd>
+                </button>
+                <button type="button" id="btn-shift-micro-back" class="btn btn-subtle btn-sm" title="Minute shift backward (Left Arrow)">
+                  ◀ Micro <kbd>←</kbd>
+                </button>
+                <button type="button" id="btn-shift-stop" class="btn btn-subtle btn-sm" title="Immediate motor stop (Space)">
+                  ■ Stop <kbd>Space</kbd>
+                </button>
+                <button type="button" id="btn-shift-micro-fwd" class="btn btn-subtle btn-sm" title="Minute shift forward (Right Arrow)">
+                  Micro ▶ <kbd>→</kbd>
+                </button>
+                <button type="button" id="btn-shift-frame-fwd" class="btn btn-subtle btn-sm" title="Shift forward 1 frame (Shift+Right or PageDown)">
+                  Frame Fwd ▶▶ <kbd>Shift+→</kbd>
+                </button>
+              </div>
+
+              <div class="workflow-actions">
+                <button type="button" id="btn-align-confirm" class="btn btn-primary btn-cta" style="flex:1;">
+                  Confirm Frame 1 &amp; Start Prescan <kbd>Enter</kbd>
+                </button>
+                <button type="button" id="btn-align-cancel" class="btn btn-danger btn-sm">
+                  Cancel <kbd>Esc</kbd>
+                </button>
               </div>
             </div>
           </div>

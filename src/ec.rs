@@ -49,8 +49,10 @@ ecs! {
     // ---- PC -> carrier CyMain 0x3401, sent like ScanMain: nn did 0x3201 (gmb_main), payload oids
     //      {0x3101, 0x3401}; gmb_main passes requests whose payload dst is not itself through [CODE
     //      ScanMain FUN_0043fa20 / FUN_0043fbd0; fw Gsgb_ChangeEvent_SgbRootStm pass-through count]. ----
+    CY_FLM_PRS = 0x340b, "CY_FLM_PRS(mask press/release)", Some(8), Some(8);
     CY_VERSION_TABLE = 0x3493, "CY_VERSION_TABLE(carrier power-on)", Some(0x54), Some(0x14);
     CY_AFC_FEED = 0x3440, "CY_AFC_FEED(135 feed lengths)", Some(0xc), Some(0x18);
+    CY_FILM_ADJUST = 0xb440, "CY_FILM_ADJUST(carrier manual film shift)", Some(8), None;
     // ---- PC -> gmb_main / sk0 pass-through indications observed in Fujifilm S2 captures [DATA] ----
     SK_STOP_IND = 0xb389, "SK_B389(sk0 stop)", Some(4), None;
     SK_START_IND = 0xb38a, "SK_B38A(sk0 start)", Some(8), None;

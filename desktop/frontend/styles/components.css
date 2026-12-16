@@ -1704,3 +1704,79 @@ kbd {
   border-color: rgba(245, 158, 11, 0.55);
   color: #fcd34d;
 }
+
+/* Manual First-Frame Positioning Card (0xb440 + live RTSCAN 0x3109) */
+.align-card {
+  max-width: 680px;
+}
+.align-lead {
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  margin: 0 0 14px;
+}
+.rtscan-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 181 / 121;
+  background: #090b0f;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  overflow: hidden;
+  margin-bottom: 14px;
+}
+#rtscan-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  image-rendering: pixelated;
+  object-fit: contain;
+}
+.rtscan-guides {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.rtscan-gate-box {
+  position: absolute;
+  top: 10%;
+  bottom: 10%;
+  left: 11%;
+  right: 11%;
+  border: 1.5px solid rgba(34, 211, 238, 0.8);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  border-radius: 2px;
+}
+.rtscan-center-line {
+  position: absolute;
+  top: 4%;
+  bottom: 4%;
+  left: 50%;
+  width: 1px;
+  background: rgba(250, 204, 21, 0.65);
+}
+.rtscan-hud {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(9, 11, 15, 0.72);
+  color: #22d3ee;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+}
+.align-transport {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  margin-bottom: 16px;
+}
+.align-transport .btn kbd,
+.align-card .workflow-actions .btn kbd {
+  margin-left: 4px;
+  font-size: 10px;
+  opacity: 0.8;
+}

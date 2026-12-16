@@ -124,6 +124,15 @@ pub struct MockScanner {
     pub upload_withhold_data: bool,
     /// When true, `PWRON` returns status 1 + `0xb129 0x3201` if already initialized (set by `app_already_initialized()`).
     pub refuse_pwron_when_init: bool,
+    /// Recorded `0xb440 CY_FILM_ADJUST` 4-byte key payloads `[k0, k1, k2, k3]`.
+    pub film_adjust_keys: Vec<[u8; 4]>,
+    /// Recorded `0x340b CY_FLM_PRS` press/release commands.
+    pub mask_press_cmds: Vec<bool>,
+    /// Simulated horizontal film strip offset (in RTSCAN strip lines) for live `GET_RTSCAN` preview.
+    pub mock_film_offset: i32,
+    /// Test/demo hook: when true, `FRAME_EXECUTION 0x311b` returns status 1 (first frame not auto-detected)
+    /// while leaving the scanner in manual frame-search state so the host falls back to manual positioning.
+    pub fail_auto_frame_search: bool,
 }
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
@@ -149,7 +158,7 @@ impl MockScanner {
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
-               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_on_init: true,
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, film_on_init: true,
                carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
@@ -296,6 +305,45 @@ impl MockScanner {
             ir.push(if (x / 37 + y / 23) % 17 == 0 { 300 } else { 120 }); // IR: a few "dust" specks [MOCK]
         }}
         Frame10 { w, h, rgb, ir: Some(ir) }
+    }
+
+    /// Synthetic `121 x 181` (padded to `21,904 B`) 8-bit greyscale `GET_RTSCAN 0x3109` live film strip
+    /// for testing manual first-frame positioning (`0xb440 CY_FILM_ADJUST`). Shows sprocket rails,
+    /// inter-frame gaps every 150 lines, and a frame window centered when `offset == 0`. [MOCK]
+    pub fn synthetic_rtscan_strip(offset: i32) -> Vec<u8> {
+        const W: usize = 121;
+        const H: usize = 181;
+        let mut buf = vec![0u8; 21_904];
+        for y in 0..H {
+            let fy = y as i32 + offset;
+            // Frame pitch = 156 lines: 140-line active image + 16-line clear inter-frame gap
+            let phase = fy.rem_euclid(156);
+            let in_gap = phase < 8 || phase >= 148;
+            let row = y * W;
+            for x in 0..W {
+                let v = if x < 8 || x >= W - 8 {
+                    // Carrier metal mask edge
+                    245u8
+                } else if (x < 16 || x >= W - 16) && (fy.rem_euclid(24) < 10) {
+                    // Sprocket holes (bright light through perforation)
+                    235u8
+                } else if in_gap {
+                    // Clear unexposed inter-frame gap (low density on negative -> dark in 0x3109 strip)
+                    38u8
+                } else {
+                    // Exposed negative image density with simple horizon + subject silhouette
+                    let u = x.saturating_sub(16) as f32 / (W - 32) as f32;
+                    let v_rel = (phase - 8) as f32 / 140.0;
+                    let sky = if v_rel < 0.45 { 185.0 } else { 110.0 + 35.0 * (u * 6.0).sin().abs() };
+                    let dx = u - 0.50;
+                    let dy = v_rel - 0.52;
+                    let subj = if dx * dx + dy * dy < 0.04 { 78.0 } else { sky };
+                    subj.clamp(45.0, 220.0) as u8
+                };
+                buf[row + x] = v;
+            }
+        }
+        buf
     }
 
     fn stage_block(&mut self, pi: PackInfo, frame: u32) -> u32 {
@@ -471,6 +519,25 @@ impl MockScanner {
             ec::SK_START_IND => {
                 self.sk_starts += 1;
             }
+            ec::CY_FILM_ADJUST => {
+                if e.payload.len() >= 8 {
+                    let k = [e.payload[4], e.payload[5], e.payload[6], e.payload[7]];
+                    self.film_adjust_keys.push(k);
+                    // Exact CYA25.cbf 0xe2ce / 0xe336 key mapping:
+                    // k0 = MicroFwd (+6), k1 = MicroBack (-6), k2 = FrameFwd (+48), k3 = FrameBack (-48)
+                    if k != [1, 1, 1, 1] {
+                        if k[0] != 0 && k[1] == 0 && k[2] == 0 && k[3] == 0 { self.mock_film_offset += 6; }
+                        else if k[1] != 0 && k[0] == 0 && k[2] == 0 && k[3] == 0 { self.mock_film_offset -= 6; }
+                        else if k[2] != 0 && k[0] == 0 && k[1] == 0 && k[3] == 0 { self.mock_film_offset += 48; }
+                        else if k[3] != 0 && k[0] == 0 && k[1] == 0 && k[2] == 0 { self.mock_film_offset -= 48; }
+                    }
+                }
+            }
+            ec::CY_FLM_PRS => {
+                let press = e.payload.get(5).copied().unwrap_or(0) != 0;
+                self.mask_press_cmds.push(press);
+                self.reply(&e, resp(e.ec), 8, |_| {});
+            }
             ec::RTSCAN_EXECUTION => {
                 self.rtscan_active = true;
                 self.rtscan_starts += 1;
@@ -478,12 +545,13 @@ impl MockScanner {
                 self.reply(&e, resp(e.ec), 8, |_| {});
             }
             ec::GET_RTSCAN => {
-                if self.rtscan_active && self.frame_loaded && self.rtscan_pulls == 0 {
+                if self.rtscan_active && self.frame_loaded {
                     self.rtscan_pulls += 1;
                     let tag = self.next_tag; self.next_tag += 1;
                     let alloc: u32 = 21_904; // 0x5590 = 121*181 + 3 B pad [DATA vmware.log]
-                    let actual: u32 = 21_901; // 0x558d
-                    self.blocks.insert(tag, vec![0xeeu8; alloc as usize]);
+                    let actual: u32 = 21_901; // 0x558d = 121x181 8-bit greyscale live strip
+                    let strip = Self::synthetic_rtscan_strip(self.mock_film_offset);
+                    self.blocks.insert(tag, strip);
                     self.reply(&e, resp(e.ec), 0x24, |p| {
                         p[8..12].copy_from_slice(&tag.to_be_bytes());
                         p[12..16].copy_from_slice(&1u32.to_be_bytes());
@@ -501,8 +569,11 @@ impl MockScanner {
             }
             ec::FRAME_EXECUTION => {
                 self.frame_executions += 1;
-                // root state 2 (m0_3e0s0p) also loads the film again [CODE]; modelled as OK
+                // root state 2 (m0_3e0s0p) loads the film into frame-search state [CODE]
                 self.frame_loaded = true;
+                if self.fail_auto_frame_search {
+                    self.mock_film_offset = -36; // visibly off-center so operator shifts it into center!
+                }
                 if self.carrier_block.len() >= 10 {
                     self.carrier_block[7] = 0x14;
                     self.carrier_block[8] = 0x52;
@@ -513,7 +584,10 @@ impl MockScanner {
                     p[4..0x20].copy_from_slice(&cb);
                     p[0x38..0x3c].copy_from_slice(&2u32.to_be_bytes());
                 });
-                self.reply(&e, resp(e.ec), 0x1c, |_| {});
+                let fail = self.fail_auto_frame_search;
+                self.reply(&e, resp(e.ec), 0x1c, |p| {
+                    if fail { p[4..8].copy_from_slice(&1u32.to_be_bytes()); }
+                });
             }
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if !self.frame_loaded || self.rtscan_active => {
                 self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));

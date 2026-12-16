@@ -309,11 +309,17 @@ fn main() {
     if a.cmd == "rerender" {
         let Some(f) = &a.file else { eprintln!("rerender needs a .bin file path"); std::process::exit(2); };
         let bytes = match std::fs::read(f) { Ok(b) => b, Err(e) => { eprintln!("cannot read {}: {e}", f.display()); std::process::exit(1); } };
-        let (frame, pi) = if bytes.len() == sp500_core::payload::prescan::DEFAULT_BYTES {
-            let fr = packed::unpack_u16le_rgb(&bytes, sp500_core::payload::prescan::DEFAULT_WIDTH, sp500_core::payload::prescan::DEFAULT_HEIGHT)
+        let (frame, pi, roll_base) = if bytes.len() == sp500_core::payload::prescan::DEFAULT_BYTES {
+            let raw = packed::unpack_u16le_rgb(&bytes, sp500_core::payload::prescan::DEFAULT_WIDTH, sp500_core::payload::prescan::DEFAULT_HEIGHT)
                 .unwrap_or_else(|e| { eprintln!("prescan decode failed: {e:?}"); std::process::exit(1); });
+            let rb = if a.film == FilmType::ColorNeg {
+                sp500_core::render::RollBaseDensity::estimate_from_prescans(&[&raw], true, 1.08)
+            } else {
+                None
+            };
+            let fr = raw.crop_135_prescan_active();
             let pi = packed::PackInfo { xsize: fr.w, ysize: fr.h, dummy: 0, planes: 3 };
-            (fr, pi)
+            (fr, pi, rb)
         } else {
             let (cw, ch) = a.geom.map(|g| (g.xsize, g.ysize)).unwrap_or((1752, 1300));
             let shot_bytes = packed::PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 }.total_bytes();
@@ -339,7 +345,7 @@ fn main() {
                 println!("decoded mode {auto_mode} ({avail_shots} shot(s)) -> {}x{} (IR dust removal off)", fr.w, fr.h);
             }
             let pi = packed::PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 };
-            (fr, pi)
+            (fr, pi, None)
         };
         let out_dir = if std::env::args().any(|x| x == "--out") { a.out.clone() } else { f.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| a.out.clone()) };
         if let Err(e) = std::fs::create_dir_all(&out_dir) { eprintln!("cannot create {}: {e}", out_dir.display()); std::process::exit(1); }
@@ -355,7 +361,7 @@ fn main() {
             use_roll_subfolder: false,
         };
         let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, out_dir, frontier: a.frontier, meta, ..Default::default() };
-        match sp500_core::export::write_frame(&frame, &cfg, &stem, &pi, 1, a.adjust) {
+        match sp500_core::export::write_frame_with_base(&frame, &cfg, &stem, &pi, 1, a.adjust, roll_base) {
             Ok(paths) => { for p in paths { println!("wrote {}", p.display()); } }
             Err(e) => { eprintln!("render failed: {e}"); std::process::exit(1); }
         }
@@ -637,6 +643,8 @@ fn main() {
                 let pre_dir = pre_cfg.effective_out_dir(&pre_date);
                 let emit = &mut |e: Event| match e {
                     Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
+                    Event::FrameAlignRequired { reason, .. } => println!("  [ALIGN] {reason}"),
+                    Event::RtScan { .. } => {}
                     Event::Prescan { frame, img } => {
                         println!("  frame {frame}: intake prescan {}x{}", img.w, img.h);
                         if prescan_only {
@@ -783,6 +791,8 @@ fn main() {
                 Err(e) => println!("link-up error {e:?}") }
             let r = scanflow::quick_scan(s, &cfg, &mut |e| match e {
                 Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
+                Event::FrameAlignRequired { reason, .. } => println!("  [ALIGN] {reason}"),
+                Event::RtScan { .. } => {}
                 Event::Prescan { frame, img } => println!("  frame {frame}: prescan {}x{}", img.w, img.h),
                 Event::PrescanDone { frames } => println!("  prescan of {frames} frame(s) done; all accepted as-is; fine scan now runs N..1"),
                 Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),

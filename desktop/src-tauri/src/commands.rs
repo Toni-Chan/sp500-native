@@ -99,6 +99,7 @@ pub fn update_config(
             g.cfg.meta.film_stock = cfg.film_stock;
             g.cfg.meta.use_roll_subfolder = cfg.use_roll_subfolder;
             g.cfg.auto_lightexp = cfg.auto_lightexp;
+            g.cfg.manual_first_frame = cfg.manual_first_frame;
             if let Some(ir) = IrScratchStrength::from_str_opt(&cfg.ir_scratch) {
                 g.cfg.ir_scratch = ir;
             }
@@ -204,6 +205,31 @@ pub fn calibrate_scanner(app: AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+pub fn shift_film(state: State<'_, AppState>, key: String) -> Result<(), String> {
+    let parsed = scanflow::FilmAdjustKey::parse(&key)
+        .ok_or_else(|| format!("Unknown film adjust key '{key}'"))?;
+    scanflow::align_send_key(&state.frame_align, parsed);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn confirm_first_frame(state: State<'_, AppState>) {
+    scanflow::align_confirm(&state.frame_align);
+}
+
+#[tauri::command]
+pub fn cancel_first_frame(state: State<'_, AppState>) {
+    scanflow::align_cancel(&state.frame_align);
+}
+
+#[tauri::command]
+pub fn get_rtscan_buffer(state: State<'_, AppState>) -> Result<Response, String> {
+    let frame = scanflow::align_latest_rtscan(&state.frame_align)
+        .ok_or_else(|| "No live RTSCAN strip frame yet".to_string())?;
+    Ok(Response::new(imaging::render_rtscan_binary(&frame)))
+}
+
+#[tauri::command]
 pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<SnapshotDto, String> {
     {
         let mut g = state.inner.lock().unwrap();
@@ -213,6 +239,9 @@ pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot
         g.phase = Phase::Idle;
         g.roll_stage = RollStageDto::Idle;
         g.insert_prompt = None;
+        g.align_prompt = None;
+        g.align_auto_failed = false;
+        g.roll_base = None;
         g.last_roll_summary = None;
         g.film_detected = None;
         g.shared = None;
@@ -471,15 +500,15 @@ pub fn render_frame_buffer(
     frontier: Option<FrontierParamsDto>,
     neutral: Option<bool>,
 ) -> Result<Response, String> {
-    let (img, film, eff_adj, eff_fp) = {
+    let (img, film, eff_adj, eff_fp, roll_base) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let img = slot.img.clone().ok_or("Frame not prescanned yet")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
         let eff_fp: FrontierParams = frontier.map(Into::into).unwrap_or(slot.frontier);
-        (img, g.cfg.film, eff_adj, eff_fp)
+        (img, g.cfg.film, eff_adj, eff_fp, g.roll_base)
     };
-    let bytes = imaging::render_binary_with_frontier(&img, film, eff_adj, eff_fp, neutral.unwrap_or(false));
+    let bytes = imaging::render_binary_with_base(&img, film, eff_adj, eff_fp, roll_base, neutral.unwrap_or(false));
     Ok(Response::new(bytes))
 }
 
@@ -607,7 +636,8 @@ pub fn get_backend_options() -> serde_json::Value {
             { "id": MockScenario::AppNormal, "label": "Normal Cold Start + Unit ID" },
             { "id": MockScenario::ResumedSession, "label": "Resumed Session (Already Initialized)" },
             { "id": MockScenario::LoaderStage, "label": "Loader Stage (Auto-Boot 0x1077)" },
-            { "id": MockScenario::CarrierLinkError, "label": "Carrier Link Error (0x14b4 fault)" }
+            { "id": MockScenario::CarrierLinkError, "label": "Carrier Link Error (0x14b4 fault)" },
+            { "id": MockScenario::ManualFrameAlign, "label": "Manual 1st-Frame Align (0x311b fallback)" }
         ]
     })
 }

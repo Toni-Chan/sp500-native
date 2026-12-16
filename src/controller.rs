@@ -1005,6 +1005,18 @@ impl<T: Transport> ScannerController<T> {
     /// Step 4: the intake prescan of the whole roll (frames 1..N forward). Only after film was detected
     /// in the insert slot; never a manual prescan before the film is in.
     pub fn intake_prescan(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<()> {
+        self.intake_prescan_with_align(cfg, sh, None, emit)
+    }
+
+    /// Like [`Self::intake_prescan`], with an optional interactive manual first-frame positioning channel
+    /// (`0xb440 CY_FILM_ADJUST` + live `RTSCAN` 121x181 preview).
+    pub fn intake_prescan_with_align(
+        &mut self,
+        cfg: &QuickScanConfig,
+        sh: &Shared,
+        align: Option<&crate::scanflow::FrameAlignShared>,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<()> {
         self.require_hw("intake prescan")?;
         if self.roll_stage != RollStage::FilmIn {
             return Err(Error::Refused(format!("intake prescan: no film was detected in the insert slot (roll stage {:?}); the prescan runs when the film is taken in, after INSERT FILM", self.roll_stage)));
@@ -1015,7 +1027,7 @@ impl<T: Transport> ScannerController<T> {
         if self.resumed_session {
             eff.prescan_force = true;
         }
-        let r = crate::scanflow::prescan_roll_after_init(&mut self.scanner, &eff, sh, emit);
+        let r = crate::scanflow::prescan_roll_after_init_with_align(&mut self.scanner, &eff, sh, align, emit);
         if r.is_ok() { self.roll_stage = RollStage::IntakePrescanned; }
         self.readiness = self.readiness_now();
         r
