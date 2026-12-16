@@ -30,7 +30,7 @@ const ALL: &[(&str, u16)] = &[("PWRON", ec::PWRON), ("INITIALIZE", ec::INITIALIZ
     ("CY_FILM_ADJUST(carrier manual film shift)", ec::CY_FILM_ADJUST), ("FRAME_DECISION", ec::FRAME_DECISION),
     ("RTSCAN_COMPLETION", ec::RTSCAN_COMPLETION),
     ("FIRST_PRESCAN_EXECUTION", ec::FIRST_PRESCAN_EXECUTION), ("PRESCAN_EXECUTION", ec::PRESCAN_EXECUTION), ("FILMEJECT", ec::FILMEJECT),
-    ("SCANNERCORRECT", ec::SCANNERCORRECT)];
+    ("SCANNERCORRECT", ec::SCANNERCORRECT), ("SK_B389(sk0 stop)", ec::SK_STOP_IND)];
 fn count(v: &[u16], e: u16) -> usize { v.iter().filter(|&&x| x == e).count() }
 fn connect(c: &mut Ctl) -> bool { c.connect(&opts(0), &mut |_| {}).ready }
 
@@ -281,5 +281,25 @@ fn manual_first_frame_positioning_activates_on_auto_search_failure_and_sends_b44
     assert_eq!(c.scanner.c.link.t.film_adjust_keys, vec![[0, 0, 2, 0], [0, 2, 0, 0], [1, 1, 1, 1]]);
     assert!(sh.0.lock().unwrap().roll_base.is_some(), "whole-roll prescan must compute RollBaseDensity");
 }
+
+#[test]
+fn shutdown_sends_sk_stop_and_poffchk_to_power_off_sensor() {
+    let mut c = ctl(MockScanner::new(), Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 100 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "{}", rep.summary);
+    // Startup itself must never send POFFCHK
+    assert_eq!(count(&sent(&c), ec::POFFCHK), 0);
+
+    // Explicit user shutdown sends SK_STOP_IND (0xb389) + POFFCHK (0x3103) to power off sensor & carrier
+    c.shutdown(false).expect("clean shutdown must succeed");
+    let v = sent(&c);
+    assert_eq!(count(&v, ec::SK_STOP_IND), 1, "shutdown must send SK_B389 0xb389: {v:?}");
+    assert_eq!(count(&v, ec::POFFCHK), 1, "shutdown must send POFFCHK 0x3103: {v:?}");
+    assert_eq!(c.phase, Phase::Connected);
+}
+
 
 

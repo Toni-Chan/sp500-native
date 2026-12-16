@@ -157,6 +157,11 @@ pub fn disconnect_scanner(app: AppHandle, state: State<'_, AppState>) -> Result<
     Ok(snap)
 }
 
+#[tauri::command]
+pub fn exit_app(app: AppHandle, state: State<'_, AppState>, power_off_scanner: bool) {
+    state.spawn_exit(app, power_off_scanner);
+}
+
 /// 0.2.12: operator fallback while waiting for film. If the film has been taken in but the scanner
 /// did not report it, this lets the roll continue to the intake prescan. Sends nothing itself.
 /// Returns true if a film wait was in progress.

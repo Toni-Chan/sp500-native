@@ -23,7 +23,7 @@
           </svg>
           <span class="brand-name">SP500</span>
           <span class="brand-sub">NATIVE</span>
-          <span id="app-version" class="pill pill-muted mono">v0.3.2</span>
+          <span id="app-version" class="pill pill-muted mono">v0.3.7</span>
         </div>
 
         <div class="divider-v" aria-hidden="true"></div>
@@ -80,6 +80,11 @@
         </button>
         <button type="button" id="btn-shortcuts" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
           <span class="mono" style="font-size: 13px; font-weight: 700;">?</span>
+        </button>
+        <div class="divider-v" aria-hidden="true"></div>
+        <button type="button" id="btn-exit" class="btn btn-subtle btn-sm btn-exit" title="Power off SP500 sensor and exit cleanly">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+          <span>Exit</span>
         </button>
       </div>
     </header>
@@ -1188,6 +1193,25 @@
         <div class="sc-row"><span>Jump to Waiting Frame</span><span><kbd>W</kbd></span></div>
         <div class="sc-row"><span>Toggle Diagnostics Drawer</span><span><kbd>`</kbd></span></div>
       </div>
+    </div>
+  </dialog>
+
+  <!-- Native Dialog: Clean Exit / Scanner Power-Off -->
+  <dialog id="exit-dialog" class="modal-dialog modal-dialog-sm" closedby="any">
+    <div class="modal-head">
+      <h3>Exit SP500 Native</h3>
+      <button type="button" id="btn-close-exit" class="icon-btn" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <p id="exit-dialog-desc" class="modal-copy">
+        Power off the SP500 scan engine sensor &amp; LED lamp (<code>0xb389</code> → <code>0x3103</code>), release USB, and close the app.
+      </p>
+      <p id="exit-dialog-warn" class="modal-warn hidden"></p>
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="btn-exit-cancel" class="btn btn-subtle">Cancel</button>
+      <button type="button" id="btn-exit-only" class="btn btn-subtle" title="Close the app without turning off the SP500 so you can reconnect and resume">Exit Only</button>
+      <button type="button" id="btn-exit-poweroff" class="btn btn-danger">Power Off Sensor &amp; Exit</button>
     </div>
   </dialog>
 

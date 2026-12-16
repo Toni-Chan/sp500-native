@@ -22,6 +22,14 @@ const ui = {
   btnToggleSidebar: $("btn-toggle-sidebar"),
   btnToggleDrawer: $("btn-toggle-drawer"),
   btnShortcuts: $("btn-shortcuts"),
+  btnExit: $("btn-exit"),
+  exitDialog: $("exit-dialog"),
+  exitDialogDesc: $("exit-dialog-desc"),
+  exitDialogWarn: $("exit-dialog-warn"),
+  btnCloseExit: $("btn-close-exit"),
+  btnExitCancel: $("btn-exit-cancel"),
+  btnExitOnly: $("btn-exit-only"),
+  btnExitPoweroff: $("btn-exit-poweroff"),
 
   // Popovers
   safetyPopover: $("safety-popover"),
@@ -2254,6 +2262,52 @@ function bindEvents() {
   ui.btnShortcuts.addEventListener("click", () => ui.shortcutsDialog.showModal());
   ui.btnCloseShortcuts.addEventListener("click", () => ui.shortcutsDialog.close());
 
+  // Clean Exit / Sensor Power-Off Modal
+  ui.btnExit.addEventListener("click", async () => {
+    const snap = appState.snap;
+    const isPowered = Boolean(snap && snap.connected && snap.initialized);
+    if (!isPowered) {
+      try {
+        await api.exitApp(false);
+      } catch (err) {
+        console.error("exit_app failed:", err);
+      }
+      return;
+    }
+    const warnings = [];
+    if (snap.busy || snap.phase === "prescanning" || snap.phase === "adjusting") {
+      warnings.push("A roll session is currently active — exiting will stop the active scan job.");
+    }
+    if (snap.film_detected) {
+      warnings.push(`Film is currently detected in the carrier (${snap.film_detected}) — Power Off will eject it first before shutting down the sensor.`);
+    }
+    if (warnings.length > 0) {
+      ui.exitDialogWarn.textContent = warnings.join(" ");
+      ui.exitDialogWarn.classList.remove("hidden");
+    } else {
+      ui.exitDialogWarn.textContent = "";
+      ui.exitDialogWarn.classList.add("hidden");
+    }
+    const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
+    ui.btnExitPoweroff.disabled = !hwAllowed;
+    ui.btnExitPoweroff.title = hwAllowed
+      ? "Eject film if loaded, switch off SP500 sensor/LED lamp, and exit"
+      : "Arm hardware commands (Safety popover) to send sensor power-off";
+    ui.exitDialog.showModal();
+  });
+  ui.btnCloseExit.addEventListener("click", () => ui.exitDialog.close());
+  ui.btnExitCancel.addEventListener("click", () => ui.exitDialog.close());
+  ui.btnExitOnly.addEventListener("click", async () => {
+    ui.exitDialog.close();
+    ui.btnExit.disabled = true;
+    await api.exitApp(false);
+  });
+  ui.btnExitPoweroff.addEventListener("click", async () => {
+    ui.exitDialog.close();
+    ui.btnExit.disabled = true;
+    await api.exitApp(true);
+  });
+
   bindBipolarSliders();
   bindKeyboardShortcuts();
 }
@@ -2271,7 +2325,7 @@ function bindKeyboardShortcuts() {
       else ui.shortcutsDialog.showModal();
       return;
     }
-    if (ui.shortcutsDialog.open) return;
+    if (ui.shortcutsDialog.open || ui.exitDialog?.open) return;
 
     // Dedicated keyboard transport controls during Manual First-Frame Positioning (`0xb440` + live RTSCAN)
     if (appState.snap?.roll_stage === "aligning_frame") {

@@ -1108,6 +1108,29 @@ impl<T: Transport> ScannerController<T> {
         Ok(r)
     }
 
+    /// Clean Frontier S2 shutdown on explicit exit: optionally ejects any loaded film (`0x3119`),
+    /// then sends `SK_B389 0xb389` + `POFFCHK 0x3103` (`Cy END 0x3403` + `Sk END 0x330f`) to
+    /// power off the SP500 scan engine sensor, LED lamp, and carrier cleanly [DATA vmware.log].
+    /// Only call on explicit user exit — never during connect, startup, or roll abort.
+    pub fn shutdown(&mut self, eject_if_film: bool) -> Result<Edb> {
+        self.require_hw("shutdown")?;
+        if !matches!(self.phase, Phase::Initialized | Phase::Powered) {
+            return Err(Error::Refused("shutdown: scanner is not powered/initialised".into()));
+        }
+        let link_err = self.readiness_now().map_or(false, |r| r.carrier_link_error);
+        if eject_if_film && !link_err && self.phase == Phase::Initialized && self.film_present_now().is_some() {
+            self.log().note("CONTROLLER shutdown: film detected in carrier — ejecting before power-off");
+            let _ = self.scanner.eject();
+            let _ = self.scanner.settle(400);
+        }
+        self.log().note("CONTROLLER shutdown: powering off scanner sensor & carrier (0xb389 -> 0x3103)");
+        let r = self.scanner.power_off()?;
+        self.phase = Phase::Connected;
+        self.roll_stage = RollStage::Idle;
+        self.resumed_session = false;
+        Ok(r)
+    }
+
     /// Stop a running roll: sets the pipeline cancel flag (checked between frames). Sends nothing and
     /// never powers off; to stop motion at once use the scanner's power switch.
     pub fn stop(sh: &Shared) { crate::scanflow::request_cancel(sh); }

@@ -1785,6 +1785,69 @@ impl AppState {
             state_ref.emit_snapshot(&app);
         });
     }
+
+    /// Cleanly exit the desktop app. When `power_off_scanner` is true and an SP500 session is
+    /// connected and initialized (with `allow_hw` armed), cancels any active roll, ejects loaded
+    /// film if needed, sends `SK_B389 0xb389` + `POFFCHK 0x3103` to switch off the SP500 sensor
+    /// and LED lamp cleanly, releases the USB handle, and exits the process.
+    pub fn spawn_exit(&self, app: AppHandle, power_off_scanner: bool) {
+        let (allow, sh) = {
+            let mut g = self.inner.lock().unwrap();
+            let sh = g.shared.clone();
+            g.busy = true;
+            g.status = if power_off_scanner && g.connected && g.initialized {
+                "Powering off SP500 sensor & exiting…".into()
+            } else {
+                "Closing scanner link & exiting…".into()
+            };
+            g.status_kind = StatusKind::Info;
+            (g.backend == BackendKind::Mock || g.allow_hw, sh)
+        };
+        if let Some(sh) = sh {
+            scanflow::request_cancel(&sh);
+        }
+        scanflow::align_cancel(&self.frame_align);
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+
+        std::thread::spawn(move || {
+            log.note(format!(
+                "DESKTOP exit_app: requested (power_off_scanner={power_off_scanner}, allow_hw={allow})"
+            ));
+            let mut guard = dev.lock().unwrap();
+            if power_off_scanner && allow {
+                if let Some(s) = guard.as_mut() {
+                    if matches!(
+                        s.phase,
+                        sp500_core::controller::Phase::Initialized | sp500_core::controller::Phase::Powered
+                    ) {
+                        s.arming.allow_hw = true;
+                        s.scanner.c.policy.allow_hw = true;
+                        match s.shutdown(true) {
+                            Ok(_) => log.note("DESKTOP exit_app: SP500 sensor & carrier powered off cleanly (0xb389 -> 0x3103)"),
+                            Err(e) => log.note(format!("DESKTOP exit_app: scanner shutdown returned {e:?} (continuing exit)")),
+                        }
+                        s.scanner.c.policy.allow_hw = false;
+                        s.arming.allow_hw = false;
+                    }
+                }
+            }
+            // Drop USB handle before process exit so Windows releases the WinUSB interface cleanly
+            *guard = None;
+            drop(guard);
+            {
+                let mut g = inner.lock().unwrap();
+                g.connected = false;
+                g.initialized = false;
+                g.busy = false;
+            }
+            log.note("DESKTOP exit_app: USB released; exiting application");
+            app.exit(0);
+        });
+    }
 }
 
 #[cfg(test)]

@@ -1639,6 +1639,23 @@ impl<T: Transport> Scanner<T> {
         Ok(r)
     }
 
+    /// Clean Frontier S2 scanner shutdown (`CScnEvsSSStartEnd`): sends `SK_B389 0xb389` (stop scan
+    /// engine) followed by `POFFCHK 0x3103` (`4 B -> 0x7103 8 B status 0`), which runs firmware
+    /// `Cy END 0x3403` + `Sk END 0x330f` to power off the carrier, CCD sensor, and LED light source
+    /// cleanly [DATA vmware.log L221565-L221604; CODE PROTOCOL.md 3.17].
+    ///
+    /// Only call this on explicit user shutdown/exit — NEVER during connect, startup, or abort.
+    pub fn power_off(&mut self) -> Result<Edb> {
+        let _ = self.sk_stop_ind();
+        let p = self.payload(None, ec::POFFCHK, 4);
+        self.c.log.note("SHUTDOWN POFFCHK 0x3103: powering off scan engine (0x330f) & carrier (0x3403) [DATA vmware.log L221597]");
+        let r = self.req(ec::POFFCHK, p, 15_000)?;
+        let st = rd32(&r.payload, 4);
+        self.c.log.note(format!("SHUTDOWN reply 0x7103 status {st}"));
+        if st != 0 { return Err(Error::Device(st)); }
+        Ok(r)
+    }
+
     fn wait_ec(&mut self, want: u16, ms: u32) -> Result<Edb> {
         if let Some(i) = self.c.inbox.iter().position(|e| e.ec == want) { return Ok(self.c.inbox.remove(i).unwrap()); }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);

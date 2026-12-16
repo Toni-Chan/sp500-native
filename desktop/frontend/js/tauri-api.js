@@ -84,6 +84,7 @@ export const api = {
   updateConfig: (cfg) => invoke("update_config", { cfg }),
   connect: () => invoke("connect_scanner"),
   disconnect: () => invoke("disconnect_scanner"),
+  exitApp: (powerOffScanner = true) => invoke("exit_app", { powerOffScanner }),
   prepareScanner: (watchMs = 0) => invoke("prepare_scanner", { watchMs }),
   startRoll: () => invoke("start_roll"),
   shiftFilm: (key) => invoke("shift_film", { key }),

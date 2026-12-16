@@ -25,6 +25,7 @@ pub fn run() {
             commands::update_config,
             commands::connect_scanner,
             commands::disconnect_scanner,
+            commands::exit_app,
             commands::start_roll,
             commands::confirm_film_loaded,
             commands::shift_film,
