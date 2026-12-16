@@ -521,7 +521,7 @@ impl AppState {
             mock_fine_ms,
             allow_hw: true,
             start_app: true,
-            calibrate_on_connect: false,
+            calibrate_on_connect: true,
             cfg,
             payload_file: None,
             busy: false,

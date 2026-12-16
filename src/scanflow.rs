@@ -1838,6 +1838,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         if got.len() < g.frames.len() { g.frames.truncate(got.len()); }
     }
     let mut decoded_prescans: Vec<Frame10> = Vec::with_capacity(got.len());
+    let mut warned_uncalibrated_prescan = false;
     for (i, (_ind, pre)) in got.into_iter().enumerate() {
         let frame = i as u32 + 1;
         let sig = match pre.decode_frame() {
@@ -1847,6 +1848,15 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?})",
                     sig.lightexp.r, sig.lightexp.g, sig.lightexp.b, sig.p_min, sig.p_ave
                 ));
+                if !warned_uncalibrated_prescan
+                    && sig.p_min[0] <= 12 && sig.p_min[1] <= 12 && sig.p_min[2] <= 12
+                    && sig.p_ave[0] < 65 && sig.p_ave[1] < 65 && sig.p_ave[2] < 65
+                {
+                    warned_uncalibrated_prescan = true;
+                    emit(Event::Warn(
+                        "Prescan is clipped at hardware floor (10) — run White Calibration (0x311a) with empty carrier to restore full prescan dynamic range and auto Lightexp.".into()
+                    ));
+                }
                 decoded_prescans.push(img.clone());
                 emit(Event::Prescan { frame, img });
                 Some(sig)

@@ -662,32 +662,33 @@ impl SimplePositive {
 /// Authentic Frontier `STDTONE` (`ColorData.dat`) Richards asymmetric Hurter–Driffield S-curve:
 /// Maps normalized negative exposure `t in [0, 1]` into Fujicolor Crystal Archive Paper Density
 /// `EZ2PD in [0, 1]`. Fitted cleanly to Frontier S2's `ColorData.dat` standard curve (0.71% RMS):
-/// `PD(x) = 0.015 + 0.950 / (1 + exp(-k * (x - 0.430)))^1.50` over the active negative window
-/// `x in [0.14, 0.88]`. Delivers deep clean toe blacks, steep punchy midtones around `PD=0.52`,
-/// and Frontier's silky paper-white highlight ceiling (`PD ~ 0.96 -> sRGB ~ 247`, never hard-clipping).
+/// `PD(x) = 0.015 + 0.950 / (1 + exp(-k * (x - 0.430)))^1.50`.
+///
+/// Crucially, `ColorData.dat` covers the full 10-bit `DippA` domain (`0..1023`, ~4.0 D), whereas a
+/// real negative frame spans `~1.0–1.5 D` centered around `x = 0.50` (`x in [0.22, 0.78]`, width `0.56`).
+/// Evaluating `ColorData.dat` directly on its physical window (WITHOUT renormalizing endpoints to
+/// `0..1`, which previously over-stretched contrast by ~2x and crushed shadow/highlight dynamic range)
+/// preserves generous open shadows (`sRGB ~10..32`), luminous midtones (`~121`), and silky highlight
+/// rolloff (`~212..242`) matching real Frontier SP500 scans.
 #[inline]
 fn frontier_stdtone_pd(t: f32, k: f32, extra_shoulder: f32) -> f32 {
     const PD_MIN: f32 = 0.015;
     const PD_MAX: f32 = 0.965;
     const X0: f32 = 0.430;
     const NU: f32 = 1.50;
-    const X_LO: f32 = 0.14;
-    const X_HI: f32 = 0.88;
+    // Physical active negative density window inside Frontier's 10-bit DippA domain:
+    // t=0.0 -> x=0.22 (sRGB ~9), t=0.5 -> x=0.50 (sRGB ~121), t=1.0 -> x=0.78 (sRGB ~237).
+    const X_LO: f32 = 0.22;
+    const X_HI: f32 = 0.78;
     let k = k.clamp(4.5, 13.0);
-    let f_of = |x: f32| -> f32 {
-        PD_MIN + (PD_MAX - PD_MIN) / (1.0 + (-k * (x - X0)).exp()).powf(NU)
-    };
-    let y0 = f_of(X_LO);
-    let y1 = f_of(X_HI);
     let x = X_LO + (X_HI - X_LO) * t.clamp(0.0, 1.0);
-    // Preserve authentic Frontier deep charcoal toe (0.004) and silky paper-white highlight ceiling (0.972 -> sRGB ~248)
-    let mut pd = (0.004 + (0.972 - 0.004) * ((f_of(x) - y0) / (y1 - y0).max(1e-6))).clamp(0.0, 1.0);
-    if extra_shoulder > 1e-4 && pd > 0.45 {
-        let u = (pd - 0.45) / 0.55;
+    let mut pd = (PD_MIN + (PD_MAX - PD_MIN) / (1.0 + (-k * (x - X0)).exp()).powf(NU)).clamp(0.0, 1.0);
+    if extra_shoulder > 1e-4 && pd > 0.48 {
+        let u = (pd - 0.48) / 0.52;
         let k_s = (1.0 / extra_shoulder.clamp(0.01, 2.0)).max(0.5);
         let u_soft = u * (1.0 + 1.0 / k_s) / (u + 1.0 / k_s);
         let blend = (extra_shoulder * 0.55).clamp(0.0, 0.75);
-        pd = (0.45 + 0.55 * (u * (1.0 - blend) + u_soft * blend)).clamp(0.0, 1.0);
+        pd = (0.48 + 0.52 * (u * (1.0 - blend) + u_soft * blend)).clamp(0.0, 1.0);
     }
     pd
 }
@@ -1324,10 +1325,15 @@ impl Renderer for SimplePositive {
             let slope_ratio = if let Some(rb) = self.roll_base {
                 if rb.anchor_prescan_base && f.w <= 320 {
                     for c in 0..3 {
-                        // Anchor prescan floor cleanly to the roll's orange film base; allow only a gentle
-                        // positive lift when a high-key frame sits well above clear base.
-                        let lift = (frame_lo[c] - rb.base_dippa[c]).clamp(0.0, 55.0);
-                        lo[c] = rb.base_dippa[c] + 0.55 * lift;
+                        // Anchor prescan floor safely to the roll's clear orange film base:
+                        // never raise `lo[c]` above `frame_lo[c]` (which would crush thin frames' shadows!),
+                        // and allow a gentle positive lift when a high-key frame sits well above clear base.
+                        if frame_lo[c] >= rb.base_dippa[c] {
+                            let lift = (frame_lo[c] - rb.base_dippa[c]).min(55.0);
+                            lo[c] = rb.base_dippa[c] + 0.55 * lift;
+                        } else {
+                            lo[c] = frame_lo[c];
+                        }
                     }
                 }
                 rb.slope_ratio
@@ -1340,14 +1346,22 @@ impl Renderer for SimplePositive {
                 (frame_hi[1] - lo[1]).max(15.0),
                 (frame_hi[2] - lo[2]).max(15.0),
             ];
-            // Luminance-weighted shared density span across the three film dye layers
-            let span_lum = (0.299 * span_ch[0] + 0.587 * span_ch[1] + 0.114 * span_ch[2]).max(15.0);
+            // Luminance-weighted shared density span across the three film dye layers.
+            // Enforce a physical minimum density window (~190 DippA codes ~ 0.74 D) on real-sized frames
+            // so low-contrast scenes (or flat ECN-2 stocks like Vision3) are never over-stretched into
+            // harsh black-and-white contrast with collapsed dynamic range!
+            let raw_lum = (0.299 * span_ch[0] + 0.587 * span_ch[1] + 0.114 * span_ch[2]).max(15.0);
+            let min_phys_span = if f.w >= 160 && f.h >= 160 { 190.0f32 } else { 15.0f32 };
+            let span_lum = raw_lum.max(min_phys_span);
+            // If physical minimum expanded the span, center the extra headroom symmetrically around the frame
+            let extra = (span_lum - raw_lum).max(0.0);
             for c in 0..3 {
                 let target_span = span_lum * slope_ratio[c];
                 // Allow at most +/-10% per-channel deviation from the unified film span so highlight/white
                 // balance stays crisp without ever blowing up a sparse channel by 1.45x.
-                let dev = (span_ch[c] / target_span).clamp(0.90, 1.10);
+                let dev = (span_ch[c] / raw_lum.max(15.0)).clamp(0.90, 1.10);
                 let eff_span = target_span * (1.0 + 0.65 * (dev - 1.0));
+                lo[c] = (lo[c] - 0.35 * extra).max(0.0);
                 hi[c] = (lo[c] + eff_span).max(lo[c] + 1.0);
             }
         }
@@ -1751,14 +1765,14 @@ mod tests {
         let y50 = frontier_hd_paper_srgb(0.50, 5.20, 0.0);
         let y75 = frontier_hd_paper_srgb(0.75, 5.20, 0.0);
         let y100 = frontier_hd_paper_srgb(1.0, 5.20, 0.0);
-        assert!(y0 < 0.02 && y100 > 0.95 && y100 <= 1.0, "endpoints y0={y0} y100={y100}");
-        // Deep clean toe (not washed-out grey)
-        assert!(y10 < 0.09, "toe at t=0.10 should stay deep black, got {y10}");
-        assert!(y20 < 0.19, "shadow at t=0.20 should stay crisp, got {y20}");
-        // Luminous midtones with punchy photographic slope > 1.15 across [0.20..0.75]
-        assert!(y50 > 0.44 && y50 < 0.62, "mid-gray at t=0.50 should sit near 0.48..0.56, got {y50}");
+        assert!(y0 < 0.06 && y100 > 0.90 && y100 <= 1.0, "endpoints y0={y0} y100={y100}");
+        // Open photographic toe (deep clean blacks without crushing shadow detail)
+        assert!(y10 < 0.10, "toe at t=0.10 should stay clean dark, got {y10}");
+        assert!(y20 > 0.09 && y20 < 0.20, "shadow at t=0.20 should retain open detail, got {y20}");
+        // Luminous midtones with natural Frontier photographic slope (~1.10-1.30 across [0.20..0.75])
+        assert!(y50 > 0.44 && y50 < 0.56, "mid-gray at t=0.50 should sit near 0.48, got {y50}");
         let mid_slope = (y75 - y20) / 0.55;
-        assert!(mid_slope > 1.15, "midtone contrast slope must exceed 1.15, got {mid_slope}");
+        assert!(mid_slope > 1.05 && mid_slope < 1.45, "midtone contrast slope must sit in 1.05..1.45, got {mid_slope}");
     }
 
     #[test]
