@@ -51,6 +51,51 @@ pub enum Phase {
     Initialized,
 }
 
+/// Options for the unified production startup sequence ([`ScannerController::startup`]).
+#[derive(Debug, Clone)]
+pub struct StartupOptions {
+    /// Scan settings (carrier feed lengths, S2 mode, etc.).
+    pub scan: QuickScanConfig,
+    /// Run white calibration (`SCANNERCORRECT 0x311a`, mode 1) at startup when the carrier has no film.
+    pub calibrate: bool,
+    /// Automatically boot application firmware (`0x1077`) if the scanner is in its Loader stage.
+    pub auto_start_app: bool,
+    /// Passive route-announcement listen time in ms (default 1500 ms).
+    pub listen_ms: u32,
+}
+
+impl Default for StartupOptions {
+    fn default() -> Self {
+        Self {
+            scan: QuickScanConfig::default(),
+            calibrate: false,
+            auto_start_app: true,
+            listen_ms: 1500,
+        }
+    }
+}
+
+/// Result of [`ScannerController::startup`].
+#[derive(Debug, Clone)]
+pub struct StartupReport {
+    pub steps: Vec<StepResult>,
+    pub stage: Stage,
+    /// True if `0x1077` was sent to boot application firmware and USB dropped to re-enumerate.
+    pub needs_reconnect: bool,
+    /// True once the scanner is powered, initialized (or seamlessly resumed), and ready for roll setup.
+    pub initialized: bool,
+    /// True when the scanner was ALREADY powered & initialized before this app started (e.g. app was
+    /// accidentally closed and restarted) and we resumed directly without re-running PWRON/INITIALIZE.
+    pub resumed: bool,
+    /// True if startup white calibration (`SCANNERCORRECT 0x311a`) completed cleanly.
+    pub calibrated: bool,
+    /// True if the scanner reported calibration level >= 2 (calibration recommended).
+    pub calib_requested: bool,
+    pub readiness: Option<Readiness>,
+    pub ready_for_prescan: bool,
+    pub summary: String,
+}
+
 /// Result of [`ScannerController::connect`].
 #[derive(Debug, Clone)]
 pub struct ConnectReport {
@@ -97,6 +142,8 @@ pub struct ScannerController<T: Transport> {
     pub roll_cfg: Option<QuickScanConfig>,
     /// Operator confirmation that the film is in (CLI: Enter; desktop: `confirm_film_loaded`). 0.2.12.
     pub film_confirm: std::sync::Arc<FilmConfirm>,
+    /// True when `startup()` resumed an already-powered/initialized scanner from an earlier session.
+    pub resumed_session: bool,
 }
 
 /// Shared flag the operator sets when the film is in but the scanner has not reported it. 0.2.12.
@@ -150,7 +197,7 @@ fn skipped(id: &'static str, title: &'static str, why: String) -> StepResult {
 impl<T: Transport> ScannerController<T> {
     pub fn new(scanner: Scanner<T>, arming: Arming) -> Self {
         Self { scanner, arming, phase: Phase::Open, stage: Stage::Unknown, last_steps: vec![], readiness: None, roll_stage: RollStage::Idle,
-               film_before_insert: false, roll_cfg: None, film_confirm: std::sync::Arc::new(Default::default()) }
+               film_before_insert: false, roll_cfg: None, film_confirm: std::sync::Arc::new(Default::default()), resumed_session: false }
     }
     pub fn from_transport(t: T, policy: Policy, log: CaptureLog, arming: Arming) -> Self {
         Self::new(Scanner::new(EdbClient::with(t, policy, log)), arming)
@@ -243,6 +290,481 @@ impl<T: Transport> ScannerController<T> {
         PrepareReport { steps, initialized, readiness, ready_for_prescan }
     }
 
+    /// Unified production SP500 startup (0.3.2): replaces legacy multi-step bring-up probing with one
+    /// deterministic sequence built from verified SP500 protocol behavior:
+    /// 1. Link & route setup (`0x9021` `{0x3101, 0x1021}`, `0x9020` resolve `0x3201`).
+    /// 2. If in Loader stage and `auto_start_app` is enabled, boots application firmware (`0x1077`).
+    /// 3. Queries `RUNNINGLOG 0x3104` (read-only, never sends `POFFCHK`):
+    ///    - `status == 0` -> scanner is ALREADY initialized (e.g. after accidental app close): resumes
+    ///      immediately without re-running PWRON or INITIALIZE!
+    ///    - `status == 1` -> fresh boot: runs `PWRON` -> `0x3493`/`0x3440` carrier init -> `INITIALIZE`
+    ///      (servicing `0x3128` Unit ID upload) -> `0xb38a` -> readiness check.
+    ///      (If `PWRON` itself returns `status 1` + `0xb129 0x3201`, treats as interrupted-roll resume.)
+    /// 4. If `opts.calibrate` is true and no film is loaded (and no carrier link error), runs
+    ///    `SCANNERCORRECT 0x311a` (mode 1) white calibration.
+    pub fn startup(
+        &mut self,
+        opts: &StartupOptions,
+        on_step: &mut dyn FnMut(&StepResult),
+    ) -> StartupReport {
+        let mut steps: Vec<StepResult> = Vec::new();
+        fn push_step(on_step: &mut dyn FnMut(&StepResult), steps: &mut Vec<StepResult>, r: StepResult) {
+            on_step(&r);
+            steps.push(r);
+        }
+        let (me, gmb, ldr) = (ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN, ids::oid::LOADER_LOAD);
+
+        // 1. Link & Route Setup
+        self.log().note("STARTUP 1/4: link & route setup");
+        let _ = self.scanner.c.listen(opts.listen_ms.min(3000));
+        if let Err(e) = self
+            .scanner
+            .c
+            .notify_route(me)
+            .and_then(|_| self.scanner.c.notify_route(crate::nn::pc::RTCSRV))
+            .and_then(|_| self.scanner.c.listen(600))
+        {
+            let r = StepResult {
+                id: "LINK",
+                title: "USB link & route setup",
+                confidence: "verified",
+                outcome: Outcome::Failed,
+                detail: format!("{e:?}"),
+            };
+            push_step(on_step, &mut steps, r);
+            return StartupReport {
+                steps,
+                stage: Stage::Unknown,
+                needs_reconnect: false,
+                initialized: false,
+                resumed: false,
+                calibrated: false,
+                calib_requested: false,
+                readiness: None,
+                ready_for_prescan: false,
+                summary: format!("USB link failed: {e:?}"),
+            };
+        }
+
+        let mut st = self.scanner.c.evidence().stage();
+        if st != Stage::Application {
+            let _ = self
+                .scanner
+                .c
+                .resolve_routes(&[0xffff])
+                .and_then(|_| self.scanner.c.resolve_route(ldr))
+                .and_then(|_| self.scanner.c.resolve_route(gmb))
+                .and_then(|_| self.scanner.c.listen(2000));
+            st = self.scanner.c.evidence().stage();
+        }
+        if st != Stage::Application {
+            let _ = self.scanner.c.loader_probe(4000);
+            st = self.scanner.c.evidence().stage();
+        }
+
+        push_step(
+            on_step,
+            &mut steps,
+            StepResult {
+                id: "LINK",
+                title: "USB link & firmware stage",
+                confidence: "verified",
+                outcome: if st == Stage::Unknown { Outcome::Failed } else { Outcome::Ok },
+                detail: format!("Stage: {:?}", st),
+            },
+        );
+
+        // 2. Auto-boot application firmware if in Loader stage
+        if st == Stage::Loader {
+            if !opts.auto_start_app || !self.arming.start_app {
+                push_step(
+                    on_step,
+                    &mut steps,
+                    StepResult {
+                        id: "BOOT",
+                        title: "Start scanner application (0x1077)",
+                        confidence: "verified",
+                        outcome: Outcome::Skipped,
+                        detail: "Scanner is in Loader stage; enable auto_start_app / start_app to boot.".into(),
+                    },
+                );
+                self.stage = st;
+                self.phase = Phase::NotReady;
+                return StartupReport {
+                    steps,
+                    stage: st,
+                    needs_reconnect: false,
+                    initialized: false,
+                    resumed: false,
+                    calibrated: false,
+                    calib_requested: false,
+                    readiness: None,
+                    ready_for_prescan: false,
+                    summary: "Scanner is in Loader stage (application firmware not started).".into(),
+                };
+            }
+            self.log().note("STARTUP 2/4: booting application firmware (0x1077 -> 0x3031)");
+            self.scanner.c.policy.allow_boot = true;
+            match self.scanner.c.start_application(6000) {
+                Ok(_) => {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+                    while !self.scanner.c.remote_oids.contains(&gmb) && std::time::Instant::now() < deadline {
+                        if self.scanner.c.listen(400).is_err() {
+                            break;
+                        }
+                        if !self.scanner.c.remote_oids.contains(&gmb) {
+                            let _ = self.scanner.c.resolve_route(gmb);
+                        }
+                    }
+                    if self.scanner.c.remote_oids.contains(&gmb) {
+                        st = Stage::Application;
+                        push_step(
+                            on_step,
+                            &mut steps,
+                            StepResult {
+                                id: "BOOT",
+                                title: "Start scanner application (0x1077)",
+                                confidence: "verified",
+                                outcome: Outcome::Ok,
+                                detail: "Application firmware running (gmb_main 0x3201 online)".into(),
+                            },
+                        );
+                    } else {
+                        push_step(
+                            on_step,
+                            &mut steps,
+                            StepResult {
+                                id: "BOOT",
+                                title: "Start scanner application (0x1077)",
+                                confidence: "verified",
+                                outcome: Outcome::Partial,
+                                detail: "USB re-enumerating into Application firmware — reconnecting…".into(),
+                            },
+                        );
+                        self.stage = Stage::Loader;
+                        self.phase = Phase::NotReady;
+                        return StartupReport {
+                            steps,
+                            stage: Stage::Loader,
+                            needs_reconnect: true,
+                            initialized: false,
+                            resumed: false,
+                            calibrated: false,
+                            calib_requested: false,
+                            readiness: None,
+                            ready_for_prescan: false,
+                            summary: "Booting scanner application — reconnecting over USB…".into(),
+                        };
+                    }
+                }
+                Err(e) => {
+                    push_step(
+                        on_step,
+                        &mut steps,
+                        StepResult {
+                            id: "BOOT",
+                            title: "Start scanner application (0x1077)",
+                            confidence: "verified",
+                            outcome: Outcome::Failed,
+                            detail: format!("{e:?}"),
+                        },
+                    );
+                    self.stage = st;
+                    self.phase = Phase::NotReady;
+                    return StartupReport {
+                        steps,
+                        stage: st,
+                        needs_reconnect: false,
+                        initialized: false,
+                        resumed: false,
+                        calibrated: false,
+                        calib_requested: false,
+                        readiness: None,
+                        ready_for_prescan: false,
+                        summary: format!("Failed to start scanner application: {e:?}"),
+                    };
+                }
+            }
+        }
+
+        if st != Stage::Application {
+            self.stage = st;
+            self.phase = Phase::NotReady;
+            return StartupReport {
+                steps,
+                stage: st,
+                needs_reconnect: false,
+                initialized: false,
+                resumed: false,
+                calibrated: false,
+                calib_requested: false,
+                readiness: None,
+                ready_for_prescan: false,
+                summary: "Scanner did not announce Application firmware (try power-cycling the SP500).".into(),
+            };
+        }
+
+        self.stage = Stage::Application;
+        self.phase = Phase::Connected;
+
+        // 3. Query RUNNINGLOG 0x3104 (read-only) to distinguish cold boot (status 1) vs already initialized (status 0)
+        self.log().note("STARTUP 3/4: checking live scanner state (RUNNINGLOG 0x3104)");
+        let runlog_p = crate::payload::Builder::new(me, gmb).finish();
+        let runlog_status = match self.scanner.c.request_timeout(gmb, ec::RUNNINGLOG, runlog_p, 6000) {
+            Ok(resp) => {
+                let st_val = crate::status::RespHead::decode(&resp.payload).map(|h| h.status);
+                let _ = self.scanner.c.listen(400);
+                push_step(
+                    on_step,
+                    &mut steps,
+                    StepResult {
+                        id: "STATE",
+                        title: "Check scanner state (RUNNINGLOG 0x3104)",
+                        confidence: "verified",
+                        outcome: Outcome::Ok,
+                        detail: match st_val {
+                            Some(0) => "Scanner is ALREADY powered on & initialized — resuming active session.".into(),
+                            Some(1) => "Scanner freshly booted (standby) — running full power-on & initialization.".into(),
+                            other => format!("RUNNINGLOG status {other:?}"),
+                        },
+                    },
+                );
+                st_val
+            }
+            Err(e) => {
+                push_step(
+                    on_step,
+                    &mut steps,
+                    StepResult {
+                        id: "STATE",
+                        title: "Check scanner state (RUNNINGLOG 0x3104)",
+                        confidence: "verified",
+                        outcome: Outcome::Failed,
+                        detail: format!("{e:?}"),
+                    },
+                );
+                return StartupReport {
+                    steps,
+                    stage: st,
+                    needs_reconnect: false,
+                    initialized: false,
+                    resumed: false,
+                    calibrated: false,
+                    calib_requested: false,
+                    readiness: None,
+                    ready_for_prescan: false,
+                    summary: format!("Scanner state query failed: {e:?}"),
+                };
+            }
+        };
+
+        let mut resumed = false;
+        let mut initialized = false;
+
+        if runlog_status == Some(0) {
+            // Seamless session resume: scanner is already powered on and initialized!
+            resumed = true;
+            initialized = true;
+            self.resumed_session = true;
+            self.phase = Phase::Initialized;
+            self.roll_stage = RollStage::Idle;
+            self.log().note("STARTUP RESUME: RUNNINGLOG status 0 -> scanner already initialized; skipping PWRON & INITIALIZE");
+            let _ = self.scanner.settle(500);
+            push_step(
+                on_step,
+                &mut steps,
+                StepResult {
+                    id: "INIT",
+                    title: "Resume existing scanner session",
+                    confidence: "verified",
+                    outcome: Outcome::Ok,
+                    detail: "Scanner remained powered and initialized from an earlier session; continued without power-cycling.".into(),
+                },
+            );
+        } else {
+            // Cold start: requires allow_hw armed
+            if !self.arming.allow_hw {
+                push_step(
+                    on_step,
+                    &mut steps,
+                    StepResult {
+                        id: "INIT",
+                        title: "Power on & initialize scanner",
+                        confidence: "verified",
+                        outcome: Outcome::Skipped,
+                        detail: "Hardware commands not armed (allow_hw = false).".into(),
+                    },
+                );
+                return StartupReport {
+                    steps,
+                    stage: st,
+                    needs_reconnect: false,
+                    initialized: false,
+                    resumed: false,
+                    calibrated: false,
+                    calib_requested: false,
+                    readiness: self.readiness_now(),
+                    ready_for_prescan: false,
+                    summary: "Connected in read-only mode (arm hardware commands to initialize).".into(),
+                };
+            }
+
+            let po = ProbeOptions {
+                allow_hw: true,
+                prescan: false,
+                start_app: opts.auto_start_app,
+                scan: opts.scan.clone(),
+                watch_ms: 0,
+                ..Default::default()
+            };
+            let prep = self.prepare(&po, &mut |r| {
+                on_step(r);
+                steps.push(r.clone());
+            });
+            if prep.initialized {
+                initialized = true;
+            } else {
+                // Fallback crash-resume check: if PWRON failed with status 1 + 0xb129 0x3201 ("not handled in
+                // current state"), the scanner was already powered/active (e.g. interrupted mid-roll).
+                let pwron_not_handled = prep.steps.iter().any(|r| r.id == "S7a" && r.outcome == Outcome::Failed)
+                    && self.scanner.c.state_history.iter().rev().take(8).any(|e| {
+                        e.ec == ec::IND_MSG_DISPLAY
+                            && crate::status::MsgDisplay::decode(&e.payload).map_or(false, |m| m.msg == 0x3201)
+                    });
+                if pwron_not_handled {
+                    resumed = true;
+                    initialized = true;
+                    self.resumed_session = true;
+                    self.phase = Phase::Initialized;
+                    self.roll_stage = RollStage::Idle;
+                    self.log().note("STARTUP RESUME (fallback): PWRON returned 0x3201 (already powered/active) -> resuming session");
+                    push_step(
+                        on_step,
+                        &mut steps,
+                        StepResult {
+                            id: "INIT",
+                            title: "Resume interrupted scanner session",
+                            confidence: "verified",
+                            outcome: Outcome::Ok,
+                            detail: "Scanner was already active from an interrupted session; resumed cleanly (eject film if a strip is still inside).".into(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let rd = self.readiness_now();
+        self.readiness = rd.clone();
+        let link_err = rd.as_ref().map_or(false, |r| r.carrier_link_error);
+        let calib_requested = self.scanner.calib_requested
+            || rd.as_ref().and_then(|r| r.calibration).map_or(false, |c| c.requested());
+
+        // 4. Optional startup White Calibration (`SCANNERCORRECT 0x311a`, mode 1)
+        let mut calibrated = false;
+        if initialized && opts.calibrate {
+            if link_err {
+                push_step(
+                    on_step,
+                    &mut steps,
+                    StepResult {
+                        id: "CALIB",
+                        title: "White calibration (SCANNERCORRECT 0x311a)",
+                        confidence: "verified",
+                        outcome: Outcome::Skipped,
+                        detail: "Skipped: carrier link error (0x14b4) active.".into(),
+                    },
+                );
+            } else if let Some(film) = self.film_present_now() {
+                push_step(
+                    on_step,
+                    &mut steps,
+                    StepResult {
+                        id: "CALIB",
+                        title: "White calibration (SCANNERCORRECT 0x311a)",
+                        confidence: "verified",
+                        outcome: Outcome::Skipped,
+                        detail: format!("Skipped: film detected in carrier ({film}). Eject film first to calibrate."),
+                    },
+                );
+            } else if self.arming.allow_hw {
+                self.log().note("STARTUP 4/4: running white calibration (SCANNERCORRECT 0x311a mode 1)");
+                self.scanner.c.policy.allow_hw = true;
+                match self.scanner.scanner_correct_opt(1, true, self.resumed_session) {
+                    Ok(_) => {
+                        calibrated = true;
+                        push_step(
+                            on_step,
+                            &mut steps,
+                            StepResult {
+                                id: "CALIB",
+                                title: "White calibration (SCANNERCORRECT 0x311a)",
+                                confidence: "verified",
+                                outcome: Outcome::Ok,
+                                detail: "White adjustment calibration completed cleanly.".into(),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        push_step(
+                            on_step,
+                            &mut steps,
+                            StepResult {
+                                id: "CALIB",
+                                title: "White calibration (SCANNERCORRECT 0x311a)",
+                                confidence: "verified",
+                                outcome: Outcome::Failed,
+                                detail: format!("Calibration failed: {e:?}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let ready_for_prescan = initialized && !link_err && (resumed || rd.as_ref().map_or(false, |r| r.ready_for_prescan()));
+        let summary = if !initialized {
+            "Initialization did not complete — check scanner power and USB connection.".into()
+        } else if link_err {
+            "Carrier link error (0x14b4) — remove and firmly re-seat the film carrier.".into()
+        } else if resumed && calibrated {
+            "Session resumed & white calibration completed — ready to scan.".into()
+        } else if resumed {
+            "Session resumed from already-initialized SP500 — ready to scan.".into()
+        } else if calibrated {
+            "SP500 initialized & white calibration completed — ready to scan.".into()
+        } else {
+            "SP500 initialized & carrier ready — configure your roll to begin.".into()
+        };
+
+        self.last_steps = steps.clone();
+        StartupReport {
+            steps,
+            stage: self.stage,
+            needs_reconnect: false,
+            initialized,
+            resumed,
+            calibrated,
+            calib_requested,
+            readiness: rd,
+            ready_for_prescan,
+            summary,
+        }
+    }
+
+    /// Run optical white calibration (`SCANNERCORRECT 0x311a`, mode 1) on an already-initialized scanner
+    /// (refused if film is in the carrier or a carrier link error is active).
+    pub fn calibrate(&mut self) -> Result<Edb> {
+        self.require_hw("calibration")?;
+        if self.phase != Phase::Initialized {
+            return Err(Error::Refused("calibrate: connect and initialize the scanner first".into()));
+        }
+        if self.readiness_now().map_or(false, |r| r.carrier_link_error) {
+            return Err(Error::Refused("calibrate: carrier link error (0x14b4)".into()));
+        }
+        self.log().note("CONTROLLER calibrate: SCANNERCORRECT 0x311a mode 1");
+        self.scanner.scanner_correct_opt(1, true, self.resumed_session)
+    }
+
     /// Read-only watch: log every state / carrier / message / film indication for `ms`. Sends nothing.
     pub fn watch(&mut self, ms: u32) -> Result<(Vec<String>, Readiness)> {
         self.log().note(format!("CONTROLLER watch {} ms (read-only)", ms));
@@ -298,8 +820,14 @@ impl<T: Transport> ScannerController<T> {
     pub fn prescan_roll(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<()> {
         self.require_hw("prescan")?;
         if self.phase == Phase::Initialized {
-            self.log().note("CONTROLLER prescan_roll: already initialised by prepare; skipping PWRON / carrier power-on / INITIALIZE");
-            return crate::scanflow::prescan_roll_after_init(&mut self.scanner, cfg, sh, emit);
+            self.log().note("CONTROLLER prescan_roll: already initialised; skipping PWRON / carrier power-on / INITIALIZE");
+            let mut eff = cfg.clone();
+            if self.resumed_session {
+                // Resumed session: scanner was already initialized before reconnect so prior 0xb105 is not
+                // in this process's state_history. prescan_preflight still hard-refuses any 0x14b4 link error.
+                eff.prescan_force = true;
+            }
+            return crate::scanflow::prescan_roll_after_init(&mut self.scanner, &eff, sh, emit);
         }
         if self.powered() {
             return Err(Error::Refused("prescan: PWRON was sent but INITIALIZE did not succeed in this session; power-cycle the scanner and connect again".into()));
@@ -483,7 +1011,11 @@ impl<T: Transport> ScannerController<T> {
         }
         self.log().note("CONTROLLER intake prescan: film in, prescanning the roll forward 1..N");
         emit(Event::Step("Film detected: intake prescan of the roll (forward, frame 1 first)".into()));
-        let r = crate::scanflow::prescan_roll_after_init(&mut self.scanner, cfg, sh, emit);
+        let mut eff = cfg.clone();
+        if self.resumed_session {
+            eff.prescan_force = true;
+        }
+        let r = crate::scanflow::prescan_roll_after_init(&mut self.scanner, &eff, sh, emit);
         if r.is_ok() { self.roll_stage = RollStage::IntakePrescanned; }
         self.readiness = self.readiness_now();
         r

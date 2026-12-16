@@ -122,6 +122,8 @@ pub struct MockScanner {
     pub upload_replies: Vec<(u32, String, u32)>,
     /// Test hook: never send the DTM data block of the upload (host must answer status 1).
     pub upload_withhold_data: bool,
+    /// When true, `PWRON` returns status 1 + `0xb129 0x3201` if already initialized (set by `app_already_initialized()`).
+    pub refuse_pwron_when_init: bool,
 }
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
@@ -147,7 +149,7 @@ impl MockScanner {
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
-               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, film_on_init: true,
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_on_init: true,
                carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
@@ -172,6 +174,21 @@ impl MockScanner {
     fn router_resolve(&mut self, oid: u16) {
         self.resolves_sent.push(oid);
         self.send_edb(Edb::new(crate::nn::ROUTER, ids::oid::USB_GWAY, ec::NN_RESOLVE_ROUTE_IND, crate::nn::encode_list(&[oid])));
+    }
+
+    /// Simulate an SP500 that is ALREADY powered on and initialized (gmb root state 1, carrier ready),
+    /// as happens when the host app is accidentally closed and restarted without power-cycling the scanner.
+    pub fn app_already_initialized() -> Self {
+        let mut m = Self::app().with_upload_demo();
+        m.powered = true;
+        m.init_at = Some(std::time::Instant::now());
+        m.refuse_pwron_when_init = true;
+        m.film_on_init = false;
+        m.carrier_block = vec![0; 0x1c];
+        m.carrier_block[0] = 0x10; // type 1 = 135 AFC
+        m.carrier_block[13] = 0x01; // carrier ver 0x0001
+        m.carrier_block[15] = 0x02; // carrier ver 0x0002
+        m
     }
 
     /// Loader stage, but the object announcement was already sent to a previous host session; the
@@ -359,7 +376,27 @@ impl MockScanner {
         }
         match e.ec {
             ec::POFFCHK => self.reply(&e, resp(e.ec), 8, |_| {}),
-            ec::RUNNINGLOG => self.reply(&e, resp(e.ec), 0xb0, |p| { p[4..8].copy_from_slice(&1u32.to_be_bytes()); p[8..16].copy_from_slice(b"MOCKLOG\0"); }),
+            ec::RUNNINGLOG => {
+                // Real firmware [CODE Gsgb_SendSpRes_RUNNINGLOG]: returns status 1 (error-responder)
+                // in root state 0 (before INITIALIZE) and status 0 (normal) in root state >= 1.
+                let st: u32 = if self.init_at.is_some() { 0 } else { 1 };
+                self.reply(&e, resp(e.ec), 0xb0, |p| {
+                    p[4..8].copy_from_slice(&st.to_be_bytes());
+                    p[8..16].copy_from_slice(b"MOCKLOG\0");
+                });
+            }
+            ec::PWRON if self.refuse_pwron_when_init && self.init_at.is_some() => {
+                // Already initialized (state >= 1): firmware error-responder returns status 1 + 0xb129 0x3201.
+                self.reply(&e, resp(e.ec), 0x4c, |p| {
+                    p[4..8].copy_from_slice(&1u32.to_be_bytes());
+                });
+                self.send_edb(Edb::new(
+                    ids::oid::GMB_MAIN,
+                    e.sid,
+                    ec::IND_MSG_DISPLAY,
+                    [0x3201u16, 0x3101, 0x3201, 0x3201].iter().flat_map(|x| x.to_be_bytes()).collect(),
+                ));
+            }
             ec::PWRON => {
                 self.powered = true;
                 if self.carrier_link_error {

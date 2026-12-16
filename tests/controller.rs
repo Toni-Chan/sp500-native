@@ -1,6 +1,6 @@
 //! 0.2.7: the shared `ScannerController` used by the CLI and the desktop bridge. Mock scanner only.
 use sp500_core::capture::CaptureLog;
-use sp500_core::controller::{Arming, Phase, ScannerController};
+use sp500_core::controller::{Arming, Phase, ScannerController, StartupOptions};
 
 use sp500_core::handshake::{Outcome, ProbeOptions};
 
@@ -27,7 +27,8 @@ fn sent(c: &Ctl) -> Vec<u16> {
 }
 const ALL: &[(&str, u16)] = &[("PWRON", ec::PWRON), ("INITIALIZE", ec::INITIALIZE), ("POFFCHK", ec::POFFCHK), ("RUNNINGLOG", ec::RUNNINGLOG),
     ("CY_VERSION_TABLE(carrier power-on)", ec::CY_VERSION_TABLE), ("CY_AFC_FEED(135 feed lengths)", ec::CY_AFC_FEED),
-    ("FIRST_PRESCAN_EXECUTION", ec::FIRST_PRESCAN_EXECUTION), ("PRESCAN_EXECUTION", ec::PRESCAN_EXECUTION), ("FILMEJECT", ec::FILMEJECT)];
+    ("FIRST_PRESCAN_EXECUTION", ec::FIRST_PRESCAN_EXECUTION), ("PRESCAN_EXECUTION", ec::PRESCAN_EXECUTION), ("FILMEJECT", ec::FILMEJECT),
+    ("SCANNERCORRECT", ec::SCANNERCORRECT)];
 fn count(v: &[u16], e: u16) -> usize { v.iter().filter(|&&x| x == e).count() }
 fn connect(c: &mut Ctl) -> bool { c.connect(&opts(0), &mut |_| {}).ready }
 
@@ -130,5 +131,87 @@ fn start_app_only_when_armed_and_loader() {
     let mut c = ctl(MockScanner::loader(), Arming { allow_hw: false, start_app: true });
     let r = c.connect(&ProbeOptions { start_app: true, ..opts(0) }, &mut |_| {});
     assert_eq!(c.scanner.c.link.t.app_starts, 1, "{:?}", r.steps.iter().map(|s| (s.id, s.outcome)).collect::<Vec<_>>());
+}
+
+#[test]
+fn startup_cold_boot_initializes_without_poffchk() {
+    let mut c = ctl(MockScanner::app().with_upload_demo(), Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "{}", rep.summary);
+    assert!(!rep.resumed);
+    assert!(!rep.calibrated);
+    assert!(rep.ready_for_prescan);
+    assert_eq!(c.phase, Phase::Initialized);
+    let v = sent(&c);
+    assert_eq!(count(&v, ec::RUNNINGLOG), 1, "{v:?}");
+    assert_eq!(count(&v, ec::PWRON), 1, "{v:?}");
+    assert_eq!(count(&v, ec::INITIALIZE), 1, "{v:?}");
+    assert_eq!(count(&v, ec::POFFCHK), 0, "startup must never send POFFCHK: {v:?}");
+    assert_eq!(count(&v, ec::SCANNERCORRECT), 0, "{v:?}");
+}
+
+#[test]
+fn startup_resumes_already_initialized_scanner_after_app_restart() {
+    let mut c = ctl(
+        MockScanner::app_already_initialized().with_upload_demo(),
+        Arming { allow_hw: true, start_app: true },
+    );
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "{}", rep.summary);
+    assert!(rep.resumed, "expected session resume when RUNNINGLOG returns status 0");
+    assert!(rep.ready_for_prescan);
+    assert_eq!(c.phase, Phase::Initialized);
+    let v = sent(&c);
+    assert_eq!(count(&v, ec::RUNNINGLOG), 1, "{v:?}");
+    assert_eq!(count(&v, ec::PWRON), 0, "resumed session must skip PWRON: {v:?}");
+    assert_eq!(count(&v, ec::INITIALIZE), 0, "resumed session must skip INITIALIZE: {v:?}");
+    assert_eq!(count(&v, ec::POFFCHK), 0, "resumed session must never send POFFCHK: {v:?}");
+
+    // Immediately scanning a roll works without re-running PWRON / INITIALIZE.
+    let sh = scanflow::new_pipeline(1);
+    let mut cf = cfg();
+    cf.frames = 1;
+    c.prescan_roll(&cf, &sh, &mut |_| {}).expect("prescan after session resume");
+    let v2 = sent(&c);
+    assert_eq!(count(&v2, ec::PWRON), 0, "{v2:?}");
+    assert!(count(&v2, ec::FIRST_PRESCAN_EXECUTION) + count(&v2, ec::PRESCAN_EXECUTION) >= 1);
+}
+
+#[test]
+fn startup_optional_white_calibration_runs_when_empty_and_skips_when_film_present() {
+    // Empty carrier -> runs SCANNERCORRECT 0x311a
+    let mut m_empty = MockScanner::app().with_upload_demo();
+    m_empty.film_on_init = false;
+    let mut c = ctl(m_empty, Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: true, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "{}", rep.summary);
+    assert!(rep.calibrated, "expected white calibration to run on empty carrier");
+    assert_eq!(count(&sent(&c), ec::SCANNERCORRECT), 1);
+
+    // On-demand calibrate also works when carrier is empty
+    c.calibrate().expect("on-demand calibrate");
+    assert_eq!(count(&sent(&c), ec::SCANNERCORRECT), 2);
+
+    // Film already in carrier -> startup succeeds, calibration safely skipped
+    let mut m_film = MockScanner::app().with_upload_demo();
+    m_film.film_on_init = true;
+    let mut c2 = ctl(m_film, Arming { allow_hw: true, start_app: true });
+    let rep2 = c2.startup(
+        &StartupOptions { scan: cfg(), calibrate: true, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep2.initialized, "{}", rep2.summary);
+    assert!(!rep2.calibrated, "calibration must be skipped when film is present");
+    assert!(rep2.steps.iter().any(|s| s.id == "CALIB" && s.outcome == Outcome::Skipped));
+    assert_eq!(count(&sent(&c2), ec::SCANNERCORRECT), 0);
 }
 

@@ -23,14 +23,14 @@
           </svg>
           <span class="brand-name">SP500</span>
           <span class="brand-sub">NATIVE</span>
-          <span id="app-version" class="pill pill-muted mono">v0.2.6</span>
+          <span id="app-version" class="pill pill-muted mono">v0.3.2</span>
         </div>
 
         <div class="divider-v" aria-hidden="true"></div>
 
         <div class="segmented" role="radiogroup" aria-label="Scanner Backend">
-          <button type="button" class="seg-btn" data-backend="mock" aria-checked="true">Mock</button>
-          <button type="button" class="seg-btn" data-backend="usb" aria-checked="false">WinUSB</button>
+          <button type="button" class="seg-btn" data-backend="usb" aria-checked="true">WinUSB</button>
+          <button type="button" class="seg-btn" data-backend="mock" aria-checked="false">Mock</button>
         </div>
 
         <button type="button" id="btn-mock-opts" class="icon-btn" popovertarget="mock-popover" title="Simulated scanner options" aria-label="Simulated scanner options">
@@ -125,8 +125,9 @@
       <div class="field">
         <label for="sel-mock-scenario">Hardware Scenario</label>
         <select id="sel-mock-scenario">
-          <option value="app_normal">Normal Application + Unit ID Upload</option>
-          <option value="loader_stage">Loader Stage (requires 0x1077 boot)</option>
+          <option value="app_normal">Normal Cold Start + Unit ID</option>
+          <option value="resumed_session">Resumed Session (Already Initialized)</option>
+          <option value="loader_stage">Loader Stage (Auto-Boot 0x1077)</option>
           <option value="carrier_link_error">Carrier Link Error (0x14b4 fault)</option>
         </select>
       </div>
@@ -379,8 +380,8 @@
               </div>
             </div>
             <div class="action-row">
-              <button type="button" id="btn-prepare" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Power on, carrier power-on (0x3493/0x3440), and INITIALIZE">
-                Init Scanner
+              <button type="button" id="btn-calibrate" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Run optical white calibration (SCANNERCORRECT 0x311a, keep carrier empty)">
+                Calibrate
               </button>
               <button type="button" id="btn-eject-film" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Send FILMEJECT (0x3119) to eject film from the carrier">
                 Eject Film
@@ -483,8 +484,8 @@
                     </svg>
                   </div>
                   <div>
-                    <span class="workflow-eyebrow">STAGE 1 • BACKEND INITIALIZATION</span>
-                    <h2>Waiting for Scanner Ready Signal</h2>
+                    <span class="workflow-eyebrow">STAGE 1 • SCANNER STARTUP</span>
+                    <h2>Connect to Frontier SP500</h2>
                   </div>
                 </div>
                 <span id="init-status-pill" class="pill pill-muted">Disconnected</span>
@@ -492,7 +493,7 @@
 
               <div class="init-notice">
                 <span class="led led-warn"></span>
-                <span><strong>Keep NO film in the carrier</strong> until initialization finishes and the green insert prompt appears.</span>
+                <span><strong>Keep NO film in the carrier</strong> on cold start or white calibration. If this app was closed while the SP500 stayed on, it will automatically resume your active session.</span>
               </div>
 
               <div id="init-fault-callout" class="callout-error hidden"></div>
@@ -501,19 +502,19 @@
                 <div class="init-check-row" id="init-row-link">
                   <span class="led led-off" id="init-led-link"></span>
                   <div class="init-check-body">
-                    <strong>1. Link &amp; Firmware Application (S3–S6)</strong>
-                    <span id="init-desc-link">Connect to simulated scanner or SP500 over WinUSB (04CB:6121).</span>
+                    <strong>1. USB Link &amp; Live State Check</strong>
+                    <span id="init-desc-link">Opens SP500 over WinUSB, boots firmware if in Loader, and checks whether already initialized.</span>
                   </div>
-                  <span id="init-badge-link" class="pill pill-muted">Pending</span>
+                  <span id="init-badge-link" class="pill pill-muted">Ready</span>
                 </div>
 
                 <div class="init-check-row" id="init-row-prep">
                   <span class="led led-off" id="init-led-prep"></span>
                   <div class="init-check-body">
-                    <strong>2. Power On, Carrier Init &amp; Ready Signal (S7a → S7c)</strong>
-                    <span id="init-desc-prep">Runs PWRON, carrier power-on (0x3493/0x3440), INITIALIZE, and Unit ID upload.</span>
+                    <strong>2. Initialize / Resume &amp; Optional Calibration</strong>
+                    <span id="init-desc-prep">Resumes seamlessly if already powered on, or powers on carrier &amp; initializes from scratch.</span>
                   </div>
-                  <span id="init-badge-prep" class="pill pill-muted">Waiting</span>
+                  <span id="init-badge-prep" class="pill pill-muted">Automatic</span>
                 </div>
               </div>
 
@@ -521,34 +522,27 @@
 
               <div class="init-controls">
                 <div class="init-control-row">
-                  <span class="init-control-label">Backend</span>
+                  <span class="init-control-label">Connection</span>
                   <div class="segmented" role="radiogroup" aria-label="Init Backend Selector">
-                    <button type="button" class="seg-btn" data-init-backend="mock" aria-checked="true">Simulated (Mock)</button>
-                    <button type="button" class="seg-btn" data-init-backend="usb" aria-checked="false">SP500 via WinUSB</button>
+                    <button type="button" class="seg-btn" data-init-backend="usb" aria-checked="true">SP500 via WinUSB</button>
+                    <button type="button" class="seg-btn" data-init-backend="mock" aria-checked="false">Simulated (Mock)</button>
                   </div>
                 </div>
 
-                <div id="init-usb-gates" class="init-usb-gates hidden">
+                <div class="init-usb-gates">
                   <label class="toggle-row compact">
                     <span class="toggle-copy">
-                      <strong>Start scanner application on Connect (0x1077)</strong>
-                      <small>Required if scanner is in Loader stage after power-on.</small>
+                      <strong>Run White Calibration on connect (0x311a)</strong>
+                      <small>Optional Frontier startup white adjustment (keep carrier empty; auto-skipped if film is present).</small>
                     </span>
-                    <input type="checkbox" id="chk-init-start-app" class="switch" />
-                  </label>
-                  <label class="toggle-row compact toggle-row-warn">
-                    <span class="toggle-copy">
-                      <strong>Allow hardware commands</strong>
-                      <small>Required to power on, initialize carrier, and scan.</small>
-                    </span>
-                    <input type="checkbox" id="chk-init-allow-hw" class="switch switch-warn" />
+                    <input type="checkbox" id="chk-init-calibrate" class="switch" />
                   </label>
                 </div>
               </div>
 
               <div class="workflow-actions">
                 <button type="button" id="btn-init-primary" class="btn btn-primary btn-cta" style="flex:1;">
-                  <span id="btn-init-primary-label">Connect Simulated Scanner</span>
+                  <span id="btn-init-primary-label">Connect &amp; Start SP500</span>
                 </button>
                 <button type="button" id="btn-init-diagnostics" class="btn btn-subtle">
                   Diagnostics

@@ -47,6 +47,7 @@ pub fn update_config(
             g.mock_fine_ms = cfg.mock_fine_ms.clamp(0, 15_000);
             g.start_app = cfg.start_app;
             g.allow_hw = cfg.allow_hw;
+            g.calibrate_on_connect = cfg.calibrate_on_connect;
             g.cfg.prescan_force = cfg.prescan_force;
             g.cfg.carrier_init = cfg.carrier_init;
         }
@@ -137,6 +138,9 @@ pub fn disconnect_scanner(app: AppHandle, state: State<'_, AppState>) -> Result<
         let mut g = state.inner.lock().unwrap();
         g.connected = false;
         g.initialized = false;
+        g.resumed_session = false;
+        g.calibrated_this_session = false;
+        g.calib_requested = false;
         g.ready_for_prescan = false;
         g.phase = Phase::Idle;
         g.roll_stage = RollStageDto::Idle;
@@ -192,6 +196,11 @@ pub fn cancel_roll(app: AppHandle, state: State<'_, AppState>) {
 #[tauri::command]
 pub fn eject_film(app: AppHandle, state: State<'_, AppState>) {
     state.spawn_eject(app);
+}
+
+#[tauri::command]
+pub fn calibrate_scanner(app: AppHandle, state: State<'_, AppState>) {
+    state.spawn_calibrate(app);
 }
 
 #[tauri::command]
@@ -595,8 +604,9 @@ pub fn get_backend_options() -> serde_json::Value {
             { "id": BackendKind::Usb, "label": "SP500 via WinUSB" }
         ],
         "mock_scenarios": [
-            { "id": MockScenario::AppNormal, "label": "Normal Application + Unit ID" },
-            { "id": MockScenario::LoaderStage, "label": "Loader Stage (requires 0x1077 boot)" },
+            { "id": MockScenario::AppNormal, "label": "Normal Cold Start + Unit ID" },
+            { "id": MockScenario::ResumedSession, "label": "Resumed Session (Already Initialized)" },
+            { "id": MockScenario::LoaderStage, "label": "Loader Stage (Auto-Boot 0x1077)" },
             { "id": MockScenario::CarrierLinkError, "label": "Carrier Link Error (0x14b4 fault)" }
         ]
     })

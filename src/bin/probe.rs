@@ -31,18 +31,19 @@ USAGE:
   sp500-probe rerender <scan.bin> [--out <dir>] [--format jpg|tif|png] [--raw] [--film neg|pos|bw]
                                        re-render a saved raw fine-scan (.bin) or prescan (.bin) offline
                                        using the current rendering pipeline (opens no USB device)
-  sp500-probe calibrate --allow-hw     scanner calibration / white adjustment (SCANNERCORRECT 0x311a,
-                                       mode 1). Refused unless --allow-hw and the carrier reports no film.
+  sp500-probe calibrate [opts]         scanner white calibration (SCANNERCORRECT 0x311a, mode 1).
+                                       Auto-resumes if already initialized; refused if film is in carrier.
   sp500-probe scan   [opts] --allow-hw quick scan: prescan roll forward, then fine scan N..1 (moves hardware)
-  sp500-probe roll   [opts] --allow-hw the per-roll flow in the Fujifilm order (moves hardware):
-                                       connect -> prepare (PWRON, carrier power-on, INITIALIZE, readiness)
-                                       -> configure (export / scan settings, host-side, nothing sent)
-                                       -> \"INSERT FILM NOW\" and wait up to --insert-timeout seconds for
-                                       the film (refused if film was detected before the prompt)
-                                       -> intake prescan of the whole roll forward (starts by itself once
-                                       the film is detected) -> reverse-order fine scans N..1 -> eject
-                                       if --eject. Switch the scanner on with NO film; insert only
-                                       when prompted.
+  sp500-probe roll   [opts]            unified Frontier SP500 roll workflow:
+                                       1) Connects cleanly from scratch (auto-boots Loader if needed),
+                                       2) Automatically resumes if already initialized (e.g. after accidental close),
+                                          otherwise powers on carrier & initializes,
+                                       3) Optionally runs white calibration if --calibrate is passed (carrier empty),
+                                       4) Configures roll settings & folder (locked after prescan until export ends),
+                                       5) Prompts \"INSERT FILM NOW\" -> whole-roll intake prescan -> reverse fine
+                                          scans N..1 -> eject (default on --loop, or pass --eject).
+  --calibrate           (roll) run Frontier startup white calibration (SCANNERCORRECT 0x311a) on connect
+                        (keep carrier empty; safely skipped if film is detected)
   --insert-timeout <sec> (roll) how long to wait for the film after INSERT FILM NOW (default 180)
   (roll) while waiting, press Enter once the film has been taken in to start the intake prescan
                                        even if the scanner did not report the film
@@ -87,6 +88,7 @@ OPTIONS:
   --no-int              do not poll interrupt endpoint 0x85
   --index <n>           pick the n-th SP500 if several are connected (default 0)
   --mock                use the built-in simulated scanner instead of USB
+  --mock-resumed        simulated scanner already powered & initialized (tests crash-restart resume)
   --mock-loader         simulated scanner that starts in its loader stage (like the first hardware run)
   --mock-silent         simulated loader-stage scanner that already announced in an earlier session
                         and sends no announcement (like the 0.2.1 hardware runs)
@@ -123,7 +125,7 @@ OPTIONS:
   --geom <xsize,ysize,dummy,planes>   image geometry override for decoding blocks
 ";
 
-struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<PathBuf>, start_app: bool, listen: Option<u32>, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
+struct Args { mock_silent: bool, mock_loader: bool, mock_resumed: bool, calibrate: bool, cmd: String, file: Option<PathBuf>, start_app: bool, listen: Option<u32>, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
               quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
@@ -135,7 +137,7 @@ struct Args { mock_silent: bool, mock_loader: bool, cmd: String, file: Option<Pa
               roll_id: Option<u32>, no_roll_subfolder: bool }
 
 fn parse() -> Result<Args, String> {
-    let mut a = Args { mock_silent: false, mock_loader: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
+    let mut a = Args { mock_silent: false, mock_loader: false, mock_resumed: false, calibrate: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
                        quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
@@ -153,6 +155,7 @@ fn parse() -> Result<Args, String> {
             "--listen" => a.listen = Some(val("--listen")?.parse().map_err(|_| "bad --listen")?),
             "--start-app" => a.start_app = true,
             "--allow-hw" => a.allow_hw = true,
+            "--calibrate" => a.calibrate = true,
             "--prescan" => a.prescan = true,
             "--dry-run" => a.dry_run = true,
             "--prescan-force" => a.prescan_force = true,
@@ -214,6 +217,7 @@ fn parse() -> Result<Args, String> {
             "--no-int" => a.no_int = true,
             "--index" => a.index = val("--index")?.parse().map_err(|_| "bad --index")?,
             "--mock" => a.mock = true,
+            "--mock-resumed" => { a.mock = true; a.mock_resumed = true; }
             "--mock-loader" => { a.mock = true; a.mock_loader = true; }
             "--mock-silent" => { a.mock = true; a.mock_loader = true; a.mock_silent = true; }
             "--quiet" => a.quiet = true,
@@ -244,28 +248,46 @@ fn default_log_dir() -> PathBuf {
 }
 
 fn open(a: &Args, log: &CaptureLog) -> Result<Box<dyn Transport + Send>, String> {
+    let is_probe = a.cmd == "probe" || a.cmd == "linkup" || a.cmd == "info";
     if a.mock {
         log.note("backend: MOCK (simulated scanner, no USB)");
-        println!("[OK     ] S0-S2 mock backend (no USB)");
-        let mut m = if a.mock_silent { mock::MockScanner::loader_silent() } else if a.mock_loader { mock::MockScanner::loader() } else { mock::MockScanner::app().with_upload_demo() };
-        if a.cmd == "roll" { // mock operator: no film at power-on, film inserted 1.5 s after INITIALIZE
+        if is_probe {
+            println!("[OK     ] S0-S2 mock backend (no USB)");
+        } else {
+            println!("[OK     ] Connected simulated SP500 backend");
+        }
+        let mut m = if a.mock_resumed {
+            mock::MockScanner::app_already_initialized().with_upload_demo()
+        } else if a.mock_silent {
+            mock::MockScanner::loader_silent()
+        } else if a.mock_loader {
+            mock::MockScanner::loader().with_upload_demo()
+        } else {
+            mock::MockScanner::app().with_upload_demo()
+        };
+        if a.cmd == "roll" {
             m.film_on_init = false;
-            m.film_insert_after_prompt = Some(std::time::Duration::from_millis(1500)); // 1.5 s after INSERT FILM NOW
+            m.film_insert_after_prompt = Some(std::time::Duration::from_millis(1500));
         }
         return Ok(Box::new(Logged::new(m, log.clone())));
     }
     let opts = usb::OpenOptions { allow_full_speed: a.allow_fs, poll_interrupt: !a.no_int, index: a.index };
     match usb::UsbScanner::open(&opts, log.clone()) {
         Ok((s, rep)) => {
-            println!("[OK     ] S0 enumerate 04CB:6121  (confidence: high [DATA])");
-            println!("[OK     ] S1 open + claim interface 0, speed {}  (confidence: high)", rep.speed);
-            for w in &rep.warnings { println!("           WARNING: {w}"); }
-            for (ep, t, mp) in &rep.endpoints { println!("           endpoint {ep:#04x} {t} maxpkt {mp}"); }
-            println!("[OK     ] S2 reader on EP 0x84{}  (confidence: high [CODE])", if a.no_int { "" } else { " + read-only poller on EP 0x85" });
+            if is_probe {
+                println!("[OK     ] S0 enumerate 04CB:6121  (confidence: high [DATA])");
+                println!("[OK     ] S1 open + claim interface 0, speed {}  (confidence: high)", rep.speed);
+                for w in &rep.warnings { println!("           WARNING: {w}"); }
+                for (ep, t, mp) in &rep.endpoints { println!("           endpoint {ep:#04x} {t} maxpkt {mp}"); }
+                println!("[OK     ] S2 reader on EP 0x84{}  (confidence: high [CODE])", if a.no_int { "" } else { " + read-only poller on EP 0x85" });
+            } else {
+                println!("[OK     ] USB SP500 (04CB:6121) opened ({})", rep.speed);
+                for w in &rep.warnings { println!("           WARNING: {w}"); }
+            }
             Ok(Box::new(s))
         }
         Err(e) => {
-            println!("[FAILED ] S0/S1 open scanner: {e:?}");
+            println!("[FAILED ] open SP500 USB device: {e:?}");
             Err(format!("{e:?}"))
         }
     }
@@ -410,7 +432,12 @@ fn main() {
     let t = match open(&a, &log) { Ok(t) => t, Err(_) => { finish(&log, false); } };
     if a.cmd == "info" { log.note("info: done (nothing sent)"); drop(t); finish(&log, true); }
 
-    let policy = Policy { allow_hw: a.allow_hw || (a.mock && a.cmd == "scan"), dry_run: a.dry_run, allow_boot: a.start_app };
+    let unified_hw = matches!(a.cmd.as_str(), "roll" | "calibrate");
+    let policy = Policy {
+        allow_hw: a.allow_hw || unified_hw || (a.mock && a.cmd == "scan"),
+        dry_run: a.dry_run,
+        allow_boot: a.start_app || unified_hw,
+    };
     if a.cmd == "linkup" {
         let mut c = EdbClient::with(t, policy, log.clone());
         let ms = a.listen.unwrap_or(10) * 1000;
@@ -513,30 +540,41 @@ fn main() {
             drop(ctl); finish(&log, failed.is_none());
         }
         "roll" => {
-            if !policy.allow_hw { eprintln!("roll moves the film carrier and lamp: re-run with --allow-hw"); finish(&log, false); }
             use std::io::Write;
-            let co = ProbeOptions { listen_ms: a.listen.unwrap_or(3) * 1000, start_app: a.start_app, ..Default::default() };
-            let mut res = ctl.connect(&co, &mut |r| handshake::print_step(r));
-            if res.needs_reconnect {
+            let startup_opts = controller::StartupOptions {
+                scan: scan_cfg.clone(),
+                calibrate: a.calibrate,
+                auto_start_app: true,
+                listen_ms: a.listen.unwrap_or(2) * 1000,
+            };
+            println!("--- starting Frontier SP500 (auto-boot / auto-resume{}) ---", if a.calibrate { " + white calibration" } else { "" });
+            let mut rep = ctl.startup(&startup_opts, &mut |r| {
+                println!("[{:<7}] {:<5} {} — {}", r.outcome.tag(), r.id, r.title, r.detail);
+            });
+            if rep.needs_reconnect {
                 drop(ctl);
-                println!("\n--- reconnecting after application start (up to 60 s) ---");
+                println!("\n--- booting scanner firmware; waiting for USB reconnect (up to 60 s) ---");
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 let mut t2 = None;
                 for _ in 0..60 { if let Ok(t) = open(&a, &log) { t2 = Some(t); break; } std::thread::sleep(std::time::Duration::from_secs(1)); }
-                let Some(t2) = t2 else { println!("[FAILED ] scanner did not come back on USB within 60 s"); finish(&log, false); };
+                let Some(t2) = t2 else { println!("[FAILED ] scanner did not reappear on USB within 60 s"); finish(&log, false); };
                 ctl = controller::ScannerController::new(Scanner::new(EdbClient::with(t2, policy, log.clone())), arming);
-                res = ctl.connect(&ProbeOptions { start_app: false, ..co.clone() }, &mut |r| handshake::print_step(r));
+                rep = ctl.startup(&controller::StartupOptions { auto_start_app: false, ..startup_opts }, &mut |r| {
+                    println!("[{:<7}] {:<5} {} — {}", r.outcome.tag(), r.id, r.title, r.detail);
+                });
             }
-            if !res.ready { println!("stopped: the scanner application is not ready (run `sp500-probe probe --start-app` first)"); drop(ctl); finish(&log, false); }
-            println!("--- prepare: PWRON, carrier power-on, INITIALIZE, readiness (keep NO film in the carrier) ---");
-            let prep = ctl.prepare(&ProbeOptions { allow_hw: true, scan: scan_cfg.clone(), watch_ms: a.watch.max(a.warmup) * 1000, ..Default::default() }, &mut |r| handshake::print_step(r));
-            for r in &prep.steps { if r.id == "S7w" { println!("[{:<7}] {} {}", r.outcome.tag(), r.id, r.title); } }
-            if !prep.initialized {
-                println!("stopped at prepare: INITIALIZE did not succeed ({})", prep.steps.iter().map(|r| format!("{}={}", r.id, r.outcome.tag())).collect::<Vec<_>>().join(" "));
+            if !rep.initialized {
+                println!("startup did not complete: {}", rep.summary);
                 drop(ctl); finish(&log, false);
             }
-            if let Some(rd) = &prep.readiness { println!("readiness: {}", rd.summary()); }
-            if prep.readiness.as_ref().map_or(false, |r| r.carrier_link_error) {
+            println!("startup: {}", rep.summary);
+            if a.watch.max(a.warmup) > 0 {
+                let ms = a.watch.max(a.warmup) * 1000;
+                println!("--- warm-up / watch ({} s, read-only) ---", ms / 1000);
+                let _ = ctl.watch(ms);
+            }
+            if let Some(rd) = &rep.readiness { println!("readiness: {}", rd.summary()); }
+            if rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error) {
                 println!("\n==================================================");
                 let rec = ctl.await_carrier_ready(a.insert_timeout * 1000, scan_cfg.s2_mode_init, &mut |m| {
                     println!("  >>> {m} <<<");
@@ -547,7 +585,7 @@ fn main() {
                 match rec {
                     Ok(rd) => println!("carrier recovered: {}", rd.summary()),
                     Err(e) => {
-                        println!("stopped at prepare: {e:?}");
+                        println!("stopped at startup: {e:?}");
                         drop(ctl); finish(&log, false);
                     }
                 }
@@ -706,32 +744,33 @@ fn main() {
             drop(ctl); finish(&log, ok);
         }
         "calibrate" => {
-            // 0.2.13: scanner calibration (SCANNERCORRECT 0x311a). Only with --allow-hw and only when the
-            // carrier reports no film (checked inside scanner_correct).
-            if !policy.allow_hw { eprintln!("calibrate energises the lamp / scanner correction: re-run with --allow-hw"); finish(&log, false); }
-            let co = ProbeOptions { listen_ms: a.listen.unwrap_or(3) * 1000, start_app: a.start_app, ..Default::default() };
-            let mut res = ctl.connect(&co, &mut |r| handshake::print_step(r));
-            if res.needs_reconnect {
+            // Unified startup + white calibration (SCANNERCORRECT 0x311a mode 1).
+            // Works on cold boot, Loader stage, AND already-initialized sessions; refuses if film is present.
+            let startup_opts = controller::StartupOptions {
+                scan: scan_cfg.clone(),
+                calibrate: true,
+                auto_start_app: true,
+                listen_ms: a.listen.unwrap_or(2) * 1000,
+            };
+            println!("--- starting Frontier SP500 + white calibration (keep NO film in carrier) ---");
+            let mut rep = ctl.startup(&startup_opts, &mut |r| {
+                println!("[{:<7}] {:<5} {} — {}", r.outcome.tag(), r.id, r.title, r.detail);
+            });
+            if rep.needs_reconnect {
                 drop(ctl);
-                println!("\n--- reconnecting after application start (up to 60 s) ---");
+                println!("\n--- booting scanner firmware; waiting for USB reconnect (up to 60 s) ---");
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 let mut t2 = None;
                 for _ in 0..60 { if let Ok(t) = open(&a, &log) { t2 = Some(t); break; } std::thread::sleep(std::time::Duration::from_secs(1)); }
-                let Some(t2) = t2 else { println!("[FAILED ] scanner did not come back on USB within 60 s"); finish(&log, false); };
+                let Some(t2) = t2 else { println!("[FAILED ] scanner did not reappear on USB within 60 s"); finish(&log, false); };
                 ctl = controller::ScannerController::new(Scanner::new(EdbClient::with(t2, policy, log.clone())), arming);
-                res = ctl.connect(&ProbeOptions { start_app: false, ..co.clone() }, &mut |r| handshake::print_step(r));
+                rep = ctl.startup(&controller::StartupOptions { auto_start_app: false, ..startup_opts }, &mut |r| {
+                    println!("[{:<7}] {:<5} {} — {}", r.outcome.tag(), r.id, r.title, r.detail);
+                });
             }
-            if !res.ready { println!("stopped: the scanner application is not ready (run `sp500-probe probe --start-app` first)"); drop(ctl); finish(&log, false); }
-            println!("--- prepare: PWRON, carrier power-on, INITIALIZE (the film must be OUT) ---");
-            let prep = ctl.prepare(&ProbeOptions { allow_hw: true, scan: scan_cfg.clone(), ..Default::default() }, &mut |r| handshake::print_step(r));
-            if !prep.initialized { println!("stopped at prepare: INITIALIZE did not succeed"); drop(ctl); finish(&log, false); }
-            if let Some(rd) = &prep.readiness { println!("readiness: {}", rd.summary()); }
-            println!("--- calibration: SCANNERCORRECT 0x311a mode 1 (refused if the carrier reports film) ---");
-            let ok = match ctl.scanner.scanner_correct(1, policy.allow_hw) {
-                Ok(r) => { println!("calibration done: reply {:04x}", r.ec); true }
-                Err(e) => { println!("calibration not run: {e:?}"); false }
-            };
+            println!("result: {}", rep.summary);
             if let Some(c) = ctl.scanner.calibration_status() { println!("{}", c.describe()); }
+            let ok = rep.initialized && rep.calibrated;
             drop(ctl); finish(&log, ok);
         }
         "scan" => {

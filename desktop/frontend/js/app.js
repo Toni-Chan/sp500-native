@@ -72,7 +72,7 @@ const ui = {
   hwCarrier: $("hw-carrier"),
   hwSerial: $("hw-serial"),
   hwFilm: $("hw-film"),
-  btnPrepare: $("btn-prepare"),
+  btnCalibrate: $("btn-calibrate"),
   btnWatch: $("btn-watch"),
   btnHwDetails: $("btn-hw-details"),
 
@@ -107,9 +107,7 @@ const ui = {
   initDescPrep: $("init-desc-prep"),
   initBadgePrep: $("init-badge-prep"),
   initStepsStrip: $("init-steps-strip"),
-  initUsbGates: $("init-usb-gates"),
-  chkInitStartApp: $("chk-init-start-app"),
-  chkInitAllowHw: $("chk-init-allow-hw"),
+  chkInitCalibrate: $("chk-init-calibrate"),
   btnInitPrimary: $("btn-init-primary"),
   btnInitPrimaryLabel: $("btn-init-primary-label"),
   btnInitDiagnostics: $("btn-init-diagnostics"),
@@ -380,6 +378,7 @@ function readConfigFromDom() {
     mock_fine_ms: Number(ui.rngMockFine.value),
     start_app: ui.chkStartApp.checked,
     allow_hw: ui.chkAllowHw.checked,
+    calibrate_on_connect: ui.chkInitCalibrate ? ui.chkInitCalibrate.checked : Boolean(cur.calibrate_on_connect),
     prescan_force: ui.chkPrescanForce.checked,
     carrier_init: ui.chkCarrierInit.checked,
     carrier: ui.selCarrier.value,
@@ -908,16 +907,15 @@ function updateInitScreen(snap) {
   const isUsb = cfg.backend === "usb";
   const hwReady = !isUsb || cfg.allow_hw;
 
-  // Sync init backend selector & inline safety gates
+  // Sync init backend selector & startup calibration toggle
   document.querySelectorAll("[data-init-backend]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.initBackend === cfg.backend));
     b.disabled = snap.busy;
   });
-  ui.initUsbGates.classList.toggle("hidden", !isUsb);
-  ui.chkInitStartApp.checked = cfg.start_app;
-  ui.chkInitStartApp.disabled = snap.busy;
-  ui.chkInitAllowHw.checked = cfg.allow_hw;
-  ui.chkInitAllowHw.disabled = snap.busy;
+  if (ui.chkInitCalibrate) {
+    ui.chkInitCalibrate.checked = Boolean(cfg.calibrate_on_connect);
+    ui.chkInitCalibrate.disabled = snap.busy;
+  }
 
   // Overall status pill
   if (snap.carrier_link_error) {
@@ -925,16 +923,13 @@ function updateInitScreen(snap) {
     ui.initStatusPill.textContent = "Carrier Fault 0x14b4";
   } else if (snap.initialized) {
     ui.initStatusPill.className = "pill pill-emerald";
-    ui.initStatusPill.textContent = "Backend Ready";
-  } else if (snap.busy && snap.roll_stage === "preparing") {
-    ui.initStatusPill.className = "pill pill-amber";
-    ui.initStatusPill.textContent = "Initializing…";
+    ui.initStatusPill.textContent = snap.resumed_session ? "Session Resumed" : "Scanner Ready";
   } else if (snap.busy) {
-    ui.initStatusPill.className = "pill pill-sky";
-    ui.initStatusPill.textContent = "Connecting…";
+    ui.initStatusPill.className = "pill pill-amber";
+    ui.initStatusPill.textContent = "Starting SP500…";
   } else if (snap.connected) {
     ui.initStatusPill.className = "pill pill-sky";
-    ui.initStatusPill.textContent = "Connected — Awaiting Init";
+    ui.initStatusPill.textContent = "Connected (Read-Only)";
   } else if (snap.stage === "Loader") {
     ui.initStatusPill.className = "pill pill-amber";
     ui.initStatusPill.textContent = "Loader Stage";
@@ -946,7 +941,7 @@ function updateInitScreen(snap) {
   // Fault / error callout
   if (snap.carrier_link_error) {
     ui.initFaultCallout.textContent =
-      "Carrier serial-link error (0x14b4): switch the scanner off, re-seat the film carrier until latched, power back on with NO film loaded, then reconnect.";
+      "Carrier serial-link error (0x14b4): remove and firmly re-seat the film carrier until latched, then reconnect.";
     ui.initFaultCallout.classList.remove("hidden");
   } else if (!snap.busy && snap.status_kind === "error") {
     ui.initFaultCallout.textContent = snap.status;
@@ -955,15 +950,15 @@ function updateInitScreen(snap) {
     ui.initFaultCallout.classList.add("hidden");
   }
 
-  // Row 1: Link & Application (S3-S6)
+  // Row 1: Link & State Check
   if (snap.connected) {
     ui.initLedLink.className = "led led-ok";
     ui.initBadgeLink.className = "pill pill-emerald";
-    ui.initBadgeLink.textContent = "OK";
+    ui.initBadgeLink.textContent = snap.resumed_session ? "Resumed" : "OK";
     ui.initDescLink.textContent = snap.usb_speed
       ? `Application running (${snap.usb_speed}).`
-      : "Application firmware running (S6 OK).";
-  } else if (snap.busy && !snap.connected) {
+      : "Application firmware online.";
+  } else if (snap.busy) {
     ui.initLedLink.className = "led led-info led-pulse";
     ui.initBadgeLink.className = "pill pill-sky";
     ui.initBadgeLink.textContent = "Running…";
@@ -973,17 +968,17 @@ function updateInitScreen(snap) {
     ui.initBadgeLink.className = "pill pill-amber";
     ui.initBadgeLink.textContent = "Loader";
     ui.initDescLink.textContent =
-      "Scanner is in Loader stage. Enable “Start scanner application (0x1077)” below and reconnect.";
+      "Scanner is in Loader stage; enable auto-boot in Safety popover or reconnect.";
   } else {
     ui.initLedLink.className = "led led-off";
     ui.initBadgeLink.className = "pill pill-muted";
-    ui.initBadgeLink.textContent = "Pending";
+    ui.initBadgeLink.textContent = "Ready";
     ui.initDescLink.textContent = isUsb
-      ? "Connect SP500 over WinUSB (04CB:6121) to run S3–S6 link handshake."
-      : "Connect to the simulated SP500 scanner to test the full darkroom workflow.";
+      ? "Opens SP500 over WinUSB (04CB:6121), boots firmware if needed, and checks live state."
+      : "Connects to the simulated SP500 scanner to test the full darkroom workflow.";
   }
 
-  // Row 2: Power On, Carrier Init & Ready Signal (S7a-S7c)
+  // Row 2: Initialize / Resume & Optional Calibration
   if (snap.carrier_link_error) {
     ui.initLedPrep.className = "led led-error led-pulse";
     ui.initBadgePrep.className = "pill pill-crimson";
@@ -992,29 +987,31 @@ function updateInitScreen(snap) {
   } else if (snap.initialized) {
     ui.initLedPrep.className = "led led-ok";
     ui.initBadgePrep.className = "pill pill-emerald";
-    ui.initBadgePrep.textContent = "Ready";
-    const cName = snap.carrier?.ready ? snap.carrier.kind_name : "Carrier ready";
-    ui.initDescPrep.textContent = `${cName} initialized. Backend ready signal received.`;
-  } else if (snap.busy && snap.roll_stage === "preparing") {
+    ui.initBadgePrep.textContent = snap.calibrated_this_session ? "Calibrated ✓" : "Ready";
+    const cName = snap.carrier?.ready ? snap.carrier.kind_name : "Scanner";
+    ui.initDescPrep.textContent = snap.resumed_session
+      ? `${cName} resumed from active session without re-initializing.`
+      : `${cName} initialized${snap.calibrated_this_session ? " & white-calibrated" : ""}.`;
+  } else if (snap.busy) {
     ui.initLedPrep.className = "led led-info led-pulse";
     ui.initBadgePrep.className = "pill pill-amber";
-    ui.initBadgePrep.textContent = "Waiting…";
+    ui.initBadgePrep.textContent = "Running…";
     ui.initDescPrep.textContent = snap.status;
-  } else if (snap.connected) {
+  } else if (snap.connected && !hwReady) {
     ui.initLedPrep.className = "led led-warn";
     ui.initBadgePrep.className = "pill pill-amber";
-    ui.initBadgePrep.textContent = hwReady ? "Ready to Init" : "Arm HW";
-    ui.initDescPrep.textContent = hwReady
-      ? "Click Initialize Scanner to power on, init carrier (0x3493/0x3440), and wait for ready signal."
-      : "Arm “Allow hardware commands” below, then initialize scanner.";
+    ui.initBadgePrep.textContent = "Read-Only";
+    ui.initDescPrep.textContent = "Connected in read-only mode. Enable “Allow hardware commands” in the Safety popover to initialize.";
   } else {
     ui.initLedPrep.className = "led led-off";
     ui.initBadgePrep.className = "pill pill-muted";
-    ui.initBadgePrep.textContent = "Waiting";
-    ui.initDescPrep.textContent = "Runs PWRON, carrier power-on (0x3493/0x3440), INITIALIZE, and Unit ID upload.";
+    ui.initBadgePrep.textContent = cfg.calibrate_on_connect ? "+ Calibrate" : "Automatic";
+    ui.initDescPrep.textContent = cfg.calibrate_on_connect
+      ? "Initializes or resumes the scanner, then runs White Calibration (0x311a)."
+      : "Resumes seamlessly if already powered on, or powers on carrier & initializes from scratch.";
   }
 
-  // Live S3-S7c step pills
+  // Live startup step pills
   const steps = snap.handshake_steps || [];
   ui.initStepsStrip.classList.toggle("hidden", steps.length === 0);
   if (steps.length > 0) {
@@ -1036,26 +1033,19 @@ function updateInitScreen(snap) {
     }
   }
 
-  // Primary action button
+  // Single unified primary action button
   if (snap.busy) {
     ui.btnInitPrimary.disabled = true;
-    ui.btnInitPrimaryLabel.textContent =
-      snap.roll_stage === "preparing"
-        ? "Waiting for Backend Ready Signal…"
-        : "Connecting to Scanner…";
-  } else if (!snap.connected) {
-    ui.btnInitPrimary.disabled = false;
-    ui.btnInitPrimaryLabel.textContent =
-      snap.stage === "Loader"
-        ? "Reconnect & Start Application"
-        : isUsb
-          ? "Connect SP500 (WinUSB)"
-          : "Connect Simulated Scanner";
+    ui.btnInitPrimaryLabel.textContent = "Connecting & Starting Scanner…";
+  } else if (snap.connected && !snap.initialized && hwReady) {
+    ui.btnInitPrimary.disabled = snap.carrier_link_error;
+    ui.btnInitPrimaryLabel.textContent = "Initialize Scanner";
   } else {
-    ui.btnInitPrimary.disabled = !hwReady || snap.carrier_link_error;
-    ui.btnInitPrimaryLabel.textContent = hwReady
-      ? "Initialize Scanner (Wait for Ready)"
-      : "Arm Hardware Commands Above to Initialize";
+    ui.btnInitPrimary.disabled = false;
+    const calSuffix = cfg.calibrate_on_connect ? " + Calibrate" : "";
+    ui.btnInitPrimaryLabel.textContent = isUsb
+      ? `Connect & Start SP500${calSuffix}`
+      : `Connect Simulated Scanner${calSuffix}`;
   }
 }
 
@@ -1063,13 +1053,25 @@ function updateRollSetupStage(snap) {
   const cfg = snap.config;
   const locked = Boolean(snap.roll_settings_locked) || snap.busy || snap.phase === "adjusting";
 
-  // Ready badge
-  if (snap.carrier?.ready) {
+  // Ready badge (reflects session resume / calibration state cleanly)
+  if (snap.resumed_session && snap.calibrated_this_session) {
+    ui.setupReadyPill.className = "pill pill-emerald";
+    ui.setupReadyPill.textContent = "Resumed • Calibrated ✓";
+  } else if (snap.resumed_session) {
+    ui.setupReadyPill.className = "pill pill-sky";
+    ui.setupReadyPill.textContent = "Session Resumed ✓";
+  } else if (snap.calibrated_this_session) {
+    ui.setupReadyPill.className = "pill pill-emerald";
+    ui.setupReadyPill.textContent = "Ready • Calibrated ✓";
+  } else if (snap.calib_requested) {
+    ui.setupReadyPill.className = "pill pill-amber";
+    ui.setupReadyPill.textContent = "Ready (Calibration Suggested)";
+  } else if (snap.carrier?.ready) {
     ui.setupReadyPill.className = "pill pill-emerald";
     ui.setupReadyPill.textContent = `${snap.carrier.kind_name} Ready`;
   } else {
     ui.setupReadyPill.className = "pill pill-emerald";
-    ui.setupReadyPill.textContent = "Backend Ready";
+    ui.setupReadyPill.textContent = "Scanner Ready";
   }
 
   // Error callout if a previous attempt timed out / refused
@@ -1256,8 +1258,15 @@ function updateHardwareTelemetry(snap) {
   ui.hwSerial.textContent = snap.unit_id ? String(snap.unit_id.serial) : "—";
   ui.hwFilm.textContent = snap.film_detected || "—";
   const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
-  ui.btnPrepare.disabled = !snap.connected || snap.busy || snap.initialized || !hwAllowed || snap.carrier_link_error;
-  ui.btnPrepare.textContent = snap.initialized ? "Initialized ✓" : "Init Scanner";
+  if (ui.btnCalibrate) {
+    ui.btnCalibrate.disabled =
+      !snap.connected || !snap.initialized || snap.busy || !hwAllowed || snap.carrier_link_error || Boolean(snap.film_detected);
+    ui.btnCalibrate.textContent = snap.calibrated_this_session
+      ? "Calibrated ✓"
+      : snap.calib_requested
+        ? "Calibrate *"
+        : "Calibrate";
+  }
   if (ui.btnEjectFilm) {
     ui.btnEjectFilm.disabled = !snap.connected || !snap.initialized || snap.busy || !hwAllowed || snap.carrier_link_error;
   }
@@ -1266,7 +1275,7 @@ function updateHardwareTelemetry(snap) {
   // Drawer Hardware Tab
   ui.hwUsbSpeed.textContent = snap.usb_speed || "";
   if (snap.handshake_steps.length === 0) {
-    ui.handshakeList.innerHTML = `<div class="empty-mini">Connect to run S3–S6 protocol handshake.</div>`;
+    ui.handshakeList.innerHTML = `<div class="empty-mini">Connect to start the SP500 scanner.</div>`;
   } else {
     ui.handshakeList.innerHTML = "";
     for (const st of snap.handshake_steps) {
@@ -1847,21 +1856,16 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   });
-  ui.chkInitStartApp.addEventListener("change", () => {
-    ui.chkStartApp.checked = ui.chkInitStartApp.checked;
-    pushConfigUpdate(true);
-  });
-  ui.chkInitAllowHw.addEventListener("change", () => {
-    ui.chkAllowHw.checked = ui.chkInitAllowHw.checked;
-    pushConfigUpdate(true);
-  });
+  if (ui.chkInitCalibrate) {
+    ui.chkInitCalibrate.addEventListener("change", () => pushConfigUpdate(true));
+  }
   ui.btnInitPrimary.addEventListener("click", async () => {
     const snap = appState.snap;
     if (!snap || snap.busy) return;
-    if (!snap.connected) {
-      await api.connect();
-    } else if (!snap.initialized) {
+    if (snap.connected && !snap.initialized && (snap.config.backend === "mock" || snap.config.allow_hw)) {
       await api.prepareScanner(0);
+    } else {
+      await api.connect();
     }
   });
   ui.btnInitDiagnostics.addEventListener("click", () => setDrawerOpen(true, "hardware"));
@@ -1949,8 +1953,8 @@ function bindEvents() {
   ui.btnCancelRoll.addEventListener("click", () => api.cancelRoll());
   ui.btnNewRoll.addEventListener("click", () => startNextRoll());
 
-  // Folder / Payload / Prepare / Watch
-  ui.btnPrepare.addEventListener("click", () => api.prepareScanner(0));
+  // Folder / Payload / Calibrate / Eject / Watch
+  if (ui.btnCalibrate) ui.btnCalibrate.addEventListener("click", () => api.calibrateScanner());
   if (ui.btnEjectFilm) ui.btnEjectFilm.addEventListener("click", () => api.ejectFilm());
   ui.btnBrowseOut.addEventListener("click", () => api.pickOutputFolder());
   ui.btnOpenOut.addEventListener("click", () => {

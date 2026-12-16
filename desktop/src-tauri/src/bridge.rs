@@ -7,7 +7,7 @@
 use crate::imaging::{AdjustDto, AdjustMetricsDto, FrontierParamsDto};
 use serde::{Deserialize, Serialize};
 use sp500_core::capture::{CaptureLog, Logged};
-use sp500_core::controller::{Arming, ScannerController};
+use sp500_core::controller::{Arming, ScannerController, StartupOptions};
 use sp500_core::handshake::{Outcome, ProbeOptions, StepResult};
 use sp500_core::idfile::IdFile;
 use sp500_core::nn::Stage;
@@ -40,6 +40,7 @@ pub enum BackendKind {
 #[serde(rename_all = "snake_case")]
 pub enum MockScenario {
     AppNormal,
+    ResumedSession,
     LoaderStage,
     CarrierLinkError,
 }
@@ -90,6 +91,8 @@ pub struct ConfigDto {
     pub mock_fine_ms: u64,
     pub start_app: bool,
     pub allow_hw: bool,
+    #[serde(default)]
+    pub calibrate_on_connect: bool,
     pub prescan_force: bool,
     pub carrier_init: bool,
     pub carrier: String,
@@ -257,6 +260,9 @@ pub struct SnapshotDto {
     pub config: ConfigDto,
     pub connected: bool,
     pub initialized: bool,
+    pub resumed_session: bool,
+    pub calibrated_this_session: bool,
+    pub calib_requested: bool,
     pub ready_for_prescan: bool,
     pub busy: bool,
     pub roll_settings_locked: bool,
@@ -303,11 +309,15 @@ pub struct BridgeInner {
     pub mock_fine_ms: u64,
     pub allow_hw: bool,
     pub start_app: bool,
+    pub calibrate_on_connect: bool,
     pub cfg: QuickScanConfig,
     pub payload_file: Option<String>,
     pub busy: bool,
     pub connected: bool,
     pub initialized: bool,
+    pub resumed_session: bool,
+    pub calibrated_this_session: bool,
+    pub calib_requested: bool,
     pub ready_for_prescan: bool,
     pub phase: Phase,
     pub roll_stage: RollStageDto,
@@ -476,13 +486,10 @@ impl AppState {
         cfg.meta.use_roll_subfolder = true;
         cfg.meta.roll_id = scanflow::next_roll_id(&cfg.out_dir);
         cfg.eject_at_end = true;
-        let backend = if std::env::var("SP500_GUI_BACKEND")
-            .map(|v| v == "usb")
-            .unwrap_or(false)
-        {
-            BackendKind::Usb
-        } else {
-            BackendKind::Mock
+        let backend = match std::env::var("SP500_GUI_BACKEND").as_deref() {
+            Ok("mock") => BackendKind::Mock,
+            Ok("usb") => BackendKind::Usb,
+            _ => BackendKind::Usb,
         };
         let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
             .ok()
@@ -493,13 +500,17 @@ impl AppState {
             backend,
             mock_scenario: MockScenario::AppNormal,
             mock_fine_ms,
-            allow_hw: false,
-            start_app: false,
+            allow_hw: true,
+            start_app: true,
+            calibrate_on_connect: false,
             cfg,
             payload_file: None,
             busy: false,
             connected: false,
             initialized: false,
+            resumed_session: false,
+            calibrated_this_session: false,
+            calib_requested: false,
             ready_for_prescan: false,
             phase: Phase::Idle,
             roll_stage: RollStageDto::Idle,
@@ -544,6 +555,7 @@ impl AppState {
             mock_fine_ms: g.mock_fine_ms,
             start_app: g.start_app,
             allow_hw: g.allow_hw,
+            calibrate_on_connect: g.calibrate_on_connect,
             prescan_force: g.cfg.prescan_force,
             carrier_init: g.cfg.carrier_init,
             carrier: carrier_code(g.cfg.carrier).into(),
@@ -627,6 +639,9 @@ impl AppState {
             config,
             connected: g.connected,
             initialized: g.initialized,
+            resumed_session: g.resumed_session,
+            calibrated_this_session: g.calibrated_this_session,
+            calib_requested: g.calib_requested,
             ready_for_prescan: g.ready_for_prescan,
             busy: g.busy,
             roll_settings_locked,
@@ -678,6 +693,11 @@ impl AppState {
                         }
                         inner.carrier = Some(c.into());
                     }
+                    if let Some(cal) = sp500_core::status::CalibrationStatus::from_ind_state(&e.payload) {
+                        if cal.requested() {
+                            inner.calib_requested = true;
+                        }
+                    }
                 }
                 0x7493 => {
                     if let Some(c) = e.payload.get(4..0x14).and_then(CarrierStatus::decode) {
@@ -722,7 +742,7 @@ impl AppState {
     }
 
     pub fn spawn_connect(&self, app: AppHandle, auto_demo: bool) {
-        let (backend, mock_scenario, mock_fine_ms, start_app) = {
+        let (backend, mock_scenario, mock_fine_ms, allow_hw, start_app, calibrate_on_connect, scan_cfg) = {
             let mut g = self.inner.lock().unwrap();
             if g.busy {
                 return;
@@ -730,8 +750,11 @@ impl AppState {
             g.busy = true;
             g.connected = false;
             g.initialized = false;
+            g.resumed_session = false;
+            g.calibrated_this_session = false;
+            g.calib_requested = false;
             g.ready_for_prescan = false;
-            g.roll_stage = RollStageDto::Idle;
+            g.roll_stage = RollStageDto::Preparing;
             g.insert_prompt = None;
             g.last_roll_summary = None;
             g.handshake_steps.clear();
@@ -743,11 +766,24 @@ impl AppState {
             g.usb_speed = None;
             g.stage = Stage::Unknown;
             g.status = match g.backend {
-                BackendKind::Mock => "Connecting to simulated SP500 scanner…".into(),
-                BackendKind::Usb => "Opening SP500 over WinUSB (04CB:6121)…".into(),
+                BackendKind::Mock => "Connecting & starting simulated SP500 scanner…".into(),
+                BackendKind::Usb => "Connecting & starting Frontier SP500 over WinUSB (04CB:6121)…".into(),
             };
             g.status_kind = StatusKind::Info;
-            (g.backend, g.mock_scenario, g.mock_fine_ms, g.start_app)
+            let mut cfg = g.cfg.clone();
+            if g.backend == BackendKind::Mock {
+                cfg.settle_ms = 250;
+                cfg.film_wait_ms = 300;
+            }
+            (
+                g.backend,
+                g.mock_scenario,
+                g.mock_fine_ms,
+                g.allow_hw || g.backend == BackendKind::Mock,
+                g.start_app,
+                g.calibrate_on_connect,
+                cfg,
+            )
         };
         self.emit_snapshot(&app);
 
@@ -769,14 +805,22 @@ impl AppState {
                 BackendKind::Mock => {
                     let mut m = match mock_scenario {
                         MockScenario::AppNormal => {
-                            // 0.2.10: the mock operator inserts the film 1.5 s after "INSERT FILM NOW"
                             let mut m = mock::MockScanner::app().with_upload_demo().with_fine_delay(mock_fine_ms);
                             m.film_on_init = false;
                             m.film_insert_after_prompt = Some(std::time::Duration::from_millis(1500));
                             m
                         }
+                        MockScenario::ResumedSession => {
+                            let mut m = mock::MockScanner::app_already_initialized().with_upload_demo().with_fine_delay(mock_fine_ms);
+                            m.film_on_init = false;
+                            m.film_insert_after_prompt = Some(std::time::Duration::from_millis(1500));
+                            m
+                        }
                         MockScenario::LoaderStage => {
-                            mock::MockScanner::loader().with_upload_demo().with_fine_delay(mock_fine_ms)
+                            let mut m = mock::MockScanner::loader().with_upload_demo().with_fine_delay(mock_fine_ms);
+                            m.film_on_init = false;
+                            m.film_insert_after_prompt = Some(std::time::Duration::from_millis(1500));
+                            m
                         }
                         MockScenario::CarrierLinkError => {
                             let mut m = mock::MockScanner::app()
@@ -786,11 +830,9 @@ impl AppState {
                             m
                         }
                     };
-                    if mock_scenario == MockScenario::LoaderStage {
-                        m.fine_delay_ms = mock_fine_ms;
-                    }
+                    m.fine_delay_ms = mock_fine_ms;
                     log.note(format!(
-                        "Desktop GUI backend: MOCK ({mock_scenario:?}, fine scan {mock_fine_ms} ms)"
+                        "Desktop GUI backend: MOCK ({mock_scenario:?}, fine scan {mock_fine_ms} ms, calibrate {calibrate_on_connect})"
                     ));
                     Ok((
                         Box::new(Logged::new(m, log.clone())),
@@ -809,48 +851,45 @@ impl AppState {
             };
 
             let mut should_auto_scan = false;
+            let mut emit_ready: Option<(bool, bool, bool, bool)> = None;
             match open_res {
                 Ok((t, speed)) => {
                     {
                         let mut g = inner.lock().unwrap();
                         g.usb_speed = Some(speed);
                     }
-                    let allow_boot = start_app
-                        && (backend == BackendKind::Usb || mock_scenario == MockScenario::LoaderStage);
                     let pol = Policy {
-                        allow_boot,
-                        ..Policy::read_only()
+                        allow_hw,
+                        allow_boot: start_app,
+                        dry_run: false,
                     };
-                    let arming = Arming { allow_hw: false, start_app: pol.allow_boot };
+                    let arming = Arming { allow_hw, start_app };
                     let mut s = ScannerController::new(Scanner::new(EdbClient::with(t, pol, log.clone())), arming);
-                    let o = ProbeOptions {
-                        listen_ms: 900,
-                        allow_hw: false,
-                        prescan: false,
-                        start_app: pol.allow_boot,
-                        ..Default::default()
+                    let startup_opts = StartupOptions {
+                        scan: scan_cfg.clone(),
+                        calibrate: calibrate_on_connect,
+                        auto_start_app: start_app,
+                        listen_ms: if backend == BackendKind::Mock { 250 } else { 1500 },
                     };
-                    let mut res = s.connect(&o, &mut |r| {
+                    let mut rep = s.startup(&startup_opts, &mut |r| {
                         log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
                         let mut g = inner.lock().unwrap();
                         g.handshake_steps.push(StepResultDto::from(r));
-                        g.status = format!("{}: {}", r.id, r.title);
+                        g.status = format!("{} — {}", r.title, r.detail);
                         drop(g);
                         let _ = app.emit("sp500:step", StepResultDto::from(r));
-                    }).steps;
+                    });
 
                     // Real USB reconnect after 0x1077 loader -> application jump
-                    if backend == BackendKind::Usb
-                        && res.iter().any(|r| r.id == "S5c" && r.outcome == Outcome::Partial)
-                    {
+                    if backend == BackendKind::Usb && rep.needs_reconnect {
                         drop(s);
                         {
                             let mut g = inner.lock().unwrap();
-                            g.status = "Starting scanner application; waiting for USB re-enumeration (up to 60 s)…".into();
+                            g.status = "Starting SP500 application firmware; waiting for USB reconnect (up to 60 s)…".into();
                             g.status_kind = StatusKind::Warn;
                         }
                         state_for_auto.emit_snapshot(&app);
-                        log.note("Desktop GUI: reconnect after 0x1077");
+                        log.note("Desktop GUI: waiting for USB reconnect after 0x1077");
                         std::thread::sleep(std::time::Duration::from_millis(1500));
                         let mut t2 = None;
                         for _ in 0..60 {
@@ -866,67 +905,65 @@ impl AppState {
                             let mut g = inner.lock().unwrap();
                             g.busy = false;
                             g.connected = false;
-                            g.status = "Scanner did not reappear on USB within 60 s after starting the application".into();
+                            g.roll_stage = RollStageDto::Idle;
+                            g.status = "SP500 did not reappear on USB within 60 s after starting firmware.".into();
                             g.status_kind = StatusKind::Error;
                             drop(g);
                             state_for_auto.emit_snapshot(&app);
                             return;
                         };
-                        s = ScannerController::new(Scanner::new(EdbClient::with(t2, Policy::read_only(), log.clone())), arming);
-                        let first_len = res.len();
-                        res.extend(s.connect(
-                            &ProbeOptions {
-                                start_app: false,
-                                ..o.clone()
-                            },
+                        let pol2 = Policy { allow_hw, allow_boot: false, dry_run: false };
+                        s = ScannerController::new(Scanner::new(EdbClient::with(t2, pol2, log.clone())), arming);
+                        let mut prior_steps = rep.steps.clone();
+                        rep = s.startup(
+                            &StartupOptions { auto_start_app: false, ..startup_opts },
                             &mut |r| {
                                 log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
                                 let mut g = inner.lock().unwrap();
                                 g.handshake_steps.push(StepResultDto::from(r));
+                                g.status = format!("{} — {}", r.title, r.detail);
+                                drop(g);
+                                let _ = app.emit("sp500:step", StepResultDto::from(r));
                             },
-                        ).steps);
-                        // same rule as the CLI: S5c confirmed OK once the application is up after the reconnect
-                        let second = res[first_len..].to_vec();
-                        ScannerController::<Link>::confirm_start_app(&mut res[..first_len], &second, s.scanner.c.remote_oids.contains(&sp500_core::ids::oid::GMB_MAIN));
-                        {
-                            let mut g = inner.lock().unwrap();
-                            g.handshake_steps = res.iter().map(StepResultDto::from).collect();
-                        }
+                        );
+                        prior_steps.extend(rep.steps.clone());
+                        rep.steps = prior_steps;
                     }
 
-                    let ok = res.iter().any(|r| r.id == "S6" && r.outcome == Outcome::Ok);
-                    let summary = res
-                        .iter()
-                        .map(|r| format!("{}:{}", r.id, r.outcome.tag()))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let stage = s.scanner.c.evidence().stage();
+                    // Keep hardware policy gated until user starts a roll / eject / calibrate
+                    s.scanner.c.policy.allow_hw = false;
+                    s.arming.allow_hw = false;
+
                     {
                         let mut g = inner.lock().unwrap();
+                        g.roll_stage = RollStageDto::Idle;
                         Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
-                        if ok {
-                            g.connected = true;
-                            g.status = format!("Connected — Application ready ({summary})");
+                        if let Some(rd) = &rep.readiness {
+                            Self::apply_readiness(&mut g, rd);
+                        }
+                        let link_err = rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error)
+                            || g.carrier_link_error;
+                        g.connected = rep.stage == Stage::Application;
+                        g.initialized = rep.initialized;
+                        g.resumed_session = rep.resumed;
+                        g.calibrated_this_session = rep.calibrated;
+                        g.calib_requested = rep.calib_requested && !rep.calibrated;
+                        g.ready_for_prescan = rep.ready_for_prescan && !link_err;
+
+                        if link_err {
+                            g.status = "Carrier link error (0x14b4): remove and firmly re-seat the film carrier, then reconnect.".into();
+                            g.status_kind = StatusKind::Error;
+                        } else if rep.initialized {
+                            g.status = rep.summary.clone();
                             g.status_kind = StatusKind::Ok;
+                            emit_ready = Some((rep.initialized, g.ready_for_prescan, rep.resumed, rep.calibrated));
                             should_auto_scan = auto_demo;
-                        } else if stage == Stage::Loader {
-                            g.connected = false;
-                            g.status = format!(
-                                "Scanner is in Loader stage. Arm “Start scanner application on Connect” in Safety controls and reconnect ({summary})"
-                            );
-                            g.status_kind = StatusKind::Warn;
-                        } else if stage == Stage::Unknown {
-                            g.connected = false;
-                            g.status = format!(
-                                "Scanner stage unknown (no announcement or loader reply). Power-cycle scanner and reconnect ({summary})"
-                            );
+                        } else if rep.stage == Stage::Application && !allow_hw {
+                            g.status = "Connected in read-only mode (arm “Allow hardware commands” in Safety to initialize).".into();
                             g.status_kind = StatusKind::Warn;
                         } else {
-                            g.connected = false;
-                            g.status = format!(
-                                "Opened link, but S6 status query failed ({summary}). Inspect Capture Log."
-                            );
-                            g.status_kind = StatusKind::Error;
+                            g.status = rep.summary.clone();
+                            g.status_kind = if rep.stage == Stage::Loader { StatusKind::Warn } else { StatusKind::Error };
                         }
                         g.busy = false;
                     }
@@ -936,9 +973,21 @@ impl AppState {
                     let mut g = inner.lock().unwrap();
                     g.busy = false;
                     g.connected = false;
+                    g.roll_stage = RollStageDto::Idle;
                     g.status = format!("Connect failed: {e}");
                     g.status_kind = StatusKind::Error;
                 }
+            }
+            if let Some((initialized, ready_for_prescan, resumed, calibrated)) = emit_ready {
+                let _ = app.emit(
+                    "sp500:backend-ready",
+                    serde_json::json!({
+                        "initialized": initialized,
+                        "ready_for_prescan": ready_for_prescan,
+                        "resumed": resumed,
+                        "calibrated": calibrated,
+                    }),
+                );
             }
             state_for_auto.emit_snapshot(&app);
             if should_auto_scan {
@@ -1492,6 +1541,77 @@ impl AppState {
                     Err(e) => {
                         log.err(format!("eject failed: {e:?}"));
                         g.status = format!("Eject failed: {e:?}");
+                        g.status_kind = StatusKind::Error;
+                    }
+                }
+            }
+            {
+                let mut g = inner.lock().unwrap();
+                g.busy = false;
+            }
+            state_ref.emit_snapshot(&app);
+        });
+    }
+
+    /// Run white calibration (`SCANNERCORRECT 0x311a`, mode 1) on demand while the carrier is empty.
+    pub fn spawn_calibrate(&self, app: AppHandle) {
+        let allow = {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy || !g.connected || !g.initialized {
+                return;
+            }
+            let allow = g.allow_hw || g.backend == BackendKind::Mock;
+            if !allow {
+                g.status = "Hardware commands are locked. Arm “Allow hardware commands” in Safety to calibrate.".into();
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            if let Some(film) = &g.film_detected {
+                g.status = format!("Remove film before calibrating ({film} detected). Eject film first.");
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            g.busy = true;
+            g.status = "Running white calibration (SCANNERCORRECT 0x311a) — keep carrier empty…".into();
+            g.status_kind = StatusKind::Info;
+            allow
+        };
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let film_confirm = self.film_confirm.clone();
+        let state_ref = Self {
+            dev: dev.clone(),
+            log: log.clone(),
+            inner: inner.clone(),
+            film_confirm,
+        };
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            if let Some(s) = guard.as_mut() {
+                s.arming.allow_hw = allow;
+                s.scanner.c.policy.allow_hw = allow;
+                let r = s.calibrate();
+                s.scanner.c.policy.allow_hw = false;
+                s.arming.allow_hw = false;
+                let mut g = inner.lock().unwrap();
+                Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                match r {
+                    Ok(_) => {
+                        g.calibrated_this_session = true;
+                        g.calib_requested = false;
+                        g.status = "White calibration (SCANNERCORRECT 0x311a) completed cleanly.".into();
+                        g.status_kind = StatusKind::Ok;
+                    }
+                    Err(e) => {
+                        log.err(format!("calibration failed: {e:?}"));
+                        g.status = format!("White calibration failed: {e:?}");
                         g.status_kind = StatusKind::Error;
                     }
                 }

@@ -1207,6 +1207,14 @@ impl<T: Transport> Scanner<T> {
     /// Refused unless `allow_hw`, and unless the last carrier status says no film is in the carrier: whether
     /// the Fujifilm software requires the film out is not settled [ESTIMATE], so this driver requires it.
     pub fn scanner_correct(&mut self, mode: u16, allow_hw: bool) -> Result<Edb> {
+        self.scanner_correct_opt(mode, allow_hw, false)
+    }
+
+    /// Like [`Self::scanner_correct`], with `allow_resumed_no_status`: on a resumed session
+    /// (`RUNNINGLOG` status 0, where the prior process's `0xb105` was not witnessed), allow
+    /// calibration when the operator explicitly requested it as long as no film indication or
+    /// film-present `0xb105` has been seen.
+    pub fn scanner_correct_opt(&mut self, mode: u16, allow_hw: bool, allow_resumed_no_status: bool) -> Result<Edb> {
         if !allow_hw { return Err(Error::Refused("calibration (SCANNERCORRECT 0x311a) needs --allow-hw".into())); }
         // pick up status / film indications that arrived but were not read yet (e.g. after FILMEJECT)
         let t0 = std::time::Instant::now();
@@ -1218,11 +1226,13 @@ impl<T: Transport> Scanner<T> {
             if e.ec == ec::IND_FILM_135 || e.ec == ec::IND_FILM_240 { last = Some(None); } // film indication: film in
             if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 { last = Some(crate::status::CarrierStatus::decode(&e.payload[4..0x20])); }
         }
-        let last = last.flatten();
         match last {
-            Some(c) if !c.film_maybe_in_carrier() => {}
-            Some(c) => return Err(Error::Refused(format!("calibration refused: the carrier still reports film ({}); take the film out first", c.describe()))),
-            None if last.is_some() => return Err(Error::Refused("calibration refused: the last film report is a film indication, so the film may still be in; take the film out first".into())),
+            Some(Some(c)) if !c.film_maybe_in_carrier() => {}
+            Some(Some(c)) => return Err(Error::Refused(format!("calibration refused: the carrier still reports film ({}); take the film out first", c.describe()))),
+            Some(None) => return Err(Error::Refused("calibration refused: the last film report is a film indication, so the film may still be in; take the film out first".into())),
+            None if allow_resumed_no_status => {
+                self.c.log.note("SCANNERCORRECT 0x311a: resumed session without prior 0xb105 — proceeding per explicit operator calibration request (ensure carrier is empty)");
+            }
             None => return Err(Error::Refused("calibration refused: no carrier status seen, so film-out cannot be confirmed".into())),
         }
         let mut p = self.payload(None, ec::SCANNERCORRECT, 8);
