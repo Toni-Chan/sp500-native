@@ -212,6 +212,7 @@ const ui = {
   selFrMono: $("sel-fr-mono"),
   chkFrAwbHigh: $("chk-fr-awb-high"),
   chkFrSkin: $("chk-fr-skin"),
+  chkFrGreen: $("chk-fr-green"),
   lblFrRot: $("lbl-fr-rot"),
   btnFrRotCcw: $("btn-fr-rot-ccw"),
   btnFrRotCw: $("btn-fr-rot-cw"),
@@ -285,6 +286,7 @@ function defaultFrontier() {
     over_under: "normal",
     awb_high: false,
     skin_weight: true,
+    green_shift: false,
     channel: "fuji",
     monotone: "off",
     rotate: 0,
@@ -454,7 +456,7 @@ function pushConfigUpdate(immediate = false) {
 
 function frameCacheKey(film, adj, frontier = null, hasFine = false) {
   const fp = frontier ? { ...defaultFrontier(), ...frontier } : defaultFrontier();
-  return `${film}:${hasFine ? "H" : "P"}:${adj.c},${adj.m},${adj.y},${adj.d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
+  return `${film}:${hasFine ? "H" : "P"}:${adj.c},${adj.m},${adj.y},${adj.d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.green_shift ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
 }
 
 /* ---------------- Frame Image Rendering ---------------- */
@@ -926,6 +928,7 @@ function updateFrontierControls(f) {
   if (ui.selFrMono) ui.selFrMono.value = fp.monotone;
   if (ui.chkFrAwbHigh) ui.chkFrAwbHigh.checked = Boolean(fp.awb_high);
   if (ui.chkFrSkin) ui.chkFrSkin.checked = fp.skin_weight !== false;
+  if (ui.chkFrGreen) ui.chkFrGreen.checked = Boolean(fp.green_shift);
   if (ui.lblFrRot) ui.lblFrRot.textContent = `${fp.rotate || 0}°`;
 }
 
@@ -2298,6 +2301,7 @@ function bindEvents() {
   if (ui.selFrMono) ui.selFrMono.addEventListener("change", () => applyFrontierToSelected({ monotone: ui.selFrMono.value }));
   if (ui.chkFrAwbHigh) ui.chkFrAwbHigh.addEventListener("change", () => applyFrontierToSelected({ awb_high: ui.chkFrAwbHigh.checked }));
   if (ui.chkFrSkin) ui.chkFrSkin.addEventListener("change", () => applyFrontierToSelected({ skin_weight: ui.chkFrSkin.checked }));
+  if (ui.chkFrGreen) ui.chkFrGreen.addEventListener("change", () => applyFrontierToSelected({ green_shift: ui.chkFrGreen.checked }));
   if (ui.rngFrHi) {
     ui.rngFrHi.addEventListener("input", () => applyFrontierToSelected({ highlight: Number(ui.rngFrHi.value) }));
     ui.rngFrHi.addEventListener("dblclick", () => applyFrontierToSelected({ highlight: 0 }));

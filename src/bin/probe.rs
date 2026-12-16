@@ -180,6 +180,7 @@ fn parse() -> Result<Args, String> {
             "--over-under" => a.frontier.over_under = sp500_core::render::ExposureCorrection::parse(&val("--over-under")?)?,
             "--awb-high" => a.frontier.awb_high = true,
             "--no-skin-weight" => a.frontier.skin_weight = false,
+            "--green-shift" => a.frontier.green_shift = true,
             "--channel" => a.frontier.film_channel = sp500_core::render::FilmChannel::parse(&val("--channel")?)?,
             "--monotone" => a.frontier.monotone = sp500_core::render::MonotoneMode::parse(&val("--monotone")?)?,
             "--rotate" => a.frontier.orientation = sp500_core::render::Orientation::from_degrees(val("--rotate")?.parse().map_err(|_| "bad --rotate")?)?,

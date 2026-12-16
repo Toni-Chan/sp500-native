@@ -366,6 +366,9 @@ pub struct FrontierParams {
     pub awb_high: bool,
     /// Skin-tone weighting in auto-exposure and Frontier warm-peachy skin rolloff (`Hada`).
     pub skin_weight: bool,
+    /// Optional classic Frontier SP500 greenish-cyan shadow/midtone & warm-yellow highlight shift
+    /// (~0.4–0.5 Frontier clicks; off by default so operators can toggle per roll / film stock).
+    pub green_shift: bool,
     /// Film channel balance & palette (`Fuji`, `Kodak`, `Standard`, `Slide`, `Bw`).
     pub film_channel: FilmChannel,
     /// Monotone / Sepia toning (`Off`, `Bw`, `Sepia1`, `Sepia2`, `Custom`).
@@ -388,6 +391,7 @@ impl Default for FrontierParams {
             over_under: ExposureCorrection::Normal,
             awb_high: false,
             skin_weight: true,
+            green_shift: false,
             film_channel: FilmChannel::Fuji,
             monotone: MonotoneMode::Off,
             orientation: Orientation::Rot0,
@@ -415,6 +419,7 @@ impl FrontierParams {
             over_under: ExposureCorrection::Off,
             awb_high: false,
             skin_weight: false,
+            green_shift: false,
             film_channel: FilmChannel::Standard,
             monotone: MonotoneMode::Off,
             orientation: Orientation::Rot0,
@@ -868,6 +873,16 @@ fn apply_frontier_color(
                 r = (r + 0.016 * hw).clamp(0.0, 1.0);
                 g = (g + 0.004 * hw).clamp(0.0, 1.0);
                 b = (b - 0.014 * hw).clamp(0.0, 1.0);
+            }
+            // Optional Frontier SP500 green-yellow shift (~0.4–0.5 clicks: subtle green-cyan shadow/midtone
+            // & warm yellow midtone/highlight, vanishing cleanly at pure black and pure white).
+            if fp.green_shift {
+                let y = 0.299 * r + 0.587 * g + 0.114 * b;
+                let sw = (y * (1.0 - y) * (1.0 - y) * 6.75).clamp(0.0, 1.0);
+                let hw = (y * y * (1.0 - y) * 6.75).clamp(0.0, 1.0);
+                r = (r - 0.003 * sw + 0.010 * hw).clamp(0.0, 1.0);
+                g = (g + 0.016 * sw + 0.004 * hw).clamp(0.0, 1.0);
+                b = (b - 0.002 * sw - 0.014 * hw).clamp(0.0, 1.0);
             }
         } else {
             r = frontier_pd_neutral_srgb(1, r);
@@ -1492,8 +1507,9 @@ impl Renderer for SimplePositive {
             if wt_lo > 20.0 {
                 let ml = [w_lo[0] / wt_lo, w_lo[1] / wt_lo, w_lo[2] / wt_lo];
                 let ml_avg = (ml[0] + ml[1] + ml[2]) / 3.0;
+                let lo_gain = if fp.green_shift { 0.22 } else { 0.42 };
                 for c in 0..3 {
-                    let shift = ((ml[c] - ml_avg) * 0.42 * wb_str as f64).clamp(-0.045, 0.045) as f32;
+                    let shift = ((ml[c] - ml_avg) * lo_gain * wb_str as f64).clamp(-0.045, 0.045) as f32;
                     lo[c] += shift * (hi[c] - lo[c]);
                 }
             }
@@ -1502,7 +1518,7 @@ impl Renderer for SimplePositive {
             if wt_hi > 16.0 {
                 let mh = [w_hi[0] / wt_hi, w_hi[1] / wt_hi, w_hi[2] / wt_hi];
                 let mh_avg = (mh[0] + mh[1] + mh[2]) / 3.0;
-                let hi_gain = if fp.awb_high { 0.85 } else { 0.72 };
+                let hi_gain = if fp.awb_high { 0.85 } else if fp.green_shift { 0.52 } else { 0.72 };
                 for c in 0..3 {
                     let shift = ((mh[c] - mh_avg) * hi_gain * wb_str as f64).clamp(-0.085, 0.085) as f32;
                     hi[c] = (hi[c] + shift * (hi[c] - lo[c])).max(lo[c] + 10.0);
@@ -1963,5 +1979,31 @@ mod tests {
         // Lower-midtone patch at (x=40, y=36): NegaAe + open toe must keep it readable (not crushed dark)
         let mi = (36 * w + 40) * 3;
         assert!(out[mi + 1] > 16000, "right-skewed lower midtone crushed too dark: g={}", out[mi + 1]);
+    }
+
+    #[test]
+    fn optional_green_shift_adds_subtle_frontier_shadow_green_and_highlight_warmth() {
+        let mut fp_off = FrontierParams::frontier();
+        fp_off.green_shift = false;
+        let mut fp_on = fp_off;
+        fp_on.green_shift = true;
+
+        // Shadow/midtone neutral: green_shift lifts G relative to R/B (~+3..6 sRGB)
+        let lo_off = apply_frontier_color(0.25, 0.25, 0.25, &fp_off, true, true);
+        let lo_on = apply_frontier_color(0.25, 0.25, 0.25, &fp_on, true, true);
+        let dg_lo = (lo_on[1] - 0.5 * (lo_on[0] + lo_on[2])) - (lo_off[1] - 0.5 * (lo_off[0] + lo_off[2]));
+        assert!(dg_lo > 0.010 && dg_lo < 0.030, "shadow green shift out of subtle range: {dg_lo:.4}");
+
+        // Highlight neutral: green_shift adds subtle yellow warmth (R-B > 0)
+        let hi_off = apply_frontier_color(0.82, 0.82, 0.82, &fp_off, true, true);
+        let hi_on = apply_frontier_color(0.82, 0.82, 0.82, &fp_on, true, true);
+        let dy_hi = (hi_on[0] - hi_on[2]) - (hi_off[0] - hi_off[2]);
+        assert!(dy_hi > 0.010 && dy_hi < 0.035, "highlight yellow warmth out of subtle range: {dy_hi:.4}");
+
+        // Pure black and pure white remain anchored (zero milky lift / zero highlight clipping)
+        let blk = apply_frontier_color(0.0, 0.0, 0.0, &fp_on, true, true);
+        let wht = apply_frontier_color(1.0, 1.0, 1.0, &fp_on, true, true);
+        assert!(blk[0] < 1e-4 && blk[1] < 1e-4 && blk[2] < 1e-4);
+        assert!((wht[0] - 1.0).abs() < 1e-4 && (wht[1] - 1.0).abs() < 1e-4 && (wht[2] - 1.0).abs() < 1e-4);
     }
 }
