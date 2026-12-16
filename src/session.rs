@@ -65,13 +65,18 @@ impl<T: Transport> LchLink<T> {
                 self.t.write(Pipe::MsgOut, &lch::ack_for(&h, h.len), self.msg_timeout_ms)?;
                 let mut body = Vec::with_capacity(h.len as usize);
                 let to = lch::large_read_timeout_ms(h.len, self.speed_mbps);
-                // 0.2.18: USB 2.0 High-Speed Bulk-IN transfers whose length is an exact multiple of
-                // wMaxPacketSize (512 B) — such as 12,147,200 B (23,725 * 512) fine-scan shots —
-                // are terminated by a Zero-Length Packet (ZLP) from the SP500 hardware [DATA].
-                // Because the preceding transfer completes as soon as body.len() == h.len, that
-                // trailing ZLP arrives as a 0-byte read at the start of the next LargeAnnounce.
-                // Consume at most one leading ZLP cleanly without treating it as a short read.
+                // 0.2.18 / 0.3.8: USB 2.0 High-Speed Bulk-IN (`wMaxPacketSize = 512`) anomalies on EP 0x82:
+                // 1. Transfers whose length is an exact multiple of 512 B (e.g. 12,147,200 B fine-scan shots)
+                //    are terminated by a Zero-Length Packet (ZLP) that arrives as a 0-byte read at the start
+                //    of the next LargeAnnounce.
+                // 2. Occasionally the SP500 USB/DMA FIFO flushes a stray 2-byte short packet (e.g. `7b 00`,
+                //    `72 00` observed in live hardware runs) right before a 555,264 B prescan frame. Prepending
+                //    those 2 bytes shifted every RGB pixel by +1 channel `(B, R, G)` causing false colors!
+                //    In USB 2.0 HS, a legitimate transfer with `h.len >= 512` NEVER starts with a short packet
+                //    (`< 512` B), so discard at most one leading ZLP and at most one leading stray short packet
+                //    when `body.is_empty()`.
                 let mut skipped_zlp = false;
+                let mut skipped_stray = false;
                 while body.len() < h.len as usize {
                     let want = (h.len as usize - body.len()).min(lch::LARGE_CHUNK);
                     let chunk = self.t.read(Pipe::DataIn, want, to)?;
@@ -81,6 +86,13 @@ impl<T: Transport> LchLink<T> {
                             continue;
                         }
                         return Err(Error::Short { need: h.len as usize, got: body.len() });
+                    }
+                    if body.is_empty() && h.len as usize >= crate::ids::HS_MAX_PACKET as usize
+                        && chunk.len() < crate::ids::HS_MAX_PACKET as usize
+                        && !skipped_stray
+                    {
+                        skipped_stray = true;
+                        continue;
                     }
                     body.extend_from_slice(&chunk);
                 }

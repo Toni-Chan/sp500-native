@@ -673,7 +673,7 @@ fn main() {
                     Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                     Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                     Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                    Event::FrameDone { .. } | Event::FinePreview { .. } => {}
+                    Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } => {}
                     Event::Done { saved } => println!("done: {saved} frame(s) saved to {}", pre_dir.display()), Event::Failed(m) => println!("FAILED: {m}"),
                 };
                 match ctl.intake_prescan(&cur_cfg, &sh, emit) {
@@ -809,7 +809,7 @@ fn main() {
                 Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                 Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                 Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                Event::FrameDone { .. } | Event::FinePreview { .. } => {}
+                Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } => {}
                 Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
             });
             if let Err(e) = &r { println!("scan stopped: {e:?}"); log.err(format!("scan stopped: {e:?}")); }

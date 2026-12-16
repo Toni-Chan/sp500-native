@@ -493,6 +493,8 @@ pub enum Event {
     FinePreview { frame: u32, full_w: usize, full_h: usize, w: usize, h: usize, rgb8: Vec<u8> },
     Saved { frame: u32, path: PathBuf },
     FrameDone { frame: u32 },
+    /// Frame skipped via PASS (`Space` / `F9`): no fine scan or export performed.
+    FramePassed { frame: u32 },
     Done { saved: usize },
     Failed(String),
 }
@@ -508,12 +510,14 @@ pub enum FrameState {
     Queued,
     Scanning,
     Done,
+    /// Skipped by operator (PASS); fine scan & export bypassed.
+    Passed,
     Failed,
 }
 impl FrameState {
     pub fn label(self) -> &'static str {
         match self { Self::Pending => "waiting for prescan", Self::Prescanned => "prescanned", Self::Adjusting => "adjusting", Self::Queued => "confirmed, queued",
-                     Self::Scanning => "scanning", Self::Done => "done", Self::Failed => "failed" }
+                     Self::Scanning => "scanning", Self::Done => "done", Self::Passed => "passed (skipped)", Self::Failed => "failed" }
     }
 }
 
@@ -605,6 +609,34 @@ pub fn confirm_all(sh: &Shared) -> u32 {
     let mut n = 0;
     for slot in g.frames.iter_mut().rev() {
         if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) { slot.state = FrameState::Queued; n += 1; }
+    }
+    cv.notify_all();
+    n
+}
+/// Operator skips a frame (`PASS` / Space): marks it `Passed` so `fine_worker` bypasses fine-scanning
+/// and exporting it completely. Returns false if the frame is already queued/scanning/done/passed.
+pub fn pass_frame(sh: &Shared, frame: u32) -> bool {
+    let (m, cv) = &**sh;
+    let mut g = m.lock().unwrap();
+    if !g.prescan_done { return false; }
+    let Some(slot) = g.frames.get_mut(frame as usize - 1) else { return false };
+    if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) { return false; }
+    slot.state = FrameState::Passed;
+    cv.notify_all();
+    true
+}
+/// `ALL PASS` (`F9` / `Shift+Space`): skip every remaining unconfirmed frame so the roll finishes
+/// immediately after any already-queued fine scans complete.
+pub fn pass_all(sh: &Shared) -> u32 {
+    let (m, cv) = &**sh;
+    let mut g = m.lock().unwrap();
+    if !g.prescan_done { return 0; }
+    let mut n = 0;
+    for slot in g.frames.iter_mut().rev() {
+        if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+            slot.state = FrameState::Passed;
+            n += 1;
+        }
     }
     cv.notify_all();
     n
@@ -1718,6 +1750,23 @@ impl<T: Transport> Scanner<T> {
             let n = a.nblocks.max(1);
             let mut bytes = vec![];
             for i in 0..n { bytes.extend(self.pull_tagged(a.tag, a.size, n, i, timeout_ms)?); }
+            // 0.3.8: pull & release EVERY other plausible CMM tag area in 0xb10e/0xb115 (e.g. Area B
+            // high-density dual-exposure prescan on dense/bright frames). Leaving Area B unreleased
+            // leaked CMM SDRAM across rolls and triggered `0x3205` ("Center memory space is insufficient")
+            // stalling the first fine scan of roll 2! [DATA]
+            for (name, extra) in &c.areas {
+                if extra.plausible() && extra.tag != a.tag {
+                    let ne = extra.nblocks.max(1);
+                    let mut extra_len = 0usize;
+                    for i in 0..ne {
+                        extra_len += self.pull_tagged(extra.tag, extra.size, ne, i, timeout_ms)?.len();
+                    }
+                    self.c.log.note(format!(
+                        "prescan area {name} (auxiliary): pulled & released {extra_len} byte(s) (tag {:#010x}) to free CMM buffer",
+                        extra.tag
+                    ));
+                }
+            }
             let geom = cfg.geom_override.or(pgeom_from(&info.payload)).filter(|pi| bytes.len() >= pi.total_bytes());
             return Ok(Block { bytes, geom, tag: a.tag, raw_rgb16, finescan_ccd: None, finescan_mode: None, rectify_bytes: None });
         }
@@ -1969,20 +2018,30 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         .and_then(|p| finescan::ccd_dims_from_payload(p))
         .or_else(|| cfg.s2_mode_init.then_some((finescan::DEFAULT_CCD_W as usize, finescan::DEFAULT_CCD_H as usize)));
     for frame in (1..=n_frames).rev() {
-        // wait until this frame is confirmed
+        // wait until this frame is confirmed or passed (skipped)
         let mut announced = false;
-        let (adjust, slot_frontier, prescan_sig) = {
+        let step = {
             let mut g = m.lock().unwrap();
             loop {
                 if g.cancel { g.finished = true; emit(Event::Warn("Cancelled".into())); return Ok(saved); }
-                if g.frames[frame as usize - 1].state == FrameState::Queued { break; }
+                let st = g.frames[frame as usize - 1].state;
+                if st == FrameState::Queued || st == FrameState::Passed { break; }
                 if !announced { g.waiting_for = Some(frame); announced = true; emit(Event::Waiting { frame }); }
                 g = cv.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap().0;
             }
             g.waiting_for = None;
-            g.scanning = Some(frame);
-            g.frames[frame as usize - 1].state = FrameState::Scanning;
-            (g.frames[frame as usize - 1].adjust, g.frames[frame as usize - 1].frontier, g.frames[frame as usize - 1].prescan_sig.clone())
+            if g.frames[frame as usize - 1].state == FrameState::Passed {
+                None
+            } else {
+                g.scanning = Some(frame);
+                g.frames[frame as usize - 1].state = FrameState::Scanning;
+                Some((g.frames[frame as usize - 1].adjust, g.frames[frame as usize - 1].frontier, g.frames[frame as usize - 1].prescan_sig.clone()))
+            }
+        };
+        let Some((adjust, slot_frontier, prescan_sig)) = step else {
+            emit(Event::Step(format!("Frame {frame}: PASS (skipped)")));
+            emit(Event::FramePassed { frame });
+            continue;
         };
         let lightexp = if cfg.auto_lightexp {
             prescan_sig.as_ref().map(|sig| sig.lightexp).unwrap_or(crate::expcorr::FineExposure::ZERO)

@@ -25,6 +25,7 @@ export function renderContactSheet({
   onSelect,
   onOpenLoupe,
   onConfirm,
+  onPass,
 }) {
   // Reverse scan order: highest frame first (N..1)
   const ordered = [...frames].reverse();
@@ -50,6 +51,7 @@ export function renderContactSheet({
     tile.className = "contact-tile";
     if (f.frame === selectedFrame) tile.classList.add("selected");
     if (waitingFor === f.frame) tile.classList.add("waiting");
+    if (f.state === "passed") tile.classList.add("passed");
 
     const media = document.createElement("div");
     media.className = "contact-tile-media";
@@ -96,15 +98,30 @@ export function renderContactSheet({
 
     const editable = f.state === "prescanned" || f.state === "adjusting";
     if (editable) {
+      const qBar = document.createElement("div");
+      qBar.className = "contact-quick-actions";
+      if (onPass) {
+        const pBtn = document.createElement("button");
+        pBtn.type = "button";
+        pBtn.className = "btn btn-subtle btn-xs";
+        pBtn.textContent = "PASS";
+        pBtn.title = "Skip frame without fine-scanning (Space)";
+        pBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          onPass(f.frame);
+        });
+        qBar.appendChild(pBtn);
+      }
       const qBtn = document.createElement("button");
       qBtn.type = "button";
-      qBtn.className = "btn btn-primary btn-xs contact-quick-confirm";
+      qBtn.className = "btn btn-primary btn-xs";
       qBtn.textContent = "Confirm ↵";
       qBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         onConfirm(f.frame);
       });
-      tile.appendChild(qBtn);
+      qBar.appendChild(qBtn);
+      tile.appendChild(qBar);
     }
 
     tile.addEventListener("click", () => onSelect(f.frame));
@@ -139,6 +156,7 @@ export function shortState(state) {
     case "queued": return "Queued";
     case "scanning": return "Scanning";
     case "done": return "Done";
+    case "passed": return "PASS";
     case "failed": return "Failed";
     default: return state;
   }

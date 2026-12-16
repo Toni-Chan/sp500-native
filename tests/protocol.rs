@@ -502,6 +502,44 @@ fn lch_large_read_skips_trailing_zlp_from_512_aligned_transfer() {
 }
 
 #[test]
+fn lch_large_read_discards_leading_stray_2byte_short_packet() {
+    use sp500_core::lch::{LchHeader, LchType};
+    use sp500_core::transport::{Pipe, Transport};
+    use std::collections::VecDeque;
+
+    struct StrayTransport {
+        msg_in: VecDeque<Vec<u8>>,
+        data_in: VecDeque<Vec<u8>>,
+    }
+    impl Transport for StrayTransport {
+        fn write(&mut self, _pipe: Pipe, data: &[u8], _timeout_ms: u32) -> sp500_core::Result<usize> { Ok(data.len()) }
+        fn read(&mut self, pipe: Pipe, max: usize, _timeout_ms: u32) -> sp500_core::Result<Vec<u8>> {
+            let q = match pipe { Pipe::MsgIn => &mut self.msg_in, Pipe::DataIn => &mut self.data_in, _ => unreachable!() };
+            let mut v = q.pop_front().ok_or(Error::Timeout)?;
+            v.truncate(max);
+            Ok(v)
+        }
+    }
+
+    // Reproduces live SP500 Frame 22 bug: a stray 2-byte FIFO packet (`72 00`) arrived on EP 0x82
+    // right before the real 555,264-byte prescan frame, previously shifting all pixels by +2 B = (B,R,G).
+    let real_frame = vec![0xA5u8; 555_264];
+    let t = StrayTransport {
+        msg_in: VecDeque::from([
+            LchHeader { lch: 2, kind: LchType::LargeAnnounce, seq: 182, len: real_frame.len() as u32 }.encode().to_vec(),
+        ]),
+        data_in: VecDeque::from([
+            vec![0x72, 0x00],    // stray 2-byte short packet
+            real_frame.clone(),  // actual 555,264-byte frame
+        ]),
+    };
+    let mut link = session::LchLink::new(t);
+    let got = link.recv_timeout(2, 1000).unwrap();
+    assert_eq!(got.len(), real_frame.len());
+    assert_eq!(got, real_frame);
+}
+
+#[test]
 fn rtc_1021_timestamp_encoding_and_clock_replies() {
     use sp500_core::capture::CaptureLog;
     use sp500_core::edb::Edb;
@@ -585,5 +623,47 @@ fn raw_tiff_scales_10bit_to_full_16bit_and_negative_curve_has_rich_blacks() {
     assert_eq!(first, 0);
     assert_eq!(last, 65535);
     assert_eq!(last >> 6, 1023);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pass_frame_skips_finescan_and_finishes_roll() {
+    let dir = std::env::temp_dir().join(format!("sp500_pass_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mock = mock::MockScanner::app();
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(mock, safety::Policy { allow_hw: true, ..safety::Policy::read_only() }, capture::CaptureLog::memory()));
+    let cfg = scanflow::QuickScanConfig {
+        out_dir: dir.clone(),
+        frames: 3,
+        settle_ms: 50,
+        film_wait_ms: 100,
+        ..Default::default()
+    };
+    let sh = scanflow::new_pipeline(3);
+    let mut events = vec![];
+    scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |e| events.push(format!("{e:?}"))).unwrap();
+
+    // Confirm frame 3, PASS frame 2, confirm frame 1
+    assert!(scanflow::confirm(&sh, 3, render::Adjust::default()));
+    assert!(scanflow::pass_frame(&sh, 2));
+    assert!(!scanflow::confirm(&sh, 2, render::Adjust::default()), "passed frame cannot be confirmed");
+    assert!(scanflow::confirm(&sh, 1, render::Adjust::default()));
+
+    let mut passed_frames = vec![];
+    let mut done_frames = vec![];
+    let saved = scanflow::fine_worker(&mut s, &cfg, &sh, &mut |e| match e {
+        scanflow::Event::FramePassed { frame } => passed_frames.push(frame),
+        scanflow::Event::FrameDone { frame } => done_frames.push(frame),
+        _ => {}
+    }).unwrap();
+
+    assert_eq!(saved, 2);
+    assert_eq!(passed_frames, vec![2]);
+    assert_eq!(done_frames, vec![3, 1]);
+    let st = sh.0.lock().unwrap();
+    assert_eq!(st.frames[0].state, scanflow::FrameState::Done);
+    assert_eq!(st.frames[1].state, scanflow::FrameState::Passed);
+    assert_eq!(st.frames[2].state, scanflow::FrameState::Done);
+    assert!(st.frames[1].outputs.is_empty(), "passed frame must export zero files");
     let _ = std::fs::remove_dir_all(&dir);
 }

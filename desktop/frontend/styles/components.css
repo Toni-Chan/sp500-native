@@ -945,6 +945,13 @@ input[type="range"] {
 .contact-tile.waiting {
   border-color: var(--accent-amber);
 }
+.contact-tile.passed {
+  opacity: 0.52;
+  filter: grayscale(0.45);
+}
+.contact-tile.passed.selected {
+  opacity: 0.85;
+}
 .contact-tile-media {
   position: relative;
   display: flex;
@@ -970,15 +977,17 @@ input[type="range"] {
   border-top: 1px solid var(--border-subtle);
   font-size: 11px;
 }
-.contact-quick-confirm {
+.contact-quick-actions {
   position: absolute;
   bottom: 34px;
   right: 8px;
+  display: flex;
+  gap: 6px;
   opacity: 0;
   transition: opacity var(--ease-fast);
 }
-.contact-tile:hover .contact-quick-confirm,
-.contact-tile.selected .contact-quick-confirm {
+.contact-tile:hover .contact-quick-actions,
+.contact-tile.selected .contact-quick-actions {
   opacity: 1;
 }
 
@@ -1087,7 +1096,12 @@ input[type="range"] {
 .bar-queued { background: var(--accent-amber); }
 .bar-scanning { background: var(--accent-emerald); }
 .bar-done { background: #16a34a; }
+.bar-passed { background: #64748b; }
 .bar-failed { background: var(--accent-crimson); }
+.thumb-card.state-passed .thumb-img-wrap canvas {
+  opacity: 0.45;
+  filter: grayscale(0.6);
+}
 
 /* Right Inspector Cards */
 .inspector-head {
@@ -1382,11 +1396,29 @@ input[type="range"] {
   font-weight: 700;
 }
 
+.confirm-pass-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr);
+  gap: 6px;
+  width: 100%;
+}
+.btn-pass {
+  height: 36px;
+  justify-content: space-between;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  border-color: rgba(148, 163, 184, 0.35);
+}
+.btn-pass:hover:not(:disabled) {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
 .btn-confirm {
   height: 36px;
   width: 100%;
   justify-content: space-between;
-  padding: 0 14px;
+  padding: 0 12px;
   font-size: 12.5px;
 }
 .btn-confirm kbd {

@@ -67,6 +67,7 @@ fn state_color(s: FrameState) -> Color32 {
     match s {
         FrameState::Pending => Color32::GRAY, FrameState::Prescanned => Color32::from_rgb(120, 170, 255), FrameState::Adjusting => Color32::from_rgb(255, 220, 80),
         FrameState::Queued => Color32::from_rgb(255, 160, 60), FrameState::Scanning => Color32::from_rgb(90, 255, 140), FrameState::Done => Color32::from_rgb(60, 200, 80),
+        FrameState::Passed => Color32::from_rgb(130, 130, 140),
         FrameState::Failed => Color32::from_rgb(255, 80, 80),
     }
 }
@@ -224,7 +225,7 @@ impl App {
                             self.auto = false;
                         }
                     }
-                    Event::Waiting { .. } | Event::FineStart { .. } | Event::FinePreview { .. } | Event::FrameDone { .. } => {}
+                    Event::Waiting { .. } | Event::FineStart { .. } | Event::FinePreview { .. } | Event::FrameDone { .. } | Event::FramePassed { .. } => {}
                     Event::Saved { path, .. } => { self.saved.push(path); }
                     Event::Done { saved } => { self.phase = Phase::Finished; self.status = format!("Finished: {saved} frame(s) written to {}", self.cfg.out_dir.display()); }
                     Event::Failed(s) => { self.phase = Phase::Finished; self.status = format!("Stopped: {s}"); }

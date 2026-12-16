@@ -54,7 +54,8 @@ impl MsgDisplay {
         let m = match self.msg {
             0x3201 => "0x3201 = request not handled (sent by Gsgb_RcvMesError) [CODE]",
             0x3202..=0x3204 => "0x3202..0x3204 = power-off progress messages of the state machine [CODE sender; ESTIMATE text]",
-            0x3205 | 0x3206 => "0x3205/0x3206 = image-area / tag allocation problem [CODE sender; ESTIMATE text]",
+            0x3205 => "0x3205 = I-SP-4396: Center memory space is insufficient (CMM buffer full; release pending DTM tags) [CODE ErrorScn.tbl]",
+            0x3206 => "0x3206 = X-SP-4397: The center memory is abnormal (restart film scanner) [CODE ErrorScn.tbl]",
             0x3210 => "0x3210 = seen on the 0.2.3 hardware run exactly 15 s after the scanner's UPLOAD request 0x3128 went unanswered, just before INITIALIZE finished with status 1 [DATA]. The literal 0x3210 is not in the firmware's static error calls (0x3201/05/06/08/09 only), so it is computed; read it as 'upload/initialise timed out' [ESTIMATE]",
             id => match carrier_message(id) { Some(t) if self.src == 0x3401 || self.p4 == 0x3401 => t, _ => "meaning UNKNOWN" },
         };

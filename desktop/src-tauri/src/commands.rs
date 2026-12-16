@@ -496,6 +496,107 @@ pub fn confirm_all_remaining(app: AppHandle, state: State<'_, AppState>) -> u32 
     n
 }
 
+#[tauri::command]
+pub fn pass_frame(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    frame: u32,
+) -> Result<ConfirmResultDto, String> {
+    let sh = state.inner.lock().unwrap().shared.clone();
+    let Some(sh) = sh else {
+        return Ok(ConfirmResultDto {
+            confirmed: false,
+            next_frame: None,
+        });
+    };
+    let ok = scanflow::pass_frame(&sh, frame);
+    let next_frame = if ok {
+        let mut g = state.inner.lock().unwrap();
+        if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                slot.state = FrameState::Passed;
+            }
+        }
+        if g.waiting_for == Some(frame) {
+            g.waiting_for = None;
+        }
+        let mut found = g
+            .frames
+            .iter()
+            .rev()
+            .find(|s| {
+                s.frame < frame
+                    && matches!(s.state, FrameState::Prescanned | FrameState::Adjusting)
+            })
+            .map(|s| s.frame);
+        if found.is_none() {
+            found = g
+                .frames
+                .iter()
+                .rev()
+                .find(|s| matches!(s.state, FrameState::Prescanned | FrameState::Adjusting))
+                .map(|s| s.frame);
+        }
+        found
+    } else {
+        None
+    };
+    state.emit_snapshot(&app);
+    Ok(ConfirmResultDto {
+        confirmed: ok,
+        next_frame,
+    })
+}
+
+#[tauri::command]
+pub fn pass_all_remaining(app: AppHandle, state: State<'_, AppState>) -> u32 {
+    let sh = state.inner.lock().unwrap().shared.clone();
+    let Some(sh) = sh else { return 0 };
+    let n = scanflow::pass_all(&sh);
+    if n > 0 {
+        let mut g = state.inner.lock().unwrap();
+        for slot in &mut g.frames {
+            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                slot.state = FrameState::Passed;
+            }
+        }
+        g.waiting_for = None;
+    }
+    state.emit_snapshot(&app);
+    n
+}
+
+#[tauri::command]
+pub fn rotate_all_remaining(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    delta_deg: i32,
+) -> Result<u32, String> {
+    let (sh, editable) = {
+        let mut g = state.inner.lock().unwrap();
+        let mut editable = vec![];
+        for slot in g.frames.iter_mut() {
+            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                let cur_deg = slot.frontier.orientation.degrees() as i32;
+                let next_deg = (cur_deg + delta_deg).rem_euclid(360);
+                if let Ok(orient) = sp500_core::render::Orientation::from_degrees(next_deg) {
+                    slot.frontier.orientation = orient;
+                }
+                slot.state = FrameState::Adjusting;
+                editable.push((slot.frame, slot.adjust, slot.frontier));
+            }
+        }
+        (g.shared.clone(), editable)
+    };
+    if let Some(sh) = sh {
+        for &(f, adj, fp) in &editable {
+            scanflow::mark_adjusting_with_frontier(&sh, f, adj, fp);
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(editable.len() as u32)
+}
+
 /// Fast binary frame render returning RGBA8 + 256-bin R/G/B/Luma histogram via `tauri::ipc::Response`.
 /// Once a frame's high-resolution fine scan has finished, returns the scanned high-res image instead
 /// of the low-resolution prescan preview (for graded viewing).

@@ -105,6 +105,9 @@ export const api = {
   applyGradeToRemaining: (adjust, frontier) => invoke("apply_grade_to_remaining", { adjust, frontier }),
   confirmFrame: (frame) => invoke("confirm_frame", { frame }),
   confirmAllRemaining: () => invoke("confirm_all_remaining"),
+  passFrame: (frame) => invoke("pass_frame", { frame }),
+  passAllRemaining: () => invoke("pass_all_remaining"),
+  rotateAllRemaining: (deltaDeg = 90) => invoke("rotate_all_remaining", { deltaDeg }),
   renderFrame: async (frame, adjust = null, neutral = false, frontier = null) => {
     const raw = await invoke("render_frame_buffer", { frame, adjust, frontier, neutral });
     return parseFrameBinary(raw);

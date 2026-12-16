@@ -92,6 +92,7 @@ const ui = {
   btnStartRollLabel: $("btn-start-roll-label"),
   activeRollActions: $("active-roll-actions"),
   btnAcceptAll: $("btn-accept-all"),
+  btnPassAll: $("btn-pass-all"),
   btnCancelRoll: $("btn-cancel-roll"),
   btnNewRoll: $("btn-new-roll"),
 
@@ -190,6 +191,7 @@ const ui = {
   btnHoldGrade: $("btn-hold-grade"),
   btnApplyRemaining: $("btn-apply-remaining"),
   clipboardHint: $("clipboard-hint"),
+  btnPassFrame: $("btn-pass-frame"),
   btnConfirmFrame: $("btn-confirm-frame"),
 
   // Phase C: Frontier Look & Tone Inspector
@@ -214,6 +216,7 @@ const ui = {
   btnFrRotCcw: $("btn-fr-rot-ccw"),
   btnFrRotCw: $("btn-fr-rot-cw"),
   btnFrRot180: $("btn-fr-rot-180"),
+  btnFrRotAll: $("btn-fr-rot-all"),
 
   // Bottom Drawer
   drawer: $("drawer"),
@@ -684,6 +687,82 @@ async function confirmFrameByNum(frameNum) {
   }
 }
 
+async function passFrameByNum(frameNum) {
+  try {
+    const res = await api.passFrame(frameNum);
+    if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
+      selectFrame(res.next_frame);
+    }
+  } catch (err) {
+    console.error("pass_frame failed:", err);
+  }
+}
+
+async function rotateAllRemainingFrames(deltaDeg = 90) {
+  try {
+    const count = await api.rotateAllRemaining(deltaDeg);
+    if (count > 0) {
+      await renderAllStaleThumbs();
+      refreshSelectedFrameDisplay(true);
+    }
+  } catch (err) {
+    console.error("rotate_all_remaining failed:", err);
+  }
+}
+
+function selectNextEditableFrame() {
+  const snap = appState.snap;
+  if (!snap || snap.frames.length === 0) return;
+  if (snap.waiting_for) {
+    selectFrame(snap.waiting_for);
+    return;
+  }
+  const ordered = [...snap.frames].reverse();
+  const curIdx = ordered.findIndex((f) => f.frame === appState.selectedFrame);
+  for (let i = 1; i <= ordered.length; i++) {
+    const cand = ordered[(Math.max(0, curIdx) + i) % ordered.length];
+    if (isFrameEditable(cand)) {
+      selectFrame(cand.frame);
+      return;
+    }
+  }
+}
+
+function cycleSharpness() {
+  const f = getSelectedFrameDto();
+  if (!isFrameEditable(f)) return;
+  const order = [0, 1, 2, 3, -3, -2, -1];
+  const cur = getFrameFrontier(f).sharpness || 0;
+  const idx = order.indexOf(cur);
+  const next = order[(idx >= 0 ? idx + 1 : 0) % order.length];
+  applyFrontierToSelected({ sharpness: next });
+}
+
+function cycleMonotone() {
+  const f = getSelectedFrameDto();
+  if (!isFrameEditable(f)) return;
+  const order = ["off", "bw", "sepia1", "sepia2"];
+  const cur = getFrameFrontier(f).monotone || "off";
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  applyFrontierToSelected({ monotone: next });
+}
+
+function cycleTonePreset() {
+  const f = getSelectedFrameDto();
+  if (!isFrameEditable(f)) return;
+  const order = ["standard", "soft", "hard", "highlight-soft", "shadow-soft", "rp-tone"];
+  const cur = getFrameFrontier(f).tone || "standard";
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  applyFrontierToSelected({ tone: next });
+}
+
+async function resetFullAutoCorrection() {
+  const f = getSelectedFrameDto();
+  if (!isFrameEditable(f)) return;
+  await applyAdjustToSelected({ c: 0, m: 0, y: 0, d: 0 });
+  await applyFrontierToSelected(defaultFrontier());
+}
+
 function selectFrame(frameNum, openLoupe = false) {
   if (!appState.snap) return;
   const target = appState.snap.frames.find((f) => f.frame === frameNum);
@@ -787,6 +866,7 @@ function renderContactView() {
     onSelect: (f) => selectFrame(f),
     onOpenLoupe: (f) => selectFrame(f, true),
     onConfirm: (f) => confirmFrameByNum(f),
+    onPass: (f) => passFrameByNum(f),
   });
 }
 
@@ -874,6 +954,7 @@ function updateInspectorPanel() {
     if (ui.frontierCard) ui.frontierCard.classList.add("disabled");
     ui.keypadCard.classList.add("disabled");
     ui.btnConfirmFrame.disabled = true;
+    if (ui.btnPassFrame) ui.btnPassFrame.disabled = true;
     updateInspectorControls(null);
     return;
   }
@@ -893,10 +974,17 @@ function updateInspectorPanel() {
   const locked = inAdjustPhase && !editable && f.state !== "pending";
 
   ui.inspLockNotice.classList.toggle("hidden", !locked);
+  if (locked) {
+    ui.inspLockNotice.textContent =
+      f.state === "passed"
+        ? "Passed (skipped) — this frame will not be fine-scanned or exported."
+        : "Confirmed & locked for fine scan. Select an unconfirmed frame to adjust.";
+  }
   ui.gradingCard.classList.toggle("disabled", !editable);
   if (ui.frontierCard) ui.frontierCard.classList.toggle("disabled", !editable);
   ui.keypadCard.classList.toggle("disabled", !editable);
   ui.btnConfirmFrame.disabled = !editable;
+  if (ui.btnPassFrame) ui.btnPassFrame.disabled = !editable;
   ui.btnPasteAdj.disabled = !editable || !appState.clipboard;
 
   updateInspectorControls(f);
@@ -1201,7 +1289,7 @@ function updateRollSetupStage(snap) {
   if (snap.roll_stage === "aligning_frame" && ui.alignPromptText) {
     ui.alignPromptText.textContent =
       snap.align_prompt ||
-      "Center Frame 1 inside the gate guides using keyboard arrows (←/→ micro, Shift+←/→ frame), then press Enter to confirm.";
+      "Center Frame 1 inside the gate guides using SP500 keys Z / X / C / V (or arrows), then press Enter to confirm.";
     if (ui.alignStatusPill) {
       ui.alignStatusPill.textContent = snap.align_auto_failed ? "Auto-Find Missed" : "Manual Align";
       ui.alignStatusPill.className = snap.align_auto_failed ? "pill pill-warn" : "pill pill-info";
@@ -1280,12 +1368,17 @@ function updateWorkerBanner(snap) {
     jumpBtn.className = "btn btn-subtle btn-xs";
     jumpBtn.textContent = `Jump to F${String(wf).padStart(2, "0")} (W)`;
     jumpBtn.addEventListener("click", () => selectFrame(wf));
+    const passBtn = document.createElement("button");
+    passBtn.type = "button";
+    passBtn.className = "btn btn-subtle btn-xs";
+    passBtn.textContent = `PASS F${String(wf).padStart(2, "0")} (Space)`;
+    passBtn.addEventListener("click", () => passFrameByNum(wf));
     const confBtn = document.createElement("button");
     confBtn.type = "button";
     confBtn.className = "btn btn-primary btn-xs";
     confBtn.textContent = `Confirm F${String(wf).padStart(2, "0")} ↵`;
     confBtn.addEventListener("click", () => confirmFrameByNum(wf));
-    ui.workerBannerActions.append(jumpBtn, confBtn);
+    ui.workerBannerActions.append(jumpBtn, passBtn, confBtn);
     return;
   }
 
@@ -1670,6 +1763,7 @@ function applySnapshot(snap) {
 
   ui.activeRollActions.classList.toggle("hidden", !(snap.busy || snap.phase === "adjusting"));
   ui.btnAcceptAll.classList.toggle("hidden", snap.phase !== "adjusting");
+  if (ui.btnPassAll) ui.btnPassAll.classList.toggle("hidden", snap.phase !== "adjusting");
   ui.btnCancelRoll.classList.toggle("hidden", !snap.busy);
   ui.btnNewRoll.classList.toggle("hidden", snap.phase !== "finished" || snap.busy);
 
@@ -2054,6 +2148,7 @@ function bindEvents() {
     }
   });
   ui.btnAcceptAll.addEventListener("click", () => api.confirmAllRemaining());
+  if (ui.btnPassAll) ui.btnPassAll.addEventListener("click", () => api.passAllRemaining());
   ui.btnCancelRoll.addEventListener("click", () => api.cancelRoll());
   ui.btnNewRoll.addEventListener("click", () => startNextRoll());
 
@@ -2222,6 +2317,7 @@ function bindEvents() {
   if (ui.btnFrRotCcw) ui.btnFrRotCcw.addEventListener("click", () => rotateSelectedFrame(-90));
   if (ui.btnFrRotCw) ui.btnFrRotCw.addEventListener("click", () => rotateSelectedFrame(90));
   if (ui.btnFrRot180) ui.btnFrRot180.addEventListener("click", () => rotateSelectedFrame(180));
+  if (ui.btnFrRotAll) ui.btnFrRotAll.addEventListener("click", () => rotateAllRemainingFrames(90));
 
   if (ui.btnHoldGrade) {
     ui.btnHoldGrade.addEventListener("click", () => {
@@ -2254,6 +2350,11 @@ function bindEvents() {
       refreshSelectedFrameDisplay(true);
     }
   });
+  if (ui.btnPassFrame) {
+    ui.btnPassFrame.addEventListener("click", () => {
+      if (appState.selectedFrame !== null) passFrameByNum(appState.selectedFrame);
+    });
+  }
   ui.btnConfirmFrame.addEventListener("click", () => {
     if (appState.selectedFrame !== null) confirmFrameByNum(appState.selectedFrame);
   });
@@ -2313,7 +2414,7 @@ function bindEvents() {
 }
 
 function bindKeyboardShortcuts() {
-  let spaceHeld = false;
+  let backslashHeld = false;
 
   window.addEventListener("keydown", (e) => {
     const tag = document.activeElement?.tagName;
@@ -2327,34 +2428,36 @@ function bindKeyboardShortcuts() {
     }
     if (ui.shortcutsDialog.open || ui.exitDialog?.open) return;
 
-    // Dedicated keyboard transport controls during Manual First-Frame Positioning (`0xb440` + live RTSCAN)
+    // 1. Dedicated SP500 transport controls during Manual First-Frame Positioning (`0xb440` + live RTSCAN)
+    //    Authentic SP500 ANSI bindings from ShOpKeyEvent.dll: Z/X/C/V = Frame-/Micro-/Micro+/Frame+
     if (appState.snap?.roll_stage === "aligning_frame") {
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        api.shiftFilm(e.shiftKey ? "frame_back" : "micro_back");
-        return;
-      }
-      if (e.key === "ArrowRight") {
-        e.preventDefault();
-        api.shiftFilm(e.shiftKey ? "frame_fwd" : "micro_fwd");
-        return;
-      }
-      if (e.key === "PageUp") {
+      const kAlign = e.key.toLowerCase();
+      if (kAlign === "z" || e.key === "PageUp" || (e.key === "ArrowLeft" && e.shiftKey)) {
         e.preventDefault();
         api.shiftFilm("frame_back");
         return;
       }
-      if (e.key === "PageDown") {
+      if (kAlign === "x" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        api.shiftFilm("micro_back");
+        return;
+      }
+      if (kAlign === "c" || e.key === "ArrowRight") {
+        e.preventDefault();
+        api.shiftFilm("micro_fwd");
+        return;
+      }
+      if (kAlign === "v" || e.key === "PageDown" || (e.key === "ArrowRight" && e.shiftKey)) {
         e.preventDefault();
         api.shiftFilm("frame_fwd");
         return;
       }
-      if (e.code === "Space") {
+      if (e.code === "Space" || kAlign === "s") {
         e.preventDefault();
         api.shiftFilm("stop");
         return;
       }
-      if (e.key === "Enter") {
+      if (e.key === "Enter" || e.code === "NumpadEnter") {
         e.preventDefault();
         api.confirmFirstFrame();
         return;
@@ -2367,7 +2470,7 @@ function bindKeyboardShortcuts() {
       return;
     }
 
-    // Copy / Paste adjustment
+    // 2. Copy / Paste adjustment (Ctrl/Cmd + C / V)
     if ((e.metaKey || e.ctrlKey) && !window.getSelection()?.toString()) {
       if (e.key.toLowerCase() === "c") {
         e.preventDefault();
@@ -2380,9 +2483,83 @@ function bindKeyboardShortcuts() {
         return;
       }
     }
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.metaKey || e.ctrlKey) return;
 
-    // Legacy Frontier keypad (keyctrltbl.csv): works on top digits & Numpad
+    // 3. Alt + Function keys from IDD_PRINTMAIN.csv (preserve Windows Alt+F4!)
+    if (e.altKey) {
+      if (e.key === "F5") {
+        e.preventDefault();
+        cycleMonotone();
+      }
+      return;
+    }
+
+    // 4. Official Fujifilm Frontier SP500 Function Keys (Function_Pattern.csv: MONITOR, FILM_TO_FILE)
+    if (e.key === "F2") {
+      e.preventDefault();
+      rotateSelectedFrame(e.shiftKey ? -90 : 90);
+      return;
+    }
+    if (e.key === "F3") {
+      e.preventDefault();
+      selectNextEditableFrame();
+      return;
+    }
+    if (e.key === "F4") {
+      e.preventDefault();
+      resetFullAutoCorrection();
+      return;
+    }
+    if (e.key === "F5") {
+      e.preventDefault();
+      cycleSharpness();
+      return;
+    }
+    if (e.key === "F6" || e.key === "F12") {
+      e.preventDefault();
+      setViewMode(appState.viewMode === "loupe" ? "contact" : "loupe");
+      return;
+    }
+    if (e.key === "F7") {
+      e.preventDefault();
+      if (!ui.btnApplyRemaining.disabled) ui.btnApplyRemaining.click();
+      return;
+    }
+    if (e.key === "F8") {
+      e.preventDefault();
+      rotateAllRemainingFrames(e.shiftKey ? -90 : 90);
+      return;
+    }
+    if (e.key === "F9") {
+      e.preventDefault();
+      if (appState.snap?.phase === "adjusting") api.passAllRemaining();
+      return;
+    }
+    if (e.key === "F10") {
+      e.preventDefault();
+      ui.btnBeforeAfter.click();
+      return;
+    }
+    if (e.key === "F11") {
+      e.preventDefault();
+      cycleTonePreset();
+      return;
+    }
+
+    // 5. Frontier SP500 PASS (`Space` = PASS current frame, `Shift+Space` = ALL PASS) [ShOpKeyEvent.dll 0x20 -> 0x051B]
+    if (e.code === "Space") {
+      if (appState.snap?.phase === "adjusting") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          api.passAllRemaining();
+        } else if (appState.selectedFrame !== null) {
+          passFrameByNum(appState.selectedFrame);
+        }
+      }
+      return;
+    }
+
+    // 6. Legacy Frontier CMYD keypad (ShOpKeyEvent.dll / keyctrltbl.csv): top row digits & Numpad
     const keypadMap = {
       Digit4: ["4", "c", 1], Numpad4: ["4", "c", 1],
       Digit7: ["7", "c", -1], Numpad7: ["7", "c", -1],
@@ -2393,7 +2570,6 @@ function bindKeyboardShortcuts() {
       Digit3: ["3", "d", 1], Numpad3: ["3", "d", 1],
       Digit1: ["1", "d", -1], Numpad1: ["1", "d", -1],
       Digit2: ["2", "d", 0], Numpad2: ["2", "d", 0],
-      Digit0: ["0", "d", -3], Numpad0: ["0", "d", -3],
     };
 
     if (keypadMap[e.code]) {
@@ -2405,7 +2581,17 @@ function bindKeyboardShortcuts() {
       return;
     }
 
-    if (e.key === "Enter") {
+    // Reset CMYD neutral (`0` / `Numpad0` / `Backspace` per ShOpKeyEvent.dll 0x0503 / 0x050E)
+    if (e.code === "Digit0" || e.code === "Numpad0" || e.key === "Backspace") {
+      if (appState.snap?.phase === "adjusting") {
+        e.preventDefault();
+        ui.btnResetFrame.click();
+      }
+      return;
+    }
+
+    // Confirm / START (`Enter` / `NumpadEnter` per ShOpKeyEvent.dll 0x0D -> 0x04FA)
+    if (e.key === "Enter" || e.code === "NumpadEnter") {
       if (appState.snap?.phase === "adjusting" && appState.selectedFrame !== null) {
         e.preventDefault();
         confirmFrameByNum(appState.selectedFrame);
@@ -2413,32 +2599,37 @@ function bindKeyboardShortcuts() {
       return;
     }
 
-    if (e.key === "ArrowLeft") {
+    // Frame navigation (`←`/`→`/`↑`/`↓`/`Tab`)
+    if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
       e.preventDefault();
       stepSelection("left");
       return;
     }
-    if (e.key === "ArrowRight") {
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
       e.preventDefault();
       stepSelection("right");
       return;
     }
+    if (e.key === "Tab" && appState.snap?.frames?.length > 0) {
+      e.preventDefault();
+      stepSelection(e.shiftKey ? "left" : "right");
+      return;
+    }
 
-    // Darkroom view hotkeys
+    // Darkroom & view hotkeys
     const k = e.key.toLowerCase();
     if (k === "l") { setViewMode("loupe"); return; }
     if (k === "g") { setViewMode("contact"); return; }
     if (k === "s") { ui.btnSplitView.click(); return; }
-    if (k === "x") { ui.btnClipping.click(); return; }
-    if (k === "\\") { ui.btnBeforeAfter.click(); return; }
+    if (k === "k") { ui.btnClipping.click(); return; }
     if (k === "r") { ui.btnResetFrame.click(); return; }
     if (k === "w" && appState.snap?.waiting_for) { selectFrame(appState.snap.waiting_for); return; }
-    if (e.key === "[") { loupe.rotate(-90); return; }
-    if (e.key === "]") { loupe.rotate(90); return; }
+    if (e.key === "[") { rotateSelectedFrame(-90); return; }
+    if (e.key === "]") { rotateSelectedFrame(90); return; }
     if (e.key === "`") { setDrawerOpen(!appState.drawerOpen); return; }
-    if (e.code === "Space" && !spaceHeld) {
+    if (e.key === "\\" && !backslashHeld) {
       e.preventDefault();
-      spaceHeld = true;
+      backslashHeld = true;
       loupe.showBefore = true;
       ui.btnBeforeAfter.classList.add("active");
       refreshSelectedFrameDisplay(false);
@@ -2446,8 +2637,8 @@ function bindKeyboardShortcuts() {
   });
 
   window.addEventListener("keyup", (e) => {
-    if (e.code === "Space" && spaceHeld) {
-      spaceHeld = false;
+    if (e.key === "\\" && backslashHeld) {
+      backslashHeld = false;
       loupe.showBefore = false;
       ui.btnBeforeAfter.classList.remove("active");
       refreshSelectedFrameDisplay(false);

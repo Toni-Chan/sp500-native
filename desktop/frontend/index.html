@@ -23,7 +23,7 @@
           </svg>
           <span class="brand-name">SP500</span>
           <span class="brand-sub">NATIVE</span>
-          <span id="app-version" class="pill pill-muted mono">v0.3.7</span>
+          <span id="app-version" class="pill pill-muted mono">v0.3.8</span>
         </div>
 
         <div class="divider-v" aria-hidden="true"></div>
@@ -415,7 +415,8 @@
             <span id="btn-start-roll-label">Prescan Roll</span>
           </button>
           <div id="active-roll-actions" class="action-row hidden">
-            <button type="button" id="btn-accept-all" class="btn btn-subtle btn-sm" style="flex:1;">Accept Remaining</button>
+            <button type="button" id="btn-accept-all" class="btn btn-subtle btn-sm" style="flex:1;" title="Confirm all remaining frames for fine scan">Accept Rest</button>
+            <button type="button" id="btn-pass-all" class="btn btn-subtle btn-sm" title="PASS (skip) all remaining unconfirmed frames (F9 / Shift+Space)">Pass Rest</button>
             <button type="button" id="btn-cancel-roll" class="btn btn-danger btn-sm">Cancel</button>
           </div>
           <button type="button" id="btn-new-roll" class="btn btn-subtle btn-full hidden">Prepare Next Roll</button>
@@ -428,19 +429,19 @@
         <div class="stage-toolbar">
           <div class="toolbar-group">
             <div class="segmented" role="radiogroup" aria-label="View mode">
-              <button type="button" class="seg-btn" data-view="loupe" aria-checked="true" title="Single frame Loupe (L)">Loupe</button>
-              <button type="button" class="seg-btn" data-view="contact" aria-checked="false" title="Frontier 6-Up Light Table (G)">6-Up Table</button>
+              <button type="button" class="seg-btn" data-view="loupe" aria-checked="true" title="Single frame Loupe (L / F6)">Loupe</button>
+              <button type="button" class="seg-btn" data-view="contact" aria-checked="false" title="Frontier 6-Up Light Table (G / F6 / F12)">6-Up Table</button>
             </div>
 
             <div class="divider-v" aria-hidden="true"></div>
 
-            <button type="button" id="btn-before-after" class="tool-btn" title="Hold Space or click (\) to view unadjusted neutral positive">
+            <button type="button" id="btn-before-after" class="tool-btn" title="Hold \ or press F10 to compare unadjusted neutral positive">
               Before / After
             </button>
             <button type="button" id="btn-split-view" class="tool-btn" title="Draggable vertical Before / After split curtain (S)">
               Split
             </button>
-            <button type="button" id="btn-clipping" class="tool-btn" title="Highlight &amp; shadow clipping warning overlay (X)">
+            <button type="button" id="btn-clipping" class="tool-btn" title="Highlight &amp; shadow clipping warning overlay (K)">
               Clip
             </button>
           </div>
@@ -452,10 +453,10 @@
               <button type="button" class="seg-btn" data-zoom="2" aria-checked="false">200%</button>
             </div>
 
-            <button type="button" id="btn-rotate-ccw" class="icon-btn" title="Rotate preview 90° CCW ([)" aria-label="Rotate preview counter-clockwise">
+            <button type="button" id="btn-rotate-ccw" class="icon-btn" title="Rotate frame 90° CCW (Shift+F2 or [)" aria-label="Rotate frame counter-clockwise">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
             </button>
-            <button type="button" id="btn-rotate-cw" class="icon-btn" title="Rotate preview 90° CW (])" aria-label="Rotate preview clockwise">
+            <button type="button" id="btn-rotate-cw" class="icon-btn" title="Rotate frame 90° CW (F2 or ])" aria-label="Rotate frame clockwise">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             </button>
 
@@ -736,7 +737,7 @@
               </div>
 
               <p id="align-prompt-text" class="align-lead">
-                Center the first exposed frame inside the gate guides using keyboard arrows or buttons below, then press Enter to confirm and begin prescan.
+                Center the first exposed frame inside the gate guides using SP500 keys <strong>Z / X / C / V</strong> (or arrow keys), then press <strong>Enter</strong> to lock Frame 1 and begin prescan.
               </p>
 
               <div class="rtscan-viewport">
@@ -749,20 +750,20 @@
               </div>
 
               <div class="align-transport" role="group" aria-label="Film transport controls">
-                <button type="button" id="btn-shift-frame-back" class="btn btn-subtle btn-sm" title="Shift backward 1 frame (Shift+Left or PageUp)">
-                  ◀◀ Frame Back <kbd>Shift+←</kbd>
+                <button type="button" id="btn-shift-frame-back" class="btn btn-subtle btn-sm" title="Shift backward 1 frame (Z, Shift+Left, or PageUp)">
+                  ◀◀ Frame <kbd>Z</kbd>
                 </button>
-                <button type="button" id="btn-shift-micro-back" class="btn btn-subtle btn-sm" title="Minute shift backward (Left Arrow)">
-                  ◀ Micro <kbd>←</kbd>
+                <button type="button" id="btn-shift-micro-back" class="btn btn-subtle btn-sm" title="Minute shift backward (X or Left Arrow)">
+                  ◀ Micro <kbd>X</kbd>
                 </button>
                 <button type="button" id="btn-shift-stop" class="btn btn-subtle btn-sm" title="Immediate motor stop (Space)">
                   ■ Stop <kbd>Space</kbd>
                 </button>
-                <button type="button" id="btn-shift-micro-fwd" class="btn btn-subtle btn-sm" title="Minute shift forward (Right Arrow)">
-                  Micro ▶ <kbd>→</kbd>
+                <button type="button" id="btn-shift-micro-fwd" class="btn btn-subtle btn-sm" title="Minute shift forward (C or Right Arrow)">
+                  Micro ▶ <kbd>C</kbd>
                 </button>
-                <button type="button" id="btn-shift-frame-fwd" class="btn btn-subtle btn-sm" title="Shift forward 1 frame (Shift+Right or PageDown)">
-                  Frame Fwd ▶▶ <kbd>Shift+→</kbd>
+                <button type="button" id="btn-shift-frame-fwd" class="btn btn-subtle btn-sm" title="Shift forward 1 frame (V, Shift+Right, or PageDown)">
+                  Frame ▶▶ <kbd>V</kbd>
                 </button>
               </div>
 
@@ -1051,9 +1052,10 @@
             <div class="fr-rot-row">
               <span class="fr-rot-label">Orientation <span id="lbl-fr-rot" class="mono muted">0°</span></span>
               <div class="fr-rot-btns">
-                <button type="button" id="btn-fr-rot-ccw" class="btn btn-subtle btn-xs" title="Rotate 90° CCW (persisted to export)">↺ 90°</button>
-                <button type="button" id="btn-fr-rot-cw" class="btn btn-subtle btn-xs" title="Rotate 90° CW (persisted to export)">↻ 90°</button>
-                <button type="button" id="btn-fr-rot-180" class="btn btn-subtle btn-xs" title="Rotate 180° (persisted to export)">180°</button>
+                <button type="button" id="btn-fr-rot-ccw" class="btn btn-subtle btn-xs" title="Rotate 90° CCW (Shift+F2)">↺ 90°</button>
+                <button type="button" id="btn-fr-rot-cw" class="btn btn-subtle btn-xs" title="Rotate 90° CW (F2)">↻ F2</button>
+                <button type="button" id="btn-fr-rot-180" class="btn btn-subtle btn-xs" title="Rotate 180°">180°</button>
+                <button type="button" id="btn-fr-rot-all" class="btn btn-subtle btn-xs" title="Rotate ALL remaining unconfirmed frames 90° CW (F8)">All F8</button>
               </div>
             </div>
           </section>
@@ -1078,10 +1080,16 @@
               <button type="button" class="keycap key-d" data-key="3" data-bump="d,1"><span class="k-num">3</span><span class="k-lbl">+D</span></button>
             </div>
 
-            <button type="button" id="btn-confirm-frame" class="btn btn-primary btn-confirm" disabled>
-              <span>Confirm &amp; Next</span>
-              <kbd>Enter ↵</kbd>
-            </button>
+            <div class="confirm-pass-row">
+              <button type="button" id="btn-pass-frame" class="btn btn-subtle btn-pass" disabled title="PASS (skip) this frame without fine-scanning or exporting (Space)">
+                <span>PASS</span>
+                <kbd>Space</kbd>
+              </button>
+              <button type="button" id="btn-confirm-frame" class="btn btn-primary btn-confirm" disabled title="Confirm frame &amp; advance to next (Enter)">
+                <span>Confirm &amp; Next</span>
+                <kbd>Enter ↵</kbd>
+              </button>
+            </div>
           </section>
 
           <p class="inspector-footnote">
@@ -1169,29 +1177,34 @@
   <!-- Native Dialog: Keyboard Shortcuts -->
   <dialog id="shortcuts-dialog" class="modal-dialog" closedby="any">
     <div class="modal-head">
-      <h3>Frontier Operator Shortcuts</h3>
+      <h3>Frontier SP500 ANSI Keyboard</h3>
       <button type="button" id="btn-close-shortcuts" class="icon-btn" aria-label="Close">×</button>
     </div>
     <div class="shortcuts-grid">
       <div class="shortcut-group">
-        <h4>Legacy Frontier Keypad</h4>
+        <h4>Frontier Keypad &amp; Transport</h4>
         <div class="sc-row"><span>Cyan + / −</span><span><kbd>4</kbd> / <kbd>7</kbd></span></div>
         <div class="sc-row"><span>Magenta + / −</span><span><kbd>5</kbd> / <kbd>8</kbd></span></div>
         <div class="sc-row"><span>Yellow + / −</span><span><kbd>6</kbd> / <kbd>9</kbd></span></div>
-        <div class="sc-row"><span>Density + / −</span><span><kbd>3</kbd> / <kbd>1</kbd></span></div>
-        <div class="sc-row"><span>Density Neutral (D = 0)</span><span><kbd>2</kbd></span></div>
-        <div class="sc-row"><span>Confirm Frame &amp; Next</span><span><kbd>Enter</kbd></span></div>
+        <div class="sc-row"><span>Density + / − / Reset D</span><span><kbd>3</kbd> / <kbd>1</kbd> / <kbd>2</kbd></span></div>
+        <div class="sc-row"><span>Reset CMYD Neutral</span><span><kbd>0</kbd> / <kbd>Bksp</kbd> / <kbd>R</kbd></span></div>
+        <div class="sc-row"><span>Confirm Frame (START)</span><span><kbd>Enter</kbd></span></div>
+        <div class="sc-row"><span>PASS (Skip Frame)</span><span><kbd>Space</kbd></span></div>
+        <div class="sc-row"><span>PASS All Remaining</span><span><kbd>F9</kbd> / <kbd>Shift+Space</kbd></span></div>
+        <div class="sc-row"><span>1st-Frame Film Shift</span><span><kbd>Z</kbd> <kbd>X</kbd> <kbd>C</kbd> <kbd>V</kbd></span></div>
       </div>
       <div class="shortcut-group">
-        <h4>Navigation &amp; Darkroom</h4>
-        <div class="sc-row"><span>Previous / Next Frame</span><span><kbd>←</kbd> / <kbd>→</kbd></span></div>
-        <div class="sc-row"><span>Loupe / 6-Up Light Table</span><span><kbd>L</kbd> / <kbd>G</kbd></span></div>
-        <div class="sc-row"><span>Hold Before / After</span><span><kbd>Space</kbd> or <kbd>\</kbd></span></div>
-        <div class="sc-row"><span>Toggle Split Curtain</span><span><kbd>S</kbd></span></div>
-        <div class="sc-row"><span>Clipping Overlay</span><span><kbd>X</kbd></span></div>
-        <div class="sc-row"><span>Copy / Paste / Reset</span><span><kbd>⌘/Ctrl+C</kbd> <kbd>V</kbd> <kbd>R</kbd></span></div>
-        <div class="sc-row"><span>Jump to Waiting Frame</span><span><kbd>W</kbd></span></div>
-        <div class="sc-row"><span>Toggle Diagnostics Drawer</span><span><kbd>`</kbd></span></div>
+        <h4>SP500 Function Keys &amp; Darkroom</h4>
+        <div class="sc-row"><span>Rotate 90° CW / CCW</span><span><kbd>F2</kbd> / <kbd>Shift+F2</kbd></span></div>
+        <div class="sc-row"><span>Next Unconfirmed Frame</span><span><kbd>F3</kbd> / <kbd>W</kbd></span></div>
+        <div class="sc-row"><span>Auto Correction (Reset All)</span><span><kbd>F4</kbd></span></div>
+        <div class="sc-row"><span>Cycle Sharpness / Monotone</span><span><kbd>F5</kbd> / <kbd>Alt+F5</kbd></span></div>
+        <div class="sc-row"><span>Toggle 6-Up ↔ Loupe</span><span><kbd>F6</kbd> / <kbd>F12</kbd> / <kbd>G</kbd></span></div>
+        <div class="sc-row"><span>Apply Grade to Remaining</span><span><kbd>F7</kbd></span></div>
+        <div class="sc-row"><span>Rotate ALL Remaining 90°</span><span><kbd>F8</kbd></span></div>
+        <div class="sc-row"><span>Before / After Compare</span><span><kbd>F10</kbd> / <kbd>\</kbd></span></div>
+        <div class="sc-row"><span>Cycle Tone Curve Preset</span><span><kbd>F11</kbd></span></div>
+        <div class="sc-row"><span>Split / Clipping / Logs</span><span><kbd>S</kbd> / <kbd>K</kbd> / <kbd>`</kbd></span></div>
       </div>
     </div>
   </dialog>

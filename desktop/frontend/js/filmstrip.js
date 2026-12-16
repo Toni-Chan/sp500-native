@@ -41,7 +41,8 @@ export function renderFilmstrip({
     countsEl.textContent = `Found ${snap.prescanned_count} frame(s) (prescanning…)`;
     progressBarEl.style.width = "0%";
   } else {
-    countsEl.textContent = `Found ${n}  •  Confirmed ${snap.confirmed_count}/${n}  •  Done ${snap.done_count}/${n}`;
+    const passPart = snap.passed_count > 0 ? `  •  PASS ${snap.passed_count}` : "";
+    countsEl.textContent = `Found ${n}  •  Confirmed ${snap.confirmed_count}/${n}${passPart}  •  Done ${snap.done_count}/${n}`;
     progressBarEl.style.width = `${Math.round((snap.done_count / Math.max(1, n)) * 100)}%`;
   }
 

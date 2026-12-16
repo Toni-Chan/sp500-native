@@ -295,6 +295,7 @@ pub struct SnapshotDto {
     pub prescanned_count: usize,
     pub confirmed_count: usize,
     pub done_count: usize,
+    pub passed_count: usize,
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
     pub frames: Vec<FrameDto>,
@@ -467,6 +468,7 @@ fn state_slug(s: FrameState) -> &'static str {
         FrameState::Queued => "queued",
         FrameState::Scanning => "scanning",
         FrameState::Done => "done",
+        FrameState::Passed => "passed",
         FrameState::Failed => "failed",
     }
 }
@@ -620,17 +622,21 @@ impl AppState {
         let mut prescanned_count = 0usize;
         let mut confirmed_count = 0usize;
         let mut done_count = 0usize;
+        let mut passed_count = 0usize;
 
         for slot in &g.frames {
             let st = slot.state;
             if slot.img.is_some() {
                 prescanned_count += 1;
             }
-            if matches!(st, FrameState::Queued | FrameState::Scanning | FrameState::Done) {
+            if matches!(st, FrameState::Queued | FrameState::Scanning | FrameState::Done | FrameState::Passed) {
                 confirmed_count += 1;
             }
-            if st == FrameState::Done {
+            if matches!(st, FrameState::Done | FrameState::Passed) {
                 done_count += 1;
+            }
+            if st == FrameState::Passed {
+                passed_count += 1;
             }
             let (width, height, has_ir) = slot
                 .img
@@ -695,6 +701,7 @@ impl AppState {
             prescanned_count,
             confirmed_count,
             done_count,
+            passed_count,
             waiting_for,
             scanning,
             frames,
@@ -1266,6 +1273,16 @@ impl AppState {
                                     }
                                     g.status = format!("Frame F{frame:02} fine scan written");
                                     g.status_kind = StatusKind::Ok;
+                                }
+                                Event::FramePassed { frame } => {
+                                    if g.waiting_for == Some(frame) {
+                                        g.waiting_for = None;
+                                    }
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                        slot.state = FrameState::Passed;
+                                    }
+                                    g.status = format!("Frame F{frame:02} PASS (skipped)");
+                                    g.status_kind = StatusKind::Info;
                                 }
                                 Event::Done { saved } => {
                                     g.waiting_for = None;
@@ -1947,6 +1964,14 @@ mod tests {
                             g.scanning = None;
                             if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                 s.state = FrameState::Done;
+                            }
+                        }
+                        Event::FramePassed { frame } => {
+                            if g.waiting_for == Some(frame) {
+                                g.waiting_for = None;
+                            }
+                            if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                s.state = FrameState::Passed;
                             }
                         }
                         Event::Done { .. } => {
