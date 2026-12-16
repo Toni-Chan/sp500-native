@@ -256,7 +256,11 @@ export class LoupeController {
       const irTxt = this.graded.hasIr ? " • 10-bit + IR" : " • 10-bit";
       const rotTxt = this.rotation ? ` • Preview ${this.rotation}°` : "";
       const clipTxt = this.showClipping ? " • Clipping ON" : "";
-      this.metaPillEl.textContent = `${this.graded.width}×${this.graded.height}${irTxt}${rotTxt}${clipTxt}`;
+      const resTxt =
+        this.graded.isHires || f.has_fine_image
+          ? `HI-RES ${f.fine_width || this.graded.width}×${f.fine_height || this.graded.height}`
+          : `Preview ${this.graded.width}×${this.graded.height}`;
+      this.metaPillEl.textContent = `${resTxt}${irTxt}${rotTxt}${clipTxt}`;
     }
   }
 }

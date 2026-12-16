@@ -3,7 +3,7 @@
 //! Layout of the `Vec<u8>` returned by `render_frame_buffer` (little-endian):
 //! - bytes   `0..4`: `width: u32` (after orientation rotation)
 //! - bytes   `4..8`: `height: u32` (after orientation rotation)
-//! - bytes  `8..12`: `flags: u32` (bit 0 = has_ir, bit 1 = is_neutral, bit 2 = is_bw)
+//! - bytes  `8..12`: `flags: u32` (bit 0 = has_ir, bit 1 = is_neutral, bit 2 = is_bw, bit 3 = is_hires)
 //! - bytes `12..16`: `clip_shadow: u32` (pixels with any channel == 0)
 //! - bytes `16..20`: `clip_highlight: u32` (pixels with any channel == 255)
 //! - bytes `20..24`: reserved (`0`)
@@ -233,6 +233,69 @@ pub fn render_binary_with_base(
     out
 }
 
+/// Pack an already-rendered display-resolution high-res RGB8 fine scan into the exact same binary
+/// RGBA8 + 256-bin R/G/B/Luma histogram IPC payload as `render_binary_with_base`, setting flag bit 3
+/// (`is_hires = 1 << 3`) so the frontend displays the crisp fine scan once that frame finishes.
+pub fn pack_rgb8_binary(
+    w: usize,
+    h: usize,
+    rgb8: &[u8],
+    has_ir: bool,
+    is_bw: bool,
+    is_hires: bool,
+) -> Vec<u8> {
+    let n = w * h;
+    let mut hist_r = [0u32; 256];
+    let mut hist_g = [0u32; 256];
+    let mut hist_b = [0u32; 256];
+    let mut hist_y = [0u32; 256];
+    let mut clip_shadow = 0u32;
+    let mut clip_highlight = 0u32;
+
+    let mut out = Vec::with_capacity(HEADER_BYTES + HIST_BYTES + n * 4);
+    out.resize(HEADER_BYTES + HIST_BYTES, 0);
+
+    for p in rgb8[..(n * 3).min(rgb8.len())].chunks_exact(3) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        let y = (((r as u32) * 77 + (g as u32) * 150 + (b as u32) * 29) >> 8) as u8;
+        hist_r[r as usize] += 1;
+        hist_g[g as usize] += 1;
+        hist_b[b as usize] += 1;
+        hist_y[y as usize] += 1;
+        if r == 0 || g == 0 || b == 0 {
+            clip_shadow += 1;
+        }
+        if r == 255 || g == 255 || b == 255 {
+            clip_highlight += 1;
+        }
+        out.push(r);
+        out.push(g);
+        out.push(b);
+        out.push(255);
+    }
+
+    let flags: u32 = u32::from(has_ir)
+        | (u32::from(is_bw) << 2)
+        | (u32::from(is_hires) << 3);
+
+    out[0..4].copy_from_slice(&(w as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&(h as u32).to_le_bytes());
+    out[8..12].copy_from_slice(&flags.to_le_bytes());
+    out[12..16].copy_from_slice(&clip_shadow.to_le_bytes());
+    out[16..20].copy_from_slice(&clip_highlight.to_le_bytes());
+    out[20..24].copy_from_slice(&0u32.to_le_bytes());
+
+    let mut cursor = HEADER_BYTES;
+    for arr in [&hist_r, &hist_g, &hist_b, &hist_y] {
+        for &bin in arr {
+            out[cursor..cursor + 4].copy_from_slice(&bin.to_le_bytes());
+            cursor += 4;
+        }
+    }
+
+    out
+}
+
 /// Encode a live `121 x 181` `GET_RTSCAN 0x3109` greyscale film strip into a tiny binary RGBA8 buffer
 /// (`[w: u32 LE][h: u32 LE][RGBA8 pixels]`) for instant canvas drawing during manual first-frame positioning.
 /// Auto-stretches interior film contrast so inter-frame gaps and exposed image edges stand out clearly.
@@ -327,5 +390,19 @@ mod tests {
         assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 218);
         assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 326);
         assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 218 * 326 * 4);
+    }
+
+    #[test]
+    fn pack_rgb8_binary_sets_hires_flag_and_histogram() {
+        let rgb8 = vec![128u8, 64, 200, 0, 10, 20, 255, 250, 240, 100, 100, 100];
+        let buf = pack_rgb8_binary(2, 2, &rgb8, true, false, true);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 16);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 2);
+        let flags = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        assert_eq!(flags & 1, 1, "has_ir bit");
+        assert_eq!(flags & 8, 8, "is_hires bit");
+        assert_eq!(u32::from_le_bytes(buf[12..16].try_into().unwrap()), 1, "clip_shadow");
+        assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 1, "clip_highlight");
     }
 }

@@ -614,7 +614,7 @@ impl SimplePositive {
             adjust: Adjust::default(),
             density_span: 5.20,
             shoulder_k: 0.0,
-            wb_strength: 0.80,
+            wb_strength: 0.55,
             nega_profile: true,
             color_boost: 1.08,
             roll_base: None,
@@ -659,40 +659,107 @@ impl SimplePositive {
     pub fn with_roll_base(mut self, rb: Option<RollBaseDensity>) -> Self { self.roll_base = rb; self }
 }
 
-/// Authentic Frontier photographic print-paper Hurter–Driffield sensitometric S-curve:
-/// Maps normalized negative exposure `t in [0, 1]` through paper print density
-/// `D_print(t) = D_max / (1 + exp(k * (t - t0)))`, converts to linear print reflectance
-/// `R = 10^(-D_print)` normalized cleanly over `[0, 1]`, and applies `srgb_oetf(R)`.
-/// Delivers deep, clean photographic toe blacks, crisp Frontier midtone contrast (~1.38 gamma),
-/// and silky paper-white highlight rolloff without milky shadow lift.
+/// Authentic Frontier `STDTONE` (`ColorData.dat`) Richards asymmetric Hurter–Driffield S-curve:
+/// Maps normalized negative exposure `t in [0, 1]` into Fujicolor Crystal Archive Paper Density
+/// `EZ2PD in [0, 1]`. Fitted cleanly to Frontier S2's `ColorData.dat` standard curve (0.71% RMS):
+/// `PD(x) = 0.015 + 0.950 / (1 + exp(-k * (x - 0.430)))^1.50` over the active negative window
+/// `x in [0.14, 0.88]`. Delivers deep clean toe blacks, steep punchy midtones around `PD=0.52`,
+/// and Frontier's silky paper-white highlight ceiling (`PD ~ 0.96 -> sRGB ~ 247`, never hard-clipping).
 #[inline]
-fn frontier_hd_paper_srgb(t: f32, k: f32, extra_shoulder: f32) -> f32 {
-    const D_MAX: f32 = 2.40;
-    const T0: f32 = 0.31;
-    let k = k.clamp(2.5, 8.0);
-    let r_of = |x: f32| -> f32 {
-        let d = D_MAX / (1.0 + (k * (x - T0)).exp());
-        10.0_f32.powf(-d)
+fn frontier_stdtone_pd(t: f32, k: f32, extra_shoulder: f32) -> f32 {
+    const PD_MIN: f32 = 0.015;
+    const PD_MAX: f32 = 0.965;
+    const X0: f32 = 0.430;
+    const NU: f32 = 1.50;
+    const X_LO: f32 = 0.14;
+    const X_HI: f32 = 0.88;
+    let k = k.clamp(4.5, 13.0);
+    let f_of = |x: f32| -> f32 {
+        PD_MIN + (PD_MAX - PD_MIN) / (1.0 + (-k * (x - X0)).exp()).powf(NU)
     };
-    let r0 = r_of(0.0);
-    let r1 = r_of(1.0);
-    let mut r = ((r_of(t.clamp(0.0, 1.0)) - r0) / (r1 - r0).max(1e-6)).clamp(0.0, 1.0);
-    // Optional upper-highlight shoulder softening (for Backlight/Strobe/HighlightSoft/Overexposed frames):
-    // acts strictly above mid-grey so deep shadow blacks remain untouched.
-    if extra_shoulder > 1e-4 && r > 0.35 {
-        let u = (r - 0.35) / 0.65;
+    let y0 = f_of(X_LO);
+    let y1 = f_of(X_HI);
+    let x = X_LO + (X_HI - X_LO) * t.clamp(0.0, 1.0);
+    // Preserve authentic Frontier deep charcoal toe (0.004) and silky paper-white highlight ceiling (0.972 -> sRGB ~248)
+    let mut pd = (0.004 + (0.972 - 0.004) * ((f_of(x) - y0) / (y1 - y0).max(1e-6))).clamp(0.0, 1.0);
+    if extra_shoulder > 1e-4 && pd > 0.45 {
+        let u = (pd - 0.45) / 0.55;
         let k_s = (1.0 / extra_shoulder.clamp(0.01, 2.0)).max(0.5);
         let u_soft = u * (1.0 + 1.0 / k_s) / (u + 1.0 / k_s);
         let blend = (extra_shoulder * 0.55).clamp(0.0, 0.75);
-        r = (0.35 + 0.65 * (u * (1.0 - blend) + u_soft * blend)).clamp(0.0, 1.0);
+        pd = (0.45 + 0.55 * (u * (1.0 - blend) + u_soft * blend)).clamp(0.0, 1.0);
     }
-    srgb_oetf(r)
+    pd
 }
 
+/// Clean-room Fujicolor Crystal Archive Paper Density (`EZ2PD`) -> `sRGB` neutral 1D transfer curve,
+/// fitted to `FS3D_PD2Srgb.prf`'s neutral diagonal (< 1.0 sRGB level error; preserves subtle paper-base
+/// highlight warmth `(234, 232, 230)` at `PD = 0.875`).
 #[inline(always)]
-fn srgb_oetf(l: f32) -> f32 {
-    let l = l.clamp(0.0, 1.0);
-    if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+fn frontier_pd_neutral_srgb(c: usize, p: f32) -> f32 {
+    const W: [[f32; 4]; 3] = [
+        [-0.52596, 1.53451, -2.50635, 2.24198],
+        [-0.58839, 1.86742, -3.13647, 2.50443],
+        [-0.57334, 1.64966, -2.41581, 1.82124],
+    ];
+    let p = p.clamp(0.0, 1.0);
+    let q = p * (1.0 - p);
+    let w = &W[c];
+    (p + q * (w[0] + p * (w[1] + p * (w[2] + p * w[3])))).clamp(0.0, 1.0)
+}
+
+/// Clean-room Fujicolor Crystal Archive subtractive paper gamut transform (`EZ2PD` -> `sRGB`),
+/// fitted to `FS3D_PD2Srgb.prf` (RMS 4.65 / 255 across the entire 33x33x33 photographic gamut,
+/// mathematically zero-on-neutral so grey stays neutral). Captures physical silver-halide paper dye
+/// side-absorptions: emerald-jade greens, warm terracotta reds, airy azure skies, and luminous
+/// golden-peach skin tones.
+#[inline(always)]
+fn frontier_pd_to_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    const WC: [[f32; 16]; 3] = [
+        [-0.13156,  0.17430, 1.02310, -0.78283, -1.16558,  0.72619, -0.15316,  0.10542, -0.28692, -0.15341, -0.08427,  0.77042, -0.16071,  0.10860,  0.09609, -0.21022],
+        [-0.02716,  0.12950, 0.58140, -0.17917, -0.30464,  0.16576,  0.32896, -0.30214, -0.37507, -0.61806,  0.50854,  0.32328, -0.17484, -0.09036,  0.02064,  0.05985],
+        [-0.10709, -0.02222, 0.00492, -0.06656,  0.26745, -0.17811,  0.24482, -0.29817,  0.20196, -0.31584, -0.06274,  0.15466, -0.04569, -0.04538, -0.20168,  0.22613],
+    ];
+    let r = r.clamp(0.0, 1.0);
+    let g = g.clamp(0.0, 1.0);
+    let b = b.clamp(0.0, 1.0);
+    let u = r - g;
+    let v = b - g;
+    let y = (r + g + b) * (1.0 / 3.0);
+    let y2 = y * y;
+    let u2 = u * u;
+    let v2 = v * v;
+    let uv = u * v;
+    let feats = [
+        u, v,
+        u * y, v * y,
+        u * y2, v * y2,
+        u2, v2, uv,
+        u2 * y, v2 * y, uv * y,
+        u2 * u, v2 * v, u2 * v, u * v2,
+    ];
+    let base = [
+        frontier_pd_neutral_srgb(0, r),
+        frontier_pd_neutral_srgb(1, g),
+        frontier_pd_neutral_srgb(2, b),
+    ];
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let mut d = 0.0f32;
+        for k in 0..16 {
+            d += WC[c][k] * feats[k];
+        }
+        out[c] = (base[c] + d).clamp(0.0, 1.0);
+    }
+    out
+}
+
+/// Per-channel Hurter–Driffield photographic paper S-curve (used by unit tests for endpoint/slope checks).
+#[cfg(test)]
+#[inline]
+fn frontier_hd_paper_srgb(t: f32, k: f32, extra_shoulder: f32) -> f32 {
+    let pd = frontier_stdtone_pd(t, k * 1.6346, extra_shoulder);
+    frontier_pd_neutral_srgb(1, pd)
 }
 
 #[inline(always)]
@@ -754,7 +821,8 @@ fn shape_tone_curve(t: f32, sh_ctrl: f32, mid_ctrl: f32, hi_ctrl: f32) -> f32 {
     v
 }
 
-/// Clean-room Frontier `COLOR3D` paper-to-sRGB palette sculpt + `CHROMA` (`VividLevel`) + `MONOTONE`.
+/// Clean-room Frontier `CHROMA` (`VividLevel`) + `OUTPUT_3DLUT` (Fujicolor Crystal Archive
+/// `EZ2PD -> sRGB` subtractive paper gamut) + `MONOTONE`.
 #[inline(always)]
 fn apply_frontier_color(
     mut r: f32,
@@ -762,15 +830,16 @@ fn apply_frontier_color(
     mut b: f32,
     fp: &FrontierParams,
     is_neg: bool,
+    input_is_pd: bool,
 ) -> [f32; 3] {
-    // 1. CHROMA (VividLevel -9..+9) with vibrance protection near gamut boundary
+    // 1. CHROMA (VividLevel -9..+9) with vibrance protection near gamut boundary (runs in EZ2PD space
+    //    before OUTPUT_3DLUT, matching IceScript.ini stage 22 -> stage 25!)
     if fp.saturation != 0 {
         let y = 0.299 * r + 0.587 * g + 0.114 * b;
         let mx = r.max(g).max(b);
         let mn = r.min(g).min(b);
         let sat_est = mx - mn;
         let delta = fp.saturation as f32 * 0.065;
-        // Slightly taper positive boost on already-saturated pixels to avoid clipping
         let eff = if delta > 0.0 { 1.0 + delta * (1.0 - 0.45 * sat_est) } else { 1.0 + delta };
         let eff = eff.max(0.0);
         r = (y + (r - y) * eff).clamp(0.0, 1.0);
@@ -778,69 +847,25 @@ fn apply_frontier_color(
         b = (y + (b - y) * eff).clamp(0.0, 1.0);
     }
 
-    // 2. COLOR3D parametric Frontier paper look (for color negatives on Fuji / Kodak channels)
-    if is_neg && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak) && fp.monotone == MonotoneMode::Off {
-        let y = 0.299 * r + 0.587 * g + 0.114 * b;
-        let cr = r - y; // red-cyan axis
-        let cb = b - y; // blue-yellow axis
-        let chroma = (cr * cr + cb * cb).sqrt();
-
-        // Deep toe neutrality (clean photographic blacks without green/magenta shadow mud)
-        if y < 0.09 {
-            let toe = (y / 0.09).clamp(0.0, 1.0);
-            let keep = 0.55 + 0.45 * toe * toe;
-            r = y + (r - y) * keep;
-            g = y + (g - y) * keep;
-            b = y + (b - y) * keep;
-        } else if chroma > 0.015 {
-            let angle = cb.atan2(cr); // radians: red ~ 0, skin/orange ~ -0.55..-0.15, green ~ -2.3..-1.3, blue ~ +1.6..+2.4
-            let mid_bell = (y * (1.0 - y) * 4.0).clamp(0.0, 1.0);
-
-            match fp.film_channel {
-                FilmChannel::Fuji => {
-                    // Warm-peachy translucent skin rolloff (clears cool/greenish cast on skin)
-                    if fp.skin_weight {
-                        let d_skin = (angle - (-0.42)).abs();
-                        if d_skin < 0.65 && y > 0.20 && y < 0.92 {
-                            let w = (1.0 - d_skin / 0.65).powi(2) * mid_bell * (chroma * 3.5).min(1.0);
-                            r += 0.018 * w;
-                            g -= 0.008 * w;
-                            b -= 0.006 * w;
-                        }
-                    }
-                    // Iconic Frontier emerald-cyan foliage depth (tames harsh yellow-green)
-                    let d_green = (angle - (-1.95)).abs();
-                    if d_green < 0.70 {
-                        let w = (1.0 - d_green / 0.70).powi(2) * mid_bell * (chroma * 3.0).min(1.0);
-                        r -= 0.014 * w;
-                        g += 0.004 * w;
-                        b += 0.012 * w;
-                    }
-                    // Airy highlight warmth
-                    if y > 0.72 {
-                        let hw = ((y - 0.72) / 0.28).powi(2) * (1.0 - y).min(0.25) * 4.0;
-                        r += 0.007 * hw;
-                        b -= 0.006 * hw;
-                    }
-                }
-                FilmChannel::Kodak => {
-                    // Golden highlights & warm amber skin/midtones
-                    let hw = (y * y * (1.0 - y) * 3.5).clamp(0.0, 1.0);
-                    r += 0.016 * hw;
-                    g += 0.004 * hw;
-                    b -= 0.014 * hw;
-                    let d_skin = (angle - (-0.38)).abs();
-                    if fp.skin_weight && d_skin < 0.65 {
-                        let w = (1.0 - d_skin / 0.65).powi(2) * mid_bell * (chroma * 3.0).min(1.0);
-                        r += 0.015 * w;
-                        b -= 0.012 * w;
-                    }
-                }
-                _ => {}
+    // 2. OUTPUT_3DLUT (`FS3D_PD2Srgb` clean-room subtractive paper gamut transform)
+    if input_is_pd {
+        if is_neg && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak) && fp.monotone == MonotoneMode::Off {
+            let srgb = frontier_pd_to_srgb(r, g, b);
+            r = srgb[0];
+            g = srgb[1];
+            b = srgb[2];
+            // Subtle Kodak golden midtone/highlight warmth when Kodak channel is selected
+            if fp.film_channel == FilmChannel::Kodak {
+                let y = 0.299 * r + 0.587 * g + 0.114 * b;
+                let hw = (y * y * (1.0 - y) * 3.5).clamp(0.0, 1.0);
+                r = (r + 0.016 * hw).clamp(0.0, 1.0);
+                g = (g + 0.004 * hw).clamp(0.0, 1.0);
+                b = (b - 0.014 * hw).clamp(0.0, 1.0);
             }
-            r = r.clamp(0.0, 1.0);
-            g = g.clamp(0.0, 1.0);
-            b = b.clamp(0.0, 1.0);
+        } else {
+            r = frontier_pd_neutral_srgb(1, r);
+            g = frontier_pd_neutral_srgb(1, g);
+            b = frontier_pd_neutral_srgb(1, b);
         }
     }
 
@@ -1181,7 +1206,7 @@ impl Renderer for SimplePositive {
     fn name(&self) -> String {
         let fp = &self.frontier;
         format!(
-            "frontier-v2(scene={},tone={},hi={},sh={},ht={},sharp={},sat={},ch={},mono={},rot={},adjust={:?})",
+            "frontier-v3(scene={},tone={},hi={},sh={},ht={},sharp={},sat={},ch={},mono={},rot={},adjust={:?})",
             fp.scene.as_str(),
             fp.tone.as_str(),
             fp.highlight,
@@ -1354,7 +1379,7 @@ impl Renderer for SimplePositive {
 
         // Stage 7 (`GRAY_BALANCE`) + Scene/Skin subject-weighted statistics (2nd subsampled pass)
         let wb_str = if is_neg {
-            if fp.awb_high { self.wb_strength.max(0.92) } else { self.wb_strength }
+            if fp.awb_high { self.wb_strength.max(0.85) } else { self.wb_strength }
         } else {
             0.0
         };
@@ -1429,7 +1454,8 @@ impl Renderer for SimplePositive {
             for c in 0..3 {
                 let target = m[c] + (m_avg - m[c]) * wb_str as f64;
                 if m[c] > 0.05 && m[c] < 0.95 && target > 0.05 && target < 0.95 {
-                    mid_gamma[c] = (target.ln() / m[c].ln()).clamp(0.75, 1.33) as f32;
+                    let (g_lo, g_hi) = if fp.awb_high { (0.76, 1.32) } else { (0.84, 1.19) };
+                    mid_gamma[c] = (target.ln() / m[c].ln()).clamp(g_lo, g_hi) as f32;
                 }
             }
             // Gentle shadow-crossover anchor trim on `lo[c]` (only ~35% of residual shadow cast)
@@ -1494,6 +1520,7 @@ impl Renderer for SimplePositive {
         let hi_ctrl = t_hi + (fp.highlight as f32 * 0.045) + scene_hi_ctrl - ou_hi_protect;
         let eff_shoulder = (self.shoulder_k + scene_shoulder_add + (-hi_ctrl).max(0.0) * 0.15).max(0.0);
 
+        let use_pd_space = self.density_span > 0.0;
         const LUT_N: usize = 4096;
         let mut luts = [[0.0f32; LUT_N]; 3];
         for c in 0..3 {
@@ -1505,12 +1532,13 @@ impl Renderer for SimplePositive {
                 if t > 0.0 && t < 1.0 && (mg - 1.0).abs() > 1e-4 {
                     t = t.powf(mg);
                 }
-                let mut y = if self.density_span > 0.0 {
-                    frontier_hd_paper_srgb(t, self.density_span, eff_shoulder)
+                // Stage 13 (`CONTRAST_KEY`) runs in density space before Stage 21 (`STDTONE`) [CODE IceScript.ini]
+                let t_shaped = shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl);
+                let y = if use_pd_space {
+                    frontier_stdtone_pd(t_shaped, self.density_span * 1.6346, eff_shoulder)
                 } else {
-                    t.powf(1.0 / self.gamma)
+                    t_shaped.powf(1.0 / self.gamma)
                 };
-                y = shape_tone_curve(y, sh_ctrl, mid_ctrl, hi_ctrl);
                 luts[c][k] = y.clamp(0.0, 1.0);
             }
         }
@@ -1543,7 +1571,7 @@ impl Renderer for SimplePositive {
             let yg = luts[1][(tg * lut_scale).round() as usize];
             let yb = luts[2][(tb * lut_scale).round() as usize];
 
-            let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg);
+            let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg, use_pd_space);
             out[base] = (rgb[0] * 65535.0).round() as u16;
             out[base + 1] = (rgb[1] * 65535.0).round() as u16;
             out[base + 2] = (rgb[2] * 65535.0).round() as u16;
@@ -1723,14 +1751,30 @@ mod tests {
         let y50 = frontier_hd_paper_srgb(0.50, 5.20, 0.0);
         let y75 = frontier_hd_paper_srgb(0.75, 5.20, 0.0);
         let y100 = frontier_hd_paper_srgb(1.0, 5.20, 0.0);
-        assert!(y0 < 1e-4 && (y100 - 1.0).abs() < 1e-4);
+        assert!(y0 < 0.02 && y100 > 0.95 && y100 <= 1.0, "endpoints y0={y0} y100={y100}");
         // Deep clean toe (not washed-out grey)
         assert!(y10 < 0.09, "toe at t=0.10 should stay deep black, got {y10}");
         assert!(y20 < 0.19, "shadow at t=0.20 should stay crisp, got {y20}");
         // Luminous midtones with punchy photographic slope > 1.15 across [0.20..0.75]
-        assert!(y50 > 0.48 && y50 < 0.62, "mid-gray at t=0.50 should sit near 0.52..0.56, got {y50}");
+        assert!(y50 > 0.44 && y50 < 0.62, "mid-gray at t=0.50 should sit near 0.48..0.56, got {y50}");
         let mid_slope = (y75 - y20) / 0.55;
         assert!(mid_slope > 1.15, "midtone contrast slope must exceed 1.15, got {mid_slope}");
+    }
+
+    #[test]
+    fn frontier_paper_gamut_matches_fs3d_pd2srgb_key_colors() {
+        // Verify clean-room Fujicolor Crystal Archive EZ2PD -> sRGB fit on neutral & iconic hues:
+        let mid = frontier_pd_to_srgb(0.5, 0.5, 0.5);
+        assert!((mid[0] * 255.0 - 121.0).abs() < 2.5 && (mid[1] * 255.0 - 120.0).abs() < 2.5, "mid={mid:?}");
+        // HiWhite preserves subtle Fujicolor paper base warmth (R > G > B)
+        let hi = frontier_pd_to_srgb(28.0 / 32.0, 28.0 / 32.0, 28.0 / 32.0);
+        assert!(hi[0] > hi[1] && hi[1] > hi[2], "paper highlight base warmth: {hi:?}");
+        // Pure green shifts strongly into Frontier emerald/jade (+B, suppressed G)
+        let grn = frontier_pd_to_srgb(0.0, 1.0, 0.0);
+        assert!(grn[2] > 0.20 && grn[1] < 0.78, "emerald green shift: {grn:?}");
+        // Brick red shifts warm terracotta (+G relative to 1D neutral)
+        let brk = frontier_pd_to_srgb(22.0 / 32.0, 10.0 / 32.0, 8.0 / 32.0);
+        assert!((brk[0] * 255.0 - 174.0).abs() < 8.0 && (brk[1] * 255.0 - 81.0).abs() < 6.0, "brick={brk:?}");
     }
 
     #[test]

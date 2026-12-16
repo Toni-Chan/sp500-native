@@ -224,7 +224,7 @@ impl App {
                             self.auto = false;
                         }
                     }
-                    Event::Waiting { .. } | Event::FineStart { .. } | Event::FrameDone { .. } => {}
+                    Event::Waiting { .. } | Event::FineStart { .. } | Event::FinePreview { .. } | Event::FrameDone { .. } => {}
                     Event::Saved { path, .. } => { self.saved.push(path); }
                     Event::Done { saved } => { self.phase = Phase::Finished; self.status = format!("Finished: {saved} frame(s) written to {}", self.cfg.out_dir.display()); }
                     Event::Failed(s) => { self.phase = Phase::Finished; self.status = format!("Stopped: {s}"); }

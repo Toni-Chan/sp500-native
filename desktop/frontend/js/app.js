@@ -441,9 +441,9 @@ function pushConfigUpdate(immediate = false) {
   }
 }
 
-function frameCacheKey(film, adj, frontier = null) {
+function frameCacheKey(film, adj, frontier = null, hasFine = false) {
   const fp = frontier ? { ...defaultFrontier(), ...frontier } : defaultFrontier();
-  return `${film}:${adj.c},${adj.m},${adj.y},${adj.d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
+  return `${film}:${hasFine ? "H" : "P"}:${adj.c},${adj.m},${adj.y},${adj.d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
 }
 
 /* ---------------- Frame Image Rendering ---------------- */
@@ -455,7 +455,7 @@ async function ensureFrameRendered(frame, force = false) {
 
   const film = snap.config.film;
   const fp = getFrameFrontier(f);
-  const key = frameCacheKey(film, f.adjust, fp);
+  const key = frameCacheKey(film, f.adjust, fp, Boolean(f.has_fine_image));
   const cached = appState.thumbCache.get(frame);
   if (!force && cached && cached.key === key) {
     return cached.data;
@@ -487,7 +487,7 @@ async function refreshSelectedFrameDisplay(forceRender = false) {
   }
 
   const fp = getFrameFrontier(f);
-  const fKey = frameCacheKey(snap.config.film, f.adjust, fp);
+  const fKey = frameCacheKey(snap.config.film, f.adjust, fp, Boolean(f.has_fine_image));
   const key = `${f.frame}|${fKey}|${f.state}|${loupe.showBefore}`;
   if (!forceRender && appState.displayedKey === key && appState.thumbCache.get(f.frame)?.key === fKey) {
     return;
@@ -514,7 +514,7 @@ async function renderAllStaleThumbs() {
   let changed = false;
   for (const f of snap.frames) {
     if (!f.has_image) continue;
-    const key = frameCacheKey(film, f.adjust, getFrameFrontier(f));
+    const key = frameCacheKey(film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image));
     const cached = appState.thumbCache.get(f.frame);
     if (!cached || cached.key !== key) {
       await ensureFrameRendered(f.frame, true);
@@ -545,7 +545,7 @@ async function applyAdjustToSelected(nextAdj) {
   const frameNum = f.frame;
   const film = snap.config.film;
   const fp = getFrameFrontier(f);
-  const key = frameCacheKey(film, clamped, fp);
+  const key = frameCacheKey(film, clamped, fp, Boolean(f.has_fine_image));
   f.adjust = clamped;
   f.state = "adjusting";
   f.state_label = "adjusting";
@@ -558,7 +558,7 @@ async function applyAdjustToSelected(nextAdj) {
     ]);
     // Only apply if this adjustment is still the latest requested for this frame
     const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
-    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest)) !== key) {
+    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest), Boolean(latest.has_fine_image)) !== key) {
       return;
     }
     latest.metrics = metrics;
@@ -587,7 +587,7 @@ async function applyFrontierToSelected(patch) {
   const frameNum = f.frame;
   const film = snap.config.film;
   const adj = f.adjust;
-  const key = frameCacheKey(film, adj, nextFp);
+  const key = frameCacheKey(film, adj, nextFp, Boolean(f.has_fine_image));
   f.frontier = nextFp;
   f.state = "adjusting";
   f.state_label = "adjusting";
@@ -602,7 +602,7 @@ async function applyFrontierToSelected(patch) {
       needNeutral ? api.renderFrame(frameNum, null, true, nextFp) : Promise.resolve(null),
     ]);
     const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
-    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest)) !== key) {
+    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest), Boolean(latest.has_fine_image)) !== key) {
       return;
     }
     latest.frontier = savedFp;
@@ -1719,7 +1719,7 @@ function applySnapshot(snap) {
   const hasStale = snap.frames.some((f) => {
     if (!f.has_image) return false;
     const c = appState.thumbCache.get(f.frame);
-    return !c || c.key !== frameCacheKey(film, f.adjust, getFrameFrontier(f));
+    return !c || c.key !== frameCacheKey(film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image));
   });
   if (hasStale) {
     renderAllStaleThumbs().then(() => refreshSelectedFrameDisplay(false));
@@ -2435,7 +2435,7 @@ async function init() {
     await ensureFrameRendered(frameNum, true);
     renderFilmstripView();
     if (appState.viewMode === "contact") renderContactView();
-    if (appState.selectedFrame === frameNum) refreshSelectedFrameDisplay(false);
+    if (appState.selectedFrame === frameNum) refreshSelectedFrameDisplay(true);
   });
 
   const initial = await api.getSnapshot();

@@ -240,8 +240,11 @@ pub struct FrameDto {
     pub state: String,
     pub state_label: String,
     pub has_image: bool,
+    pub has_fine_image: bool,
     pub width: usize,
     pub height: usize,
+    pub fine_width: usize,
+    pub fine_height: usize,
     pub has_ir: bool,
     pub adjust: AdjustDto,
     pub frontier: FrontierParamsDto,
@@ -303,6 +306,10 @@ pub struct SnapshotDto {
 pub struct FrameSlotData {
     pub frame: u32,
     pub img: Option<Frame10>,
+    /// Display-resolution RGB8 render of the completed fine scan (`(w, h, rgb8)`).
+    pub fine_img: Option<(usize, usize, Vec<u8>)>,
+    /// Full exported pixel dimensions of the fine scan (`(full_w, full_h)`).
+    pub fine_full_dims: Option<(usize, usize)>,
     pub adjust: Adjust,
     pub frontier: FrontierParams,
     pub state: FrameState,
@@ -630,13 +637,17 @@ impl AppState {
                 .as_ref()
                 .map(|i| (i.w, i.h, i.ir.is_some()))
                 .unwrap_or((0, 0, false));
+            let (fine_width, fine_height) = slot.fine_full_dims.unwrap_or((0, 0));
             frames.push(FrameDto {
                 frame: slot.frame,
                 state: state_slug(st).into(),
                 state_label: st.label().into(),
-                has_image: slot.img.is_some(),
+                has_image: slot.img.is_some() || slot.fine_img.is_some(),
+                has_fine_image: slot.fine_img.is_some(),
                 width,
                 height,
+                fine_width,
+                fine_height,
                 has_ir,
                 adjust: slot.adjust.into(),
                 frontier: slot.frontier.into(),
@@ -1149,6 +1160,8 @@ impl AppState {
                                         g.frames.push(FrameSlotData {
                                             frame,
                                             img: Some(img),
+                                            fine_img: None,
+                                            fine_full_dims: None,
                                             adjust: Adjust::default(),
                                             frontier: default_fp,
                                             state: FrameState::Prescanned,
@@ -1216,6 +1229,13 @@ impl AppState {
                                     g.status = format!("Fine scanning Frame F{frame:02}…");
                                     g.status_kind = StatusKind::Info;
                                 }
+                                Event::FinePreview { frame, full_w, full_h, w, h, rgb8 } => {
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                        slot.fine_img = Some((w, h, rgb8));
+                                        slot.fine_full_dims = Some((full_w, full_h));
+                                    }
+                                    frame_ready = Some(frame);
+                                }
                                 Event::Saved { frame, path } => {
                                     let path_str = path.display().to_string();
                                     let name = path
@@ -1240,6 +1260,9 @@ impl AppState {
                                     }
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.state = FrameState::Done;
+                                        if slot.fine_img.is_some() {
+                                            frame_ready = Some(frame);
+                                        }
                                     }
                                     g.status = format!("Frame F{frame:02} fine scan written");
                                     g.status_kind = StatusKind::Ok;
@@ -1318,13 +1341,13 @@ impl AppState {
                             let _ = app.emit("sp500:rtscan-frame", true);
                             return;
                         }
+                        state_ref.emit_snapshot(&app);
                         if let Some(f) = frame_ready {
                             let _ = app.emit("sp500:prescan-frame", f);
                         }
                         if let Some(summary) = roll_complete_ev {
                             let _ = app.emit("sp500:roll-complete", summary);
                         }
-                        state_ref.emit_snapshot(&app);
                     };
 
                     // 0.2.10 per-roll order: prepare -> configure -> INSERT FILM -> (film detected) ->
@@ -1826,6 +1849,8 @@ mod tests {
                                 g.frames.push(FrameSlotData {
                                     frame,
                                     img: Some(img),
+                                    fine_img: None,
+                                    fine_full_dims: None,
                                     adjust: Adjust::default(),
                                     frontier: FrontierParams::default(),
                                     state: FrameState::Prescanned,
@@ -1847,6 +1872,12 @@ mod tests {
                             g.scanning = Some(frame);
                             if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                 s.state = FrameState::Scanning;
+                            }
+                        }
+                        Event::FinePreview { frame, full_w, full_h, w, h, rgb8 } => {
+                            if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                s.fine_img = Some((w, h, rgb8));
+                                s.fine_full_dims = Some((full_w, full_h));
                             }
                         }
                         Event::FrameDone { frame } => {
@@ -1888,6 +1919,10 @@ mod tests {
         assert_eq!(final_snap.discovered_frames, Some(3));
         assert_eq!(final_snap.done_count, 3);
         assert_eq!(final_snap.prescan_resolution.as_deref(), Some("300×200"));
+        assert!(
+            final_snap.frames.iter().all(|f| f.has_fine_image && f.fine_width > 0 && f.fine_height > 0),
+            "completed frames must carry high-res fine scan previews"
+        );
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }
@@ -1904,6 +1939,8 @@ mod tests {
                 g.frames.push(FrameSlotData {
                     frame: f,
                     img: None,
+                    fine_img: None,
+                    fine_full_dims: None,
                     adjust: Adjust::default(),
                     frontier: FrontierParams::default(),
                     state: FrameState::Prescanned,

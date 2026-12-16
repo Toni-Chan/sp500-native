@@ -97,3 +97,43 @@ pub fn write_rgb16_with_exif<W: Write>(
     }
     Ok(())
 }
+
+/// Read an uncompressed little-endian 16-bit RGB baseline TIFF (such as `*_raw.tif` written by `sp500-native`).
+pub fn read_rgb16(bytes: &[u8]) -> Result<(usize, usize, Vec<u16>), String> {
+    if bytes.len() < 16 || &bytes[0..4] != b"II*\0" {
+        return Err("not a little-endian baseline TIFF".into());
+    }
+    let le16 = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+    let le32 = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let ifd = le32(4) as usize;
+    if ifd + 2 > bytes.len() { return Err("truncated TIFF IFD".into()); }
+    let n = le16(ifd) as usize;
+    let (mut w, mut h, mut strip_off, mut comp, mut spp) = (0usize, 0usize, 0usize, 1u32, 3u32);
+    for i in 0..n {
+        let e = ifd + 2 + i * 12;
+        if e + 12 > bytes.len() { break; }
+        let tag = le16(e);
+        let ty = le16(e + 2);
+        let val = if ty == 3 { le16(e + 8) as u32 } else { le32(e + 8) };
+        match tag {
+            256 => w = val as usize,
+            257 => h = val as usize,
+            259 => comp = val,
+            273 => strip_off = val as usize,
+            277 => spp = val,
+            _ => {}
+        }
+    }
+    if comp != 1 || spp != 3 || w == 0 || h == 0 {
+        return Err(format!("unsupported TIFF layout (w={w} h={h} comp={comp} spp={spp})"));
+    }
+    let need = w * h * 6;
+    if strip_off + need > bytes.len() {
+        return Err(format!("truncated TIFF pixel data (need {need} at {strip_off}, len={})", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(w * h * 3);
+    for chunk in bytes[strip_off..strip_off + need].chunks_exact(2) {
+        out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    Ok((w, h, out))
+}

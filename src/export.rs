@@ -90,6 +90,58 @@ fn json_esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Display-resolution RGB8 render of a completed fine scan (downsampled cleanly to fit UI memory/IPC
+/// while preserving the exact rendered output, IR dust removal, sharpening, and orientation).
+#[derive(Debug, Clone)]
+pub struct FinePreview {
+    pub full_w: usize,
+    pub full_h: usize,
+    pub w: usize,
+    pub h: usize,
+    pub rgb8: Vec<u8>,
+}
+
+/// Fast area-box downsample of a rendered 16-bit RGB image to 8-bit RGB with long edge `<= max_dim`.
+pub fn downsample_rgb16_to_rgb8(w: usize, h: usize, px16: &[u16], max_dim: usize) -> (usize, usize, Vec<u8>) {
+    if w == 0 || h == 0 || px16.len() < w * h * 3 {
+        return (0, 0, vec![]);
+    }
+    let long = w.max(h);
+    if max_dim == 0 || long <= max_dim {
+        return (w, h, to8(px16));
+    }
+    let scale = max_dim as f64 / long as f64;
+    let dw = ((w as f64 * scale).round() as usize).max(1);
+    let dh = ((h as f64 * scale).round() as usize).max(1);
+    let mut out = vec![0u8; dw * dh * 3];
+    for dy in 0..dh {
+        let sy0 = (dy * h) / dh;
+        let sy1 = (((dy + 1) * h) / dh).max(sy0 + 1).min(h);
+        for dx in 0..dw {
+            let sx0 = (dx * w) / dw;
+            let sx1 = (((dx + 1) * w) / dw).max(sx0 + 1).min(w);
+            let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+            for sy in sy0..sy1 {
+                let row = sy * w;
+                for sx in sx0..sx1 {
+                    let i = (row + sx) * 3;
+                    sr += px16[i] as u64;
+                    sg += px16[i + 1] as u64;
+                    sb += px16[i + 2] as u64;
+                    cnt += 1;
+                }
+            }
+            let di = (dy * dw + dx) * 3;
+            if cnt > 0 {
+                out[di] = ((sr / cnt) >> 8) as u8;
+                out[di + 1] = ((sg / cnt) >> 8) as u8;
+                out[di + 2] = ((sb / cnt) >> 8) as u8;
+            }
+        }
+    }
+    (dw, dh, out)
+}
+
 /// Write the rendered positive (with EXIF 2.32 metadata), the JSON sidecar (always), and the optional raw TIFF.
 /// `frame` is the original frame number on the roll (1-based), whatever the scan order was.
 /// Returns the paths written (image first).
@@ -106,8 +158,25 @@ pub fn write_frame_with_base(
     adjust: Adjust,
     roll_base: Option<RollBaseDensity>,
 ) -> Result<Vec<PathBuf>, String> {
+    write_frame_with_base_and_preview(f, cfg, stem, pi, frame, adjust, roll_base, None).map(|(p, _)| p)
+}
+
+pub fn write_frame_with_base_and_preview(
+    f: &Frame10,
+    cfg: &QuickScanConfig,
+    stem: &Path,
+    pi: &PackInfo,
+    frame: u32,
+    adjust: Adjust,
+    roll_base: Option<RollBaseDensity>,
+    preview_max_dim: Option<usize>,
+) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
     let r = renderer_for_with_base(cfg.film, adjust, cfg.frontier, roll_base);
     let (out_w, out_h, px) = r.render_with_dims(f);
+    let preview = preview_max_dim.map(|md| {
+        let (pw, ph, rgb8) = downsample_rgb16_to_rgb8(out_w, out_h, &px, md);
+        FinePreview { full_w: out_w, full_h: out_h, w: pw, h: ph, rgb8 }
+    });
     let date = local_date();
     let dt = local_exif_datetime();
     let roll_folder = cfg.meta.resolved_folder_name(&date, &cfg.roll);
@@ -194,5 +263,5 @@ pub fn write_frame_with_base(
         r.name().replace('"', "'"), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
     std::fs::write(&json, j).map_err(|e| e.to_string())?;
     out.push(json);
-    Ok(out)
+    Ok((out, preview))
 }

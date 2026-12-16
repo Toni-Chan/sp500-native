@@ -57,6 +57,7 @@ export function parseFrameBinary(raw) {
     hasIr: Boolean(flags & 1),
     isNeutral: Boolean(flags & 2),
     isBw: Boolean(flags & 4),
+    isHires: Boolean(flags & 8),
     clipShadow,
     clipHighlight,
     hist,

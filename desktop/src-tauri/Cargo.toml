@@ -1,6 +1,6 @@
 [package]
 name = "sp500-desktop"
-version = "0.3.3"
+version = "0.3.4"
 description = "Modern Tauri 2 darkroom UI for the Fujifilm Frontier SP500 film scanner"
 edition = "2021"
 license = "MIT"

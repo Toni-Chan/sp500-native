@@ -309,7 +309,18 @@ fn main() {
     if a.cmd == "rerender" {
         let Some(f) = &a.file else { eprintln!("rerender needs a .bin file path"); std::process::exit(2); };
         let bytes = match std::fs::read(f) { Ok(b) => b, Err(e) => { eprintln!("cannot read {}: {e}", f.display()); std::process::exit(1); } };
-        let (frame, pi, roll_base) = if bytes.len() == sp500_core::payload::prescan::DEFAULT_BYTES {
+        let (frame, pi, roll_base) = if bytes.starts_with(b"II*\0") {
+            let (w, h, px16) = sp500_core::tiff::read_rgb16(&bytes)
+                .unwrap_or_else(|e| { eprintln!("raw TIFF decode failed: {e}"); std::process::exit(1); });
+            // Raw SP500 archival TIFFs store 10-bit sensor codes scaled via `(c << 6) | (c >> 4)`;
+            // recover exact 10-bit codes via `v >> 6` (or raw if already <= 1023).
+            let max_v = px16.iter().copied().max().unwrap_or(0);
+            let rgb10: Vec<u16> = if max_v > 1023 { px16.iter().map(|&v| v >> 6).collect() } else { px16 };
+            println!("loaded raw 16-bit TIFF {w}x{h} (max_raw={max_v})");
+            let fr = packed::Frame10 { w, h, rgb: rgb10, ir: None };
+            let pi = packed::PackInfo { xsize: w, ysize: h, dummy: 0, planes: 3 };
+            (fr, pi, None)
+        } else if bytes.len() == sp500_core::payload::prescan::DEFAULT_BYTES {
             let raw = packed::unpack_u16le_rgb(&bytes, sp500_core::payload::prescan::DEFAULT_WIDTH, sp500_core::payload::prescan::DEFAULT_HEIGHT)
                 .unwrap_or_else(|e| { eprintln!("prescan decode failed: {e:?}"); std::process::exit(1); });
             let rb = if a.film == FilmType::ColorNeg {
@@ -662,7 +673,7 @@ fn main() {
                     Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                     Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                     Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                    Event::FrameDone { .. } => {}
+                    Event::FrameDone { .. } | Event::FinePreview { .. } => {}
                     Event::Done { saved } => println!("done: {saved} frame(s) saved to {}", pre_dir.display()), Event::Failed(m) => println!("FAILED: {m}"),
                 };
                 match ctl.intake_prescan(&cur_cfg, &sh, emit) {
@@ -798,7 +809,7 @@ fn main() {
                 Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                 Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                 Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                Event::FrameDone { .. } => {}
+                Event::FrameDone { .. } | Event::FinePreview { .. } => {}
                 Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
             });
             if let Err(e) = &r { println!("scan stopped: {e:?}"); log.err(format!("scan stopped: {e:?}")); }

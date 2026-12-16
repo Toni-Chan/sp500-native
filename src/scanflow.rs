@@ -488,6 +488,9 @@ pub enum Event {
     /// The worker needs this frame (next in reverse order) but it is not confirmed yet.
     Waiting { frame: u32 },
     FineStart { frame: u32 },
+    /// Display-resolution RGB8 render of the completed fine scan (downsampled cleanly from the
+    /// final full-res export) so the UI can replace the low-res prescan preview with the sharp scan.
+    FinePreview { frame: u32, full_w: usize, full_h: usize, w: usize, h: usize, rgb8: Vec<u8> },
     Saved { frame: u32, path: PathBuf },
     FrameDone { frame: u32 },
     Done { saved: usize },
@@ -1965,7 +1968,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             "Fine scan frame {frame} ({}), reverse order (Lightexp R={} G={} B={}, IR {})",
             cfg.resolution.label(), lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
         )));
-        let res = (|| -> Result<Vec<PathBuf>> {
+        let res = (|| -> Result<(Vec<PathBuf>, Option<export::FinePreview>)> {
             let r = s.finescan_with_exp(cfg, frame, lightexp)?;
             let blk = s.fetch_finescan(&r, cfg, ccd_dims, 300_000)?;
             let stem = output_stem(&goal_dir, &cfg.roll, &date, frame, cfg.format.ext());
@@ -1988,29 +1991,32 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     let mut frame_cfg = cfg.clone();
                     if let Some(fp) = slot_frontier { frame_cfg.frontier = fp; }
                     let roll_base = m.lock().unwrap().roll_base;
-                    let mut paths = export::write_frame_with_base(&f, &frame_cfg, &stem, &pi, frame, adjust, roll_base).map_err(Error::Io)?;
+                    let (mut paths, preview) = export::write_frame_with_base_and_preview(&f, &frame_cfg, &stem, &pi, frame, adjust, roll_base, Some(1440)).map_err(Error::Io)?;
                     if cfg.also_raw && blk.finescan_ccd.is_some() {
                         let raw_bin = stem.with_extension("bin");
                         std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
                         paths.push(raw_bin);
                     }
-                    Ok(paths)
+                    Ok((paths, preview))
                 }
                 None => {
                     let p = stem.with_extension("bin");
                     std::fs::write(&p, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
                     emit(Event::Warn(format!("Frame {frame}: image geometry UNKNOWN; raw block ({} bytes) saved to {}", blk.bytes.len(), p.display())));
-                    Ok(vec![p])
+                    Ok((vec![p], None))
                 }
             }
         })();
         let mut g = m.lock().unwrap();
         g.scanning = None;
         match res {
-            Ok(paths) => {
+            Ok((paths, preview)) => {
                 g.frames[frame as usize - 1].state = FrameState::Done;
                 g.frames[frame as usize - 1].outputs = paths.clone();
                 drop(g);
+                if let Some(pv) = preview {
+                    emit(Event::FinePreview { frame, full_w: pv.full_w, full_h: pv.full_h, w: pv.w, h: pv.h, rgb8: pv.rgb8 });
+                }
                 for p in paths { emit(Event::Saved { frame, path: p }); }
                 emit(Event::FrameDone { frame });
                 saved += 1;

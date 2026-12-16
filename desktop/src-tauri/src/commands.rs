@@ -492,6 +492,8 @@ pub fn confirm_all_remaining(app: AppHandle, state: State<'_, AppState>) -> u32 
 }
 
 /// Fast binary frame render returning RGBA8 + 256-bin R/G/B/Luma histogram via `tauri::ipc::Response`.
+/// Once a frame's high-resolution fine scan has finished, returns the scanned high-res image instead
+/// of the low-resolution prescan preview (for graded viewing).
 #[tauri::command]
 pub fn render_frame_buffer(
     state: State<'_, AppState>,
@@ -500,15 +502,29 @@ pub fn render_frame_buffer(
     frontier: Option<FrontierParamsDto>,
     neutral: Option<bool>,
 ) -> Result<Response, String> {
-    let (img, film, eff_adj, eff_fp, roll_base) = {
+    let want_neutral = neutral.unwrap_or(false);
+    let (fine_opt, img_opt, film, eff_adj, eff_fp, roll_base, has_ir) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
-        let img = slot.img.clone().ok_or("Frame not prescanned yet")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
         let eff_fp: FrontierParams = frontier.map(Into::into).unwrap_or(slot.frontier);
-        (img, g.cfg.film, eff_adj, eff_fp, g.roll_base)
+        let has_ir = slot.img.as_ref().map(|i| i.ir.is_some()).unwrap_or(false);
+        let fine_opt = if !want_neutral && slot.fine_img.is_some() {
+            slot.fine_img.clone()
+        } else {
+            None
+        };
+        let img_opt = if fine_opt.is_none() { slot.img.clone() } else { None };
+        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, g.roll_base, has_ir)
     };
-    let bytes = imaging::render_binary_with_base(&img, film, eff_adj, eff_fp, roll_base, neutral.unwrap_or(false));
+    if let Some((fw, fh, rgb8)) = fine_opt {
+        let is_bw = film == sp500_core::scanflow::FilmType::BwNeg
+            || matches!(eff_fp.monotone, sp500_core::render::MonotoneMode::Bw);
+        let bytes = imaging::pack_rgb8_binary(fw, fh, &rgb8, has_ir, is_bw, true);
+        return Ok(Response::new(bytes));
+    }
+    let img = img_opt.ok_or("Frame not prescanned yet")?;
+    let bytes = imaging::render_binary_with_base(&img, film, eff_adj, eff_fp, roll_base, want_neutral);
     Ok(Response::new(bytes))
 }
 
