@@ -475,6 +475,7 @@ impl AppState {
         }
         cfg.meta.use_roll_subfolder = true;
         cfg.meta.roll_id = scanflow::next_roll_id(&cfg.out_dir);
+        cfg.eject_at_end = true;
         let backend = if std::env::var("SP500_GUI_BACKEND")
             .map(|v| v == "usb")
             .unwrap_or(false)
@@ -1032,6 +1033,7 @@ impl AppState {
                                 Event::Prescan { frame, img } => {
                                     g.insert_prompt = None;
                                     g.roll_stage = RollStageDto::Prescanning;
+                                    let img = img.crop_135_prescan_active();
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.img = Some(img);
                                         slot.state = FrameState::Prescanned;
@@ -1148,8 +1150,9 @@ impl AppState {
                                         .max(cfg.meta.roll_id.saturating_add(1));
                                     g.cfg.meta.roll_id = next_id;
                                     g.cfg.meta.folder_override = None;
+                                    let ej_note = if cfg.eject_at_end { " · Film ejected" } else { " · Auto-eject off" };
                                     g.status = format!(
-                                        "Roll complete — {saved} frame(s) written to {} (next roll R{next_id:03} ready to configure)",
+                                        "Roll complete — {saved} frame(s) written to {}{ej_note} (next roll R{next_id:03} ready)",
                                         goal_dir.display()
                                     );
                                     g.status_kind = StatusKind::Ok;
@@ -1280,6 +1283,10 @@ impl AppState {
                     state_ref.emit_snapshot(&app);
 
                     let res = res.and_then(|_| s.fine_worker(&cfg, &sh, &mut handle_event));
+                    {
+                        let mut g = inner.lock().unwrap();
+                        Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                    }
                     if let Err(e) = res {
                         log.err(format!("scan stopped: {e:?}"));
                         handle_event(Event::Failed(format!("{e:?}")));
@@ -1420,6 +1427,72 @@ impl AppState {
                                 "ready_for_prescan": rep.ready_for_prescan,
                             }),
                         );
+                    }
+                }
+            }
+            {
+                let mut g = inner.lock().unwrap();
+                g.busy = false;
+            }
+            state_ref.emit_snapshot(&app);
+        });
+    }
+
+    /// Manually send `FILMEJECT 0x3119` to eject a strip still sitting in the film carrier.
+    pub fn spawn_eject(&self, app: AppHandle) {
+        let allow = {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy || !g.connected || !g.initialized {
+                return;
+            }
+            let allow = g.allow_hw || g.backend == BackendKind::Mock;
+            if !allow {
+                g.status = "Hardware commands are locked. Arm “Allow hardware commands” in Safety to eject film.".into();
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            g.busy = true;
+            g.status = "Ejecting film (FILMEJECT 0x3119)…".into();
+            g.status_kind = StatusKind::Info;
+            allow
+        };
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let film_confirm = self.film_confirm.clone();
+        let state_ref = Self {
+            dev: dev.clone(),
+            log: log.clone(),
+            inner: inner.clone(),
+            film_confirm,
+        };
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            if let Some(s) = guard.as_mut() {
+                s.arming.allow_hw = allow;
+                s.scanner.c.policy.allow_hw = allow;
+                let r = s.eject();
+                s.scanner.c.policy.allow_hw = false;
+                s.arming.allow_hw = false;
+                let mut g = inner.lock().unwrap();
+                Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                match r {
+                    Ok(_) => {
+                        g.film_detected = None;
+                        if let Some(sum) = g.last_roll_summary.as_mut() {
+                            sum.ejected = true;
+                        }
+                        g.status = "Film ejected (FILMEJECT 0x3119 OK)".into();
+                        g.status_kind = StatusKind::Ok;
+                    }
+                    Err(e) => {
+                        log.err(format!("eject failed: {e:?}"));
+                        g.status = format!("Eject failed: {e:?}");
+                        g.status_kind = StatusKind::Error;
                     }
                 }
             }

@@ -150,6 +150,7 @@ pub fn render_binary_with_frontier(
     frontier: FrontierParams,
     neutral: bool,
 ) -> Vec<u8> {
+    let active = frame.crop_135_prescan_active();
     let (eff_adj, eff_fp) = if neutral {
         let mut base = FrontierParams::default();
         // Keep the frame's orientation even in Before/Neutral comparison so split-view lines up!
@@ -159,7 +160,7 @@ pub fn render_binary_with_frontier(
         (adjust, frontier)
     };
     let r = export::renderer_for_with_frontier(film, eff_adj, eff_fp);
-    let (out_w, out_h, px16) = r.render_with_dims(frame);
+    let (out_w, out_h, px16) = r.render_with_dims(&active);
     let is_bw = film == FilmType::BwNeg || matches!(r.frontier.monotone, MonotoneMode::Bw);
 
     let n = out_w * out_h;
@@ -259,5 +260,14 @@ mod tests {
         assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 20);
         assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 32);
         assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 20 * 32 * 4);
+    }
+
+    #[test]
+    fn prescan_241x384_is_cropped_to_active_35mm_frame_for_preview() {
+        let f = MockScanner::synthetic_negative(241, 384, 1);
+        let buf = render_binary(&f, FilmType::ColorNeg, Adjust::default(), false);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 224);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 332);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 224 * 332 * 4);
     }
 }

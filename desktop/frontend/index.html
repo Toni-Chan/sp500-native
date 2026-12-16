@@ -262,9 +262,9 @@
             <label class="toggle-row compact">
               <span class="toggle-copy">
                 <strong>Eject film when done</strong>
-                <small>Sends FILMEJECT after F01</small>
+                <small>Sends FILMEJECT (0x3119) after F01</small>
               </span>
-              <input type="checkbox" id="chk-eject" class="switch" />
+              <input type="checkbox" id="chk-eject" class="switch" checked />
             </label>
 
             <div class="field">
@@ -381,6 +381,9 @@
             <div class="action-row">
               <button type="button" id="btn-prepare" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Power on, carrier power-on (0x3493/0x3440), and INITIALIZE">
                 Init Scanner
+              </button>
+              <button type="button" id="btn-eject-film" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Send FILMEJECT (0x3119) to eject film from the carrier">
+                Eject Film
               </button>
               <button type="button" id="btn-watch" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Listen read-only for carrier, film, and state indications (60 s)">
                 Watch (60 s)
@@ -656,12 +659,19 @@
                   </div>
                 </div>
                 <div class="field">
-                  <label class="toggle-row compact" style="margin-top:16px;">
+                  <label class="toggle-row compact" style="margin-top:8px;">
                     <span class="toggle-copy">
                       <strong>Auto LED Exposure</strong>
                       <small>FineKoryo + PreFine LUT</small>
                     </span>
                     <input type="checkbox" id="chk-setup-auto-exp" class="switch" checked />
+                  </label>
+                  <label class="toggle-row compact" style="margin-top:6px;">
+                    <span class="toggle-copy">
+                      <strong>Eject film when done</strong>
+                      <small>Sends FILMEJECT after F01</small>
+                    </span>
+                    <input type="checkbox" id="chk-setup-eject" class="switch" checked />
                   </label>
                 </div>
               </div>

@@ -72,6 +72,7 @@ export const api = {
   prepareScanner: (watchMs = 0) => invoke("prepare_scanner", { watchMs }),
   startRoll: () => invoke("start_roll"),
   cancelRoll: () => invoke("cancel_roll"),
+  ejectFilm: () => invoke("eject_film"),
   resetRoll: () => invoke("reset_roll"),
   watchScanner: (durationMs = 5000) => invoke("watch_scanner", { durationMs }),
   setFrameAdjust: (frame, adjust) => invoke("set_frame_adjust", { frame, adjust }),

@@ -48,6 +48,8 @@ const ui = {
   selResolution: $("sel-resolution"),
   chkAutoExp: $("chk-auto-exp"),
   chkSetupAutoExp: $("chk-setup-auto-exp"),
+  chkSetupEject: $("chk-setup-eject"),
+  btnEjectFilm: $("btn-eject-film"),
   rowJpegQuality: $("row-jpeg-quality"),
   rngJpegQuality: $("rng-jpeg-quality"),
   lblJpegQuality: $("lbl-jpeg-quality"),
@@ -1118,6 +1120,10 @@ function updateRollSetupStage(snap) {
     ui.chkSetupAutoExp.checked = cfg.auto_lightexp !== false;
     ui.chkSetupAutoExp.disabled = locked;
   }
+  if (ui.chkSetupEject) {
+    ui.chkSetupEject.checked = Boolean(cfg.eject_at_end);
+    ui.chkSetupEject.disabled = locked;
+  }
   if (document.activeElement !== ui.inpSetupOutdir) ui.inpSetupOutdir.value = cfg.out_dir;
   ui.inpSetupOutdir.disabled = locked;
   ui.btnSetupBrowse.disabled = locked;
@@ -1252,6 +1258,9 @@ function updateHardwareTelemetry(snap) {
   const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
   ui.btnPrepare.disabled = !snap.connected || snap.busy || snap.initialized || !hwAllowed || snap.carrier_link_error;
   ui.btnPrepare.textContent = snap.initialized ? "Initialized ✓" : "Init Scanner";
+  if (ui.btnEjectFilm) {
+    ui.btnEjectFilm.disabled = !snap.connected || !snap.initialized || snap.busy || !hwAllowed || snap.carrier_link_error;
+  }
   ui.btnWatch.disabled = !snap.connected || snap.busy;
 
   // Drawer Hardware Tab
@@ -1784,6 +1793,12 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   }
+  if (ui.chkSetupEject) {
+    ui.chkSetupEject.addEventListener("change", () => {
+      if (ui.chkEject) ui.chkEject.checked = ui.chkSetupEject.checked;
+      pushConfigUpdate(true);
+    });
+  }
 
   // Form change bindings
   [
@@ -1936,6 +1951,7 @@ function bindEvents() {
 
   // Folder / Payload / Prepare / Watch
   ui.btnPrepare.addEventListener("click", () => api.prepareScanner(0));
+  if (ui.btnEjectFilm) ui.btnEjectFilm.addEventListener("click", () => api.ejectFilm());
   ui.btnBrowseOut.addEventListener("click", () => api.pickOutputFolder());
   ui.btnOpenOut.addEventListener("click", () => {
     if (appState.snap) api.openFolder(appState.snap.config.effective_out_dir || appState.snap.config.out_dir);

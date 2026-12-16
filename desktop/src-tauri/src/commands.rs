@@ -190,6 +190,11 @@ pub fn cancel_roll(app: AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+pub fn eject_film(app: AppHandle, state: State<'_, AppState>) {
+    state.spawn_eject(app);
+}
+
+#[tauri::command]
 pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<SnapshotDto, String> {
     {
         let mut g = state.inner.lock().unwrap();

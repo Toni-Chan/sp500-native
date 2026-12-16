@@ -191,7 +191,8 @@ fn peak_anchor_in_window(hist: &[u32; 1024], total: u64, lo_pct: f64, hi_pct: f6
 /// Compute per-frame SP500 hardware LED exposure (`LightexpR/G/B`) and 3-anchor histogram signature
 /// from a 10-bit prescan frame (`241x384`) [CODE ExpCorrUtil::_FineKoryoUtil + DATA vmware_recovery.log].
 pub fn compute_fine_exposure(prescan: &Frame10) -> PrescanSignature {
-    let (hist, p_ave, total) = interior_histograms(prescan, 0.95);
+    let active = prescan.crop_135_prescan_active();
+    let (hist, p_ave, total) = interior_histograms(&active, 0.95);
     if total == 0 {
         return PrescanSignature {
             lightexp: FineExposure::ZERO,
@@ -344,10 +345,21 @@ mod tests {
     #[test]
     fn fine_koryo_matches_vmware_recovery_c41_range() {
         // Synthetic C-41 prescan matching real F06 orange-mask base densities (R~136, G~226, B~322)
+        // inside the active 224x332 35mm window, surrounded by opaque metal carrier mask (1023)
         // [DATA vmware_recovery.log 0x3110 F06: Lightexp = 410, 763, 1138].
-        let pre = synthetic_frame(241, 384, [136, 226, 322], [300, 300, 300]);
+        let mut pre = Frame10 { w: 241, h: 384, rgb: vec![1023; 241 * 384 * 3], ir: None };
+        let (x0, y0, cw, ch) = Frame10::PRESCAN_135_ACTIVE_RECT;
+        for dy in 0..ch {
+            let t = dy as f64 / (ch - 1) as f64;
+            for dx in 0..cw {
+                let p = ((y0 + dy) * 241 + (x0 + dx)) * 3;
+                pre.rgb[p] = (136.0 + t * 300.0).round() as u16;
+                pre.rgb[p + 1] = (226.0 + t * 300.0).round() as u16;
+                pre.rgb[p + 2] = (322.0 + t * 300.0).round() as u16;
+            }
+        }
         let sig = compute_fine_exposure(&pre);
-        // Interior 95% starts at y = 10 -> 10/383 * 300 = +8 codes above base, 0.08% tail at ~144/234/330
+        // Active 224x332 window 95% interior starts ~8 rows in -> +7 codes above base
         assert!(sig.lightexp.r >= 400 && sig.lightexp.r <= 460, "got R={}", sig.lightexp.r);
         assert!(sig.lightexp.g >= 750 && sig.lightexp.g <= 810, "got G={}", sig.lightexp.g);
         assert!(sig.lightexp.b >= 1125 && sig.lightexp.b <= 1185, "got B={}", sig.lightexp.b);

@@ -29,6 +29,49 @@ impl PackInfo {
 #[derive(Debug, Clone)]
 pub struct Frame10 { pub w: usize, pub h: usize, pub rgb: Vec<u16>, pub ir: Option<Vec<u16>> }
 
+impl Frame10 {
+    /// Active 35mm image window inside a raw SP500 135 full-gate prescan (`241 x 384`):
+    /// excludes the opaque metal carrier mask (left 0..7, right 232..240, top 0..23, bottom 356..383)
+    /// and top/bottom carrier notches measured across real SP500 hardware prescans [DATA].
+    /// Result `224 x 332` (aspect `1 : 1.482`) matches the `1751 x 2599` / `3502 x 5198` (`1 : 1.484`) fine scan.
+    pub const PRESCAN_135_ACTIVE_RECT: (usize, usize, usize, usize) = (8, 24, 224, 332);
+
+    /// Crop a sub-rectangle `(x0, y0, cw, ch)` cleanly from this frame (clamped to bounds).
+    pub fn crop(&self, x0: usize, y0: usize, cw: usize, ch: usize) -> Frame10 {
+        let x0 = x0.min(self.w);
+        let y0 = y0.min(self.h);
+        let cw = cw.min(self.w - x0);
+        let ch = ch.min(self.h - y0);
+        let mut rgb = Vec::with_capacity(cw * ch * 3);
+        let mut ir = self.ir.as_ref().map(|_| Vec::with_capacity(cw * ch));
+        for y in y0..(y0 + ch) {
+            let row = y * self.w;
+            let src_start = (row + x0) * 3;
+            let src_end = src_start + cw * 3;
+            rgb.extend_from_slice(&self.rgb[src_start..src_end]);
+            if let (Some(src_ir), Some(dst_ir)) = (self.ir.as_ref(), ir.as_mut()) {
+                dst_ir.extend_from_slice(&src_ir[(row + x0)..(row + x0 + cw)]);
+            }
+        }
+        Frame10 { w: cw, h: ch, rgb, ir }
+    }
+
+    /// For a raw SP500 135 full-gate prescan (`241 x 384`), crop to the metal-carrier-free active
+    /// 35mm window (`224 x 332`) so preview tone/AWB/levels and `FineKoryo` match the fine scan 1:1.
+    /// Other frame sizes (e.g. mock `300 x 200` or already-cropped frames) are returned unchanged.
+    pub fn crop_135_prescan_active(&self) -> Frame10 {
+        if self.w == crate::payload::prescan::DEFAULT_WIDTH
+            && self.h == crate::payload::prescan::DEFAULT_HEIGHT
+            && self.rgb.len() >= self.w * self.h * 3
+        {
+            let (x0, y0, cw, ch) = Self::PRESCAN_135_ACTIVE_RECT;
+            self.crop(x0, y0, cw, ch)
+        } else {
+            self.clone()
+        }
+    }
+}
+
 pub fn unpack_plane(buf: &[u8], pi: &PackInfo, plane: usize, le: bool) -> Vec<u16> {
     let (w, wpr) = (pi.width(), pi.words_per_row());
     let base = plane * pi.plane_bytes();
@@ -651,5 +694,23 @@ mod tests {
         // Untouched pixel far away remains identical
         let q = 5 * w + 5;
         assert_eq!(&f.rgb[q * 3..q * 3 + 3], &[220, 310, 410]);
+    }
+
+    #[test]
+    fn prescan_135_active_crop_removes_carrier_mask_and_matches_35mm_aspect() {
+        let mut f = flat_shot(241, 384, [240, 320, 410], 340);
+        // Fill outer metal carrier mask with opaque 1023 density
+        for y in 0..384 {
+            for x in 0..241 {
+                if x < 8 || x >= 232 || y < 24 || y >= 356 {
+                    let i = (y * 241 + x) * 3;
+                    f.rgb[i] = 1023; f.rgb[i + 1] = 1023; f.rgb[i + 2] = 1023;
+                }
+            }
+        }
+        let cropped = f.crop_135_prescan_active();
+        assert_eq!((cropped.w, cropped.h), (224, 332));
+        // Zero carrier-mask 1023 pixels remain anywhere inside the cropped active 35mm window
+        assert!(cropped.rgb.iter().all(|&v| v < 1000));
     }
 }

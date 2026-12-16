@@ -28,6 +28,7 @@ pub fn run() {
             commands::start_roll,
             commands::confirm_film_loaded,
             commands::cancel_roll,
+            commands::eject_film,
             commands::reset_roll,
             commands::watch_scanner,
             commands::prepare_scanner,

@@ -602,10 +602,11 @@ fn main() {
                     Event::Prescan { frame, img } => {
                         println!("  frame {frame}: intake prescan {}x{}", img.w, img.h);
                         if prescan_only {
+                            let cropped = img.crop_135_prescan_active();
                             let _ = std::fs::create_dir_all(&pre_dir);
                             let stem = scanflow::output_stem(&pre_dir, &format!("{}_prescan", pre_cfg.roll), &pre_date, frame, pre_cfg.format.ext());
-                            let pi = packed::PackInfo { xsize: img.w, ysize: img.h, dummy: 0, planes: 3 };
-                            match sp500_core::export::write_frame(&img, &pre_cfg, &stem, &pi, frame, a.adjust) {
+                            let pi = packed::PackInfo { xsize: cropped.w, ysize: cropped.h, dummy: 0, planes: 3 };
+                            match sp500_core::export::write_frame(&cropped, &pre_cfg, &stem, &pi, frame, a.adjust) {
                                 Ok(paths) => for p in paths { println!("    saved prescan {}", p.display()); },
                                 Err(err) => println!("    WARNING: could not save prescan frame {frame}: {err}"),
                             }
