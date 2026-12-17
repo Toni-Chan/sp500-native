@@ -20,6 +20,12 @@ Adds full **135 Half-Frame (`135H`)** scanning mask & calibration support, plus 
 - **Live Carrier Recovery (`reidentify_carrier`)**: Idle monitor automatically services `0x3128` carrier calibration/error-log uploads (`CyA...Aj.dat` / `CyA...Err.dat`) on tray reseat, detects `0xb105` ready (`kind=1`, `not_initialised=false`, `comm_error=false`), and re-applies `0x3130` → `0xb38a` → optional `0x311a` calibration without restarting the app or scanner.
 - **Desktop UI & Mock Testing**: Added Live Carrier Health & Jam Recovery card with `ErrorScn.tbl` error badge, recovery guidance, live `0x15ee` sync indicator, **Re-identify & Calibrate Carrier** / **Re-identify Only** buttons, plus Mock mode buttons to simulate carrier removal, film jam, and carrier reinstall.
 
+### Debug Mode & Internationalization (`sp500-desktop`)
+- **Debug Mode Toggle (Bottom-Right Corner)**: Off by default in regular mode so the UI stays clean and fast:
+  - Per-packet USB logging (`OUT`/`IN`/`DECODE` hex & decoded EDB filters), Mock simulator controls, JSON sidecar export (`.json`), and refined initialization handshake step badges (`LINK`/`STATE`/`S7a`..`S7c`) are active **only in Debug Mode**.
+  - Regular mode keeps error/warning logging, live hardware state telemetry, carrier recovery cards, and defaults **White Calibration on Connect (`0x311a`)** to enabled.
+- **Internationalization (i18n)**: Added instant language switching in the top bar for **English (`en`)**, **Simplified Chinese (`简体中文`)**, **Japanese (`日本語`)**, and **Spanish (`Español`)**, persisted across sessions.
+
 ## [1.0.0] — 2026-12-16
 
 First public production release for Windows 10/11 (x64, WinUSB) with full Fujifilm Frontier SP500 hardware support.

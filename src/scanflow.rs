@@ -295,6 +295,8 @@ pub struct QuickScanConfig {
     /// (`0xb440 CY_FILM_ADJUST`) before locking with `FRAME_DECISION 0x311d`. When `false`, manual positioning
     /// still activates automatically if `FRAME_EXECUTION 0x311b` fails to auto-detect frame 1.
     pub manual_first_frame: bool,
+    /// Write per-frame `.json` metadata sidecar next to each exported scan (enabled in CLI & Desktop Debug Mode).
+    pub write_sidecar: bool,
 }
 impl QuickScanConfig {
     /// Target output directory for this roll: `out_dir/<roll_folder>` when `meta.use_roll_subfolder`
@@ -317,7 +319,8 @@ impl Default for QuickScanConfig {
                auto_lightexp: true, ir_scratch: packed::IrScratchStrength::Normal,
                frontier: crate::render::FrontierParams::default(),
                meta: RollMeta::default(),
-               manual_first_frame: false }
+               manual_first_frame: false,
+               write_sidecar: true }
     }
 }
 

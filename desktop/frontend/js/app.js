@@ -3,6 +3,7 @@
  */
 
 import { api, hasTauri, listen } from "./tauri-api.js";
+import { applyTranslations, getLang, setLang, t } from "./i18n.js";
 import { drawHistogram } from "./histogram.js";
 import { LoupeController } from "./loupe.js";
 import { renderContactSheet, shortState, stateTone } from "./contact.js";
@@ -21,6 +22,9 @@ const ui = {
   safetyBadgeText: $("safety-badge-text"),
   btnToggleSidebar: $("btn-toggle-sidebar"),
   btnToggleDrawer: $("btn-toggle-drawer"),
+  selLanguage: $("sel-language"),
+  btnDebugMode: $("btn-debug-mode"),
+  tabLogLabel: $("tab-log-label"),
   btnShortcuts: $("btn-shortcuts"),
   btnExit: $("btn-exit"),
   exitDialog: $("exit-dialog"),
@@ -481,13 +485,11 @@ function updateAutoStartUi(snap) {
   }
   if (ui.btnSetupStartLabel) {
     if (!hasFilm) {
-      ui.btnSetupStartLabel.textContent = "Insert Film Strip to Scan";
+      ui.btnSetupStartLabel.textContent = t("stage2.btn_insert_to_scan");
     } else if (appState.autoStartSec !== null && !appState.autoStartPaused) {
-      ui.btnSetupStartLabel.textContent = `Start Scan Now (auto-starts in ${appState.autoStartSec}s)`;
-    } else if (appState.autoStartPaused) {
-      ui.btnSetupStartLabel.textContent = "Start Scan Now (countdown paused)";
+      ui.btnSetupStartLabel.textContent = t("stage2.btn_start_now", { sec: appState.autoStartSec });
     } else {
-      ui.btnSetupStartLabel.textContent = "Start Scan Now";
+      ui.btnSetupStartLabel.textContent = t("stage2.btn_start");
     }
   }
   if (ui.setupFilmBar && ui.setupFilmLed && ui.setupFilmText) {
@@ -496,20 +498,19 @@ function updateAutoStartUi(snap) {
     if (hasFilm) {
       ui.setupFilmText.textContent =
         appState.autoStartSec !== null && !appState.autoStartPaused
-          ? `Film detected (${snap.film_detected}) — auto-starting scan in ${appState.autoStartSec}s…`
-          : `Film detected (${snap.film_detected}) — click Start Scan Now when ready.`;
+          ? t("stage2.film_detected", { film: snap.film_detected, sec: appState.autoStartSec })
+          : t("stage2.film_detected_paused", { film: snap.film_detected });
     } else {
-      ui.setupFilmText.textContent =
-        "Waiting for film — insert a film strip into the carrier to enable scanning (no timeout).";
+      ui.setupFilmText.textContent = t("stage2.film_waiting");
     }
   }
   if (ui.btnCountdownPause) {
     const showPause = canStartNow && appState.autoStartSec !== null;
     ui.btnCountdownPause.classList.toggle("hidden", !showPause);
-    ui.btnCountdownPause.textContent = appState.autoStartPaused ? "Resume" : "Pause";
+    ui.btnCountdownPause.textContent = appState.autoStartPaused ? t("stage2.btn_resume") : t("stage2.btn_pause");
   }
   if (ui.btnMockInsertFilm) {
-    const showMockInsert = onSetupIdle && cfg.backend === "mock" && !hasFilm;
+    const showMockInsert = onSetupIdle && Boolean(cfg.debug_mode) && cfg.backend === "mock" && !hasFilm;
     ui.btnMockInsertFilm.classList.toggle("hidden", !showMockInsert);
   }
   if (ui.btnStartRoll && ui.btnStartRollLabel) {
@@ -519,13 +520,13 @@ function updateAutoStartUi(snap) {
         : canStartNow;
     ui.btnStartRoll.disabled = !canSidebarStart;
     if (snap.roll_stage === "complete") {
-      ui.btnStartRollLabel.textContent = "Start Next Roll";
+      ui.btnStartRollLabel.textContent = t("btn.prepare_next");
     } else if (!hasFilm) {
-      ui.btnStartRollLabel.textContent = "Waiting for Film…";
+      ui.btnStartRollLabel.textContent = t("stage2.btn_insert_to_scan");
     } else if (appState.autoStartSec !== null && !appState.autoStartPaused) {
-      ui.btnStartRollLabel.textContent = `Start Scan (${appState.autoStartSec}s)`;
+      ui.btnStartRollLabel.textContent = t("stage2.btn_start_now", { sec: appState.autoStartSec });
     } else {
-      ui.btnStartRollLabel.textContent = "Start Scan Now";
+      ui.btnStartRollLabel.textContent = t("stage2.btn_start");
     }
   }
 }
@@ -560,6 +561,7 @@ function readConfigFromDom() {
     start_app: ui.chkStartApp.checked,
     allow_hw: ui.chkAllowHw.checked,
     calibrate_on_connect: ui.chkInitCalibrate ? ui.chkInitCalibrate.checked : Boolean(cur.calibrate_on_connect),
+    debug_mode: Boolean(cur.debug_mode),
     prescan_force: ui.chkPrescanForce.checked,
     carrier_init: ui.chkCarrierInit.checked,
     carrier: ui.selCarrier.value,
@@ -1312,22 +1314,22 @@ function updateInitScreen(snap) {
   // Overall status pill
   if (snap.carrier_link_error) {
     ui.initStatusPill.className = "pill pill-crimson";
-    ui.initStatusPill.textContent = "Carrier Fault 0x14b4";
+    ui.initStatusPill.textContent = t("status.carrier_fault");
   } else if (snap.initialized) {
     ui.initStatusPill.className = "pill pill-emerald";
-    ui.initStatusPill.textContent = snap.resumed_session ? "Session Resumed" : "Scanner Ready";
+    ui.initStatusPill.textContent = snap.resumed_session ? t("status.session_resumed") : t("status.scanner_ready");
   } else if (snap.busy) {
     ui.initStatusPill.className = "pill pill-amber";
-    ui.initStatusPill.textContent = "Starting SP500…";
+    ui.initStatusPill.textContent = t("status.starting");
   } else if (snap.connected) {
     ui.initStatusPill.className = "pill pill-sky";
-    ui.initStatusPill.textContent = "Connected (Read-Only)";
+    ui.initStatusPill.textContent = t("safety.readonly");
   } else if (snap.stage === "Loader") {
     ui.initStatusPill.className = "pill pill-amber";
-    ui.initStatusPill.textContent = "Loader Stage";
+    ui.initStatusPill.textContent = "Loader";
   } else {
     ui.initStatusPill.className = "pill pill-muted";
-    ui.initStatusPill.textContent = "Disconnected";
+    ui.initStatusPill.textContent = t("status.disconnected");
   }
 
   // Fault / error callout
@@ -1403,10 +1405,11 @@ function updateInitScreen(snap) {
       : "Resumes seamlessly if already powered on, or powers on carrier & initializes from scratch.";
   }
 
-  // Live startup step pills
+  // Live startup step pills (shown ONLY in Debug Mode)
+  const isDebug = Boolean(snap.config.debug_mode);
   const steps = snap.handshake_steps || [];
-  ui.initStepsStrip.classList.toggle("hidden", steps.length === 0);
-  if (steps.length > 0) {
+  ui.initStepsStrip.classList.toggle("hidden", !isDebug || steps.length === 0);
+  if (isDebug && steps.length > 0) {
     ui.initStepsStrip.innerHTML = "";
     for (const st of steps) {
       const tone =
@@ -1428,16 +1431,13 @@ function updateInitScreen(snap) {
   // Single unified primary action button
   if (snap.busy) {
     ui.btnInitPrimary.disabled = true;
-    ui.btnInitPrimaryLabel.textContent = "Connecting & Starting Scanner…";
+    ui.btnInitPrimaryLabel.textContent = t("stage1.btn_connecting");
   } else if (snap.connected && !snap.initialized && hwReady) {
     ui.btnInitPrimary.disabled = snap.carrier_link_error;
-    ui.btnInitPrimaryLabel.textContent = "Initialize Scanner";
+    ui.btnInitPrimaryLabel.textContent = t("stage1.btn_connect");
   } else {
     ui.btnInitPrimary.disabled = false;
-    const calSuffix = cfg.calibrate_on_connect ? " + Calibrate" : "";
-    ui.btnInitPrimaryLabel.textContent = isUsb
-      ? `Connect & Start SP500${calSuffix}`
-      : `Connect Simulated Scanner${calSuffix}`;
+    ui.btnInitPrimaryLabel.textContent = t("stage1.btn_connect");
   }
 }
 
@@ -1491,26 +1491,24 @@ function updateRollSetupStage(snap) {
         ui.carrierRecoveryLed.className = "led led-info led-pulse";
         ui.carrierRecoveryCode.className = "pill pill-sky mono";
         ui.carrierRecoveryCode.textContent = topErr ? topErr.error_id : "I-SP-7214";
-        ui.carrierRecoveryTitle.textContent = "Carrier Syncing Calibration Data…";
-        ui.carrierRecoveryAction.textContent =
-          "Keep connected while the carrier uploads calibration files (0x3128). Ready signal arrives automatically.";
+        ui.carrierRecoveryTitle.textContent = t("carrier.syncing_title");
+        ui.carrierRecoveryAction.textContent = t("carrier.syncing_action");
       } else if (snap.carrier_link_error || (topErr && topErr.requires_carrier_reseat && !snap.carrier?.ready)) {
         ui.carrierRecoveryCard.classList.add("state-error");
         ui.carrierRecoveryLed.className = "led led-error led-pulse";
         ui.carrierRecoveryCode.className = "pill pill-crimson mono";
         ui.carrierRecoveryCode.textContent = topErr ? `${topErr.error_id} (${topErr.code_hex})` : "E-SP-7074 (0x14b4)";
-        ui.carrierRecoveryTitle.textContent = topErr ? topErr.title : "Carrier Removed or Link Error";
-        ui.carrierRecoveryAction.textContent = topErr
-          ? topErr.action
-          : "Remove the film carrier tray, clear any film or swap mask, and firmly reinstall it until latched.";
+        ui.carrierRecoveryTitle.textContent = topErr ? topErr.title : t("carrier.removed_title");
+        ui.carrierRecoveryAction.textContent = topErr ? topErr.action : t("carrier.removed_action");
       } else if (snap.carrier_needs_reidentify) {
         ui.carrierRecoveryCard.classList.add("state-ready");
         ui.carrierRecoveryLed.className = "led led-ok";
         ui.carrierRecoveryCode.className = "pill pill-emerald mono";
         ui.carrierRecoveryCode.textContent = "0xb105 READY";
-        ui.carrierRecoveryTitle.textContent = "Carrier Seated — Re-identification Ready";
-        ui.carrierRecoveryAction.textContent =
-          `Carrier is online. Click “Re-identify & Calibrate” below to configure & calibrate for ${cfg.mask === "135h" ? "135 Half Frame" : "135 Full Frame"}.`;
+        ui.carrierRecoveryTitle.textContent = t("carrier.ready_title");
+        ui.carrierRecoveryAction.textContent = t("carrier.ready_action", {
+          mask: cfg.mask === "135h" ? t("mask.half_card") : t("mask.full_card"),
+        });
       } else if (topErr) {
         ui.carrierRecoveryCard.classList.add("state-error");
         ui.carrierRecoveryLed.className = "led led-warn";
@@ -1952,12 +1950,28 @@ async function refreshLogs() {
 /* ---------------- Master Snapshot Application ---------------- */
 
 function syncFormFromConfig(cfg, lockedJob, busy) {
+  // Debug Mode gating (regular mode hides mock, USB hex/decode filters, refined init steps, JSON sidecar)
+  const isDebug = Boolean(cfg.debug_mode);
+  document.body.dataset.debug = String(isDebug);
+  if (ui.btnDebugMode) {
+    ui.btnDebugMode.setAttribute("aria-pressed", String(isDebug));
+  }
+  if (ui.tabLogLabel) {
+    ui.tabLogLabel.textContent = isDebug ? t("drawer.log_debug") : t("drawer.log");
+  }
+  if (!isDebug && (appState.logFilter === "decode" || appState.logFilter === "hex")) {
+    appState.logFilter = "all";
+    document.querySelectorAll("#grp-log-filter .seg-btn").forEach((x) =>
+      x.setAttribute("aria-checked", String(x.dataset.filter === "all"))
+    );
+  }
+
   // Backend & safety
   document.querySelectorAll("[data-backend]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.backend === cfg.backend));
     b.disabled = busy;
   });
-  ui.btnMockOpts.classList.toggle("hidden", cfg.backend !== "mock");
+  ui.btnMockOpts.classList.toggle("hidden", !isDebug || cfg.backend !== "mock");
   ui.btnMockOpts.disabled = busy;
 
   ui.selMockScenario.value = cfg.mock_scenario;
@@ -2089,8 +2103,9 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
 
   const cleanRoll = (cfg.roll || "roll").replace(/[^a-zA-Z0-9_-]/g, "_") || "roll";
   const rawPart = cfg.also_raw ? " + _raw.tif" : "";
+  const sidecarPart = cfg.debug_mode ? " + .json" : "";
   const folderPart = cfg.roll_folder ? `${cfg.roll_folder}/` : "";
-  ui.lblFilenamePreview.textContent = `${folderPart}${cleanRoll}_${localDateStamp()}_F01.${formatExt(cfg.format)}${rawPart} + .json`;
+  ui.lblFilenamePreview.textContent = `${folderPart}${cleanRoll}_${localDateStamp()}_F01.${formatExt(cfg.format)}${rawPart}${sidecarPart}`;
 }
 
 function applySnapshot(snap) {
@@ -2141,16 +2156,16 @@ function applySnapshot(snap) {
   ui.btnConnect.disabled = snap.busy;
   if (snap.busy && !snap.connected) {
     ui.connLed.className = "led led-info led-pulse";
-    ui.btnConnectLabel.textContent = "Connecting…";
+    ui.btnConnectLabel.textContent = t("btn.connecting");
   } else if (snap.connected) {
     ui.connLed.className = snap.carrier_link_error ? "led led-error led-pulse" : "led led-ok";
-    ui.btnConnectLabel.textContent = snap.busy ? "Connected" : "Disconnect";
+    ui.btnConnectLabel.textContent = snap.busy ? t("btn.connecting") : t("btn.disconnect");
   } else if (snap.stage === "Loader") {
     ui.connLed.className = "led led-warn";
-    ui.btnConnectLabel.textContent = "Reconnect";
+    ui.btnConnectLabel.textContent = t("btn.connect");
   } else {
     ui.connLed.className = "led led-off";
-    ui.btnConnectLabel.textContent = "Connect";
+    ui.btnConnectLabel.textContent = t("btn.connect");
   }
 
   ui.btnStartRoll.classList.toggle("hidden", snap.phase === "prescanning" || snap.phase === "adjusting");
@@ -2669,8 +2684,35 @@ function bindEvents() {
     setDrawerOpen(!appState.drawerOpen);
   });
   ui.drawerBar.addEventListener("click", (e) => {
-    if (e.target.closest(".drawer-tab")) return;
+    if (e.target.closest(".drawer-tab") || e.target.closest("#btn-debug-mode")) return;
     setDrawerOpen(!appState.drawerOpen);
+  });
+  if (ui.btnDebugMode) {
+    ui.btnDebugMode.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const cur = Boolean(appState.snap?.config?.debug_mode);
+      const next = !cur;
+      if (hasTauri()) {
+        const snap = await api.setDebugMode(next);
+        applySnapshot(snap);
+        if (appState.drawerOpen && appState.drawerTab === "log") {
+          refreshLogs();
+        }
+      } else {
+        document.body.dataset.debug = String(next);
+        ui.btnDebugMode.setAttribute("aria-pressed", String(next));
+      }
+    });
+  }
+  if (ui.selLanguage) {
+    ui.selLanguage.value = getLang();
+    ui.selLanguage.addEventListener("change", () => {
+      setLang(ui.selLanguage.value);
+    });
+  }
+  window.addEventListener("sp500:langchange", () => {
+    if (ui.selLanguage) ui.selLanguage.value = getLang();
+    if (appState.snap) applySnapshot(appState.snap);
   });
   document.querySelectorAll(".drawer-tab").forEach((tabBtn) => {
     tabBtn.addEventListener("click", (e) => {
@@ -3138,6 +3180,7 @@ function bindKeyboardShortcuts() {
 /* ---------------- Boot ---------------- */
 
 async function init() {
+  applyTranslations(document);
   bindEvents();
 
   if (!hasTauri()) {

@@ -93,8 +93,10 @@ pub struct ConfigDto {
     pub mock_fine_ms: u64,
     pub start_app: bool,
     pub allow_hw: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub calibrate_on_connect: bool,
+    #[serde(default)]
+    pub debug_mode: bool,
     pub prescan_force: bool,
     pub carrier_init: bool,
     pub carrier: String,
@@ -357,6 +359,7 @@ pub struct BridgeInner {
     pub allow_hw: bool,
     pub start_app: bool,
     pub calibrate_on_connect: bool,
+    pub debug_mode: bool,
     pub cfg: QuickScanConfig,
     pub payload_file: Option<String>,
     pub busy: bool,
@@ -550,6 +553,9 @@ impl AppState {
             Ok("usb") => BackendKind::Usb,
             _ => BackendKind::Usb,
         };
+        let debug_mode = backend == BackendKind::Mock || std::env::var_os("SP500_DEBUG_MODE").is_some();
+        log.set_verbose_usb(debug_mode);
+        cfg.write_sidecar = debug_mode;
         let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -562,6 +568,7 @@ impl AppState {
             allow_hw: true,
             start_app: true,
             calibrate_on_connect: true,
+            debug_mode,
             cfg,
             payload_file: None,
             busy: false,
@@ -624,6 +631,7 @@ impl AppState {
             start_app: g.start_app,
             allow_hw: g.allow_hw,
             calibrate_on_connect: g.calibrate_on_connect,
+            debug_mode: g.debug_mode,
             prescan_force: g.cfg.prescan_force,
             carrier_init: g.cfg.carrier_init,
             carrier: carrier_code(g.cfg.carrier).into(),
@@ -2533,5 +2541,28 @@ mod tests {
         assert_eq!(sum.saved, 6);
         assert_eq!(sum.file_count, 12);
         assert!(sum.ejected);
+    }
+
+    #[test]
+    fn regular_mode_defaults_suppress_usb_and_sidecar_and_enable_calibration() {
+        let state = AppState::new();
+        let snap = state.snapshot();
+        assert!(!snap.config.debug_mode, "debug_mode must default to false in regular mode");
+        assert!(snap.config.calibrate_on_connect, "white calibration must be enabled by default in regular mode");
+        assert_eq!(snap.config.backend, BackendKind::Usb);
+        assert!(!state.log.verbose_usb(), "per-packet USB logging must be off in regular mode");
+        assert!(!state.inner.lock().unwrap().cfg.write_sidecar, "JSON sidecar must be off in regular mode");
+
+        // Regular mode skips raw USB transfers, still records NOTE & ERR
+        let n0 = state.log.lines().len();
+        state.log.transfer("OUT", 0x03, &[0x00, 0x01, 0x02, 0x03], "ok:4");
+        assert_eq!(state.log.lines().len(), n0, "OUT transfer should be skipped when verbose_usb=false");
+        state.log.err("carrier removed");
+        assert_eq!(state.log.lines().len(), n0 + 1, "ERR must still be recorded in regular mode");
+
+        // Debug mode records OUT/IN transfers
+        state.log.set_verbose_usb(true);
+        state.log.transfer("OUT", 0x03, &[0x00, 0x01, 0x02, 0x03], "ok:4");
+        assert!(state.log.lines().len() >= n0 + 2, "OUT transfer must be recorded in debug mode");
     }
 }

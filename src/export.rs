@@ -241,27 +241,29 @@ pub fn write_frame_with_base_and_preview(
         raw_name = format!("\"{}\"", raw.file_name().unwrap().to_string_lossy());
         out.push(raw);
     }
-    let fp = r.frontier;
-    let json = stem.with_extension("json");
-    let j = format!(concat!("{{\n  \"schema\": \"sp500-native/frame/v1\",\n  \"frame\": {},\n  \"image\": \"{}\",\n  \"raw_tiff\": {},\n",
-        "  \"width\": {},\n  \"height\": {},\n  \"pack\": {{\"xsize\": {}, \"ysize\": {}, \"dummy\": {}, \"planes\": {}}},\n",
-        "  \"raw_sample_bits\": 10,\n  \"raw_stored_as\": \"uint16, 10-bit code scaled to 16-bit ((v << 6) | (v >> 4); exact 10-bit = u16 >> 6)\",\n  \"raw_encoding\": \"log/density-like; ~256 codes per 1.0 D in Normal mode [DATA]\",\n",
-        "  \"raw_channel_order\": \"R,G,B from planes 3,2,1 [ESTIMATE naming]\",\n  \"ir_plane\": {},\n  \"honeycomb_interpolated\": false,\n",
-        "  \"exif\": {{\"make\": \"{}\", \"model\": \"{}\", \"lens_make\": {}, \"lens_model\": {}, \"camera\": \"{}\", \"lens\": \"{}\", \"film_stock\": \"{}\", \"roll_id\": {}, \"roll_folder\": \"{}\", \"datetime\": \"{}\", \"scanner\": \"FUJI PHOTO FILM CO., LTD. SP-500\"}},\n",
-        "  \"adjust\": {{\"c\": {}, \"m\": {}, \"y\": {}, \"d\": {}, \"range\": [-10, 10], \"key_units_rgb\": [{}, {}, {}], \"hub_offset_codes_rgb\": [{:.2}, {:.2}, {:.2}], \"density_D_rgb\": [{:.4}, {:.4}, {:.4}], \"sent_to_scanner\": false}},\n",
-        "  \"frontier\": {{\"scene\": \"{}\", \"tone\": \"{}\", \"highlight\": {}, \"shadow\": {}, \"hypertone\": \"{}\", \"sharpness\": {}, \"grain_suppress\": {}, \"saturation\": {}, \"awb_high\": {}, \"skin_weight\": {}, \"green_shift\": {}, \"channel\": \"{}\", \"monotone\": \"{}\", \"rotate\": {}}},\n",
-        "  \"renderer\": \"{}\",\n",
-        "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
-        frame, main.file_name().unwrap().to_string_lossy(), raw_name, out_w, out_h, pi.xsize, pi.ysize, pi.dummy, pi.planes, f.ir.is_some(),
-        json_esc(&exif.make), json_esc(&exif.model),
-        exif.lens_make.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
-        exif.lens_model.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
-        json_esc(cfg.meta.camera.trim()), json_esc(cfg.meta.lens.trim()), json_esc(cfg.meta.film_stock.trim()),
-        cfg.meta.roll_id.max(1), json_esc(&roll_folder), json_esc(&exif.datetime),
-        adjust.c, adjust.m, adjust.y, adjust.d, ku[0], ku[1], ku[2], ho[0], ho[1], ho[2], dd[0], dd[1], dd[2],
-        fp.scene.as_str(), fp.tone.as_str(), fp.highlight, fp.shadow, fp.hypertone.as_str(), fp.sharpness, fp.grain_suppress, fp.saturation, fp.awb_high, fp.skin_weight, fp.green_shift, fp.film_channel.as_str(), fp.monotone.as_str(), fp.orientation.degrees(),
-        r.name().replace('"', "'"), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
-    std::fs::write(&json, j).map_err(|e| e.to_string())?;
-    out.push(json);
+    if cfg.write_sidecar {
+        let fp = r.frontier;
+        let json = stem.with_extension("json");
+        let j = format!(concat!("{{\n  \"schema\": \"sp500-native/frame/v1\",\n  \"frame\": {},\n  \"image\": \"{}\",\n  \"raw_tiff\": {},\n",
+            "  \"width\": {},\n  \"height\": {},\n  \"pack\": {{\"xsize\": {}, \"ysize\": {}, \"dummy\": {}, \"planes\": {}}},\n",
+            "  \"raw_sample_bits\": 10,\n  \"raw_stored_as\": \"uint16, 10-bit code scaled to 16-bit ((v << 6) | (v >> 4); exact 10-bit = u16 >> 6)\",\n  \"raw_encoding\": \"log/density-like; ~256 codes per 1.0 D in Normal mode [DATA]\",\n",
+            "  \"raw_channel_order\": \"R,G,B from planes 3,2,1 [ESTIMATE naming]\",\n  \"ir_plane\": {},\n  \"honeycomb_interpolated\": false,\n",
+            "  \"exif\": {{\"make\": \"{}\", \"model\": \"{}\", \"lens_make\": {}, \"lens_model\": {}, \"camera\": \"{}\", \"lens\": \"{}\", \"film_stock\": \"{}\", \"roll_id\": {}, \"roll_folder\": \"{}\", \"datetime\": \"{}\", \"scanner\": \"FUJI PHOTO FILM CO., LTD. SP-500\"}},\n",
+            "  \"adjust\": {{\"c\": {}, \"m\": {}, \"y\": {}, \"d\": {}, \"range\": [-10, 10], \"key_units_rgb\": [{}, {}, {}], \"hub_offset_codes_rgb\": [{:.2}, {:.2}, {:.2}], \"density_D_rgb\": [{:.4}, {:.4}, {:.4}], \"sent_to_scanner\": false}},\n",
+            "  \"frontier\": {{\"scene\": \"{}\", \"tone\": \"{}\", \"highlight\": {}, \"shadow\": {}, \"hypertone\": \"{}\", \"sharpness\": {}, \"grain_suppress\": {}, \"saturation\": {}, \"awb_high\": {}, \"skin_weight\": {}, \"green_shift\": {}, \"channel\": \"{}\", \"monotone\": \"{}\", \"rotate\": {}}},\n",
+            "  \"renderer\": \"{}\",\n",
+            "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
+            frame, main.file_name().unwrap().to_string_lossy(), raw_name, out_w, out_h, pi.xsize, pi.ysize, pi.dummy, pi.planes, f.ir.is_some(),
+            json_esc(&exif.make), json_esc(&exif.model),
+            exif.lens_make.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
+            exif.lens_model.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
+            json_esc(cfg.meta.camera.trim()), json_esc(cfg.meta.lens.trim()), json_esc(cfg.meta.film_stock.trim()),
+            cfg.meta.roll_id.max(1), json_esc(&roll_folder), json_esc(&exif.datetime),
+            adjust.c, adjust.m, adjust.y, adjust.d, ku[0], ku[1], ku[2], ho[0], ho[1], ho[2], dd[0], dd[1], dd[2],
+            fp.scene.as_str(), fp.tone.as_str(), fp.highlight, fp.shadow, fp.hypertone.as_str(), fp.sharpness, fp.grain_suppress, fp.saturation, fp.awb_high, fp.skin_weight, fp.green_shift, fp.film_channel.as_str(), fp.monotone.as_str(), fp.orientation.degrees(),
+            r.name().replace('"', "'"), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
+        std::fs::write(&json, j).map_err(|e| e.to_string())?;
+        out.push(json);
+    }
     Ok((out, preview))
 }

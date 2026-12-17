@@ -16,7 +16,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub struct CaptureLog {
     inner: Arc<Mutex<Inner>>,
 }
-struct Inner { w: Option<BufWriter<File>>, t0: Instant, path: Option<PathBuf>, mem: Vec<String>, echo: bool }
+struct Inner { w: Option<BufWriter<File>>, t0: Instant, path: Option<PathBuf>, mem: Vec<String>, echo: bool, verbose_usb: bool }
 
 /// UTC timestamp `YYYYMMDD-HHMMSS` without external crates.
 pub fn utc_stamp() -> String {
@@ -46,7 +46,7 @@ pub fn hex(b: &[u8]) -> String {
 impl CaptureLog {
     /// In-memory only (tests, mock).
     pub fn memory() -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { w: None, t0: Instant::now(), path: None, mem: vec![], echo: false })) }
+        Self { inner: Arc::new(Mutex::new(Inner { w: None, t0: Instant::now(), path: None, mem: vec![], echo: false, verbose_usb: true })) }
     }
     /// Create `<dir>/sp500-capture-<UTC>.log`.
     pub fn create(dir: &Path, tag: &str) -> std::io::Result<Self> {
@@ -56,9 +56,13 @@ impl CaptureLog {
         writeln!(w, "# sp500-native capture log v1  created {}Z  crate {}", utc_stamp(), env!("CARGO_PKG_VERSION"))?;
         writeln!(w, "# columns: +seconds  DIR(OUT/IN/NOTE/ERR)  endpoint  length  status  hex")?;
         w.flush()?;
-        Ok(Self { inner: Arc::new(Mutex::new(Inner { w: Some(w), t0: Instant::now(), path: Some(path), mem: vec![], echo: false })) })
+        Ok(Self { inner: Arc::new(Mutex::new(Inner { w: Some(w), t0: Instant::now(), path: Some(path), mem: vec![], echo: false, verbose_usb: true })) })
     }
     pub fn set_echo(&self, on: bool) { self.inner.lock().unwrap().echo = on; }
+    /// Enable or disable per-packet USB transfer (`OUT`/`IN`/`DECODE`) logging.
+    /// When `false` (desktop regular mode), only high-level `NOTE` and `ERR` lines are recorded.
+    pub fn set_verbose_usb(&self, on: bool) { self.inner.lock().unwrap().verbose_usb = on; }
+    pub fn verbose_usb(&self) -> bool { self.inner.lock().unwrap().verbose_usb }
     pub fn path(&self) -> Option<PathBuf> { self.inner.lock().unwrap().path.clone() }
     pub fn lines(&self) -> Vec<String> { self.inner.lock().unwrap().mem.clone() }
     pub fn tail(&self, n: usize) -> Vec<String> { let g = self.inner.lock().unwrap(); g.mem[g.mem.len().saturating_sub(n)..].to_vec() }
@@ -75,6 +79,12 @@ impl CaptureLog {
     pub fn note(&self, s: impl AsRef<str>) { self.emit(format!("NOTE\t{}", s.as_ref())); }
     pub fn err(&self, s: impl AsRef<str>) { self.emit(format!("ERR\t{}", s.as_ref())); }
     pub fn transfer(&self, dir: &str, ep: u8, data: &[u8], status: &str) {
+        if !self.verbose_usb() {
+            if status.starts_with("err:") {
+                self.err(format!("{dir} ep{ep:02x} len={} {status}", data.len()));
+            }
+            return;
+        }
         // Bulk image blocks can be tens of MB; log the first 1 KiB unless SP500_FULL_HEX is set.
         let full = std::env::var_os("SP500_FULL_HEX").is_some();
         if data.len() > 1024 && !full {

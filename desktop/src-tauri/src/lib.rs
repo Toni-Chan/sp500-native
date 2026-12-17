@@ -22,6 +22,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
+            commands::set_debug_mode,
             commands::update_config,
             commands::connect_scanner,
             commands::disconnect_scanner,

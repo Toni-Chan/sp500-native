@@ -32,6 +32,30 @@ pub fn get_snapshot(state: State<'_, AppState>) -> SnapshotDto {
 }
 
 #[tauri::command]
+pub fn set_debug_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> SnapshotDto {
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.debug_mode = enabled;
+        g.cfg.write_sidecar = enabled;
+        state.log.set_verbose_usb(enabled);
+        if !enabled && !g.busy && !g.connected {
+            g.backend = BackendKind::Usb;
+        }
+        state.log.note(format!(
+            "DESKTOP debug_mode={} (verbose_usb={}, write_sidecar={})",
+            enabled, enabled, enabled
+        ));
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    snap
+}
+
+#[tauri::command]
 pub fn update_config(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -40,9 +64,12 @@ pub fn update_config(
     {
         let mut g = state.inner.lock().unwrap();
         let locked_job = g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting);
+        g.debug_mode = cfg.debug_mode;
+        g.cfg.write_sidecar = cfg.debug_mode;
+        state.log.set_verbose_usb(cfg.debug_mode);
         // Safety & backend flags allowed when not busy
         if !g.busy {
-            g.backend = cfg.backend;
+            g.backend = if g.debug_mode { cfg.backend } else { BackendKind::Usb };
             g.mock_scenario = cfg.mock_scenario;
             g.mock_fine_ms = cfg.mock_fine_ms.clamp(0, 15_000);
             g.start_app = cfg.start_app;
@@ -207,10 +234,11 @@ pub fn cancel_roll(app: AppHandle, state: State<'_, AppState>) {
 /// Mock-only helper: simulates inserting a 135 film strip into the carrier while idle on Stage 2.
 #[tauri::command]
 pub fn simulate_mock_film_insert(state: State<'_, AppState>) -> bool {
-    let is_mock = state.inner.lock().unwrap().backend == BackendKind::Mock;
-    if !is_mock {
+    let g = state.inner.lock().unwrap();
+    if !g.debug_mode || g.backend != BackendKind::Mock {
         return false;
     }
+    drop(g);
     sp500_core::mock::MOCK_INSERT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     true
 }
@@ -257,10 +285,11 @@ pub fn reidentify_carrier(
 /// Mock-only helper: simulate carrier removal (`remove`), film jam (`jam`), or carrier reinstall (`reinstall`).
 #[tauri::command]
 pub fn simulate_mock_carrier_event(state: State<'_, AppState>, action: String) -> bool {
-    let is_mock = state.inner.lock().unwrap().backend == BackendKind::Mock;
-    if !is_mock {
+    let g = state.inner.lock().unwrap();
+    if !g.debug_mode || g.backend != BackendKind::Mock {
         return false;
     }
+    drop(g);
     let code: u8 = match action.trim().to_ascii_lowercase().as_str() {
         "remove" => 1,
         "jam" => 2,
@@ -737,10 +766,24 @@ pub fn render_frame_buffer(
 #[tauri::command]
 pub fn get_logs(state: State<'_, AppState>, limit: Option<usize>) -> LogBatchDto {
     let n = limit.unwrap_or(400).clamp(20, 4000);
+    let debug_mode = state.inner.lock().unwrap().debug_mode;
+    let all = state.log.lines();
+    let filtered: Vec<String> = if debug_mode {
+        all
+    } else {
+        all.into_iter()
+            .filter(|line| {
+                let kind = line.split('\t').nth(1).unwrap_or("");
+                matches!(kind, "ERR" | "NOTE")
+            })
+            .collect()
+    };
+    let total = filtered.len();
+    let start = total.saturating_sub(n);
     LogBatchDto {
-        total: state.log.lines().len(),
+        total,
         path: state.log.path().map(|p| p.display().to_string()),
-        lines: state.log.tail(n),
+        lines: filtered[start..].to_vec(),
     }
 }
 

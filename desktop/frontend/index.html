@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="styles/layout.css" />
   <link rel="stylesheet" href="styles/components.css" />
 </head>
-<body data-surround="gray18">
+<body data-surround="gray18" data-debug="false">
   <div id="app" class="app-shell">
     <!-- ==================== TOP COMMAND BAR ==================== -->
     <header class="topbar" role="banner">
@@ -26,25 +26,25 @@
           <span id="app-version" class="pill pill-muted mono">v1.1.0</span>
         </div>
 
-        <div class="divider-v" aria-hidden="true"></div>
+        <div class="divider-v debug-only" aria-hidden="true"></div>
 
-        <div class="segmented" role="radiogroup" aria-label="Scanner Backend">
+        <div class="segmented debug-only" role="radiogroup" aria-label="Scanner Backend">
           <button type="button" class="seg-btn" data-backend="usb" aria-checked="true">WinUSB</button>
           <button type="button" class="seg-btn" data-backend="mock" aria-checked="false">Mock</button>
         </div>
 
-        <button type="button" id="btn-mock-opts" class="icon-btn" popovertarget="mock-popover" title="Simulated scanner options" aria-label="Simulated scanner options">
+        <button type="button" id="btn-mock-opts" class="icon-btn debug-only" popovertarget="mock-popover" title="Simulated scanner options" aria-label="Simulated scanner options">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
 
         <button type="button" id="btn-connect" class="btn btn-connect">
           <span id="conn-led" class="led led-off" aria-hidden="true"></span>
-          <span id="btn-connect-label">Connect</span>
+          <span id="btn-connect-label" data-i18n="btn.connect">Connect</span>
         </button>
 
-        <button type="button" id="btn-safety" class="btn btn-safety" popovertarget="safety-popover" title="Hardware safety gates and boot options">
+        <button type="button" id="btn-safety" class="btn btn-safety debug-only" popovertarget="safety-popover" title="Hardware safety gates and boot options">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span id="safety-badge-text">Read-Only</span>
+          <span id="safety-badge-text" data-i18n="safety.readonly">Read-Only</span>
         </button>
       </div>
 
@@ -52,26 +52,32 @@
       <nav class="stepper" aria-label="Scan workflow progress">
         <div class="step" data-step="init">
           <span class="step-num">1</span>
-          <span class="step-label">Init</span>
+          <span class="step-label" data-i18n="step.init">Init</span>
         </div>
         <span class="step-arrow" aria-hidden="true">›</span>
         <div class="step" data-step="setup">
           <span class="step-num">2</span>
-          <span class="step-label">Setup &amp; Insert</span>
+          <span class="step-label" data-i18n="step.setup">Setup &amp; Insert</span>
         </div>
         <span class="step-arrow" aria-hidden="true">›</span>
         <div class="step" data-step="adjust">
           <span class="step-num">3</span>
-          <span class="step-label">Adjust &amp; Scan</span>
+          <span class="step-label" data-i18n="step.adjust">Adjust &amp; Scan</span>
         </div>
         <span class="step-arrow" aria-hidden="true">›</span>
         <div class="step" data-step="done">
           <span class="step-num">4</span>
-          <span class="step-label">Complete</span>
+          <span class="step-label" data-i18n="step.done">Complete</span>
         </div>
       </nav>
 
       <div class="topbar-right">
+        <select id="sel-language" class="lang-select" aria-label="Language" title="Language / 语言 / 言語 / Idioma">
+          <option value="en">EN</option>
+          <option value="zh-CN">简体中文</option>
+          <option value="ja">日本語</option>
+          <option value="es">Español</option>
+        </select>
         <button type="button" id="btn-toggle-sidebar" class="icon-btn active" title="Toggle Roll Setup Panel ([)" aria-label="Toggle Roll Setup Panel">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
         </button>
@@ -84,7 +90,7 @@
         <div class="divider-v" aria-hidden="true"></div>
         <button type="button" id="btn-exit" class="btn btn-subtle btn-sm btn-exit" title="Power off SP500 sensor and exit cleanly">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
-          <span>Exit</span>
+          <span data-i18n="btn.exit">Exit</span>
         </button>
       </div>
     </header>
@@ -121,14 +127,14 @@
       </label>
     </div>
 
-    <!-- Native Popover: Mock Simulator Options -->
-    <div id="mock-popover" popover="auto" class="popover-panel">
+    <!-- Native Popover: Mock Simulator Options (Debug Mode only) -->
+    <div id="mock-popover" popover="auto" class="popover-panel debug-only">
       <div class="popover-head">
-        <strong>Simulator Options</strong>
+        <strong data-i18n="mock.title">Simulator Options</strong>
         <span class="pill pill-emerald">Mock</span>
       </div>
       <div class="field">
-        <label for="sel-mock-scenario">Hardware Scenario</label>
+        <label for="sel-mock-scenario" data-i18n="mock.scenario">Hardware Scenario</label>
         <select id="sel-mock-scenario">
           <option value="app_normal">Normal Cold Start + Unit ID</option>
           <option value="resumed_session">Resumed Session (Already Initialized)</option>
@@ -150,11 +156,11 @@
         <div class="field-hint">Real hardware discovers frame count automatically during prescan.</div>
       </div>
       <div class="field">
-        <label>Simulate Carrier Events (Mock only)</label>
+        <label data-i18n="mock.carrier_events">Simulate Carrier Events (Mock only)</label>
         <div class="action-row">
-          <button type="button" id="btn-mock-carrier-remove" class="btn btn-subtle btn-xs" style="flex:1;">Remove</button>
-          <button type="button" id="btn-mock-carrier-jam" class="btn btn-subtle btn-xs" style="flex:1;">Film Jam</button>
-          <button type="button" id="btn-mock-carrier-reinstall" class="btn btn-subtle btn-xs" style="flex:1;">Reinstall</button>
+          <button type="button" id="btn-mock-carrier-remove" class="btn btn-subtle btn-xs" style="flex:1;" data-i18n="mock.remove">Remove</button>
+          <button type="button" id="btn-mock-carrier-jam" class="btn btn-subtle btn-xs" style="flex:1;" data-i18n="mock.jam">Film Jam</button>
+          <button type="button" id="btn-mock-carrier-reinstall" class="btn btn-subtle btn-xs" style="flex:1;" data-i18n="mock.reinstall">Reinstall</button>
         </div>
       </div>
     </div>
@@ -167,48 +173,48 @@
           <!-- Roll & Film Section -->
           <section class="panel-section" id="sec-job">
             <div class="section-title">
-              <span>Roll &amp; Film</span>
-              <span id="job-lock-badge" class="pill pill-muted hidden">Locked</span>
+              <span data-i18n="sec.roll_film">Roll &amp; Film</span>
+              <span id="job-lock-badge" class="pill pill-muted hidden" data-i18n="badge.locked">Locked</span>
             </div>
 
             <div class="field">
-              <label for="inp-roll">Roll Name</label>
+              <label for="inp-roll" data-i18n="lbl.roll_name">Roll Name</label>
               <input type="text" id="inp-roll" value="roll" placeholder="e.g. portra400_tokyo" spellcheck="false" />
-              <div id="lbl-filename-preview" class="field-hint mono">R001_YYYYMMDD_roll/roll_YYYYMMDD_F01.jpg + .json</div>
+              <div id="lbl-filename-preview" class="field-hint mono">R001_YYYYMMDD_roll/roll_YYYYMMDD_F01.jpg</div>
             </div>
 
             <div class="field">
-              <label for="inp-camera">Camera (EXIF &amp; Folder)</label>
+              <label for="inp-camera" data-i18n="lbl.camera">Camera (EXIF &amp; Folder)</label>
               <input type="text" id="inp-camera" value="" placeholder="e.g. Contax G2, Nikon FM2" spellcheck="false" />
             </div>
 
             <div class="field">
-              <label for="inp-lens">Lens (EXIF &amp; Folder)</label>
+              <label for="inp-lens" data-i18n="lbl.lens">Lens (EXIF &amp; Folder)</label>
               <input type="text" id="inp-lens" value="" placeholder="e.g. Planar 45mm f/2" spellcheck="false" />
             </div>
 
             <div class="field">
-              <label for="inp-film-stock">Film Stock (Optional)</label>
+              <label for="inp-film-stock" data-i18n="lbl.film_stock">Film Stock (Optional)</label>
               <input type="text" id="inp-film-stock" value="" placeholder="e.g. Kodak Portra 400" spellcheck="false" />
             </div>
 
             <div class="field">
-              <label for="inp-roll-folder">Roll Folder Name</label>
+              <label for="inp-roll-folder" data-i18n="lbl.roll_folder">Roll Folder Name</label>
               <input type="text" id="inp-roll-folder" class="mono" value="" placeholder="Auto: R001_YYYYMMDD_..." spellcheck="false" />
-              <div id="lbl-roll-folder-hint" class="field-hint mono">Auto-increments R001, R002… after each roll</div>
+              <div id="lbl-roll-folder-hint" class="field-hint mono" data-i18n="lbl.roll_folder_hint">Auto-increments R001, R002… after each roll</div>
             </div>
 
             <div class="field">
-              <label>Film Type</label>
+              <label data-i18n="lbl.film_type">Film Type</label>
               <div class="segmented segmented-full" id="grp-film" role="radiogroup" aria-label="Film type">
-                <button type="button" class="seg-btn" data-film="ColorNeg" aria-checked="true">C-41 Neg</button>
-                <button type="button" class="seg-btn" data-film="ColorPos" aria-checked="false">Slide</button>
-                <button type="button" class="seg-btn" data-film="BwNeg" aria-checked="false">B&amp;W</button>
+                <button type="button" class="seg-btn" data-film="ColorNeg" aria-checked="true" data-i18n="film.c41_short">C-41 Neg</button>
+                <button type="button" class="seg-btn" data-film="ColorPos" aria-checked="false" data-i18n="film.slide_short">Slide</button>
+                <button type="button" class="seg-btn" data-film="BwNeg" aria-checked="false" data-i18n="film.bw_short">B&amp;W</button>
               </div>
             </div>
 
             <div class="field">
-              <label for="sel-carrier">Film Carrier</label>
+              <label for="sel-carrier" data-i18n="lbl.carrier">Film Carrier</label>
               <select id="sel-carrier">
                 <option value="Strip135">135 Strip / Roll (NC)</option>
                 <option value="Mount135">135 Mounted Slides (SC)</option>
@@ -218,18 +224,18 @@
 
             <div class="field">
               <div class="field-head">
-                <label>135 Scanning Mask</label>
-                <button type="button" id="btn-sidebar-apply-mask" class="link-btn" disabled title="Send 0x3130 + 0xb38a + 0x311a calibration for the selected mask (carrier must be empty)">Apply &amp; Calibrate</button>
+                <label data-i18n="lbl.mask">135 Scanning Mask</label>
+                <button type="button" id="btn-sidebar-apply-mask" class="link-btn" disabled data-i18n="mask.apply_calib" title="Send 0x3130 + 0xb38a + 0x311a calibration for the selected mask (carrier must be empty)">Apply &amp; Calibrate</button>
               </div>
               <div class="segmented segmented-full" id="grp-mask" role="radiogroup" aria-label="135 scanning mask">
-                <button type="button" class="seg-btn" data-mask="135f" aria-checked="true">135 Full</button>
-                <button type="button" class="seg-btn" data-mask="135h" aria-checked="false">135 Half</button>
+                <button type="button" class="seg-btn" data-mask="135f" aria-checked="true" data-i18n="mask.full_short">135 Full</button>
+                <button type="button" class="seg-btn" data-mask="135h" aria-checked="false" data-i18n="mask.half_short">135 Half</button>
               </div>
               <div id="lbl-mask-hint" class="field-hint mono">Active: 135 Full (241×384 pre)</div>
             </div>
 
             <div class="field">
-              <label for="sel-resolution">Fine-Scan Mode</label>
+              <label for="sel-resolution" data-i18n="lbl.finescan_mode">Fine-Scan Mode</label>
               <select id="sel-resolution">
                 <option value="Mode0">Mode 0 — Base (~1751×2599, 1-shot)</option>
                 <option value="Mode1" selected>Mode 1 — Standard (~1751×2600, 2-shot)</option>
@@ -239,27 +245,27 @@
             </div>
 
             <div class="field">
-              <label>IR Dust &amp; Scratch Removal</label>
+              <label data-i18n="lbl.ir">IR Dust &amp; Scratch Removal</label>
               <div class="segmented segmented-full" id="grp-ir" role="radiogroup" aria-label="IR dust removal strength">
-                <button type="button" class="seg-btn" data-ir="off" aria-checked="false">Off</button>
-                <button type="button" class="seg-btn" data-ir="low" aria-checked="false">Low</button>
-                <button type="button" class="seg-btn" data-ir="normal" aria-checked="true">Normal</button>
-                <button type="button" class="seg-btn" data-ir="high" aria-checked="false">High</button>
+                <button type="button" class="seg-btn" data-ir="off" aria-checked="false" data-i18n="ir.off">Off</button>
+                <button type="button" class="seg-btn" data-ir="low" aria-checked="false" data-i18n="ir.low">Low</button>
+                <button type="button" class="seg-btn" data-ir="normal" aria-checked="true" data-i18n="ir.normal">Normal</button>
+                <button type="button" class="seg-btn" data-ir="high" aria-checked="false" data-i18n="ir.high">High</button>
               </div>
             </div>
 
             <label class="toggle-row compact">
               <span class="toggle-copy">
-                <strong>Auto LED Exposure (FineKoryo)</strong>
-                <small>Per-frame 0x3110 LED + PreFine LUT</small>
+                <strong data-i18n="lbl.auto_exp">Auto LED Exposure (FineKoryo)</strong>
+                <small data-i18n="lbl.auto_exp_sub">Per-frame 0x3110 LED + PreFine LUT</small>
               </span>
               <input type="checkbox" id="chk-auto-exp" class="switch" checked />
             </label>
 
             <label class="toggle-row compact">
               <span class="toggle-copy">
-                <strong>Manual 1st-Frame Align</strong>
-                <small>Pause for live gate + arrow keys (auto-opens if F01 fails)</small>
+                <strong data-i18n="lbl.manual_align">Manual 1st-Frame Align</strong>
+                <small data-i18n="lbl.manual_align_sub">Pause for live gate + arrow keys (auto-opens if F01 fails)</small>
               </span>
               <input type="checkbox" id="chk-manual-align" class="switch" />
             </label>
@@ -267,10 +273,10 @@
 
           <!-- Output Section -->
           <section class="panel-section">
-            <div class="section-title"><span>Output &amp; Archive</span></div>
+            <div class="section-title"><span data-i18n="sec.output">Output &amp; Archive</span></div>
 
             <div class="field">
-              <label>Rendered Format</label>
+              <label data-i18n="lbl.format">Rendered Format</label>
               <div class="segmented segmented-full" id="grp-format" role="radiogroup" aria-label="Output format">
                 <button type="button" class="seg-btn" data-format="Jpeg" aria-checked="true">JPEG</button>
                 <button type="button" class="seg-btn" data-format="Tiff16" aria-checked="false">TIFF 16</button>
@@ -280,7 +286,7 @@
 
             <div class="field" id="row-jpeg-quality">
               <div class="field-head">
-                <label for="rng-jpeg-quality">JPEG Quality</label>
+                <label for="rng-jpeg-quality" data-i18n="lbl.jpeg_quality">JPEG Quality</label>
                 <span id="lbl-jpeg-quality" class="mono muted">92%</span>
               </div>
               <input type="range" id="rng-jpeg-quality" min="50" max="100" step="1" value="92" />
@@ -288,25 +294,25 @@
 
             <label class="toggle-row compact">
               <span class="toggle-copy">
-                <strong>Save 16-bit raw TIFF</strong>
-                <small>Unscaled 10-bit scanner codes</small>
+                <strong data-i18n="lbl.save_raw">Save 16-bit raw TIFF</strong>
+                <small data-i18n="lbl.save_raw_sub">Unscaled 10-bit scanner codes</small>
               </span>
               <input type="checkbox" id="chk-also-raw" class="switch" />
             </label>
 
             <label class="toggle-row compact">
               <span class="toggle-copy">
-                <strong>Eject film when done</strong>
-                <small>Sends FILMEJECT (0x3119) after F01</small>
+                <strong data-i18n="lbl.eject_done">Eject film when done</strong>
+                <small data-i18n="lbl.eject_done_sub">Sends FILMEJECT (0x3119) after F01</small>
               </span>
               <input type="checkbox" id="chk-eject" class="switch" checked />
             </label>
 
             <div class="field">
-              <label for="inp-out-dir">Output Folder</label>
+              <label for="inp-out-dir" data-i18n="lbl.out_dir">Output Folder</label>
               <div class="path-row">
                 <input type="text" id="inp-out-dir" class="mono" spellcheck="false" />
-                <button type="button" id="btn-browse-out" class="btn btn-subtle btn-sm" title="Choose output folder">Browse</button>
+                <button type="button" id="btn-browse-out" class="btn btn-subtle btn-sm" data-i18n="btn.browse" title="Choose output folder">Browse</button>
                 <button type="button" id="btn-open-out" class="icon-btn" title="Open output folder in Explorer / Finder" aria-label="Open output folder">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
                 </button>
@@ -314,9 +320,9 @@
             </div>
           </section>
 
-          <!-- Advanced Protocol Section -->
-          <details class="panel-details">
-            <summary>Advanced Protocol &amp; Carrier</summary>
+          <!-- Advanced Protocol Section (Debug Mode only) -->
+          <details class="panel-details debug-only">
+            <summary data-i18n="sec.advanced_proto">Advanced Protocol &amp; Carrier</summary>
             <div class="details-body">
               <div class="field">
                 <label for="sel-prescan-kind">Prescan Sequence</label>
@@ -357,8 +363,8 @@
             </div>
           </details>
 
-          <!-- Extensible Scanner Settings Staging (pending backend USB probing) -->
-          <details class="panel-details">
+          <!-- Extensible Scanner Settings Staging (Debug Mode only) -->
+          <details class="panel-details debug-only">
             <summary>Scanner Settings <span class="pill pill-muted" style="margin-left:auto;margin-right:6px;">Pending USB</span></summary>
             <div class="details-body">
               <p class="field-hint" style="white-space:normal;line-height:1.45;">
@@ -392,35 +398,35 @@
           <!-- Compact Hardware Health Summary Card -->
           <section class="hw-card" id="hw-summary-card">
             <div class="hw-card-head">
-              <span class="section-title-inline">Hardware Telemetry</span>
-              <button type="button" id="btn-hw-details" class="link-btn">Inspect →</button>
+              <span class="section-title-inline" data-i18n="sec.hw_telemetry">Hardware Telemetry</span>
+              <button type="button" id="btn-hw-details" class="link-btn" data-i18n="btn.inspect">Inspect →</button>
             </div>
             <div class="hw-grid">
               <div class="hw-kv">
-                <span class="hw-k">Stage</span>
+                <span class="hw-k" data-i18n="hw.stage">Stage</span>
                 <span id="hw-stage" class="hw-v mono">Unknown</span>
               </div>
               <div class="hw-kv">
-                <span class="hw-k">Carrier</span>
+                <span class="hw-k" data-i18n="hw.carrier">Carrier</span>
                 <span id="hw-carrier" class="hw-v">Not reported</span>
               </div>
               <div class="hw-kv">
-                <span class="hw-k">Unit Serial</span>
+                <span class="hw-k" data-i18n="hw.serial">Unit Serial</span>
                 <span id="hw-serial" class="hw-v mono">—</span>
               </div>
               <div class="hw-kv">
-                <span class="hw-k">Film</span>
+                <span class="hw-k" data-i18n="hw.film">Film</span>
                 <span id="hw-film" class="hw-v">—</span>
               </div>
             </div>
             <div class="action-row">
-              <button type="button" id="btn-calibrate" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Run optical white calibration (SCANNERCORRECT 0x311a, keep carrier empty)">
+              <button type="button" id="btn-calibrate" class="btn btn-subtle btn-sm" style="flex:1;" disabled data-i18n="btn.calibrate" title="Run optical white calibration (SCANNERCORRECT 0x311a, keep carrier empty)">
                 Calibrate
               </button>
-              <button type="button" id="btn-eject-film" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Send FILMEJECT (0x3119) to eject film from the carrier">
+              <button type="button" id="btn-eject-film" class="btn btn-subtle btn-sm" style="flex:1;" disabled data-i18n="btn.eject_film" title="Send FILMEJECT (0x3119) to eject film from the carrier">
                 Eject Film
               </button>
-              <button type="button" id="btn-watch" class="btn btn-subtle btn-sm" style="flex:1;" disabled title="Listen read-only for carrier, film, and state indications (60 s)">
+              <button type="button" id="btn-watch" class="btn btn-subtle btn-sm debug-only" style="flex:1;" disabled data-i18n="btn.watch" title="Listen read-only for carrier, film, and state indications (60 s)">
                 Watch (60 s)
               </button>
             </div>
@@ -432,14 +438,14 @@
           <div id="readiness-hints" class="readiness-hints"></div>
           <button type="button" id="btn-start-roll" class="btn btn-primary btn-cta" disabled>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-            <span id="btn-start-roll-label">Prescan Roll</span>
+            <span id="btn-start-roll-label" data-i18n="btn.prescan_roll">Prescan Roll</span>
           </button>
           <div id="active-roll-actions" class="action-row hidden">
-            <button type="button" id="btn-accept-all" class="btn btn-subtle btn-sm" style="flex:1;" title="Confirm all remaining frames for fine scan">Accept Rest</button>
-            <button type="button" id="btn-pass-all" class="btn btn-subtle btn-sm" title="PASS (skip) all remaining unconfirmed frames (F9 / Shift+Space)">Pass Rest</button>
-            <button type="button" id="btn-cancel-roll" class="btn btn-danger btn-sm">Cancel</button>
+            <button type="button" id="btn-accept-all" class="btn btn-subtle btn-sm" style="flex:1;" data-i18n="btn.accept_rest" title="Confirm all remaining frames for fine scan">Accept Rest</button>
+            <button type="button" id="btn-pass-all" class="btn btn-subtle btn-sm" data-i18n="btn.pass_rest" title="PASS (skip) all remaining unconfirmed frames (F9 / Shift+Space)">Pass Rest</button>
+            <button type="button" id="btn-cancel-roll" class="btn btn-danger btn-sm" data-i18n="btn.cancel">Cancel</button>
           </div>
-          <button type="button" id="btn-new-roll" class="btn btn-subtle btn-full hidden">Prepare Next Roll</button>
+          <button type="button" id="btn-new-roll" class="btn btn-subtle btn-full hidden" data-i18n="btn.prepare_next">Prepare Next Roll</button>
         </div>
       </aside>
 
@@ -449,26 +455,26 @@
         <div class="stage-toolbar">
           <div class="toolbar-group">
             <div class="segmented" role="radiogroup" aria-label="View mode">
-              <button type="button" class="seg-btn" data-view="loupe" aria-checked="true" title="Single frame Loupe (L / F6)">Loupe</button>
-              <button type="button" class="seg-btn" data-view="contact" aria-checked="false" title="Frontier 6-Up Light Table (G / F6 / F12)">6-Up Table</button>
+              <button type="button" class="seg-btn" data-view="loupe" aria-checked="true" data-i18n="view.loupe" title="Single frame Loupe (L / F6)">Loupe</button>
+              <button type="button" class="seg-btn" data-view="contact" aria-checked="false" data-i18n="view.contact" title="Frontier 6-Up Light Table (G / F6 / F12)">6-Up Table</button>
             </div>
 
             <div class="divider-v" aria-hidden="true"></div>
 
-            <button type="button" id="btn-before-after" class="tool-btn" title="Hold \ or press F10 to compare unadjusted neutral positive">
+            <button type="button" id="btn-before-after" class="tool-btn" data-i18n="tool.before_after" title="Hold \ or press F10 to compare unadjusted neutral positive">
               Before / After
             </button>
-            <button type="button" id="btn-split-view" class="tool-btn" title="Draggable vertical Before / After split curtain (S)">
+            <button type="button" id="btn-split-view" class="tool-btn" data-i18n="tool.split" title="Draggable vertical Before / After split curtain (S)">
               Split
             </button>
-            <button type="button" id="btn-clipping" class="tool-btn" title="Highlight &amp; shadow clipping warning overlay (K)">
+            <button type="button" id="btn-clipping" class="tool-btn" data-i18n="tool.clip" title="Highlight &amp; shadow clipping warning overlay (K)">
               Clip
             </button>
           </div>
 
           <div class="toolbar-group">
             <div class="segmented segmented-sm" id="grp-zoom" role="radiogroup" aria-label="Zoom level">
-              <button type="button" class="seg-btn" data-zoom="fit" aria-checked="true">Fit</button>
+              <button type="button" class="seg-btn" data-zoom="fit" aria-checked="true" data-i18n="zoom.fit">Fit</button>
               <button type="button" class="seg-btn" data-zoom="1" aria-checked="false">100%</button>
               <button type="button" class="seg-btn" data-zoom="2" aria-checked="false">200%</button>
             </div>
@@ -519,16 +525,16 @@
                     </svg>
                   </div>
                   <div>
-                    <span class="workflow-eyebrow">STAGE 1 • SCANNER STARTUP</span>
-                    <h2>Connect to Frontier SP500</h2>
+                    <span class="workflow-eyebrow" data-i18n="stage1.eyebrow">STAGE 1 • SCANNER STARTUP</span>
+                    <h2 data-i18n="stage1.title">Connect to Frontier SP500</h2>
                   </div>
                 </div>
-                <span id="init-status-pill" class="pill pill-muted">Disconnected</span>
+                <span id="init-status-pill" class="pill pill-muted" data-i18n="status.disconnected">Disconnected</span>
               </div>
 
               <div class="init-notice">
                 <span class="led led-warn"></span>
-                <span><strong>Keep NO film in the carrier</strong> on cold start or white calibration. If this app was closed while the SP500 stayed on, it will automatically resume your active session.</span>
+                <span data-i18n="stage1.notice">Keep NO film in the carrier on cold start or white calibration. If this app was closed while the SP500 stayed on, it will automatically resume your active session.</span>
               </div>
 
               <div id="init-fault-callout" class="callout-error hidden"></div>
@@ -537,27 +543,27 @@
                 <div class="init-check-row" id="init-row-link">
                   <span class="led led-off" id="init-led-link"></span>
                   <div class="init-check-body">
-                    <strong>1. USB Link &amp; Live State Check</strong>
-                    <span id="init-desc-link">Opens SP500 over WinUSB, boots firmware if in Loader, and checks whether already initialized.</span>
+                    <strong data-i18n="stage1.row1_title">1. USB Link &amp; Live State Check</strong>
+                    <span id="init-desc-link" data-i18n="stage1.row1_desc">Opens SP500 over WinUSB, boots firmware if in Loader, and checks whether already initialized.</span>
                   </div>
-                  <span id="init-badge-link" class="pill pill-muted">Ready</span>
+                  <span id="init-badge-link" class="pill pill-muted" data-i18n="status.ready">Ready</span>
                 </div>
 
                 <div class="init-check-row" id="init-row-prep">
                   <span class="led led-off" id="init-led-prep"></span>
                   <div class="init-check-body">
-                    <strong>2. Initialize / Resume &amp; Optional Calibration</strong>
-                    <span id="init-desc-prep">Resumes seamlessly if already powered on, or powers on carrier &amp; initializes from scratch.</span>
+                    <strong data-i18n="stage1.row2_title">2. Initialize / Resume &amp; Optional Calibration</strong>
+                    <span id="init-desc-prep" data-i18n="stage1.row2_desc">Resumes seamlessly if already powered on, or powers on carrier &amp; initializes from scratch.</span>
                   </div>
-                  <span id="init-badge-prep" class="pill pill-muted">Automatic</span>
+                  <span id="init-badge-prep" class="pill pill-muted" data-i18n="status.automatic">Automatic</span>
                 </div>
               </div>
 
-              <div id="init-steps-strip" class="init-steps-strip hidden"></div>
+              <div id="init-steps-strip" class="init-steps-strip hidden debug-only"></div>
 
               <div class="init-controls">
-                <div class="init-control-row">
-                  <span class="init-control-label">Connection</span>
+                <div class="init-control-row debug-only">
+                  <span class="init-control-label" data-i18n="stage1.conn_label">Connection</span>
                   <div class="segmented" role="radiogroup" aria-label="Init Backend Selector">
                     <button type="button" class="seg-btn" data-init-backend="usb" aria-checked="true">SP500 via WinUSB</button>
                     <button type="button" class="seg-btn" data-init-backend="mock" aria-checked="false">Simulated (Mock)</button>
@@ -565,18 +571,18 @@
                 </div>
 
                 <div class="init-control-row">
-                  <span class="init-control-label">135 Scanning Mask</span>
+                  <span class="init-control-label" data-i18n="stage1.mask_label">135 Scanning Mask</span>
                   <div class="segmented" role="radiogroup" aria-label="Init 135 Mask Selector">
-                    <button type="button" class="seg-btn" data-init-mask="135f" aria-checked="true">135 Full (24×36)</button>
-                    <button type="button" class="seg-btn" data-init-mask="135h" aria-checked="false">135 Half (24×18)</button>
+                    <button type="button" class="seg-btn" data-init-mask="135f" aria-checked="true" data-i18n="mask.full_long">135 Full (24×36)</button>
+                    <button type="button" class="seg-btn" data-init-mask="135h" aria-checked="false" data-i18n="mask.half_long">135 Half (24×18)</button>
                   </div>
                 </div>
 
                 <div class="init-usb-gates">
                   <label class="toggle-row compact">
                     <span class="toggle-copy">
-                      <strong>Run White Calibration on connect (0x311a)</strong>
-                      <small>Recommended on cold boot: calibrates SP500 prescan LED shading so previews have full 10-bit dynamic range (keep carrier empty; auto-skipped if film is present).</small>
+                      <strong data-i18n="stage1.calib_title">Run White Calibration on connect (0x311a)</strong>
+                      <small data-i18n="stage1.calib_sub">Recommended on cold boot: calibrates SP500 prescan LED shading so previews have full 10-bit dynamic range (keep carrier empty; auto-skipped if film is present).</small>
                     </span>
                     <input type="checkbox" id="chk-init-calibrate" class="switch" checked />
                   </label>
@@ -585,9 +591,9 @@
 
               <div class="workflow-actions">
                 <button type="button" id="btn-init-primary" class="btn btn-primary btn-cta" style="flex:1;">
-                  <span id="btn-init-primary-label">Connect &amp; Start SP500</span>
+                  <span id="btn-init-primary-label" data-i18n="stage1.btn_connect">Connect &amp; Start SP500</span>
                 </button>
-                <button type="button" id="btn-init-diagnostics" class="btn btn-subtle">
+                <button type="button" id="btn-init-diagnostics" class="btn btn-subtle debug-only" data-i18n="stage1.btn_diagnostics">
                   Diagnostics
                 </button>
               </div>
@@ -600,10 +606,10 @@
             <div id="setup-config-card" class="workflow-card setup-card">
               <div class="workflow-head">
                 <div>
-                  <span class="workflow-eyebrow">STAGE 2 • NEW ROLL CONFIGURATION</span>
-                  <h2>Select Resolution &amp; Film Type</h2>
+                  <span class="workflow-eyebrow" data-i18n="stage2.eyebrow">STAGE 2 • NEW ROLL CONFIGURATION</span>
+                  <h2 data-i18n="stage2.title">Select Resolution &amp; Film Type</h2>
                 </div>
-                <span id="setup-ready-pill" class="pill pill-emerald">Backend Ready</span>
+                <span id="setup-ready-pill" class="pill pill-emerald" data-i18n="status.backend_ready">Backend Ready</span>
               </div>
 
               <div id="setup-error-callout" class="callout-error hidden"></div>
@@ -613,21 +619,21 @@
                 <div class="carrier-recovery-head">
                   <div class="carrier-recovery-title-wrap">
                     <span id="carrier-recovery-led" class="led led-error led-pulse"></span>
-                    <strong id="carrier-recovery-title">Carrier Attention Required</strong>
+                    <strong id="carrier-recovery-title" data-i18n="carrier.attention">Carrier Attention Required</strong>
                     <span id="carrier-recovery-code" class="pill pill-crimson mono">0x1388</span>
                   </div>
                 </div>
-                <p id="carrier-recovery-action" class="carrier-recovery-action">
+                <p id="carrier-recovery-action" class="carrier-recovery-action" data-i18n="carrier.removed_action">
                   Remove the film carrier tray, clear any film or exchange the mask, and reinstall it firmly.
                 </p>
                 <div class="carrier-recovery-actions">
-                  <button type="button" id="btn-reidentify-calib" class="btn btn-primary btn-sm">
+                  <button type="button" id="btn-reidentify-calib" class="btn btn-primary btn-sm" data-i18n="carrier.reidentify_calib">
                     Re-identify &amp; Calibrate Carrier
                   </button>
-                  <button type="button" id="btn-reidentify-only" class="btn btn-subtle btn-sm" title="Re-identify carrier without running 45 s white calibration">
+                  <button type="button" id="btn-reidentify-only" class="btn btn-subtle btn-sm" data-i18n="carrier.reidentify_only" title="Re-identify carrier without running 45 s white calibration">
                     Re-identify Only
                   </button>
-                  <button type="button" id="btn-recovery-mock-reinstall" class="btn btn-subtle btn-xs hidden">
+                  <button type="button" id="btn-recovery-mock-reinstall" class="btn btn-subtle btn-xs hidden debug-only" data-i18n="carrier.mock_reinstall">
                     Mock: Reinstall Carrier
                   </button>
                 </div>
@@ -635,31 +641,31 @@
 
               <div class="setup-section">
                 <div class="setup-label-row">
-                  <label class="setup-label">1. 135 Scanning Mask (before scanning roll)</label>
+                  <label class="setup-label" data-i18n="stage2.s1_mask">1. 135 Scanning Mask (before scanning roll)</label>
                   <span id="setup-mask-active-pill" class="pill pill-muted mono">Scanner: 135 Full</span>
                 </div>
                 <div class="option-grid option-grid-2" id="setup-mask-grid" role="radiogroup" aria-label="135 scanning mask">
                   <button type="button" class="opt-tile" data-setup-mask="135f" aria-checked="true">
-                    <strong>135 Full Frame (24×36)</strong>
+                    <strong data-i18n="mask.full_card">135 Full Frame (24×36)</strong>
                     <small>Prescan 241×384 · Fine up to 3502×5198</small>
                   </button>
                   <button type="button" class="opt-tile" data-setup-mask="135h" aria-checked="false">
-                    <strong>135 Half Frame (24×18)</strong>
+                    <strong data-i18n="mask.half_card">135 Half Frame (24×18)</strong>
                     <small>Prescan 241×212 · Fine up to 3406×2446</small>
                   </button>
                 </div>
                 <div class="mask-action-bar">
-                  <span id="setup-mask-note" class="field-hint">
+                  <span id="setup-mask-note" class="field-hint" data-i18n="mask.note">
                     Swap physical mask with carrier empty, then click Apply &amp; Calibrate (0x3130 + 0xb38a + 0x311a).
                   </span>
-                  <button type="button" id="btn-apply-mask" class="btn btn-subtle btn-sm">
+                  <button type="button" id="btn-apply-mask" class="btn btn-subtle btn-sm" data-i18n="mask.apply_calib_long">
                     Apply Mask &amp; Calibrate
                   </button>
                 </div>
               </div>
 
               <div class="setup-section">
-                <label class="setup-label">2. Output Resolution (Fine-Scan Mode)</label>
+                <label class="setup-label" data-i18n="stage2.s2_res">2. Output Resolution (Fine-Scan Mode)</label>
                 <div class="option-grid option-grid-4" id="setup-res-grid" role="radiogroup" aria-label="Output resolution">
                   <button type="button" class="opt-tile" data-setup-res="Mode0" aria-checked="false">
                     <strong>Mode 0</strong>
@@ -681,52 +687,52 @@
               </div>
 
               <div class="setup-section">
-                <label class="setup-label">3. Film Type</label>
+                <label class="setup-label" data-i18n="stage2.s3_film">3. Film Type</label>
                 <div class="option-grid option-grid-3" id="setup-film-grid" role="radiogroup" aria-label="Film type">
                   <button type="button" class="opt-tile" data-setup-film="ColorNeg" aria-checked="true">
-                    <strong>C-41 Negative</strong>
-                    <small>Colour negative film</small>
+                    <strong data-i18n="film.c41">C-41 Negative</strong>
+                    <small data-i18n="film.c41_sub">Colour negative film</small>
                   </button>
                   <button type="button" class="opt-tile" data-setup-film="ColorPos" aria-checked="false">
-                    <strong>Colour Slide</strong>
-                    <small>E-6 positive reversal</small>
+                    <strong data-i18n="film.slide">Colour Slide</strong>
+                    <small data-i18n="film.slide_sub">E-6 positive reversal</small>
                   </button>
                   <button type="button" class="opt-tile" data-setup-film="BwNeg" aria-checked="false">
-                    <strong>B&amp;W Negative</strong>
-                    <small>Monochrome negative</small>
+                    <strong data-i18n="film.bw">B&amp;W Negative</strong>
+                    <small data-i18n="film.bw_sub">Monochrome negative</small>
                   </button>
                 </div>
               </div>
 
               <div class="setup-grid-2">
                 <div class="field">
-                  <label for="inp-setup-camera">Camera (EXIF &amp; Folder)</label>
+                  <label for="inp-setup-camera" data-i18n="lbl.camera">Camera (EXIF &amp; Folder)</label>
                   <input type="text" id="inp-setup-camera" value="" placeholder="e.g. Contax G2" spellcheck="false" />
                 </div>
                 <div class="field">
-                  <label for="inp-setup-lens">Lens (EXIF &amp; Folder)</label>
+                  <label for="inp-setup-lens" data-i18n="lbl.lens">Lens (EXIF &amp; Folder)</label>
                   <input type="text" id="inp-setup-lens" value="" placeholder="e.g. Planar 45mm f/2" spellcheck="false" />
                 </div>
               </div>
 
               <div class="setup-grid-2">
                 <div class="field">
-                  <label for="inp-setup-film-stock">Film Stock (Optional)</label>
+                  <label for="inp-setup-film-stock" data-i18n="lbl.film_stock">Film Stock (Optional)</label>
                   <input type="text" id="inp-setup-film-stock" value="" placeholder="e.g. Portra 400" spellcheck="false" />
                 </div>
                 <div class="field">
-                  <label for="inp-setup-roll-folder">Roll Folder Name</label>
+                  <label for="inp-setup-roll-folder" data-i18n="lbl.roll_folder">Roll Folder Name</label>
                   <input type="text" id="inp-setup-roll-folder" class="mono" value="" placeholder="Auto: R001_YYYYMMDD_..." spellcheck="false" />
                 </div>
               </div>
 
               <div class="setup-grid-2">
                 <div class="field">
-                  <label for="inp-setup-roll">File Prefix (Roll Name)</label>
+                  <label for="inp-setup-roll" data-i18n="stage2.file_prefix">File Prefix (Roll Name)</label>
                   <input type="text" id="inp-setup-roll" value="roll" placeholder="e.g. portra400_01" spellcheck="false" />
                 </div>
                 <div class="field">
-                  <label>Output Format</label>
+                  <label data-i18n="lbl.output_format">Output Format</label>
                   <div class="segmented segmented-full" id="grp-setup-format" role="radiogroup" aria-label="Roll setup output format">
                     <button type="button" class="seg-btn" data-setup-format="Jpeg" aria-checked="true">JPEG</button>
                     <button type="button" class="seg-btn" data-setup-format="Tiff16" aria-checked="false">TIFF 16</button>
@@ -737,33 +743,33 @@
 
               <div class="setup-grid-2">
                 <div class="field">
-                  <label>IR Dust &amp; Scratch Removal</label>
+                  <label data-i18n="lbl.ir">IR Dust &amp; Scratch Removal</label>
                   <div class="segmented segmented-full" id="grp-setup-ir" role="radiogroup" aria-label="IR dust removal">
-                    <button type="button" class="seg-btn" data-setup-ir="off" aria-checked="false">Off</button>
-                    <button type="button" class="seg-btn" data-setup-ir="low" aria-checked="false">Low</button>
-                    <button type="button" class="seg-btn" data-setup-ir="normal" aria-checked="true">Normal</button>
-                    <button type="button" class="seg-btn" data-setup-ir="high" aria-checked="false">High</button>
+                    <button type="button" class="seg-btn" data-setup-ir="off" aria-checked="false" data-i18n="ir.off">Off</button>
+                    <button type="button" class="seg-btn" data-setup-ir="low" aria-checked="false" data-i18n="ir.low">Low</button>
+                    <button type="button" class="seg-btn" data-setup-ir="normal" aria-checked="true" data-i18n="ir.normal">Normal</button>
+                    <button type="button" class="seg-btn" data-setup-ir="high" aria-checked="false" data-i18n="ir.high">High</button>
                   </div>
                 </div>
                 <div class="field">
                   <label class="toggle-row compact" style="margin-top:8px;">
                     <span class="toggle-copy">
-                      <strong>Auto LED Exposure</strong>
+                      <strong data-i18n="lbl.auto_exp_short">Auto LED Exposure</strong>
                       <small>FineKoryo + PreFine LUT</small>
                     </span>
                     <input type="checkbox" id="chk-setup-auto-exp" class="switch" checked />
                   </label>
                   <label class="toggle-row compact" style="margin-top:6px;">
                     <span class="toggle-copy">
-                      <strong>Eject film when done</strong>
-                      <small>Sends FILMEJECT after F01</small>
+                      <strong data-i18n="lbl.eject_done">Eject film when done</strong>
+                      <small data-i18n="lbl.eject_done_sub">Sends FILMEJECT after F01</small>
                     </span>
                     <input type="checkbox" id="chk-setup-eject" class="switch" checked />
                   </label>
                   <label class="toggle-row compact" style="margin-top:6px;">
                     <span class="toggle-copy">
-                      <strong>Manual 1st-frame align</strong>
-                      <small>Live gate + arrow keys (auto on F01 miss)</small>
+                      <strong data-i18n="lbl.manual_align">Manual 1st-frame align</strong>
+                      <small data-i18n="lbl.manual_align_short_sub">Live gate + arrow keys (auto on F01 miss)</small>
                     </span>
                     <input type="checkbox" id="chk-setup-manual-align" class="switch" />
                   </label>
@@ -771,10 +777,10 @@
               </div>
 
               <div class="field">
-                <label for="inp-setup-outdir">Save Destination Folder</label>
+                <label for="inp-setup-outdir" data-i18n="lbl.save_dir">Save Destination Folder</label>
                 <div class="path-row">
                   <input type="text" id="inp-setup-outdir" class="mono" spellcheck="false" />
-                  <button type="button" id="btn-setup-browse" class="btn btn-subtle btn-sm">Browse…</button>
+                  <button type="button" id="btn-setup-browse" class="btn btn-subtle btn-sm" data-i18n="btn.browse_dots">Browse…</button>
                 </div>
                 <div id="lbl-setup-preview" class="field-hint mono"></div>
               </div>
@@ -782,18 +788,18 @@
               <div id="setup-film-bar" class="setup-film-bar">
                 <div class="setup-film-bar-left">
                   <span id="setup-film-led" class="led led-off"></span>
-                  <span id="setup-film-text">Waiting for film — insert a film strip into the carrier to enable scanning (no timeout).</span>
+                  <span id="setup-film-text" data-i18n="stage2.film_waiting">Waiting for film — insert a film strip into the carrier to enable scanning (no timeout).</span>
                 </div>
                 <div class="toolbar-group">
-                  <button type="button" id="btn-mock-insert-film" class="btn btn-subtle btn-xs hidden" title="Simulate inserting a 135 film strip in Mock mode">Simulate Insert Film</button>
-                  <button type="button" id="btn-countdown-pause" class="btn btn-subtle btn-xs hidden" title="Pause or resume the 10-second auto-start countdown">Pause</button>
+                  <button type="button" id="btn-mock-insert-film" class="btn btn-subtle btn-xs hidden debug-only" data-i18n="stage2.btn_sim_insert" title="Simulate inserting a 135 film strip in Mock mode">Simulate Insert Film</button>
+                  <button type="button" id="btn-countdown-pause" class="btn btn-subtle btn-xs hidden" data-i18n="stage2.btn_pause" title="Pause or resume the 10-second auto-start countdown">Pause</button>
                 </div>
               </div>
 
               <div class="workflow-actions">
                 <button type="button" id="btn-setup-start" class="btn btn-primary btn-cta" style="flex:1;" disabled>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-                  <span id="btn-setup-start-label">Insert Film Strip to Scan</span>
+                  <span id="btn-setup-start-label" data-i18n="stage2.btn_insert_to_scan">Insert Film Strip to Scan</span>
                 </button>
               </div>
             </div>
@@ -804,14 +810,14 @@
                 <div class="insert-beacon-ring"></div>
                 <div class="insert-beacon-core"></div>
               </div>
-              <span class="workflow-eyebrow" id="insert-eyebrow">CARRIER READY • GREEN LIGHT</span>
-              <h2 id="insert-title">Insert Film Now</h2>
-              <p id="insert-prompt-text" class="insert-lead">
+              <span class="workflow-eyebrow" id="insert-eyebrow" data-i18n="insert.eyebrow">CARRIER READY • GREEN LIGHT</span>
+              <h2 id="insert-title" data-i18n="insert.title">Insert Film Now</h2>
+              <p id="insert-prompt-text" class="insert-lead" data-i18n="insert.lead">
                 Insert the film strip into the carrier. Low-resolution intake prescan will begin automatically as soon as film is detected.
               </p>
               <div id="insert-summary-pills" class="insert-summary-pills"></div>
               <div class="workflow-actions" style="justify-content:center;">
-                <button type="button" id="btn-insert-cancel" class="btn btn-danger btn-sm">Cancel Roll</button>
+                <button type="button" id="btn-insert-cancel" class="btn btn-danger btn-sm" data-i18n="insert.cancel">Cancel Roll</button>
               </div>
             </div>
 
@@ -819,10 +825,10 @@
             <div id="align-frame-card" class="workflow-card align-card hidden">
               <div class="workflow-head">
                 <div>
-                  <span class="workflow-eyebrow" id="align-eyebrow">FIRST-FRAME ALIGNMENT • LIVE GATE (0xb440)</span>
-                  <h2>Find &amp; Align Frame 1</h2>
+                  <span class="workflow-eyebrow" id="align-eyebrow" data-i18n="align.eyebrow">FIRST-FRAME ALIGNMENT • LIVE GATE (0xb440)</span>
+                  <h2 data-i18n="align.title">Find &amp; Align Frame 1</h2>
                 </div>
-                <span id="align-status-pill" class="pill pill-warn">Manual Position</span>
+                <span id="align-status-pill" class="pill pill-warn" data-i18n="align.pill">Manual Position</span>
               </div>
 
               <p id="align-prompt-text" class="align-lead">
@@ -874,10 +880,10 @@
               <div id="split-handle" class="split-handle hidden" role="slider" aria-label="Before and after split position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
                 <div class="split-line"></div>
                 <div class="split-knob" aria-hidden="true">↔</div>
-                <span class="split-tag split-tag-left">BEFORE</span>
-                <span class="split-tag split-tag-right">AFTER</span>
+                <span class="split-tag split-tag-left" data-i18n="loupe.before">BEFORE</span>
+                <span class="split-tag split-tag-right" data-i18n="loupe.after">AFTER</span>
               </div>
-              <div id="before-badge" class="hud-pill hud-top-left hidden">BEFORE (NEUTRAL)</div>
+              <div id="before-badge" class="hud-pill hud-top-left hidden" data-i18n="loupe.before_neutral">BEFORE (NEUTRAL)</div>
               <div id="loupe-status-pill" class="hud-pill hud-top-right"></div>
               <div id="loupe-meta-pill" class="hud-pill hud-bottom-left mono"></div>
             </div>
@@ -886,11 +892,11 @@
           <!-- Frontier 6-Up Light Table View -->
           <div id="contact-view" class="contact-view hidden">
             <div class="contact-bar">
-              <span id="contact-range" class="mono muted">Light Table</span>
+              <span id="contact-range" class="mono muted" data-i18n="contact.title">Light Table</span>
               <div class="contact-pager">
-                <button type="button" id="btn-page-prev" class="btn btn-subtle btn-sm">‹ Prev 6</button>
+                <button type="button" id="btn-page-prev" class="btn btn-subtle btn-sm" data-i18n="contact.prev">‹ Prev 6</button>
                 <span id="contact-page-label" class="mono muted">1 / 1</span>
-                <button type="button" id="btn-page-next" class="btn btn-subtle btn-sm">Next 6 ›</button>
+                <button type="button" id="btn-page-next" class="btn btn-subtle btn-sm" data-i18n="contact.next">Next 6 ›</button>
               </div>
             </div>
             <div id="contact-grid" class="contact-grid"></div>
@@ -901,11 +907,11 @@
         <div class="filmstrip-dock" id="filmstrip-dock">
           <div class="filmstrip-head">
             <div class="filmstrip-head-left">
-              <span class="filmstrip-title">FILMSTRIP</span>
-              <span id="filmstrip-order" class="mono muted">Scan order: reverse (highest frame first)</span>
+              <span class="filmstrip-title" data-i18n="filmstrip.title">FILMSTRIP</span>
+              <span id="filmstrip-order" class="mono muted" data-i18n="filmstrip.order">Scan order: reverse (highest frame first)</span>
             </div>
             <div class="filmstrip-head-right">
-              <span id="filmstrip-counts" class="mono muted">No roll active</span>
+              <span id="filmstrip-counts" class="mono muted" data-i18n="filmstrip.none">No roll active</span>
               <div class="mini-progress" aria-label="Fine scan progress">
                 <div id="mini-progress-bar" class="mini-progress-bar" style="width: 0%"></div>
               </div>
@@ -921,23 +927,23 @@
           <!-- Selected Frame Header -->
           <div class="inspector-head">
             <div class="frame-title-block">
-              <span class="frame-eyebrow">SELECTED FRAME</span>
+              <span class="frame-eyebrow" data-i18n="insp.selected">SELECTED FRAME</span>
               <div class="frame-num-row">
                 <span id="insp-frame-num" class="frame-num mono">—</span>
                 <span id="insp-frame-of" class="frame-of mono muted"></span>
               </div>
             </div>
-            <span id="insp-frame-state" class="pill pill-muted">Idle</span>
+            <span id="insp-frame-state" class="pill pill-muted" data-i18n="insp.idle">Idle</span>
           </div>
 
-          <div id="insp-lock-notice" class="lock-notice hidden">
+          <div id="insp-lock-notice" class="lock-notice hidden" data-i18n="insp.locked">
             Confirmed &amp; locked for fine scan. Select an unconfirmed frame to adjust.
           </div>
 
           <!-- Live RGB + Luminance Histogram -->
           <section class="hist-card">
             <div class="hist-head">
-              <span class="section-title-inline">RGB Density Histogram</span>
+              <span class="section-title-inline" data-i18n="insp.hist">RGB Density Histogram</span>
               <div class="clip-pills mono">
                 <span id="clip-shadow-pill" class="clip-pill" title="Pixels clipped at shadow black (0)">S 0.0%</span>
                 <span id="clip-highlight-pill" class="clip-pill" title="Pixels clipped at highlight white (255)">H 0.0%</span>
@@ -949,8 +955,8 @@
           <!-- Optical C/M/Y/D Bipolar Grading Sliders -->
           <section class="grading-card" id="grading-card">
             <div class="section-title">
-              <span>Frontier DCMY Balance</span>
-              <button type="button" id="btn-reset-frame" class="link-btn" title="Reset frame C/M/Y/D to 0 (R)">Reset (R)</button>
+              <span data-i18n="insp.dcmy">Frontier DCMY Balance</span>
+              <button type="button" id="btn-reset-frame" class="link-btn" data-i18n="insp.reset_r" title="Reset frame C/M/Y/D to 0 (R)">Reset (R)</button>
             </div>
 
             <div class="cmyd-rows" id="cmyd-rows">
@@ -1017,10 +1023,10 @@
 
             <!-- Copy / Paste / Hold / Sync Batch Actions -->
             <div class="batch-strip">
-              <button type="button" id="btn-copy-adj" class="btn btn-subtle btn-xs" title="Copy frame grade (Ctrl/Cmd+C)">Copy</button>
-              <button type="button" id="btn-paste-adj" class="btn btn-subtle btn-xs" disabled title="Paste copied grade (Ctrl/Cmd+V)">Paste</button>
-              <button type="button" id="btn-hold-grade" class="btn btn-subtle btn-xs" title="Frontier Hold: carry this frame's grade onto the next frame on Confirm">Hold</button>
-              <button type="button" id="btn-apply-remaining" class="btn btn-subtle btn-xs" title="Apply this frame's full grade to all unconfirmed frames">Apply Rest</button>
+              <button type="button" id="btn-copy-adj" class="btn btn-subtle btn-xs" data-i18n="insp.copy" title="Copy frame grade (Ctrl/Cmd+C)">Copy</button>
+              <button type="button" id="btn-paste-adj" class="btn btn-subtle btn-xs" disabled data-i18n="insp.paste" title="Paste copied grade (Ctrl/Cmd+V)">Paste</button>
+              <button type="button" id="btn-hold-grade" class="btn btn-subtle btn-xs" data-i18n="insp.hold" title="Frontier Hold: carry this frame's grade onto the next frame on Confirm">Hold</button>
+              <button type="button" id="btn-apply-remaining" class="btn btn-subtle btn-xs" data-i18n="insp.apply_rest" title="Apply this frame's full grade to all unconfirmed frames">Apply Rest</button>
             </div>
             <div id="clipboard-hint" class="clipboard-hint mono hidden"></div>
           </section>
@@ -1028,29 +1034,29 @@
           <!-- Frontier Image Intelligence: Scene Light-Weighting, Tone, Hyper-Tone, Sharpness, Saturation, Orientation -->
           <section class="frontier-card" id="frontier-card">
             <div class="section-title">
-              <span>Frontier Look &amp; Tone</span>
+              <span data-i18n="insp.look_tone">Frontier Look &amp; Tone</span>
               <span class="fr-head-actions">
-                <button type="button" id="btn-apply-look-after" class="link-btn" title="Apply Contrast, Saturation, Effects &amp; Fuji Green to all unconfirmed frames after this frame (keeps individual DCMY &amp; rotation)">Apply to After</button>
-                <button type="button" id="btn-reset-frontier" class="link-btn" title="Reset Frontier look &amp; tone controls to Standard">Reset</button>
+                <button type="button" id="btn-apply-look-after" class="link-btn" data-i18n="insp.apply_after" title="Apply Contrast, Saturation, Effects &amp; Fuji Green to all unconfirmed frames after this frame (keeps individual DCMY &amp; rotation)">Apply to After</button>
+                <button type="button" id="btn-reset-frontier" class="link-btn" data-i18n="insp.reset" title="Reset Frontier look &amp; tone controls to Standard">Reset</button>
               </span>
             </div>
 
             <div class="field">
               <div class="field-head">
-                <label>Scene Light-Weighting</label>
+                <label data-i18n="insp.scene">Scene Light-Weighting</label>
                 <span class="mono muted" id="lbl-fr-scene">normal</span>
               </div>
               <div class="segmented segmented-full" id="grp-fr-scene" role="radiogroup" aria-label="Scene light weighting">
-                <button type="button" class="seg-btn" data-fr-scene="normal" aria-checked="true">Normal</button>
-                <button type="button" class="seg-btn" data-fr-scene="cloudy" aria-checked="false">Cloudy</button>
-                <button type="button" class="seg-btn" data-fr-scene="backlight" aria-checked="false">Back-lt</button>
-                <button type="button" class="seg-btn" data-fr-scene="strobe" aria-checked="false">Strobe</button>
+                <button type="button" class="seg-btn" data-fr-scene="normal" aria-checked="true" data-i18n="scene.normal">Normal</button>
+                <button type="button" class="seg-btn" data-fr-scene="cloudy" aria-checked="false" data-i18n="scene.cloudy">Cloudy</button>
+                <button type="button" class="seg-btn" data-fr-scene="backlight" aria-checked="false" data-i18n="scene.backlight">Back-lt</button>
+                <button type="button" class="seg-btn" data-fr-scene="strobe" aria-checked="false" data-i18n="scene.strobe">Strobe</button>
               </div>
             </div>
 
             <div class="fr-grid-2">
               <div class="field">
-                <label for="sel-fr-tone">Tone Curve</label>
+                <label for="sel-fr-tone" data-i18n="insp.tone">Tone Curve</label>
                 <select id="sel-fr-tone">
                   <option value="standard">Standard</option>
                   <option value="all-soft">All Soft</option>
@@ -1065,7 +1071,7 @@
                 </select>
               </div>
               <div class="field">
-                <label for="sel-fr-channel">Film Channel</label>
+                <label for="sel-fr-channel" data-i18n="insp.channel">Film Channel</label>
                 <select id="sel-fr-channel">
                   <option value="fuji">Fuji (Frontier)</option>
                   <option value="kodak">Kodak (Warm)</option>
@@ -1078,7 +1084,7 @@
 
             <div class="fr-slider-row">
               <div class="field-head">
-                <label for="rng-fr-hi">Highlight Contrast</label>
+                <label for="rng-fr-hi" data-i18n="insp.hi_contrast">Highlight Contrast</label>
                 <span id="lbl-fr-hi" class="mono muted">0</span>
               </div>
               <input type="range" id="rng-fr-hi" min="-10" max="10" step="1" value="0" />
@@ -1086,7 +1092,7 @@
 
             <div class="fr-slider-row">
               <div class="field-head">
-                <label for="rng-fr-sh">Shadow Contrast</label>
+                <label for="rng-fr-sh" data-i18n="insp.sh_contrast">Shadow Contrast</label>
                 <span id="lbl-fr-sh" class="mono muted">0</span>
               </div>
               <input type="range" id="rng-fr-sh" min="-10" max="10" step="1" value="0" />
@@ -1094,7 +1100,7 @@
 
             <div class="fr-slider-row">
               <div class="field-head">
-                <label for="rng-fr-sat">Saturation (Vivid)</label>
+                <label for="rng-fr-sat" data-i18n="insp.saturation">Saturation (Vivid)</label>
                 <span id="lbl-fr-sat" class="mono muted">0</span>
               </div>
               <input type="range" id="rng-fr-sat" min="-9" max="9" step="1" value="0" />
@@ -1102,7 +1108,7 @@
 
             <div class="fr-slider-row">
               <div class="field-head">
-                <label for="rng-fr-sharp">Hyper-Sharpness</label>
+                <label for="rng-fr-sharp" data-i18n="insp.sharpness">Hyper-Sharpness</label>
                 <span id="lbl-fr-sharp" class="mono muted">Normal (0)</span>
               </div>
               <input type="range" id="rng-fr-sharp" min="-3" max="3" step="1" value="0" />
@@ -1110,7 +1116,7 @@
 
             <div class="fr-grid-2">
               <div class="field">
-                <label for="sel-fr-ht">Hyper-Tone</label>
+                <label for="sel-fr-ht" data-i18n="insp.hypertone">Hyper-Tone</label>
                 <select id="sel-fr-ht">
                   <option value="auto">Auto</option>
                   <option value="off">Off</option>
@@ -1120,7 +1126,7 @@
                 </select>
               </div>
               <div class="field">
-                <label for="sel-fr-mono">Monotone</label>
+                <label for="sel-fr-mono" data-i18n="insp.monotone">Monotone</label>
                 <select id="sel-fr-mono">
                   <option value="off">Color (Off)</option>
                   <option value="bw">B&amp;W</option>
@@ -1133,20 +1139,20 @@
             <div class="fr-toggles-row">
               <label class="fr-chip-toggle">
                 <input type="checkbox" id="chk-fr-awb-high" />
-                <span>High AWB</span>
+                <span data-i18n="insp.high_awb">High AWB</span>
               </label>
               <label class="fr-chip-toggle">
                 <input type="checkbox" id="chk-fr-skin" checked />
-                <span>Skin Weight</span>
+                <span data-i18n="insp.skin_weight">Skin Weight</span>
               </label>
               <label class="fr-chip-toggle" title="Optional Frontier SP500 green-cyan shadow &amp; warm yellow highlight tint (~0.4 clicks)">
                 <input type="checkbox" id="chk-fr-green" checked />
-                <span>Fuji Green</span>
+                <span data-i18n="insp.fuji_green">Fuji Green</span>
               </label>
             </div>
 
             <div class="fr-rot-row">
-              <span class="fr-rot-label">Orientation <span id="lbl-fr-rot" class="mono muted">0°</span></span>
+              <span class="fr-rot-label"><span data-i18n="insp.orientation">Orientation</span> <span id="lbl-fr-rot" class="mono muted">0°</span></span>
               <div class="fr-rot-btns">
                 <button type="button" id="btn-fr-rot-ccw" class="btn btn-subtle btn-xs" title="Rotate 90° CCW (Shift+F2)">↺ 90°</button>
                 <button type="button" id="btn-fr-rot-cw" class="btn btn-subtle btn-xs" title="Rotate 90° CW (F2)">↻ F2</button>
@@ -1159,7 +1165,7 @@
           <!-- Interactive Tactile Frontier Keypad (keyctrltbl.csv) -->
           <section class="keypad-card" id="keypad-card">
             <div class="section-title">
-              <span>Frontier Keypad</span>
+              <span data-i18n="insp.keypad">Frontier Keypad</span>
               <span class="muted mono" style="font-size: 10px;">keyctrltbl.csv</span>
             </div>
             <div class="keypad-grid">
@@ -1178,17 +1184,17 @@
 
             <div class="confirm-pass-row">
               <button type="button" id="btn-pass-frame" class="btn btn-subtle btn-pass" disabled title="PASS (skip) this frame without fine-scanning or exporting (Space)">
-                <span>PASS</span>
+                <span data-i18n="insp.pass">PASS</span>
                 <kbd>Spc</kbd>
               </button>
               <button type="button" id="btn-confirm-frame" class="btn btn-primary btn-confirm" disabled title="Confirm frame &amp; advance to next (Enter)">
-                <span>Confirm</span>
+                <span data-i18n="insp.confirm">Confirm</span>
                 <kbd>Enter</kbd>
               </button>
             </div>
           </section>
 
-          <p class="inspector-footnote">
+          <p class="inspector-footnote" data-i18n="insp.footnote">
             Host-side DCMY correction (+0.036 D/CMY, +0.068 D/D). Raw 16-bit TIFF stays unmodified.
           </p>
         </div>
@@ -1200,20 +1206,24 @@
       <div class="drawer-bar" id="drawer-bar">
         <div class="drawer-status">
           <span id="status-led" class="led led-info"></span>
-          <span id="status-text" class="status-text">Ready to connect</span>
+          <span id="status-text" class="status-text" data-i18n="status.ready_connect">Ready to connect</span>
         </div>
         <div class="drawer-tabs" role="tablist">
           <button type="button" class="drawer-tab" role="tab" data-tab="log" aria-selected="true">
-            Capture Log <span id="tab-log-count" class="tab-count mono">0</span>
+            <span id="tab-log-label" data-i18n="drawer.log">Logs</span> <span id="tab-log-count" class="tab-count mono">0</span>
           </button>
-          <button type="button" class="drawer-tab" role="tab" data-tab="hardware" aria-selected="false">
+          <button type="button" class="drawer-tab" role="tab" data-tab="hardware" aria-selected="false" data-i18n="drawer.hardware">
             Hardware &amp; Unit ID
           </button>
           <button type="button" class="drawer-tab" role="tab" data-tab="outputs" aria-selected="false">
-            Saved Files <span id="tab-out-count" class="tab-count mono">0</span>
+            <span data-i18n="drawer.outputs">Saved Files</span> <span id="tab-out-count" class="tab-count mono">0</span>
           </button>
           <button type="button" id="btn-drawer-chevron" class="icon-btn" title="Expand or collapse drawer" aria-label="Expand or collapse drawer">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
+          <button type="button" id="btn-debug-mode" class="btn-debug-toggle" aria-pressed="false" data-i18n-title="btn.debug.title" title="Toggle Debug Mode (USB packet logs, Mock simulator, JSON sidecars, refined init stages)">
+            <span class="debug-dot" aria-hidden="true"></span>
+            <span data-i18n="btn.debug">Debug</span>
           </button>
         </div>
       </div>
@@ -1223,14 +1233,14 @@
         <div class="drawer-pane active" data-pane="log">
           <div class="drawer-toolbar">
             <div class="segmented segmented-sm" id="grp-log-filter">
-              <button type="button" class="seg-btn" data-filter="all" aria-checked="true">All</button>
-              <button type="button" class="seg-btn" data-filter="notes" aria-checked="false">Notes &amp; Errors</button>
-              <button type="button" class="seg-btn" data-filter="decode" aria-checked="false">Decoded EDB</button>
-              <button type="button" class="seg-btn" data-filter="hex" aria-checked="false">Raw USB</button>
+              <button type="button" class="seg-btn" data-filter="all" aria-checked="true" data-i18n="log.all">All</button>
+              <button type="button" class="seg-btn" data-filter="notes" aria-checked="false" data-i18n="log.notes">Notes &amp; Errors</button>
+              <button type="button" class="seg-btn debug-only" data-filter="decode" aria-checked="false" data-i18n="log.decode">Decoded EDB</button>
+              <button type="button" class="seg-btn debug-only" data-filter="hex" aria-checked="false" data-i18n="log.raw">Raw USB</button>
             </div>
-            <input type="search" id="inp-log-search" class="log-search" placeholder="Filter log…" />
+            <input type="search" id="inp-log-search" class="log-search" data-i18n-placeholder="log.search_ph" placeholder="Filter log…" />
             <span id="lbl-log-path" class="log-path mono muted"></span>
-            <button type="button" id="btn-open-log-dir" class="btn btn-subtle btn-xs">Open Log Dir</button>
+            <button type="button" id="btn-open-log-dir" class="btn btn-subtle btn-xs" data-i18n="log.open_dir">Open Log Dir</button>
           </div>
           <div id="log-stream" class="log-stream mono"></div>
         </div>
@@ -1238,9 +1248,9 @@
         <!-- Tab 2: Hardware & Unit ID -->
         <div class="drawer-pane" data-pane="hardware">
           <div class="hw-drawer-cols">
-            <div class="hw-col">
+            <div class="hw-col debug-only">
               <div class="hw-col-head">
-                <strong>Bring-Up Handshake (S3–S6)</strong>
+                <strong data-i18n="hw.handshake">Bring-Up Handshake (S3–S6)</strong>
                 <span id="hw-usb-speed" class="mono muted"></span>
               </div>
               <div id="handshake-list" class="handshake-list">
@@ -1249,7 +1259,7 @@
             </div>
             <div class="hw-col">
               <div class="hw-col-head">
-                <strong>Carrier &amp; Unit ID File (Luke_U_idfile.bin)</strong>
+                <strong data-i18n="hw.unit_id">Carrier &amp; Unit ID File (Luke_U_idfile.bin)</strong>
               </div>
               <div id="unit-id-body" class="unit-id-body">
                 <div class="empty-mini">Unit ID calibration uploads during INITIALIZE (0x3128).</div>
@@ -1261,8 +1271,8 @@
         <!-- Tab 3: Saved Outputs -->
         <div class="drawer-pane" data-pane="outputs">
           <div class="drawer-toolbar">
-            <span id="outputs-summary" class="muted">No files written yet.</span>
-            <button type="button" id="btn-outputs-open-dir" class="btn btn-subtle btn-xs">Open Output Folder</button>
+            <span id="outputs-summary" class="muted" data-i18n="outputs.none">No files written yet.</span>
+            <button type="button" id="btn-outputs-open-dir" class="btn btn-subtle btn-xs" data-i18n="outputs.open_dir">Open Output Folder</button>
           </div>
           <div id="outputs-list" class="outputs-list mono"></div>
         </div>
@@ -1273,7 +1283,7 @@
   <!-- Native Dialog: Keyboard Shortcuts -->
   <dialog id="shortcuts-dialog" class="modal-dialog" closedby="any">
     <div class="modal-head">
-      <h3>Frontier SP500 ANSI Keyboard</h3>
+      <h3 data-i18n="dlg.shortcuts_title">Frontier SP500 ANSI Keyboard</h3>
       <button type="button" id="btn-close-shortcuts" class="icon-btn" aria-label="Close">×</button>
     </div>
     <div class="shortcuts-grid">
@@ -1308,19 +1318,19 @@
   <!-- Native Dialog: Clean Exit / Scanner Power-Off -->
   <dialog id="exit-dialog" class="modal-dialog modal-dialog-sm" closedby="any">
     <div class="modal-head">
-      <h3>Exit SP500 Native</h3>
+      <h3 data-i18n="dlg.exit_title">Exit SP500 Native</h3>
       <button type="button" id="btn-close-exit" class="icon-btn" aria-label="Close">×</button>
     </div>
     <div class="modal-body">
-      <p id="exit-dialog-desc" class="modal-copy">
-        Power off the SP500 scan engine sensor &amp; LED lamp (<code>0xb389</code> → <code>0x3103</code>), release USB, and close the app.
+      <p id="exit-dialog-desc" class="modal-copy" data-i18n="dlg.exit_desc">
+        Power off the SP500 scan engine sensor &amp; LED lamp (0xb389 → 0x3103), release USB, and close the app.
       </p>
       <p id="exit-dialog-warn" class="modal-warn hidden"></p>
     </div>
     <div class="modal-actions">
-      <button type="button" id="btn-exit-cancel" class="btn btn-subtle">Cancel</button>
-      <button type="button" id="btn-exit-only" class="btn btn-subtle" title="Close the app without turning off the SP500 so you can reconnect and resume">Exit Only</button>
-      <button type="button" id="btn-exit-poweroff" class="btn btn-danger">Power Off Sensor &amp; Exit</button>
+      <button type="button" id="btn-exit-cancel" class="btn btn-subtle" data-i18n="dlg.exit_cancel">Cancel</button>
+      <button type="button" id="btn-exit-only" class="btn btn-subtle" data-i18n="dlg.exit_keep_on" title="Close the app without turning off the SP500 so you can reconnect and resume">Close App Only</button>
+      <button type="button" id="btn-exit-poweroff" class="btn btn-danger" data-i18n="dlg.exit_power_off">Power Off Sensor &amp; Exit</button>
     </div>
   </dialog>
 
