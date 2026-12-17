@@ -792,6 +792,8 @@ impl AppState {
                                 err.category,
                                 sp500_core::status::ErrorCategory::CarrierRemoved
                                     | sp500_core::status::ErrorCategory::CarrierSyncing
+                                    | sp500_core::status::ErrorCategory::CarrierCoverOrLock
+                                    | sp500_core::status::ErrorCategory::FilmJam
                             ));
                         }
                         if c.film_in_carrier() || (c.kind() == 1 && (c.w[4] >> 12) == 3) {
@@ -834,8 +836,11 @@ impl AppState {
                                 if info.category == sp500_core::status::ErrorCategory::CarrierSyncing {
                                     carrier_syncing = true;
                                 }
-                                if info.category != sp500_core::status::ErrorCategory::Info
-                                    && !active_errors.iter().any(|x| x.code == info.code)
+                                if !matches!(
+                                    info.category,
+                                    sp500_core::status::ErrorCategory::Info
+                                        | sp500_core::status::ErrorCategory::Protocol
+                                ) && !active_errors.iter().any(|x| x.code == info.code)
                                 {
                                     active_errors.push(info);
                                 }
@@ -2152,6 +2157,8 @@ impl AppState {
                 match r {
                     Ok(rd) => {
                         Self::apply_readiness(&mut g, &rd);
+                        g.active_errors.clear();
+                        g.carrier_link_error = false;
                         g.active_mask = mask;
                         g.cfg.mask = mask;
                         g.carrier_needs_reidentify = false;

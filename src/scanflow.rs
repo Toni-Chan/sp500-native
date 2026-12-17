@@ -1482,6 +1482,20 @@ impl<T: Transport> Scanner<T> {
         } else {
             self.c.log.note(format!("{} payload: all fields zero", ec::name(req)));
         }
+        // Discard any stale prescan replies/completions left in inbox from an earlier cancelled/interrupted roll
+        // (e.g. a trailing 0x710c status 1 after PRESCAN_CANCEL 0x310d must never abort the next roll!).
+        let mut stale = 0usize;
+        self.c.inbox.retain(|m| {
+            let drop_it = matches!(
+                m.ec,
+                0x710c | 0x7112 | ec::IND_PRESCAN_COMPLETION | ec::IND_FIRST_PRESCAN_COMPLETION | ec::IND_FIRST_BASEDENSITY
+            );
+            if drop_it { stale += 1; }
+            !drop_it
+        });
+        if stale > 0 {
+            self.c.log.note(format!("discarded {stale} stale prescan message(s) from inbox before {:#06x}", req));
+        }
         self.c.log.note(format!("{} {:#06x}: one request for the whole roll; the scanner advances the film itself and reports each frame", ec::name(req), req));
         self.c.send(ids::oid::GMB_MAIN, req, p)?;
         let mut out: Vec<(Edb, Block)> = vec![];
@@ -1496,6 +1510,23 @@ impl<T: Transport> Scanner<T> {
             match s.c.request_timeout(ids::oid::GMB_MAIN, cancel, cp, 10_000) {
                 Ok(r) => s.c.log.note(format!("{} reply status {}", ec::name(cancel), rd32(&r.payload, 4))),
                 Err(e2) => s.c.log.note(format!("{} failed: {e2:?}", ec::name(cancel))),
+            }
+            // Drain the trailing cancelled PRESCAN_EXECUTION_RES (0x710c status 1) so it cannot linger in inbox
+            // and falsely abort the next roll's prescan!
+            let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            let mut got_res = s.c.inbox.iter().any(|m| m.ec == resp_);
+            s.c.inbox.retain(|m| m.ec != resp_ && m.ec != ind);
+            while !got_res && std::time::Instant::now() < drain_until {
+                match s.c.recv_timeout(150) {
+                    Ok(m) if m.ec == resp_ => {
+                        s.c.log.note(format!("drained trailing cancelled {} status {}", ec::name(m.ec), rd32(&m.payload, 4)));
+                        got_res = true;
+                    }
+                    Ok(m) if m.ec == ind => {}
+                    Ok(m) => s.c.inbox.push_back(m),
+                    Err(Error::Timeout) => {}
+                    Err(_) => break,
+                }
             }
         };
         loop {
@@ -1549,7 +1580,8 @@ impl<T: Transport> Scanner<T> {
                 deadline = std::time::Instant::now() + per_frame;
                 if end { end_seen = true; }
                 if end_seen && reply_seen { break; }
-                if out.len() >= 60 { stop(self, "60 frames received without an end-of-film indication".into()); break; }
+                // 135 Half-Frame 36-exp rolls yield 72-76 frames; SP500 firmware table holds 98 slots (1..=96 safe cap).
+                if out.len() >= 96 { stop(self, "96 frames received without an end-of-film indication".into()); break; }
                 continue;
             }
             self.c.log.note(format!("during the whole-roll prescan: {}", crate::status::describe_ec(e.ec, &e.payload)
@@ -1654,7 +1686,10 @@ impl<T: Transport> Scanner<T> {
                     rd.carrier_syncing = false;
                     rd.active_errors.retain(|err| !matches!(
                         err.category,
-                        crate::status::ErrorCategory::CarrierRemoved | crate::status::ErrorCategory::CarrierSyncing
+                        crate::status::ErrorCategory::CarrierRemoved
+                            | crate::status::ErrorCategory::CarrierSyncing
+                            | crate::status::ErrorCategory::CarrierCoverOrLock
+                            | crate::status::ErrorCategory::FilmJam
                     ));
                 }
                 rd.notes.push(crate::status::ind_state(&e.payload).unwrap_or_default());
@@ -1675,8 +1710,10 @@ impl<T: Transport> Scanner<T> {
                             if info.category == crate::status::ErrorCategory::CarrierSyncing {
                                 rd.carrier_syncing = true;
                             }
-                            if info.category != crate::status::ErrorCategory::Info
-                                && !rd.active_errors.iter().any(|x| x.code == info.code)
+                            if !matches!(
+                                info.category,
+                                crate::status::ErrorCategory::Info | crate::status::ErrorCategory::Protocol
+                            ) && !rd.active_errors.iter().any(|x| x.code == info.code)
                             {
                                 rd.active_errors.push(info);
                             }

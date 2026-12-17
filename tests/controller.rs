@@ -474,6 +474,52 @@ fn error_scn_table_decodes_carrier_jam_mask_and_sync_codes() {
     assert_eq!(lookup_error(0x3205).unwrap().category, ErrorCategory::Memory);
 }
 
+#[test]
+fn protocol_0x3201_never_sticks_as_active_error_and_stale_710c_does_not_abort_next_roll() {
+    let mut m = MockScanner::app();
+    m.film_on_init = false;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 80 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized);
+
+    // Cold-boot RUNNINGLOG emits 0xb129 0x3201 (I-SP-3201); it is transient and must NOT appear in active_errors.
+    let rd = rep.readiness.expect("readiness");
+    assert!(
+        rd.active_errors.iter().all(|e| e.code != 0x3201),
+        "transient 0x3201 must not pollute active_errors: {:?}",
+        rd.active_errors
+    );
+    assert!(!rd.needs_carrier_recovery());
+
+    // Inject a stale cancelled 0x710c status=1 reply (as left behind after PRESCAN_CANCEL 0x310d) into inbox,
+    // then run a fresh roll: prescan_whole_roll must discard the stale 0x710c and prescan all frames cleanly.
+    let stale_payload = sp500_core::payload::Builder::new(0x3201, 0x3101).u32(1).pad_to(20).finish();
+    c.scanner.c.inbox.push_back(sp500_core::edb::Edb {
+        sid: 0x3201,
+        did: 0x3101,
+        ec: 0x710c,
+        payload: stale_payload,
+    });
+
+    let mut cf = cfg();
+    cf.frames = 3;
+    c.configure(&cf).unwrap();
+    c.scanner.c.link.t.film_insert_after_prompt = Some(std::time::Duration::from_millis(40));
+    c.await_film_insert(2000, &mut |_| {}).unwrap();
+    let sh = sp500_core::scanflow::new_pipeline(3);
+    let mut prescanned = 0usize;
+    c.intake_prescan(&cf, &sh, &mut |e| {
+        if matches!(e, sp500_core::scanflow::Event::Prescan { .. }) {
+            prescanned += 1;
+        }
+    })
+    .expect("stale 0x710c in inbox must be discarded and next roll must prescan cleanly");
+    assert_eq!(prescanned, 3);
+}
+
 
 
 
