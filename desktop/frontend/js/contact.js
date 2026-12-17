@@ -55,12 +55,13 @@ export function renderContactSheet({
 
     const media = document.createElement("div");
     media.className = "contact-tile-media";
-    const cached = thumbCache.get(f.frame)?.data;
-    if (cached) {
+    const entry = thumbCache.get(f.frame);
+    const srcCanvas = entry?.contactCanvas || entry?.thumbCanvas;
+    if (srcCanvas) {
       const c = document.createElement("canvas");
-      c.width = cached.width;
-      c.height = cached.height;
-      c.getContext("2d").putImageData(cached.imageData, 0, 0);
+      c.width = srcCanvas.width;
+      c.height = srcCanvas.height;
+      c.getContext("2d").drawImage(srcCanvas, 0, 0);
       media.appendChild(c);
     } else {
       const ph = document.createElement("span");

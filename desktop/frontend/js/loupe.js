@@ -53,6 +53,10 @@ export class LoupeController {
     this.graded = null;
     this.neutral = null;
     this.frameMeta = null;
+    this._gradedCanvas = null;
+    this._gradedKey = null;
+    this._neutralCanvas = null;
+    this._neutralKey = null;
 
     this.zoom = "fit"; // "fit" | 1 | 2
     this.rotation = 0; // 0 | 90 | 180 | 270
@@ -135,6 +139,10 @@ export class LoupeController {
     this.graded = graded;
     this.neutral = neutral;
     this.frameMeta = frameMeta;
+    this._gradedCanvas = null;
+    this._gradedKey = null;
+    this._neutralCanvas = null;
+    this._neutralKey = null;
     this.render();
   }
 
@@ -177,11 +185,13 @@ export class LoupeController {
     }
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvasEl.style.width = `${drawW}px`;
-    this.canvasEl.style.height = `${drawH}px`;
+    const targetW = Math.max(1, Math.round(drawW * dpr));
+    const targetH = Math.max(1, Math.round(drawH * dpr));
+    if (this.canvasEl.style.width !== `${drawW}px`) this.canvasEl.style.width = `${drawW}px`;
+    if (this.canvasEl.style.height !== `${drawH}px`) this.canvasEl.style.height = `${drawH}px`;
     this.canvasEl.style.transform = this.zoom === "fit" ? "" : `translate(${this.panX}px, ${this.panY}px)`;
-    this.canvasEl.width = Math.max(1, Math.round(drawW * dpr));
-    this.canvasEl.height = Math.max(1, Math.round(drawH * dpr));
+    if (this.canvasEl.width !== targetW) this.canvasEl.width = targetW;
+    if (this.canvasEl.height !== targetH) this.canvasEl.height = targetH;
 
     const ctx = this.canvasEl.getContext("2d");
     ctx.save();
@@ -189,10 +199,28 @@ export class LoupeController {
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
 
-    const gradedData = this.showClipping
-      ? applyClippingOverlay(this.graded.imageData)
-      : this.graded.imageData;
-    const gradedCanvas = makeOffscreen(gradedData);
+    const getGradedCanvas = () => {
+      const k = `${this.showClipping ? 1 : 0}`;
+      if (!this._gradedCanvas || this._gradedKey !== k) {
+        const gradedData = this.showClipping
+          ? applyClippingOverlay(this.graded.imageData)
+          : this.graded.imageData;
+        this._gradedCanvas = makeOffscreen(gradedData);
+        this._gradedKey = k;
+      }
+      return this._gradedCanvas;
+    };
+    const getNeutralCanvas = () => {
+      const k = `${this.showClipping ? 1 : 0}`;
+      if (!this._neutralCanvas || this._neutralKey !== k) {
+        const neutralData = this.showClipping
+          ? applyClippingOverlay(this.neutral.imageData)
+          : this.neutral.imageData;
+        this._neutralCanvas = makeOffscreen(neutralData);
+        this._neutralKey = k;
+      }
+      return this._neutralCanvas;
+    };
 
     const drawRotated = (imgCanvas) => {
       ctx.save();
@@ -205,10 +233,8 @@ export class LoupeController {
     };
 
     if (this.splitMode && this.neutral) {
-      const neutralData = this.showClipping
-        ? applyClippingOverlay(this.neutral.imageData)
-        : this.neutral.imageData;
-      const neutralCanvas = makeOffscreen(neutralData);
+      const neutralCanvas = getNeutralCanvas();
+      const gradedCanvas = getGradedCanvas();
       const splitX = Math.round(drawW * this.splitPos);
 
       // Left = Before (Neutral)
@@ -238,12 +264,9 @@ export class LoupeController {
     } else {
       this.splitHandleEl.classList.add("hidden");
       if (this.showBefore && this.neutral) {
-        const neutralData = this.showClipping
-          ? applyClippingOverlay(this.neutral.imageData)
-          : this.neutral.imageData;
-        drawRotated(makeOffscreen(neutralData));
+        drawRotated(getNeutralCanvas());
       } else {
-        drawRotated(gradedCanvas);
+        drawRotated(getGradedCanvas());
       }
     }
     ctx.restore();

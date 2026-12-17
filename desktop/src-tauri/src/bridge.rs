@@ -367,6 +367,8 @@ pub struct AppState {
     pub film_confirm: Arc<sp500_core::controller::FilmConfirm>,
     /// 0.3.3: interactive manual first-frame positioning channel (`0xb440` + live `RTSCAN`).
     pub frame_align: scanflow::FrameAlignShared,
+    /// 0.3.9: ensures at most one lightweight read-only idle film-detection poller runs.
+    pub idle_monitor_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn log_dir() -> PathBuf {
@@ -564,6 +566,7 @@ impl AppState {
             inner: Arc::new(Mutex::new(inner)),
             film_confirm: Arc::new(Default::default()),
             frame_align: scanflow::new_frame_align(),
+            idle_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -718,7 +721,8 @@ impl AppState {
 
     pub fn extract_telemetry_from_scanner(inner: &mut BridgeInner, s: &Scanner<Link>) {
         inner.stage = s.c.evidence().stage();
-        // Inspect state_history for latest carrier block, link errors, and film indications
+        // Inspect state_history in chronological order for carrier block, link errors, and live film presence
+        let mut live_film: Option<String> = None;
         for e in &s.c.state_history {
             match e.ec {
                 ec::IND_STATE if e.payload.len() >= 0x44 => {
@@ -728,6 +732,14 @@ impl AppState {
                         }
                         if c.ready() {
                             inner.carrier_link_error = false;
+                        }
+                        if c.film_in_carrier() || (c.kind() == 1 && (c.w[4] >> 12) == 3) {
+                            live_film = Some(format!(
+                                "Film in carrier (status {})",
+                                c.film_status()
+                            ));
+                        } else {
+                            live_film = None;
                         }
                         inner.carrier = Some(c.into());
                     }
@@ -749,7 +761,7 @@ impl AppState {
                     }
                 }
                 ec::IND_FILM_135 | ec::IND_FILM_240 => {
-                    inner.film_detected = Some(ec::name(e.ec).to_string());
+                    live_film = Some(ec::name(e.ec).to_string());
                 }
                 ec::IND_MSG_DISPLAY => {
                     if let Some(m) = MsgDisplay::decode(&e.payload) {
@@ -761,12 +773,90 @@ impl AppState {
                 _ => {}
             }
         }
+        inner.film_detected = live_film;
         // Inspect uploaded unit ID file (Luke_U_idfile.bin) if present
         for u in &s.c.uploads {
             if let Ok(id) = IdFile::decode(&u.bytes) {
                 inner.unit_id = Some(UnitIdDto::from(&id));
             }
         }
+    }
+
+    /// Lightweight read-only background poller that watches for film insertion/removal while
+    /// connected, initialized, and idle on Stage 2 (Roll Setup). Sends zero commands to the SP500.
+    pub fn ensure_idle_film_monitor(&self, app: AppHandle) {
+        if self
+            .idle_monitor_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let dev = self.dev.clone();
+        let inner = self.inner.clone();
+        let state_ref = Self {
+            dev: dev.clone(),
+            log: self.log.clone(),
+            inner: inner.clone(),
+            film_confirm: self.film_confirm.clone(),
+            frame_align: self.frame_align.clone(),
+            idle_monitor_started: self.idle_monitor_started.clone(),
+        };
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let should_poll = {
+                let g = inner.lock().unwrap();
+                g.connected
+                    && g.initialized
+                    && !g.busy
+                    && !matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
+            };
+            if !should_poll {
+                continue;
+            }
+            let Ok(mut guard) = dev.try_lock() else {
+                continue;
+            };
+            let Some(s) = guard.as_mut() else {
+                continue;
+            };
+            let (film, rd) = s.poll_idle_film(160);
+            let mut changed = false;
+            {
+                let mut g = inner.lock().unwrap();
+                if g.busy || !g.connected || !g.initialized {
+                    continue;
+                }
+                let prev_film = g.film_detected.clone();
+                let prev_err = g.carrier_link_error;
+                if let Some(ref r) = rd {
+                    if let Some(c) = r.carrier {
+                        let next_c: CarrierDto = c.into();
+                        if g.carrier.as_ref().map(|x| x.describe.as_str())
+                            != Some(next_c.describe.as_str())
+                        {
+                            g.carrier = Some(next_c);
+                            changed = true;
+                        }
+                    }
+                    g.carrier_link_error = r.carrier_link_error;
+                }
+                g.film_detected = film.clone();
+                if g.film_detected != prev_film || g.carrier_link_error != prev_err {
+                    changed = true;
+                    if prev_film.is_none() && g.film_detected.is_some() && g.roll_stage == RollStageDto::Idle {
+                        g.status = "Film inserted — starting scan automatically in 10 s (or click Start Scan Now)".into();
+                        g.status_kind = StatusKind::Ok;
+                    } else if prev_film.is_some() && g.film_detected.is_none() && g.roll_stage == RollStageDto::Idle {
+                        g.status = "Carrier empty — insert a film strip to enable scanning".into();
+                        g.status_kind = StatusKind::Info;
+                    }
+                }
+            }
+            drop(guard);
+            if changed {
+                state_ref.emit_snapshot(&app);
+            }
+        });
     }
 
     pub fn apply_readiness(inner: &mut BridgeInner, rd: &Readiness) {
@@ -830,12 +920,14 @@ impl AppState {
         let inner = self.inner.clone();
         let film_confirm = self.film_confirm.clone();
         let frame_align = self.frame_align.clone();
+        let idle_monitor_started = self.idle_monitor_started.clone();
         let state_for_auto = Self {
             dev: dev.clone(),
             log: log.clone(),
             inner: inner.clone(),
             film_confirm: film_confirm.clone(),
             frame_align: frame_align.clone(),
+            idle_monitor_started,
         };
 
         *dev.lock().unwrap() = None;
@@ -880,6 +972,7 @@ impl AppState {
                         }
                     };
                     m.fine_delay_ms = mock_fine_ms;
+                    m.listen_manual_insert = true;
                     log.note(format!(
                         "Desktop GUI backend: MOCK ({mock_scenario:?}, fine scan {mock_fine_ms} ms, calibrate {calibrate_on_connect})"
                     ));
@@ -1039,6 +1132,9 @@ impl AppState {
                 );
             }
             state_for_auto.emit_snapshot(&app);
+            if emit_ready.is_some() {
+                state_for_auto.ensure_idle_film_monitor(app.clone());
+            }
             if should_auto_scan {
                 state_for_auto.spawn_start_roll(app, true);
             }
@@ -1085,7 +1181,8 @@ impl AppState {
             g.status_kind = StatusKind::Info;
             (cfg, allow, sh)
         };
-        let insert_timeout_ms: u32 = if cfg.settle_ms < 1000 { 20_000 } else { 180_000 };
+        // 0.3.9: wait indefinitely for film (0 = no timeout; operator can cancel at any time)
+        let insert_timeout_ms: u32 = 0;
         self.emit_snapshot(&app);
 
         let dev = self.dev.clone();
@@ -1111,6 +1208,7 @@ impl AppState {
             inner: inner.clone(),
             film_confirm: film_confirm.clone(),
             frame_align: frame_align.clone(),
+            idle_monitor_started: self.idle_monitor_started.clone(),
         };
 
         std::thread::spawn(move || {
@@ -1411,19 +1509,32 @@ impl AppState {
                             handle_event(Event::Step(format!("Configured: {} (applied on the PC, nothing sent)", cr.settings.join(", "))));
                         }
                         if s.roll_stage != RollStage::FilmIn && s.roll_stage != RollStage::IntakePrescanned {
-                            let inner2 = inner.clone();
-                            let app2 = app.clone();
-                            let st2 = Self { dev: dev.clone(), log: log.clone(), inner: inner.clone(), film_confirm: film_confirm.clone(), frame_align: frame_align.clone() };
-                            s.film_confirm = film_confirm.clone();
-                            let fi = s.await_film_insert(insert_timeout_ms, &mut |m| {
-                                let mut g = inner2.lock().unwrap();
-                                g.roll_stage = RollStageDto::WaitingForFilm;
-                                g.insert_prompt = Some(format!("{m} — if the film has been taken in and the prescan does not start, confirm the film (confirm_film_loaded)"));
-                                g.status = format!("{m}");
-                                g.status_kind = StatusKind::Warn;
-                                drop(g);
-                                st2.emit_snapshot(&app2);
-                            })?;
+                            // 0.3.9: If film was already inserted while idle on Stage 2 (enabling the
+                            // Start button / 10 s auto-start), accept it immediately and start prescan!
+                            let fi = if let Some(already) = s.accept_present_film()? {
+                                already
+                            } else {
+                                let inner2 = inner.clone();
+                                let app2 = app.clone();
+                                let st2 = Self {
+                                    dev: dev.clone(),
+                                    log: log.clone(),
+                                    inner: inner.clone(),
+                                    film_confirm: film_confirm.clone(),
+                                    frame_align: frame_align.clone(),
+                                    idle_monitor_started: state_ref.idle_monitor_started.clone(),
+                                };
+                                s.film_confirm = film_confirm.clone();
+                                s.await_film_insert(insert_timeout_ms, &mut |m| {
+                                    let mut g = inner2.lock().unwrap();
+                                    g.roll_stage = RollStageDto::WaitingForFilm;
+                                    g.insert_prompt = Some(format!("{m} — waiting indefinitely (click Cancel to abort)"));
+                                    g.status = format!("{m}");
+                                    g.status_kind = StatusKind::Warn;
+                                    drop(g);
+                                    st2.emit_snapshot(&app2);
+                                })?
+                            };
                             {
                                 let mut g = inner.lock().unwrap();
                                 g.film_detected = Some(fi.detected_by);
@@ -1509,6 +1620,7 @@ impl AppState {
             inner: inner.clone(),
             film_confirm: film_confirm.clone(),
             frame_align,
+            idle_monitor_started: self.idle_monitor_started.clone(),
         };
 
         std::thread::spawn(move || {
@@ -1590,6 +1702,7 @@ impl AppState {
                                 "ready_for_prescan": rep.ready_for_prescan,
                             }),
                         );
+                        state_ref.ensure_idle_film_monitor(app.clone());
                     }
                 }
             }
@@ -1634,6 +1747,7 @@ impl AppState {
             inner: inner.clone(),
             film_confirm,
             frame_align,
+            idle_monitor_started: self.idle_monitor_started.clone(),
         };
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
@@ -1709,6 +1823,7 @@ impl AppState {
             inner: inner.clone(),
             film_confirm,
             frame_align,
+            idle_monitor_started: self.idle_monitor_started.clone(),
         };
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
@@ -1768,6 +1883,7 @@ impl AppState {
             inner: inner.clone(),
             film_confirm: film_confirm.clone(),
             frame_align,
+            idle_monitor_started: self.idle_monitor_started.clone(),
         };
 
         std::thread::spawn(move || {
@@ -1916,6 +2032,7 @@ mod tests {
                 inner: inner.clone(),
                 film_confirm: Arc::new(Default::default()),
                 frame_align: scanflow::new_frame_align(),
+                idle_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             let mut emit = |e: Event| {
                 {

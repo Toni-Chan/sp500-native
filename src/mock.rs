@@ -5,6 +5,8 @@
 /// 0.2.10: set by the controller when it shows "INSERT FILM NOW"; mock scanners with
 /// `film_insert_after_prompt` insert the film that long afterwards. Mock only, no hardware effect.
 pub static MOCK_INSERT_PROMPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// Monotonic counter incremented when the desktop Mock UI clicks "Simulate Insert Film".
+pub static MOCK_INSERT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 use crate::edb::{self, Edb};
 use crate::lch::{self, LchHeader, LchType};
@@ -29,6 +31,8 @@ pub struct MockScanner {
     init_at: Option<std::time::Instant>,
     film_inserted: bool,
     film_ejected: bool,
+    pub listen_manual_insert: bool,
+    last_insert_seq: u64,
     /// 0.2.10: mock operator inserts the film this long after the app shows "INSERT FILM NOW"
     /// (signalled through [`MOCK_INSERT_PROMPT`]).
     pub film_insert_after_prompt: Option<std::time::Duration>,
@@ -159,7 +163,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -245,12 +249,19 @@ impl MockScanner {
     }
 
     fn mock_film_insert(&mut self) {
-        if let Some(d) = self.film_insert_after_prompt {
+        let cur_seq = MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+        let manual_trigger = self.listen_manual_insert && cur_seq != self.last_insert_seq;
+        if manual_trigger {
+            self.last_insert_seq = cur_seq;
+            self.film_inserted = false;
+            self.film_ejected = false;
+            self.carrier_pos = 0;
+        } else if let Some(d) = self.film_insert_after_prompt {
             if self.init_at.is_none() { return; }
             match *MOCK_INSERT_PROMPT.lock().unwrap() { Some(t) if t.elapsed() >= d => {}, _ => return }
         } else {
-        let (Some(d), Some(t0)) = (self.film_insert_after, self.init_at) else { return };
-        if t0.elapsed() < d { return; }
+            let (Some(d), Some(t0)) = (self.film_insert_after, self.init_at) else { return };
+            if t0.elapsed() < d { return; }
         }
         if self.film_inserted || self.film_ejected { return; }
         self.film_inserted = true;

@@ -391,7 +391,7 @@ impl Default for FrontierParams {
             over_under: ExposureCorrection::Normal,
             awb_high: false,
             skin_weight: true,
-            green_shift: false,
+            green_shift: true,
             film_channel: FilmChannel::Fuji,
             monotone: MonotoneMode::Off,
             orientation: Orientation::Rot0,

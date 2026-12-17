@@ -23,7 +23,7 @@
           </svg>
           <span class="brand-name">SP500</span>
           <span class="brand-sub">NATIVE</span>
-          <span id="app-version" class="pill pill-muted mono">v0.3.8</span>
+          <span id="app-version" class="pill pill-muted mono">v0.3.9</span>
         </div>
 
         <div class="divider-v" aria-hidden="true"></div>
@@ -470,8 +470,8 @@
           </div>
         </div>
 
-        <!-- Live Worker Status Banner (Scanning / Waiting / Fault) -->
-        <div id="worker-banner" class="worker-banner hidden" role="status">
+        <!-- Live Worker Status Banner (fixed 34px reserved slot so Loupe never shifts vertically) -->
+        <div id="worker-banner" class="worker-banner idle" role="status">
           <div class="worker-banner-left">
             <span id="worker-banner-dot" class="led"></span>
             <span id="worker-banner-text"></span>
@@ -701,10 +701,21 @@
                 <div id="lbl-setup-preview" class="field-hint mono"></div>
               </div>
 
+              <div id="setup-film-bar" class="setup-film-bar">
+                <div class="setup-film-bar-left">
+                  <span id="setup-film-led" class="led led-off"></span>
+                  <span id="setup-film-text">Waiting for film — insert a film strip into the carrier to enable scanning (no timeout).</span>
+                </div>
+                <div class="toolbar-group">
+                  <button type="button" id="btn-mock-insert-film" class="btn btn-subtle btn-xs hidden" title="Simulate inserting a 135 film strip in Mock mode">Simulate Insert Film</button>
+                  <button type="button" id="btn-countdown-pause" class="btn btn-subtle btn-xs hidden" title="Pause or resume the 10-second auto-start countdown">Pause</button>
+                </div>
+              </div>
+
               <div class="workflow-actions">
-                <button type="button" id="btn-setup-start" class="btn btn-primary btn-cta" style="flex:1;">
+                <button type="button" id="btn-setup-start" class="btn btn-primary btn-cta" style="flex:1;" disabled>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-                  <span id="btn-setup-start-label">Confirm Settings &amp; Insert Film</span>
+                  <span id="btn-setup-start-label">Insert Film Strip to Scan</span>
                 </button>
               </div>
             </div>
@@ -940,7 +951,10 @@
           <section class="frontier-card" id="frontier-card">
             <div class="section-title">
               <span>Frontier Look &amp; Tone</span>
-              <button type="button" id="btn-reset-frontier" class="link-btn" title="Reset Frontier look &amp; tone controls to Standard">Reset</button>
+              <span class="fr-head-actions">
+                <button type="button" id="btn-apply-look-after" class="link-btn" title="Apply Contrast, Saturation, Effects &amp; Fuji Green to all unconfirmed frames after this frame (keeps individual DCMY &amp; rotation)">Apply to After</button>
+                <button type="button" id="btn-reset-frontier" class="link-btn" title="Reset Frontier look &amp; tone controls to Standard">Reset</button>
+              </span>
             </div>
 
             <div class="field">
@@ -1048,7 +1062,7 @@
                 <span>Skin Weight</span>
               </label>
               <label class="fr-chip-toggle" title="Optional Frontier SP500 green-cyan shadow &amp; warm yellow highlight tint (~0.4 clicks)">
-                <input type="checkbox" id="chk-fr-green" />
+                <input type="checkbox" id="chk-fr-green" checked />
                 <span>Fuji Green</span>
               </label>
             </div>
@@ -1087,11 +1101,11 @@
             <div class="confirm-pass-row">
               <button type="button" id="btn-pass-frame" class="btn btn-subtle btn-pass" disabled title="PASS (skip) this frame without fine-scanning or exporting (Space)">
                 <span>PASS</span>
-                <kbd>Space</kbd>
+                <kbd>Spc</kbd>
               </button>
               <button type="button" id="btn-confirm-frame" class="btn btn-primary btn-confirm" disabled title="Confirm frame &amp; advance to next (Enter)">
-                <span>Confirm &amp; Next</span>
-                <kbd>Enter ↵</kbd>
+                <span>Confirm</span>
+                <kbd>Enter</kbd>
               </button>
             </div>
           </section>

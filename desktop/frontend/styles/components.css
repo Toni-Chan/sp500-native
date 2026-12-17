@@ -571,9 +571,53 @@ input[type="range"] {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 6px 14px;
+  height: 34px;
+  padding: 0 14px;
   font-size: 12px;
   border-bottom: 1px solid var(--border-subtle);
+  overflow: hidden;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.worker-banner.idle {
+  opacity: 0;
+  pointer-events: none;
+  border-bottom-color: transparent;
+}
+.worker-banner-left {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.worker-banner-actions {
+  flex-shrink: 0;
+}
+.setup-film-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+.setup-film-bar.film-in {
+  background: rgba(16, 201, 126, 0.12);
+  border-color: rgba(16, 201, 126, 0.45);
+  color: #a7f3d0;
+}
+.setup-film-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.fr-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
 }
 .worker-banner.scanning {
   background: rgba(16, 201, 126, 0.1);
@@ -1398,16 +1442,20 @@ input[type="range"] {
 
 .confirm-pass-row {
   display: grid;
-  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr);
+  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
   gap: 6px;
   width: 100%;
 }
 .btn-pass {
   height: 36px;
+  min-width: 0;
   justify-content: space-between;
-  padding: 0 10px;
-  font-size: 12px;
+  gap: 4px;
+  padding: 0 8px;
+  font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
   border-color: rgba(148, 163, 184, 0.35);
 }
 .btn-pass:hover:not(:disabled) {
@@ -1416,10 +1464,20 @@ input[type="range"] {
 }
 .btn-confirm {
   height: 36px;
+  min-width: 0;
   width: 100%;
   justify-content: space-between;
-  padding: 0 12px;
-  font-size: 12.5px;
+  gap: 4px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.btn-pass kbd,
+.btn-confirm kbd {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 4px;
 }
 .btn-confirm kbd {
   background: rgba(0, 0, 0, 0.22);

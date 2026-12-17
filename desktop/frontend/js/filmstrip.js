@@ -46,65 +46,118 @@ export function renderFilmstrip({
     progressBarEl.style.width = `${Math.round((snap.done_count / Math.max(1, n)) * 100)}%`;
   }
 
-  railEl.innerHTML = "";
-  for (let i = n - 1; i >= 0; i--) {
-    const f = frames[i];
-    const card = document.createElement("div");
-    card.className = `thumb-card state-${f.state}`;
-    card.setAttribute("role", "option");
-    card.setAttribute("aria-selected", String(f.frame === selectedFrame));
-    card.dataset.frame = String(f.frame);
-    if (f.frame === selectedFrame) card.classList.add("selected");
-    if (snap.waiting_for === f.frame) card.classList.add("waiting");
+  // Incremental DOM update: reuse existing thumb cards & only repaint a card's canvas
+  // when its pre-downscaled thumbnail key actually changes (prevents 100+ MB blits per keypress!).
+  const existingEmpty = railEl.querySelector(".empty-mini");
+  if (existingEmpty) railEl.innerHTML = "";
 
-    const imgWrap = document.createElement("div");
-    imgWrap.className = "thumb-img-wrap";
-    const cached = thumbCache.get(f.frame)?.data;
-    if (cached) {
-      const c = document.createElement("canvas");
-      c.width = cached.width;
-      c.height = cached.height;
-      c.getContext("2d").putImageData(cached.imageData, 0, 0);
-      imgWrap.appendChild(c);
-    } else {
+  const desiredFrames = [];
+  for (let i = n - 1; i >= 0; i--) desiredFrames.push(frames[i]);
+
+  // Index current DOM cards by frame number
+  const existingMap = new Map();
+  for (const child of Array.from(railEl.children)) {
+    const fId = Number(child.dataset.frame);
+    if (!Number.isNaN(fId)) existingMap.set(fId, child);
+  }
+  const desiredSet = new Set(desiredFrames.map((f) => f.frame));
+  for (const [fId, el] of existingMap.entries()) {
+    if (!desiredSet.has(fId)) {
+      el.remove();
+      existingMap.delete(fId);
+    }
+  }
+
+  for (let idx = 0; idx < desiredFrames.length; idx++) {
+    const f = desiredFrames[idx];
+    let card = existingMap.get(f.frame);
+    if (!card) {
+      card = document.createElement("div");
+      card.setAttribute("role", "option");
+      card.dataset.frame = String(f.frame);
+      card.dataset.thumbKey = "";
+
+      const imgWrap = document.createElement("div");
+      imgWrap.className = "thumb-img-wrap";
+      const canvas = document.createElement("canvas");
+      canvas.className = "thumb-canvas hidden";
       const ph = document.createElement("span");
       ph.className = "thumb-placeholder";
+      const adjTag = document.createElement("span");
+      adjTag.className = "thumb-adj-tag hidden";
+      const waitTag = document.createElement("span");
+      waitTag.className = "thumb-wait-tag hidden";
+      waitTag.textContent = "WAIT";
+      imgWrap.append(canvas, ph, adjTag, waitTag);
+
+      const foot = document.createElement("div");
+      foot.className = "thumb-foot";
+      const fn = document.createElement("span");
+      fn.className = "mono";
+      fn.style.fontWeight = "700";
+      fn.textContent = `F${String(f.frame).padStart(2, "0")}`;
+      const st = document.createElement("span");
+      st.className = "muted thumb-st-lbl";
+      st.style.fontSize = "10px";
+      foot.append(fn, st);
+
+      const bar = document.createElement("div");
+      bar.className = "thumb-state-bar";
+
+      card.append(imgWrap, foot, bar);
+      card.addEventListener("click", () => onSelect(f.frame));
+    }
+
+    // Ensure reverse-order DOM position without recreating the node
+    const curAtIdx = railEl.children[idx];
+    if (curAtIdx !== card) {
+      railEl.insertBefore(card, curAtIdx || null);
+    }
+
+    const isSelected = f.frame === selectedFrame;
+    const isWaiting = snap.waiting_for === f.frame;
+    card.className = `thumb-card state-${f.state}${isSelected ? " selected" : ""}${isWaiting ? " waiting" : ""}`;
+    card.setAttribute("aria-selected", String(isSelected));
+
+    const entry = thumbCache.get(f.frame);
+    const canvas = card.querySelector(".thumb-canvas");
+    const ph = card.querySelector(".thumb-placeholder");
+    if (entry && entry.thumbCanvas) {
+      if (card.dataset.thumbKey !== entry.key) {
+        const src = entry.thumbCanvas;
+        canvas.width = src.width;
+        canvas.height = src.height;
+        canvas.getContext("2d").drawImage(src, 0, 0);
+        card.dataset.thumbKey = entry.key;
+      }
+      canvas.classList.remove("hidden");
+      ph.classList.add("hidden");
+    } else {
+      card.dataset.thumbKey = "";
+      canvas.classList.add("hidden");
+      ph.classList.remove("hidden");
       ph.textContent = f.has_image ? "…" : `F${String(f.frame).padStart(2, "0")}`;
-      imgWrap.appendChild(ph);
     }
 
     const adjStr = formatAdjMicro(f.adjust);
+    const adjTag = card.querySelector(".thumb-adj-tag");
     if (adjStr) {
-      const tag = document.createElement("span");
-      tag.className = "thumb-adj-tag";
-      tag.textContent = adjStr;
-      imgWrap.appendChild(tag);
-    }
-    if (snap.waiting_for === f.frame) {
-      const wt = document.createElement("span");
-      wt.className = "thumb-wait-tag";
-      wt.textContent = "WAIT";
-      imgWrap.appendChild(wt);
+      adjTag.textContent = adjStr;
+      adjTag.classList.remove("hidden");
+    } else {
+      adjTag.classList.add("hidden");
     }
 
-    const foot = document.createElement("div");
-    foot.className = "thumb-foot";
-    const fn = document.createElement("span");
-    fn.className = "mono";
-    fn.style.fontWeight = "700";
-    fn.textContent = `F${String(f.frame).padStart(2, "0")}`;
-    const st = document.createElement("span");
-    st.className = "muted";
-    st.style.fontSize = "10px";
-    st.textContent = shortState(f.state);
-    foot.append(fn, st);
+    const waitTag = card.querySelector(".thumb-wait-tag");
+    waitTag.classList.toggle("hidden", !isWaiting);
 
-    const bar = document.createElement("div");
-    bar.className = `thumb-state-bar bar-${f.state}`;
+    const stLbl = card.querySelector(".thumb-st-lbl");
+    const stText = shortState(f.state);
+    if (stLbl.textContent !== stText) stLbl.textContent = stText;
 
-    card.append(imgWrap, foot, bar);
-    card.addEventListener("click", () => onSelect(f.frame));
-    railEl.appendChild(card);
+    const bar = card.querySelector(".thumb-state-bar");
+    const barCls = `thumb-state-bar bar-${f.state}`;
+    if (bar.className !== barCls) bar.className = barCls;
   }
 }
 

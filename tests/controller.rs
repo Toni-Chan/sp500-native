@@ -301,5 +301,32 @@ fn shutdown_sends_sk_stop_and_poffchk_to_power_off_sensor() {
     assert_eq!(c.phase, Phase::Connected);
 }
 
+#[test]
+fn idle_film_insert_is_detected_and_accepted_without_timeout() {
+    let mut m = MockScanner::app();
+    m.film_on_init = false;
+    m.listen_manual_insert = true;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 80 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "{}", rep.summary);
+    // Carrier initially empty while idle
+    let (film0, _) = c.poll_idle_film(40);
+    assert!(film0.is_none(), "carrier should start empty: {film0:?}");
+
+    // Simulate inserting a 135 film strip while sitting idle on Stage 2
+    sp500_core::mock::MOCK_INSERT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (film1, _) = c.poll_idle_film(80);
+    assert!(film1.is_some(), "idle poller must detect inserted film");
+
+    // Configuring and accepting the already-inserted film proceeds straight to FilmIn
+    c.configure(&cfg()).expect("configure");
+    let accepted = c.accept_present_film().expect("accept_present_film");
+    assert!(accepted.is_some(), "already-inserted film must be accepted cleanly");
+    assert_eq!(c.roll_stage, sp500_core::controller::RollStage::FilmIn);
+}
+
 
 

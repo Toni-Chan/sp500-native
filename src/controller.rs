@@ -152,6 +152,7 @@ pub struct ScannerController<T: Transport> {
 pub struct FilmConfirm {
     confirmed: std::sync::atomic::AtomicBool,
     waiting: std::sync::atomic::AtomicBool,
+    cancelled: std::sync::atomic::AtomicBool,
 }
 impl FilmConfirm {
     /// Operator: the film is inserted. Returns true if a film wait was in progress (the flag is kept either way
@@ -162,6 +163,15 @@ impl FilmConfirm {
         if w { self.confirmed.store(true, SeqCst); }
         w
     }
+    /// Cancel an active indefinite film wait.
+    pub fn cancel(&self) {
+        use std::sync::atomic::Ordering::*;
+        self.cancelled.store(true, SeqCst);
+    }
+    pub fn reset_cancel(&self) {
+        self.cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool { self.cancelled.load(std::sync::atomic::Ordering::SeqCst) }
     pub fn is_waiting(&self) -> bool { self.waiting.load(std::sync::atomic::Ordering::SeqCst) }
     fn take(&self) -> bool { self.confirmed.swap(false, std::sync::atomic::Ordering::SeqCst) }
 }
@@ -919,6 +929,46 @@ impl<T: Transport> ScannerController<T> {
     /// A handle to the operator film confirmation (clone it before moving the controller to a worker thread).
     pub fn film_confirm_handle(&self) -> std::sync::Arc<FilmConfirm> { self.film_confirm.clone() }
 
+    /// Read-only idle poll for unsolicited carrier/film indications (`0xb105`, `0xb11e`, `0xb11f`).
+    /// Sends nothing to the scanner; returns `(film_detected, readiness_now)` so the UI can enable
+    /// the Start button and begin its 10-second auto-start countdown as soon as film is inserted.
+    pub fn poll_idle_film(&mut self, wait_ms: u32) -> (Option<String>, Option<Readiness>) {
+        let _ = self.scanner.settle(wait_ms);
+        let film = self.film_present_now().or_else(|| {
+            self.carrier_film_in_nibble()
+                .then(|| "carrier block film-in nibble (block+8 -> 3)".to_string())
+        });
+        let rd = self.readiness_now();
+        self.readiness = rd.clone();
+        (film, rd)
+    }
+
+    /// Accept film that was ALREADY detected in the carrier while idle on the Roll Setup screen
+    /// (allowing the operator to insert film first, then click Start or let the 10-second
+    /// auto-start countdown fire without an artificial "loaded too early" refusal).
+    pub fn accept_present_film(&mut self) -> Result<Option<FilmInsertReport>> {
+        if self.roll_stage != RollStage::Configured {
+            return Err(Error::Refused("accept_present_film: configure the roll first".into()));
+        }
+        if let Some(rd) = self.readiness_now() {
+            if rd.carrier_link_error {
+                return Err(Error::Refused(format!("carrier link error: {}", rd.summary())));
+            }
+        }
+        let detected = self.film_present_now().or_else(|| {
+            self.carrier_film_in_nibble()
+                .then(|| "carrier block film-in nibble (block+8 -> 3)".to_string())
+        });
+        if let Some(by) = detected {
+            self.film_before_insert = false;
+            self.roll_stage = RollStage::FilmIn;
+            self.log().note(format!("CONTROLLER film already inserted ({by}) — proceeding straight to intake prescan"));
+            Ok(Some(FilmInsertReport { detected_by: by, after_ms: 0 }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// 135 auto carrier block+8 high nibble == 3: the carrier reports the film insertion (firmware sends FLMIN
     /// to the scan engine when this nibble changes to 3) [CODE fw Gsgb_RcvCyInd_STS 0x70cd0]; seen in the 0.2.11
     /// run at 44.2 s (0210 -> 1210 -> 3210) [DATA].
@@ -954,13 +1004,23 @@ impl<T: Transport> ScannerController<T> {
         }
         *crate::mock::MOCK_INSERT_PROMPT.lock().unwrap() = Some(std::time::Instant::now()); // mock operator only
         prompt("INSERT FILM NOW (insert the film into the carrier; the film is taken in automatically)");
-        self.log().note(format!("CONTROLLER INSERT FILM NOW: waiting up to {timeout_ms} ms for film (read-only, listens for 0xb105 / 0xb11e / 0xb11f; operator confirm = Enter / confirm_film_loaded)"));
+        if timeout_ms == 0 {
+            self.log().note("CONTROLLER INSERT FILM NOW: waiting indefinitely for film (read-only, listens for 0xb105 / 0xb11e / 0xb11f; operator confirm = Enter / confirm_film_loaded)");
+        } else {
+            self.log().note(format!("CONTROLLER INSERT FILM NOW: waiting up to {timeout_ms} ms for film (read-only, listens for 0xb105 / 0xb11e / 0xb11f; operator confirm = Enter / confirm_film_loaded)"));
+        }
         self.roll_stage = RollStage::WaitingForFilm;
         self.film_confirm.take();
+        self.film_confirm.reset_cancel();
         self.film_confirm.waiting.store(true, std::sync::atomic::Ordering::SeqCst);
         let nib0 = self.carrier_film_in_nibble();
         let t0 = std::time::Instant::now();
         let r = loop {
+            if self.film_confirm.is_cancelled() {
+                self.roll_stage = RollStage::Idle;
+                self.log().note("CONTROLLER film wait cancelled by operator");
+                break Err(Error::Refused("Cancelled while waiting for film".into()));
+            }
             if self.film_confirm.take() {
                 let after_ms = t0.elapsed().as_millis() as u64;
                 self.roll_stage = RollStage::FilmIn;
@@ -979,7 +1039,7 @@ impl<T: Transport> ScannerController<T> {
                 self.log().note(format!("CONTROLLER film detected by {by} after {after_ms} ms"));
                 break Ok(FilmInsertReport { detected_by: by, after_ms });
             }
-            if t0.elapsed().as_millis() as u64 >= timeout_ms as u64 {
+            if timeout_ms > 0 && t0.elapsed().as_millis() as u64 >= timeout_ms as u64 {
                 let after_ms = t0.elapsed().as_millis() as u64;
                 if force_on_timeout {
                     self.roll_stage = RollStage::FilmIn;

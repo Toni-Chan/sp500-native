@@ -136,6 +136,11 @@ const ui = {
   inpSetupOutdir: $("inp-setup-outdir"),
   btnSetupBrowse: $("btn-setup-browse"),
   lblSetupPreview: $("lbl-setup-preview"),
+  setupFilmBar: $("setup-film-bar"),
+  setupFilmLed: $("setup-film-led"),
+  setupFilmText: $("setup-film-text"),
+  btnMockInsertFilm: $("btn-mock-insert-film"),
+  btnCountdownPause: $("btn-countdown-pause"),
   btnSetupStart: $("btn-setup-start"),
   btnSetupStartLabel: $("btn-setup-start-label"),
   insertFilmCard: $("insert-film-card"),
@@ -196,6 +201,7 @@ const ui = {
 
   // Phase C: Frontier Look & Tone Inspector
   frontierCard: $("frontier-card"),
+  btnApplyLookAfter: $("btn-apply-look-after"),
   btnResetFrontier: $("btn-reset-frontier"),
   lblFrScene: $("lbl-fr-scene"),
   selFrTone: $("sel-fr-tone"),
@@ -250,14 +256,22 @@ const appState = {
   contactPage: 0,
   clipboard: null,
   holdGrade: false,
+  stickyLook: null, // automatically held Look/Tone/Effects/Fuji Green carried onto next unedited frame
+  autoStartSec: null,
+  autoStartPaused: false,
+  autoStartTimer: null,
+  prevFilmDetected: false,
   drawerOpen: false,
   drawerTab: "log",
   logFilter: "all",
   logSearch: "",
   lastLogTotal: -1,
   lastPhase: "idle",
-  thumbCache: new Map(),   // frame -> { key, data }
-  neutralCache: new Map(), // frame -> { film, data }
+  thumbCache: new Map(),   // frame -> { key, thumbCanvas, contactCanvas } (tiny pre-scaled canvases!)
+  loupeCache: new Map(),   // frame -> { key, data } (LRU of max 3 full-res renders)
+  neutralCache: new Map(), // frame -> { film, data } (lazy — only fetched for Before/After or Split)
+  staleRenderRunning: false,
+  staleRenderQueued: false,
   displayedKey: "",
   renderEpoch: 0,
 };
@@ -286,7 +300,7 @@ function defaultFrontier() {
     over_under: "normal",
     awb_high: false,
     skin_weight: true,
-    green_shift: false,
+    green_shift: true,
     channel: "fuji",
     monotone: "off",
     rotate: 0,
@@ -367,6 +381,8 @@ function filmLabel(film) {
 }
 
 async function startNextRoll() {
+  stopAutoStartCountdown();
+  appState.stickyLook = null;
   const prevName = appState.snap?.config?.roll || "roll";
   const snap = await api.resetRoll();
   applySnapshot(snap);
@@ -374,6 +390,124 @@ async function startNextRoll() {
   ui.inpRoll.value = bumped;
   ui.inpSetupRoll.value = bumped;
   pushConfigUpdate(true);
+}
+
+function stopAutoStartCountdown() {
+  if (appState.autoStartTimer !== null) {
+    clearInterval(appState.autoStartTimer);
+    appState.autoStartTimer = null;
+  }
+  appState.autoStartSec = null;
+  appState.autoStartPaused = false;
+}
+
+function startAutoStartCountdown(seconds = 10) {
+  stopAutoStartCountdown();
+  appState.autoStartSec = seconds;
+  appState.autoStartPaused = false;
+  appState.autoStartTimer = window.setInterval(() => {
+    const snap = appState.snap;
+    const eligible = Boolean(
+      snap &&
+      snap.connected &&
+      snap.initialized &&
+      !snap.busy &&
+      snap.frames.length === 0 &&
+      snap.roll_stage === "idle" &&
+      !snap.carrier_link_error &&
+      (snap.config.backend === "mock" || snap.config.allow_hw) &&
+      snap.film_detected
+    );
+    if (!eligible) {
+      stopAutoStartCountdown();
+      if (snap) updateAutoStartUi(snap);
+      return;
+    }
+    if (appState.autoStartPaused) return;
+    if (appState.autoStartSec === null) return;
+    appState.autoStartSec -= 1;
+    if (appState.autoStartSec <= 0) {
+      stopAutoStartCountdown();
+      updateAutoStartUi(snap);
+      api.startRoll();
+    } else {
+      updateAutoStartUi(snap);
+    }
+  }, 1000);
+}
+
+function resetAutoStartCountdownIfActive() {
+  if (appState.autoStartTimer !== null && !appState.autoStartPaused) {
+    appState.autoStartSec = 10;
+    if (appState.snap) updateAutoStartUi(appState.snap);
+  }
+}
+
+function updateAutoStartUi(snap) {
+  const cfg = snap.config;
+  const hasFilm = Boolean(snap.film_detected);
+  const onSetupIdle =
+    snap.connected &&
+    snap.initialized &&
+    !snap.busy &&
+    snap.frames.length === 0 &&
+    snap.roll_stage === "idle" &&
+    !snap.carrier_link_error;
+  const hwReady = cfg.backend === "mock" || cfg.allow_hw;
+  const canStartNow = onSetupIdle && hwReady && hasFilm;
+
+  if (ui.btnSetupStart) {
+    ui.btnSetupStart.disabled = !canStartNow;
+  }
+  if (ui.btnSetupStartLabel) {
+    if (!hasFilm) {
+      ui.btnSetupStartLabel.textContent = "Insert Film Strip to Scan";
+    } else if (appState.autoStartSec !== null && !appState.autoStartPaused) {
+      ui.btnSetupStartLabel.textContent = `Start Scan Now (auto-starts in ${appState.autoStartSec}s)`;
+    } else if (appState.autoStartPaused) {
+      ui.btnSetupStartLabel.textContent = "Start Scan Now (countdown paused)";
+    } else {
+      ui.btnSetupStartLabel.textContent = "Start Scan Now";
+    }
+  }
+  if (ui.setupFilmBar && ui.setupFilmLed && ui.setupFilmText) {
+    ui.setupFilmBar.classList.toggle("film-in", hasFilm);
+    ui.setupFilmLed.className = hasFilm ? "led led-ok led-pulse" : "led led-off";
+    if (hasFilm) {
+      ui.setupFilmText.textContent =
+        appState.autoStartSec !== null && !appState.autoStartPaused
+          ? `Film detected (${snap.film_detected}) — auto-starting scan in ${appState.autoStartSec}s…`
+          : `Film detected (${snap.film_detected}) — click Start Scan Now when ready.`;
+    } else {
+      ui.setupFilmText.textContent =
+        "Waiting for film — insert a film strip into the carrier to enable scanning (no timeout).";
+    }
+  }
+  if (ui.btnCountdownPause) {
+    const showPause = canStartNow && appState.autoStartSec !== null;
+    ui.btnCountdownPause.classList.toggle("hidden", !showPause);
+    ui.btnCountdownPause.textContent = appState.autoStartPaused ? "Resume" : "Pause";
+  }
+  if (ui.btnMockInsertFilm) {
+    const showMockInsert = onSetupIdle && cfg.backend === "mock" && !hasFilm;
+    ui.btnMockInsertFilm.classList.toggle("hidden", !showMockInsert);
+  }
+  if (ui.btnStartRoll && ui.btnStartRollLabel) {
+    const canSidebarStart =
+      snap.roll_stage === "complete"
+        ? snap.connected && snap.initialized && !snap.busy && !snap.carrier_link_error
+        : canStartNow;
+    ui.btnStartRoll.disabled = !canSidebarStart;
+    if (snap.roll_stage === "complete") {
+      ui.btnStartRollLabel.textContent = "Start Next Roll";
+    } else if (!hasFilm) {
+      ui.btnStartRollLabel.textContent = "Waiting for Film…";
+    } else if (appState.autoStartSec !== null && !appState.autoStartPaused) {
+      ui.btnStartRollLabel.textContent = `Start Scan (${appState.autoStartSec}s)`;
+    } else {
+      ui.btnStartRollLabel.textContent = "Start Scan Now";
+    }
+  }
 }
 
 function positionPopover(popoverEl, anchorEl) {
@@ -435,6 +569,7 @@ function readConfigFromDom() {
 
 function pushConfigUpdate(immediate = false) {
   if (!hasTauri()) return;
+  resetAutoStartCountdownIfActive();
   const send = async () => {
     const cfg = readConfigFromDom();
     if (!cfg) return;
@@ -461,7 +596,65 @@ function frameCacheKey(film, adj, frontier = null, hasFine = false) {
 
 /* ---------------- Frame Image Rendering ---------------- */
 
-async function ensureFrameRendered(frame, force = false) {
+function makeScaledCanvas(imageData, maxSide) {
+  const src = document.createElement("canvas");
+  src.width = imageData.width;
+  src.height = imageData.height;
+  src.getContext("2d").putImageData(imageData, 0, 0);
+
+  const scale = Math.min(1, maxSide / Math.max(imageData.width, imageData.height));
+  if (scale >= 0.99) return src;
+  const dst = document.createElement("canvas");
+  dst.width = Math.max(1, Math.round(imageData.width * scale));
+  dst.height = Math.max(1, Math.round(imageData.height * scale));
+  const ctx = dst.getContext("2d");
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "medium";
+  ctx.drawImage(src, 0, 0, dst.width, dst.height);
+  return dst;
+}
+
+function storeRenderedFrame(frame, key, graded, keepFullInLoupe = true) {
+  const thumbCanvas = makeScaledCanvas(graded.imageData, 180);
+  const contactCanvas = makeScaledCanvas(graded.imageData, 360);
+  appState.thumbCache.set(frame, { key, thumbCanvas, contactCanvas });
+  if (keepFullInLoupe) {
+    appState.loupeCache.delete(frame);
+    appState.loupeCache.set(frame, { key, data: graded });
+    // Keep at most 3 full-res frame buffers in RAM so hi-res 1440x960 scans stay snappy
+    while (appState.loupeCache.size > 3) {
+      const oldestKey = appState.loupeCache.keys().next().value;
+      appState.loupeCache.delete(oldestKey);
+    }
+  }
+}
+
+async function ensureNeutralRendered(frame) {
+  const snap = appState.snap;
+  const f = snap?.frames.find((x) => x.frame === frame);
+  if (!f || !f.has_image) return null;
+  const film = snap.config.film;
+  const fp = getFrameFrontier(f);
+  const neutralKey = `${film}:${fp.rotate}`;
+  const cachedNeutral = appState.neutralCache.get(frame);
+  if (cachedNeutral && cachedNeutral.film === neutralKey) {
+    return cachedNeutral.data;
+  }
+  try {
+    const neutral = await api.renderFrame(frame, null, true, fp);
+    appState.neutralCache.set(frame, { film: neutralKey, data: neutral });
+    while (appState.neutralCache.size > 4) {
+      const oldest = appState.neutralCache.keys().next().value;
+      appState.neutralCache.delete(oldest);
+    }
+    return neutral;
+  } catch (err) {
+    console.error("render neutral failed:", err);
+    return null;
+  }
+}
+
+async function ensureFrameRendered(frame, force = false, needFullRes = false) {
   const snap = appState.snap;
   const f = snap?.frames.find((x) => x.frame === frame);
   if (!f || !f.has_image) return null;
@@ -469,19 +662,20 @@ async function ensureFrameRendered(frame, force = false) {
   const film = snap.config.film;
   const fp = getFrameFrontier(f);
   const key = frameCacheKey(film, f.adjust, fp, Boolean(f.has_fine_image));
-  const cached = appState.thumbCache.get(frame);
-  if (!force && cached && cached.key === key) {
-    return cached.data;
+  if (needFullRes) {
+    const lc = appState.loupeCache.get(frame);
+    if (!force && lc && lc.key === key) {
+      return lc.data;
+    }
+  } else {
+    const tc = appState.thumbCache.get(frame);
+    if (!force && tc && tc.key === key) {
+      return appState.loupeCache.get(frame)?.data || null;
+    }
   }
   try {
     const graded = await api.renderFrame(frame, f.adjust, false, fp);
-    appState.thumbCache.set(frame, { key, data: graded });
-    const neutralKey = `${film}:${fp.rotate}`;
-    const cachedNeutral = appState.neutralCache.get(frame);
-    if (!cachedNeutral || cachedNeutral.film !== neutralKey) {
-      const neutral = await api.renderFrame(frame, null, true, fp);
-      appState.neutralCache.set(frame, { film: neutralKey, data: neutral });
-    }
+    storeRenderedFrame(frame, key, graded, needFullRes || frame === appState.selectedFrame);
     return graded;
   } catch (err) {
     console.error("render_frame_buffer failed:", err);
@@ -501,15 +695,20 @@ async function refreshSelectedFrameDisplay(forceRender = false) {
 
   const fp = getFrameFrontier(f);
   const fKey = frameCacheKey(snap.config.film, f.adjust, fp, Boolean(f.has_fine_image));
-  const key = `${f.frame}|${fKey}|${f.state}|${loupe.showBefore}`;
-  if (!forceRender && appState.displayedKey === key && appState.thumbCache.get(f.frame)?.key === fKey) {
+  const key = `${f.frame}|${fKey}|${f.state}|${loupe.showBefore}|${loupe.splitMode}`;
+  if (!forceRender && appState.displayedKey === key && appState.loupeCache.get(f.frame)?.key === fKey) {
     return;
   }
 
   const epoch = ++appState.renderEpoch;
-  const graded = await ensureFrameRendered(f.frame, forceRender);
+  const graded = await ensureFrameRendered(f.frame, forceRender, true);
   if (epoch !== appState.renderEpoch || !graded) return;
-  const neutral = appState.neutralCache.get(f.frame)?.data || graded;
+  let neutral = graded;
+  if (loupe.showBefore || loupe.splitMode) {
+    const fetchedNeutral = await ensureNeutralRendered(f.frame);
+    if (epoch !== appState.renderEpoch) return;
+    if (fetchedNeutral) neutral = fetchedNeutral;
+  }
 
   appState.displayedKey = key;
   loupe.setFrameData({ graded, neutral, frameMeta: f });
@@ -521,22 +720,45 @@ async function refreshSelectedFrameDisplay(forceRender = false) {
 }
 
 async function renderAllStaleThumbs() {
-  const snap = appState.snap;
-  if (!snap) return;
-  const film = snap.config.film;
-  let changed = false;
-  for (const f of snap.frames) {
-    if (!f.has_image) continue;
-    const key = frameCacheKey(film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image));
-    const cached = appState.thumbCache.get(f.frame);
-    if (!cached || cached.key !== key) {
-      await ensureFrameRendered(f.frame, true);
-      changed = true;
-    }
+  if (appState.staleRenderRunning) {
+    appState.staleRenderQueued = true;
+    return;
   }
-  if (changed) {
-    renderFilmstripView();
-    if (appState.viewMode === "contact") renderContactView();
+  appState.staleRenderRunning = true;
+  try {
+    do {
+      appState.staleRenderQueued = false;
+      const snap = appState.snap;
+      if (!snap) break;
+      const film = snap.config.film;
+      // Render selected frame first, then remaining stale frames incrementally
+      const frames = [...snap.frames];
+      frames.sort((a, b) => (b.frame === appState.selectedFrame ? 1 : 0) - (a.frame === appState.selectedFrame ? 1 : 0));
+      let changed = false;
+      for (const f of frames) {
+        if (!f.has_image) continue;
+        const curSnap = appState.snap;
+        if (!curSnap || curSnap.config.film !== film) break;
+        const key = frameCacheKey(film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image));
+        const cached = appState.thumbCache.get(f.frame);
+        if (!cached || cached.key !== key) {
+          await ensureFrameRendered(f.frame, true, f.frame === appState.selectedFrame);
+          changed = true;
+          // Paint progressively as each frame completes without blocking user input
+          renderFilmstripView();
+          if (appState.viewMode === "contact") renderContactView();
+          if (f.frame === appState.selectedFrame) {
+            refreshSelectedFrameDisplay(false);
+          }
+        }
+      }
+      if (changed) {
+        renderFilmstripView();
+        if (appState.viewMode === "contact") renderContactView();
+      }
+    } while (appState.staleRenderQueued);
+  } finally {
+    appState.staleRenderRunning = false;
   }
 }
 
@@ -575,12 +797,14 @@ async function applyAdjustToSelected(nextAdj) {
       return;
     }
     latest.metrics = metrics;
-    appState.thumbCache.set(frameNum, { key, data: graded });
+    storeRenderedFrame(frameNum, key, graded, frameNum === appState.selectedFrame);
 
     if (appState.selectedFrame === frameNum) {
-      appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}`;
+      appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}|${loupe.splitMode}`;
       updateDensityReadout(metrics);
-      const neutral = appState.neutralCache.get(frameNum)?.data || graded;
+      const neutral = (loupe.showBefore || loupe.splitMode)
+        ? (appState.neutralCache.get(frameNum)?.data || graded)
+        : graded;
       loupe.setFrameData({ graded, neutral, frameMeta: latest });
       drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? neutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
     }
@@ -597,6 +821,12 @@ async function applyFrontierToSelected(patch) {
   if (!snap || !isFrameEditable(f)) return;
 
   const nextFp = { ...getFrameFrontier(f), ...patch };
+  // Automatically hold Contrast, Saturation, Effects & Fuji Green settings for the next frame!
+  const patchKeys = Object.keys(patch);
+  if (patchKeys.some((k) => k !== "rotate")) {
+    const { rotate: _ignoredRot, ...lookOnly } = nextFp;
+    appState.stickyLook = lookOnly;
+  }
   const frameNum = f.frame;
   const film = snap.config.film;
   const adj = f.adjust;
@@ -608,7 +838,9 @@ async function applyFrontierToSelected(patch) {
 
   try {
     const neutralKey = `${film}:${nextFp.rotate}`;
-    const needNeutral = appState.neutralCache.get(frameNum)?.film !== neutralKey;
+    const needNeutral =
+      (loupe.showBefore || loupe.splitMode) &&
+      appState.neutralCache.get(frameNum)?.film !== neutralKey;
     const [savedFp, graded, neutral] = await Promise.all([
       api.setFrameFrontier(frameNum, nextFp),
       api.renderFrame(frameNum, adj, false, nextFp),
@@ -619,12 +851,14 @@ async function applyFrontierToSelected(patch) {
       return;
     }
     latest.frontier = savedFp;
-    appState.thumbCache.set(frameNum, { key, data: graded });
+    storeRenderedFrame(frameNum, key, graded, frameNum === appState.selectedFrame);
     if (neutral) appState.neutralCache.set(frameNum, { film: neutralKey, data: neutral });
 
     if (appState.selectedFrame === frameNum) {
-      appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}`;
-      const curNeutral = appState.neutralCache.get(frameNum)?.data || graded;
+      appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}|${loupe.splitMode}`;
+      const curNeutral = (loupe.showBefore || loupe.splitMode)
+        ? (appState.neutralCache.get(frameNum)?.data || graded)
+        : graded;
       loupe.setFrameData({ graded, neutral: curNeutral, frameMeta: latest });
       drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? curNeutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
     }
@@ -661,6 +895,36 @@ function resetChannel(chan) {
   applyAdjustToSelected(next);
 }
 
+async function carryLookToNextFrame(nextFrameNum, heldAdj = null, heldFp = null) {
+  const nxt = appState.snap?.frames.find((x) => x.frame === nextFrameNum);
+  if (!nxt || !isFrameEditable(nxt)) return;
+
+  if (heldAdj && heldFp) {
+    await Promise.all([
+      api.setFrameAdjust(nextFrameNum, heldAdj),
+      api.setFrameFrontier(nextFrameNum, heldFp),
+    ]);
+    nxt.adjust = heldAdj;
+    nxt.frontier = heldFp;
+    updateInspectorPanel();
+    refreshSelectedFrameDisplay(true);
+    return;
+  }
+
+  // Carry sticky Look/Tone/Effects/Fuji Green onto the next untouched frame (`prescanned`),
+  // preserving its individual orientation and DCMY!
+  if (appState.stickyLook && nxt.state === "prescanned") {
+    const curFp = getFrameFrontier(nxt);
+    const mergedFp = { ...curFp, ...appState.stickyLook, rotate: curFp.rotate };
+    await api.setFrameFrontier(nextFrameNum, mergedFp);
+    nxt.frontier = mergedFp;
+    nxt.state = "adjusting";
+    nxt.state_label = "adjusting";
+    updateInspectorPanel();
+    refreshSelectedFrameDisplay(true);
+  }
+}
+
 async function confirmFrameByNum(frameNum) {
   try {
     const prevFrame = appState.snap?.frames.find((x) => x.frame === frameNum);
@@ -670,19 +934,7 @@ async function confirmFrameByNum(frameNum) {
     const res = await api.confirmFrame(frameNum);
     if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
       selectFrame(res.next_frame);
-      if (heldAdj && heldFp) {
-        await Promise.all([
-          api.setFrameAdjust(res.next_frame, heldAdj),
-          api.setFrameFrontier(res.next_frame, heldFp),
-        ]);
-        const nxt = appState.snap?.frames.find((x) => x.frame === res.next_frame);
-        if (nxt) {
-          nxt.adjust = heldAdj;
-          nxt.frontier = heldFp;
-          updateInspectorPanel();
-          refreshSelectedFrameDisplay(true);
-        }
-      }
+      await carryLookToNextFrame(res.next_frame, heldAdj, heldFp);
     }
   } catch (err) {
     console.error("confirm_frame failed:", err);
@@ -694,6 +946,7 @@ async function passFrameByNum(frameNum) {
     const res = await api.passFrame(frameNum);
     if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
       selectFrame(res.next_frame);
+      await carryLookToNextFrame(res.next_frame, null, null);
     }
   } catch (err) {
     console.error("pass_frame failed:", err);
@@ -928,7 +1181,7 @@ function updateFrontierControls(f) {
   if (ui.selFrMono) ui.selFrMono.value = fp.monotone;
   if (ui.chkFrAwbHigh) ui.chkFrAwbHigh.checked = Boolean(fp.awb_high);
   if (ui.chkFrSkin) ui.chkFrSkin.checked = fp.skin_weight !== false;
-  if (ui.chkFrGreen) ui.chkFrGreen.checked = Boolean(fp.green_shift);
+  if (ui.chkFrGreen) ui.chkFrGreen.checked = fp.green_shift !== false;
   if (ui.lblFrRot) ui.lblFrRot.textContent = `${fp.rotate || 0}°`;
 }
 
@@ -1253,14 +1506,7 @@ function updateRollSetupStage(snap) {
   ui.btnSetupBrowse.disabled = locked;
   ui.lblSetupPreview.textContent = ui.lblFilenamePreview.textContent;
 
-  const canStart =
-    snap.connected &&
-    snap.initialized &&
-    !snap.busy &&
-    (cfg.backend === "mock" || cfg.allow_hw) &&
-    !snap.carrier_link_error;
-  ui.btnSetupStart.disabled = !canStart;
-  ui.btnSetupStartLabel.textContent = "Confirm Settings & Insert Film";
+  updateAutoStartUi(snap);
 
   // Insert Film / Intake sub-card
   const isWaiting = snap.roll_stage === "waiting_for_film";
@@ -1331,7 +1577,7 @@ async function refreshRtScanCanvas() {
 function updateWorkerBanner(snap) {
   const b = ui.workerBanner;
   ui.workerBannerActions.innerHTML = "";
-  b.classList.remove("scanning", "waiting", "error", "complete", "hidden");
+  b.classList.remove("scanning", "waiting", "error", "complete", "idle");
 
   if (snap.carrier_link_error) {
     b.classList.add("error");
@@ -1400,7 +1646,7 @@ function updateWorkerBanner(snap) {
     return;
   }
 
-  b.classList.add("hidden");
+  b.classList.add("idle");
 }
 
 function updateHardwareTelemetry(snap) {
@@ -1714,18 +1960,34 @@ function applySnapshot(snap) {
   const prescanJustFinished = prevPhase === "prescanning" && snap.phase === "adjusting";
   if (snap.frames.length === 0 || (prevFilm && prevFilm !== snap.config.film) || prescanJustFinished) {
     appState.thumbCache.clear();
+    appState.loupeCache.clear();
     appState.neutralCache.clear();
   }
-  if (prescanJustFinished && snap.frames.length > 0) {
-    Promise.all(snap.frames.map((f) => ensureFrameRendered(f.frame, true))).then(() => {
-      renderFilmstripView();
-      if (appState.viewMode === "contact") renderContactView();
-      if (appState.selectedFrame !== null) refreshSelectedFrameDisplay(false);
-    });
+  if (snap.frames.length === 0) {
+    appState.stickyLook = null;
   }
   if (snap.roll_stage === "aligning_frame") {
     refreshRtScanCanvas();
   }
+
+  // Track film insert/removal on Stage 2 for 10-second auto-start countdown
+  const onSetupIdle =
+    snap.connected &&
+    snap.initialized &&
+    !snap.busy &&
+    snap.frames.length === 0 &&
+    snap.roll_stage === "idle" &&
+    !snap.carrier_link_error &&
+    (snap.config.backend === "mock" || snap.config.allow_hw);
+  const hasFilmNow = Boolean(snap.film_detected);
+  if (onSetupIdle && hasFilmNow) {
+    if (!appState.prevFilmDetected && appState.autoStartTimer === null) {
+      startAutoStartCountdown(10);
+    }
+  } else {
+    stopAutoStartCountdown();
+  }
+  appState.prevFilmDetected = onSetupIdle && hasFilmNow;
 
   ui.version.textContent = `v${snap.version}`;
 
@@ -1748,21 +2010,8 @@ function applySnapshot(snap) {
     ui.btnConnectLabel.textContent = "Connect";
   }
 
-  // Primary CTA & Readiness checklist
-  const canStart =
-    snap.connected &&
-    snap.initialized &&
-    !snap.busy &&
-    snap.phase !== "adjusting" &&
-    (snap.config.backend === "mock" || snap.config.allow_hw) &&
-    !snap.carrier_link_error;
-
-  ui.btnStartRoll.disabled = !canStart;
   ui.btnStartRoll.classList.toggle("hidden", snap.phase === "prescanning" || snap.phase === "adjusting");
-  ui.btnStartRollLabel.textContent =
-    snap.roll_stage === "complete"
-      ? "Start Next Roll"
-      : "Insert Film & Prescan";
+  updateAutoStartUi(snap);
 
   ui.activeRollActions.classList.toggle("hidden", !(snap.busy || snap.phase === "adjusting"));
   ui.btnAcceptAll.classList.toggle("hidden", snap.phase !== "adjusting");
@@ -2132,7 +2381,19 @@ function bindEvents() {
     pushConfigUpdate(false);
   });
   ui.btnSetupBrowse.addEventListener("click", () => api.pickOutputFolder());
-  ui.btnSetupStart.addEventListener("click", () => api.startRoll());
+  ui.btnSetupStart.addEventListener("click", () => {
+    stopAutoStartCountdown();
+    api.startRoll();
+  });
+  if (ui.btnCountdownPause) {
+    ui.btnCountdownPause.addEventListener("click", () => {
+      appState.autoStartPaused = !appState.autoStartPaused;
+      if (appState.snap) updateAutoStartUi(appState.snap);
+    });
+  }
+  if (ui.btnMockInsertFilm) {
+    ui.btnMockInsertFilm.addEventListener("click", () => api.simulateMockFilmInsert());
+  }
   ui.btnInsertCancel.addEventListener("click", () => api.cancelRoll());
   if (ui.btnShiftFrameBack) ui.btnShiftFrameBack.addEventListener("click", () => api.shiftFilm("frame_back"));
   if (ui.btnShiftMicroBack) ui.btnShiftMicroBack.addEventListener("click", () => api.shiftFilm("micro_back"));
@@ -2144,6 +2405,7 @@ function bindEvents() {
 
   // Roll Actions
   ui.btnStartRoll.addEventListener("click", () => {
+    stopAutoStartCountdown();
     if (appState.snap?.roll_stage === "complete") {
       startNextRoll();
     } else {
@@ -2248,7 +2510,7 @@ function bindEvents() {
       ui.btnBeforeAfter.classList.remove("active");
     }
     ui.btnSplitView.classList.toggle("active", loupe.splitMode);
-    loupe.render();
+    refreshSelectedFrameDisplay(false);
   });
   ui.btnClipping.addEventListener("click", () => {
     loupe.showClipping = !loupe.showClipping;
@@ -2287,8 +2549,22 @@ function bindEvents() {
   ui.btnResetFrame.addEventListener("click", () => {
     applyAdjustToSelected({ c: 0, m: 0, y: 0, d: 0 });
   });
+  if (ui.btnApplyLookAfter) {
+    ui.btnApplyLookAfter.addEventListener("click", async () => {
+      const f = getSelectedFrameDto();
+      if (!f) return;
+      const fp = getFrameFrontier(f);
+      const { rotate: _ignoredRot, ...lookOnly } = fp;
+      appState.stickyLook = lookOnly;
+      const count = await api.applyLookToAfter(f.frame, fp);
+      if (count > 0) {
+        renderAllStaleThumbs();
+      }
+    });
+  }
   if (ui.btnResetFrontier) {
     ui.btnResetFrontier.addEventListener("click", () => {
+      appState.stickyLook = null;
       applyFrontierToSelected(defaultFrontier());
     });
   }
@@ -2681,10 +2957,17 @@ async function init() {
     if (appState.snap?.phase === "prescanning") {
       appState.selectedFrame = frameNum;
     }
-    await ensureFrameRendered(frameNum, true);
-    renderFilmstripView();
-    if (appState.viewMode === "contact") renderContactView();
-    if (appState.selectedFrame === frameNum) refreshSelectedFrameDisplay(true);
+    // Only fetch/render once if not already up-to-date (avoids double-fetching 5.5 MB hi-res frames!)
+    const snap = appState.snap;
+    const f = snap?.frames.find((x) => x.frame === frameNum);
+    if (!f || !f.has_image) return;
+    const key = frameCacheKey(snap.config.film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image));
+    if (appState.thumbCache.get(frameNum)?.key !== key || (appState.selectedFrame === frameNum && appState.loupeCache.get(frameNum)?.key !== key)) {
+      await ensureFrameRendered(frameNum, true, appState.selectedFrame === frameNum);
+      renderFilmstripView();
+      if (appState.viewMode === "contact") renderContactView();
+      if (appState.selectedFrame === frameNum) refreshSelectedFrameDisplay(false);
+    }
   });
 
   const initial = await api.getSnapshot();

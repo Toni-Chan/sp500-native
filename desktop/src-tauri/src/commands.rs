@@ -189,6 +189,7 @@ pub fn start_roll(app: AppHandle, state: State<'_, AppState>) {
 
 #[tauri::command]
 pub fn cancel_roll(app: AppHandle, state: State<'_, AppState>) {
+    state.film_confirm.cancel();
     let sh = state.inner.lock().unwrap().shared.clone();
     if let Some(sh) = sh {
         scanflow::request_cancel(&sh);
@@ -197,6 +198,17 @@ pub fn cancel_roll(app: AppHandle, state: State<'_, AppState>) {
         g.status_kind = StatusKind::Warn;
     }
     state.emit_snapshot(&app);
+}
+
+/// Mock-only helper: simulates inserting a 135 film strip into the carrier while idle on Stage 2.
+#[tauri::command]
+pub fn simulate_mock_film_insert(state: State<'_, AppState>) -> bool {
+    let is_mock = state.inner.lock().unwrap().backend == BackendKind::Mock;
+    if !is_mock {
+        return false;
+    }
+    sp500_core::mock::MOCK_INSERT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 #[tauri::command]
@@ -396,6 +408,44 @@ pub fn apply_grade_to_remaining(
     };
     if let Some(sh) = sh {
         for &f in &editable {
+            scanflow::mark_adjusting_with_frontier(&sh, f, adj, fp);
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(editable.len() as u32)
+}
+
+/// Apply all Frontier Look/Tone/Effects settings (scene, tone, highlight/shadow contrast, saturation,
+/// Hyper-Sharpness, Hyper-Tone, monotone, High AWB, Skin Weight, Fuji Green, film channel) to every
+/// unconfirmed frame AFTER `from_frame` in reverse scan order (`frame < from_frame`), preserving each
+/// frame's individual DCMY `adjust` and `orientation`.
+#[tauri::command]
+pub fn apply_look_to_after(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from_frame: u32,
+    frontier: FrontierParamsDto,
+) -> Result<u32, String> {
+    let src_fp: FrontierParams = frontier.into();
+    let (sh, editable) = {
+        let mut g = state.inner.lock().unwrap();
+        let mut editable = vec![];
+        for slot in g.frames.iter_mut() {
+            if slot.frame < from_frame
+                && matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting)
+            {
+                let keep_orient = slot.frontier.orientation;
+                let mut next_fp = src_fp;
+                next_fp.orientation = keep_orient;
+                slot.frontier = next_fp;
+                slot.state = FrameState::Adjusting;
+                editable.push((slot.frame, slot.adjust, next_fp));
+            }
+        }
+        (g.shared.clone(), editable)
+    };
+    if let Some(sh) = sh {
+        for &(f, adj, fp) in &editable {
             scanflow::mark_adjusting_with_frontier(&sh, f, adj, fp);
         }
     }
