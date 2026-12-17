@@ -1,0 +1,80 @@
+name: Release SP500 Native
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (Portable ZIP + Tauri Installer)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Run sp500-core tests
+        run: cargo test --features "usb export" --lib --test controller --test protocol
+
+      - name: Run sp500-desktop tests
+        working-directory: desktop/src-tauri
+        run: cargo test
+
+      - name: Build sp500-probe release binary
+        run: cargo build --release --features "usb export" --bin sp500-probe
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Tauri Windows installers (NSIS & MSI)
+        working-directory: desktop/src-tauri
+        run: cargo tauri build
+
+      - name: Assemble Windows x64 Portable ZIP & SHA256SUMS
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v1.0.0" }
+          $stage = "dist/SP500-Native-$tag-win64-portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "desktop/src-tauri/target/release/sp500-desktop.exe" $stage
+          if (Test-Path "desktop/src-tauri/target/release/WebView2Loader.dll") {
+            Copy-Item "desktop/src-tauri/target/release/WebView2Loader.dll" $stage
+          }
+          Copy-Item "target/release/sp500-probe.exe" $stage
+          Copy-Item "README.md" $stage
+          Copy-Item "CHANGELOG.md" $stage
+          Copy-Item "LICENSE" $stage
+
+          $zipPath = "dist/SP500-Native-$tag-win64-portable.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+
+          # Collect NSIS / MSI installers alongside the portable ZIP
+          Get-ChildItem "desktop/src-tauri/target/release/bundle" -Recurse -Include *.exe,*.msi -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item $_.FullName "dist/" }
+
+          # Generate SHA256SUMS.txt
+          Get-ChildItem "dist" -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Set-Content "dist/SHA256SUMS.txt"
+
+      - name: Upload GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.msi
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

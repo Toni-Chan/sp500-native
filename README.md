@@ -1,62 +1,107 @@
-# sp500-native
+# SP500 Native
 
-This is clean‑room host software for the **Fujifilm Frontier SP500** film scanner. USB 2.0 HS, VID 04CB / PID 6121. It targets Windows 10/11 (WinUSB) and builds and tests on Linux against a mock device.
+**Clean-room native host driver & Frontier darkroom desktop application for the Fujifilm Frontier SP500 film scanner (USB 2.0 High-Speed, VID `04CB` / PID `6121`).**
 
-The project is at **Phase 1**: a WinUSB/libusb backend (nusb), the `sp500-probe` bring-up CLI with hex capture logs, and a minimal Quick-scan GUI (`sp500-gui`). Everything is tested against a simulator. **First hardware contact (0.2.0):** USB, framing and nn routing work; the unit was in its loader stage, so 0.2.1 adds stage detection, the read-only loader version query, opt-in application start (`probe --start-app`), a `linkup` logger, offline `decode` of capture logs and replay tests (`tests/hw_replay.rs`). **0.2.1 runs:** the scanner announced its objects only on the first connection after power-on, so 0.2.2 learns the stage actively (0x9020 {ffff}/{3030}/{3201} resolves + read-only 0x1090). **0.2.2 run:** loader → application start → reconnect → application → S6 worked on hardware; 0.2.3 decodes the 0x5090 / 0x7103 / 0x7104 / 0xb129 replies and labels the summary before/after the reconnect (PROTOCOL.md §3.8–3.9). **0.2.3 run:** PWRON worked; INITIALIZE failed because the scanner asks the host to fetch its ID file (0x3128 UPLOAD) and the host did not answer; 0.2.4 services the upload (PROTOCOL.md §3.10). **0.2.4 run:** INITIALIZE OK. 0.2.5 decodes the uploaded unit ID file (`sp500-probe idfile`, docs/UNIT_IDFILE.md), adds the read-only S7c watch and a gated single-frame S8 prescan that pulls the image block named in the completion's tag area (PROTOCOL.md §3.11), and the GUI can start the scanner application itself. **0.2.5 run:** the scanner reported a serial link error with the film carrier (0x14b4, red lamp stays on), and the log showed that the host never sent the carrier power-on that the Fujifilm software sends between PWRON and INITIALIZE. 0.2.6 adds that step (0x3493 with an empty version table + 0x3440 feed lengths, `--no-carrier-init` to skip), refuses carrier commands and prescans on a carrier link error, and adds a read-only `--watch <s>` diagnostic (PROTOCOL.md §3.12). **0.2.7:** the repo is on GitHub; the desktop app `desktop/` (Tauri 2) and `sp500-probe` now share one session API, `controller::ScannerController` (connect, prepare = power on + carrier init + initialize + watch, watch, roll, eject), with all gates in one place. The desktop gets a `prepare_scanner` command (docs/BACKEND_API.md). See [`README_HARDWARE_TEST.md`](README_HARDWARE_TEST.md).
+Scan 35mm film natively on **Windows 10/11 (x64)** directly over **WinUSB** — no Windows XP virtual machine, no legacy Fujifilm drivers, and no proprietary Fujifilm binaries required.
 
-## Docs
-- [`docs/BACKEND_API.md`](docs/BACKEND_API.md): UI action → core call mapping, gates, desktop bridge (0.2.7)
+---
 
-- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) covers the USB transport, logical channels, EDB messages, every application event code with its payload layout, DTM bulk transfer, and init / firmware download. Every item is tagged [CODE] / [DATA] / [ESTIMATE].
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) covers the Windows stack (WinUSB + Rust), the raw export format, signing, milestones P1–P5, the hardware list and the ordered hardware validation steps H1–H10.
-- [`docs/SCAN_FLOW.md`](docs/SCAN_FLOW.md) gives the confirmed per-roll order (prescan forward → adjust → fine scan in reverse, pipelined), with evidence, and the Quick-scan simplification.
-- [`docs/UNIT_IDFILE.md`](docs/UNIT_IDFILE.md) gives the layout of the unit ID file the scanner uploads during INITIALIZE (no unit values).
-- [`docs/SPEKTRAFILM_FINDINGS.md`](docs/SPEKTRAFILM_FINDINGS.md) lists what the protocol tells us about modelling the SP500 in spektrafilm.
+## Highlights (`v1.0.0`)
 
-## Build and test
+- **Native WinUSB SP500 Driver (`sp500-core`):** Cold-boot from Loader (`0x1077`), carrier power-on (`0x3493`/`0x3440`), Unit ID calibration upload (`0x3128`), optional cold-boot white calibration (`0x311a`), session resume after app restart, and clean sensor/lamp power-off on Exit (`0xb389` → `0x3103`).
+- **Complete SP500 Scan Workflow:**
+  - Live read-only idle film detection — **Start** unlocks as soon as film is inserted and auto-starts after a 10-second countdown (with Pause/Resume and zero film-insert timeout).
+  - Real-time strip alignment (`RTSCAN` + `0xb440` `Z`/`X`/`C`/`V` shift keys) when Frame 1 needs manual positioning.
+  - Whole-roll forward prescan → reverse-order concurrent grading & fine scan (Modes 0–3, 1/2/4/8-shot Super-CCD honeycomb decode), per-frame `FineKoryo` LED exposure + `PreFineLut` reconciliation, and IR dust & scratch removal.
+- **Frontier Darkroom Desktop App (`sp500-desktop`, Tauri 2):**
+  - 1-Frame Loupe, 6-Up Light Table, reverse-order filmstrip, live RGB density histogram, Before/After & Split Curtain compare, and automatic swap to high-res preview as each frame finishes.
+  - Full host-side **Frontier Look & Tone** controls: Scene Light-Weighting, Tone Curves, independent Highlight/Shadow contrast, Saturation, Hyper-Tone, Hyper-Sharpness, Monotone, High AWB, Skin Weight, **Fuji Green** tint (default ON), and lossless rotation — with automatic sticky Look carry-over to the next frame and **Apply to After**.
+  - Authentic **Fujifilm Frontier SP500 ANSI keyboard shortcuts** (`Enter` Confirm, `Space` PASS, `F2` Rotate, `F3` Next Frame, `F4` Auto Reset, `F5` Sharpness / `Alt+F5` Monotone, `F6`/`F12` 6-Up ↔ Loupe, `F7` Apply Grade to Remaining, `F8` Rotate All Remaining, `F9` PASS All Remaining, `F10`/`\` Before/After, `F11` Tone Preset, `Z`/`X`/`C`/`V` first-frame shift, Top-row & Numpad `0`–`9` CMYD keypad).
+  - Exports **JPEG** (with EXIF camera, lens, film stock & scanner tags), **TIFF 16-bit**, **PNG**, optional unscaled **16-bit raw TIFF**, and JSON sidecars into auto-incrementing per-roll folders (`R001_YYYYMMDD_...`).
 
-```
-cargo test --features gui                     # unit + mock end-to-end tests (20)
-cargo run --bin sp500-mock-demo               # Quick scan of one frame against the mock -> out/
-cargo run --features usb --bin sp500-probe -- probe --mock      # step-by-step probe vs mock
-cargo run --features usb --bin sp500-probe -- probe --mock-loader --start-app  # mock in loader stage
-cargo run --features usb --bin sp500-probe -- decode <capture.log>   # offline log analysis
-cargo run --release --features gui --bin sp500-gui              # GUI (choose "Simulated")
-# Windows x64 (from Linux): rustup target add x86_64-pc-windows-gnu; apt install gcc-mingw-w64-x86-64
-cargo build --release --target x86_64-pc-windows-gnu --features gui --bin sp500-probe --bin sp500-gui
-```
+---
 
-Safety: the probe is read-only by default (`src/safety.rs`). Commands that may move or energise
-hardware are refused unless `--allow-hw` is given. Unknown commands count as hardware commands.
+## Quick Start (Windows 10/11 x64)
 
-## Layout
+### 1. Install the WinUSB Driver (One-Time Setup)
+The SP500 must be bound to Microsoft's built-in **WinUSB** driver so `sp500-native` can talk to it directly:
+1. Power on your **Fujifilm Frontier SP500** and connect it via USB 2.0.
+2. Download and open **[Zadig](https://zadig.akeo.ie/)**.
+3. Enable **Options → List All Devices**.
+4. Select the Fujifilm SP500 device (**USB ID `04CB 6121`**).
+   > **Note:** If the SP500 boots from Loader into Application firmware and enumerates under a second interface/instance, make sure `04CB 6121` is bound to **WinUSB**.
+5. Choose **WinUSB** as the target driver and click **Install Driver** (or **Replace Driver**).
 
-| Path | What |
+### 2. Run SP500 Native
+1. Download **`SP500-Native-v1.0.0-win64-portable.zip`** (or the Windows installer) from the Releases page.
+2. Extract the entire folder (keep `sp500-desktop.exe` and `WebView2Loader.dll` together in the same folder).
+3. Launch **`sp500-desktop.exe`** (ensure **no film** is inside the carrier on cold boot).
+4. Click **Connect & Start SP500** (white calibration runs automatically on cold boot with an empty carrier).
+5. Configure your roll (Resolution, Film Type, Camera, Lens, Film Stock, Output Folder), insert a film strip, and click **Start Scan Now** (or let the 10-second auto-start countdown launch automatically).
+6. When finished scanning, use the top-right **Exit** button to cleanly switch off the SP500 sensor and LED lamp.
+
+> **No scanner attached?** Switch the backend selector to **Mock** to explore the full darkroom workflow with the built-in SP500 simulator.
+
+---
+
+## Frontier SP500 Keyboard Shortcuts
+
+| Key | Action |
 |---|---|
-| `src/ids.rs` | VID/PID, GUID, endpoints, oids, lch indices |
-| `src/lch.rs` | 8‑byte logical‑channel framing, ack rules, timeouts, error codes |
-| `src/edb.rs` | nn‑system EDB frame (BE header, 4‑byte padding, response / indication rules) |
-| `src/ec.rs` | Event‑code table (names, lengths), GIA DSP command IDs, firmware‑internal ECs |
-| `src/layouts.rs` | **Generated.** Per‑ec payload field widths (emulated from ScanMain's swap dispatchers) |
-| `src/payload.rs` | BE builder / reader, swap by layout, known PRESCAN / FINESCAN offsets |
-| `src/dtm.rs` | DTM control messages (bulk image transfer) |
-| `src/transport.rs` | Pipe abstraction (WinUSB / nusb / mock backends) |
-| `src/session.rs` | Host lch link + EDB request / response client |
-| `src/mock.rs` | Scanner mock (framing‑accurate; routing, read-only queries, packed 10-bit DTM blocks; synthetic payload values) |
-| `src/usb.rs` | Real backend (feature `usb`): enumerate 04CB:6121, High-Speed check, EP 01/82/03/84 (+0x85 read-only), ZLP rule |
-| `src/capture.rs` | Timestamped hex capture log of every transfer, with decode lines |
-| `src/safety.rs` | Read-only policy (routing / read-only / hardware classes) |
-| `src/handshake.rs` | Probe steps S3–S8 with confidence labels |
-| `src/scanflow.rs` | Scan operations, DTM pull, Quick scan flow, file naming |
-| `src/packed.rs` | 3×10-bit / 4-plane image block unpack/pack (SCcore format) |
-| `src/render.rs`, `src/export.rs` | Simple positive renderer [ESTIMATE]; JPEG/PNG/TIFF16 + raw TIFF/JSON |
-| `src/nn.rs`, `src/replay.rs` | nn addressing / send-error / loader-stage logic; capture-log parser + replay transport |
-| `src/bin/probe.rs`, `src/bin/gui.rs` | `sp500-probe` CLI, `sp500-gui` (egui) |
-| `src/decode.rs` | Raw decoder stub: 16‑bit×3 unpack, 12‑bit mask, dsp25 log LUT and its inverse, flat field |
-| `src/tiff.rs`, `src/calib.rs` | 16‑bit TIFF writer and calibration JSON sidecar |
-| `tools/payload_layout_emu.py` | Re‑derives `payload_layouts.txt` from a local ScanMain.exe (`SP500_SCANMAIN=…`) |
-| `tools/gen_layouts.py` | `payload_layouts.txt` → `src/layouts.rs` |
+| `Enter` / `NumpadEnter` | Confirm current frame & advance (or lock Frame 1 in align mode) |
+| `Space` | **PASS** — skip current frame without fine-scanning or exporting |
+| `Shift+Space` / `F9` | **ALL PASS** — skip all remaining unconfirmed frames |
+| `Z` / `X` / `C` / `V` | First-frame film shift (`Frame ◀◀` / `Micro ◀` / `Micro ▶` / `Frame ▶▶`) |
+| `F2` / `Shift+F2` | Rotate frame 90° CW / CCW (`[` / `]` aliases) |
+| `F3` / `W` | Jump to waiting / next unconfirmed frame |
+| `F4` | Auto Correction — reset CMYD + Frontier Look/Tone to defaults |
+| `F5` / `Alt+F5` | Cycle Hyper-Sharpness / Cycle Monotone (`Off → B&W → Sepia1 → Sepia2`) |
+| `F6` / `F12` | Toggle 6-Up Light Table ↔ 1-Frame Loupe (`G` / `L` aliases) |
+| `F7` | Apply current frame's full grade to all remaining frames |
+| `F8` / `Shift+F8` | Rotate all remaining unconfirmed frames 90° CW / CCW |
+| `F10` / Hold `\` | Before / After neutral compare |
+| `F11` | Cycle Tone Curve preset |
+| `4/7`, `5/8`, `6/9`, `3/1`, `2` | Frontier CMYD keypad (Top row & Numpad: C±, M±, Y±, D±, D=0) |
+| `0` / `Backspace` / `R` | Reset CMYD neutral |
+| `←` `→` `↑` `↓` / `Tab` | Navigate frames |
+| `S` / `K` / `` ` `` / `?` | Split Curtain / Clipping Overlay / Diagnostics Drawer / Shortcuts Help |
 
-## IP hygiene
+---
 
-No Fujifilm binaries, firmware or parameter files are in this repository, and none may be added (see `.gitignore`). Tools read them from paths you supply in environment variables. The repo holds only facts: IDs, offsets and widths, derived by analysis for interoperability.
+## Building from Source
+
+Requires Rust (stable) on Windows 10/11 (with WebView2 runtime, pre-installed on Windows 11 and modern Windows 10).
+
+```powershell
+# Run core unit + protocol + controller tests
+cargo test --features "usb export" --lib --test controller --test protocol
+
+# Run desktop bridge & imaging tests
+cd desktop\src-tauri
+cargo test
+
+# Build release binaries
+cd ..\..
+cargo build --release --features "usb export" --bin sp500-probe
+cd desktop\src-tauri
+cargo build --release
+```
+
+Release outputs:
+- Desktop app: `desktop\src-tauri\target\release\sp500-desktop.exe` (+ `WebView2Loader.dll`)
+- CLI tool: `target\release\sp500-probe.exe`
+
+---
+
+## Documentation
+
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history and `v1.0.0` feature list
+- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — SP500 USB transport, logical channels, EDB messages, DTM bulk transfers, and init sequence
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Windows WinUSB + Rust stack, export format, and hardware bring-up validation
+- [`docs/SCAN_FLOW.md`](docs/SCAN_FLOW.md) — Per-roll forward prescan + pipelined reverse fine-scan architecture
+- [`docs/BACKEND_API.md`](docs/BACKEND_API.md) — `ScannerController` session API, safety gates, and Tauri IPC bridge
+- [`docs/UNIT_IDFILE.md`](docs/UNIT_IDFILE.md) — Unit ID calibration file layout (`0x3128`)
+
+## Clean-Room & IP Hygiene
+
+No Fujifilm binaries, firmware images, LUT files, or parameter files are included in this repository. All protocol constants, image processing models, and UI bindings are clean-room implementations created for hardware interoperability. Licensed under the [MIT License](LICENSE).

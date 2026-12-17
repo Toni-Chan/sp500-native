@@ -1,6 +1,9 @@
 # Build output
 /target/
+/desktop/src-tauri/target/
 /out/
+/dist/
+*.zip
 
 # ---- NEVER commit proprietary Fujifilm binaries or data ----
 *.exe
