@@ -113,6 +113,10 @@ pub struct RollMeta {
     pub lens: String,
     /// Optional film stock name (e.g. `"Kodak Portra 400"`, `"Fuji Pro 400H"`).
     pub film_stock: String,
+    /// Optional photographer / author name written to EXIF `Artist` (`0x013B`).
+    pub author: String,
+    /// Optional copyright notice written to EXIF `Copyright` (`0x8298`).
+    pub copyright: String,
     /// Optional explicit roll folder name; when `None` or blank, auto-generated from
     /// `roll_id`, date, camera, lens, and film stock / roll name.
     pub folder_override: Option<String>,
@@ -127,6 +131,8 @@ impl Default for RollMeta {
             camera: String::new(),
             lens: String::new(),
             film_stock: String::new(),
+            author: String::new(),
+            copyright: String::new(),
             folder_override: None,
             use_roll_subfolder: false,
         }
@@ -215,6 +221,8 @@ mod roll_meta_tests {
             camera: "Contax G2".into(),
             lens: "Planar 45mm f/2".into(),
             film_stock: "Portra 400".into(),
+            author: String::new(),
+            copyright: String::new(),
             folder_override: None,
             use_roll_subfolder: true,
         };

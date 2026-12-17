@@ -125,6 +125,10 @@ pub struct ConfigDto {
     #[serde(default)]
     pub film_stock: String,
     #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub copyright: String,
+    #[serde(default)]
     pub roll_folder: String,
     #[serde(default)]
     pub default_roll_folder: String,
@@ -410,11 +414,60 @@ pub struct AppState {
     pub idle_monitor_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
-fn log_dir() -> PathBuf {
+pub fn log_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("sp500-logs")))
         .unwrap_or_else(|| PathBuf::from("sp500-logs"))
+}
+
+/// Persistent operator preferences saved across restarts (`%LOCALAPPDATA%/SP500Native/settings.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistentSettings {
+    #[serde(default)]
+    pub out_dir: Option<String>,
+    #[serde(default)]
+    pub roll_prefix: Option<String>,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub copyright: String,
+}
+
+fn settings_path() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("SP500Native").join("settings.json");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("sp500-native").join("settings.json");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".config").join("sp500-native").join("settings.json");
+    }
+    log_dir().join("settings.json")
+}
+
+impl PersistentSettings {
+    pub fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .unwrap_or_default()
+    }
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        std::fs::write(path, body)
+    }
+    pub fn load() -> Self {
+        Self::load_from(&settings_path())
+    }
+    pub fn save(&self) {
+        let _ = self.save_to(&settings_path());
+    }
 }
 
 fn default_out() -> PathBuf {
@@ -537,24 +590,44 @@ fn classify_output(path: &PathBuf) -> &'static str {
 
 impl AppState {
     pub fn new() -> Self {
-        let log = CaptureLog::create(&log_dir(), "desktop").unwrap_or_else(|_| CaptureLog::memory());
-        let mut cfg = QuickScanConfig {
-            out_dir: default_out(),
-            ..Default::default()
-        };
-        if let Some(o) = std::env::var_os("SP500_GUI_OUT") {
-            cfg.out_dir = PathBuf::from(o);
-        }
-        cfg.meta.use_roll_subfolder = true;
-        cfg.meta.roll_id = scanflow::next_roll_id(&cfg.out_dir);
-        cfg.eject_at_end = true;
         let backend = match std::env::var("SP500_GUI_BACKEND").as_deref() {
             Ok("mock") => BackendKind::Mock,
             Ok("usb") => BackendKind::Usb,
             _ => BackendKind::Usb,
         };
         let debug_mode = backend == BackendKind::Mock || std::env::var_os("SP500_DEBUG_MODE").is_some();
-        log.set_verbose_usb(debug_mode);
+        let log = if debug_mode {
+            CaptureLog::create(&log_dir(), "debug").unwrap_or_else(|_| CaptureLog::memory())
+        } else {
+            CaptureLog::create_error_log(&log_dir(), sp500_core::capture::MAX_ERROR_LOG_BYTES)
+                .unwrap_or_else(|_| CaptureLog::memory())
+        };
+        let saved = if cfg!(test) {
+            PersistentSettings::default()
+        } else {
+            PersistentSettings::load()
+        };
+        let mut cfg = QuickScanConfig {
+            out_dir: saved
+                .out_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(default_out),
+            ..Default::default()
+        };
+        if let Some(o) = std::env::var_os("SP500_GUI_OUT") {
+            cfg.out_dir = PathBuf::from(o);
+        }
+        if let Some(prefix) = saved.roll_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.roll = prefix.to_string();
+        }
+        cfg.meta.author = saved.author;
+        cfg.meta.copyright = saved.copyright;
+        cfg.meta.use_roll_subfolder = true;
+        cfg.meta.roll_id = scanflow::next_roll_id(&cfg.out_dir);
+        cfg.eject_at_end = true;
         cfg.write_sidecar = debug_mode;
         let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
             .ok()
@@ -617,6 +690,22 @@ impl AppState {
         }
     }
 
+    /// Persist storage location, roll prefix, and author info so they survive restarts.
+    pub fn save_persistent_settings(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let g = self.inner.lock().unwrap();
+        let s = PersistentSettings {
+            out_dir: Some(g.cfg.out_dir.display().to_string()),
+            roll_prefix: Some(g.cfg.roll.clone()),
+            author: g.cfg.meta.author.clone(),
+            copyright: g.cfg.meta.copyright.clone(),
+        };
+        drop(g);
+        s.save();
+    }
+
     pub fn snapshot(&self) -> SnapshotDto {
         let g = self.inner.lock().unwrap();
         let date = sp500_core::export::local_date();
@@ -654,6 +743,8 @@ impl AppState {
             camera: g.cfg.meta.camera.clone(),
             lens: g.cfg.meta.lens.clone(),
             film_stock: g.cfg.meta.film_stock.clone(),
+            author: g.cfg.meta.author.clone(),
+            copyright: g.cfg.meta.copyright.clone(),
             roll_folder,
             default_roll_folder,
             effective_out_dir,
@@ -1366,7 +1457,7 @@ impl AppState {
                                     g.status_kind = StatusKind::Info;
                                 }
                                 Event::Warn(msg) => {
-                                    log.note(format!("WARNING {msg}"));
+                                    log.warn(&msg);
                                     g.status = format!("Warning: {msg}");
                                     g.status_kind = StatusKind::Warn;
                                 }
@@ -1542,6 +1633,7 @@ impl AppState {
                                     g.status_kind = StatusKind::Ok;
                                 }
                                 Event::Failed(msg) => {
+                                    log.err(&msg);
                                     g.waiting_for = None;
                                     g.insert_prompt = None;
                                     if let Some(f) = g.scanning.take() {
@@ -2571,5 +2663,24 @@ mod tests {
         state.log.set_verbose_usb(true);
         state.log.transfer("OUT", 0x03, &[0x00, 0x01, 0x02, 0x03], "ok:4");
         assert!(state.log.lines().len() >= n0 + 2, "OUT transfer must be recorded in debug mode");
+    }
+
+    #[test]
+    fn persistent_settings_roundtrip_storage_prefix_and_author() {
+        let p = std::env::temp_dir().join(format!("sp500-settings-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let s = PersistentSettings {
+            out_dir: Some("D:\\Scans\\Film".into()),
+            roll_prefix: Some("leica_m6".into()),
+            author: "S. Chen".into(),
+            copyright: "© 2026 S. Chen".into(),
+        };
+        s.save_to(&p).expect("save_to");
+        let loaded = PersistentSettings::load_from(&p);
+        assert_eq!(loaded.out_dir.as_deref(), Some("D:\\Scans\\Film"));
+        assert_eq!(loaded.roll_prefix.as_deref(), Some("leica_m6"));
+        assert_eq!(loaded.author, "S. Chen");
+        assert_eq!(loaded.copyright, "© 2026 S. Chen");
+        let _ = std::fs::remove_file(&p);
     }
 }

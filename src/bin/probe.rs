@@ -384,6 +384,7 @@ fn main() {
             film_stock: a.film_stock.clone(),
             folder_override: a.roll_folder.clone(),
             use_roll_subfolder: false,
+            ..Default::default()
         };
         let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, out_dir, frontier: a.frontier, meta, ..Default::default() };
         match sp500_core::export::write_frame_with_base(&frame, &cfg, &stem, &pi, 1, a.adjust, roll_base) {
@@ -501,6 +502,7 @@ fn main() {
         film_stock: a.film_stock.clone(),
         folder_override: a.roll_folder.clone(),
         use_roll_subfolder: a.cmd == "roll" && !a.no_roll_subfolder,
+        ..Default::default()
     };
     let mut scan_cfg = QuickScanConfig { film: a.film, mask: a.mask, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
                                      roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),

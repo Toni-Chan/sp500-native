@@ -66,6 +66,12 @@ pub fn write_rgb16_with_exif<W: Write>(
         IfdEntry::short(339, 1), // SampleFormat = unsigned
         IfdEntry::long(0x8769, 0), // ExifIFDPointer placeholder (patched below)
     ];
+    if let Some(a) = &exif.artist {
+        ifd0.push(IfdEntry::ascii(0x013B, a));
+    }
+    if let Some(c) = &exif.copyright {
+        ifd0.push(IfdEntry::ascii(0x8298, c));
+    }
     ifd0.sort_by_key(|e| e.tag);
 
     let mut hdr = Vec::with_capacity(2048);

@@ -27,6 +27,10 @@ pub struct ExifInfo {
     pub lens_make: Option<String>,
     /// Optional Exif `LensModel` (`0xA434`).
     pub lens_model: Option<String>,
+    /// Optional IFD0 `Artist` (`0x013B`) photographer / author name.
+    pub artist: Option<String>,
+    /// Optional IFD0 `Copyright` (`0x8298`) notice.
+    pub copyright: Option<String>,
     /// Print resolution written to `XResolution` / `YResolution` in DPI (default `300`).
     pub dpi: u32,
 }
@@ -95,8 +99,19 @@ impl ExifInfo {
             user_comment,
             lens_make,
             lens_model,
+            artist: None,
+            copyright: None,
             dpi: 300,
         }
+    }
+
+    /// Attach optional persistent author (`Artist` `0x013B`) and copyright (`0x8298`) metadata.
+    pub fn with_author(mut self, artist: &str, copyright: &str) -> Self {
+        let a = artist.trim();
+        let c = copyright.trim();
+        self.artist = if a.is_empty() { None } else { Some(a.to_string()) };
+        self.copyright = if c.is_empty() { None } else { Some(c.to_string()) };
+        self
     }
 }
 
@@ -288,6 +303,12 @@ pub fn build_jpeg_exif_tiff(info: &ExifInfo) -> Vec<u8> {
         IfdEntry::short(0x0213, 1), // YCbCrPositioning = Centered
         IfdEntry::long(0x8769, 0),  // ExifIFDPointer placeholder (patched below)
     ];
+    if let Some(a) = &info.artist {
+        ifd0.push(IfdEntry::ascii(0x013B, a));
+    }
+    if let Some(c) = &info.copyright {
+        ifd0.push(IfdEntry::ascii(0x8298, c));
+    }
     ifd0.sort_by_key(|e| e.tag);
 
     let mut buf = Vec::with_capacity(1024);
@@ -401,5 +422,22 @@ mod tests {
         assert!(ascii.contains("Planar 45mm f/2"));
         assert!(ascii.contains("Carl Zeiss"));
         assert!(ascii.contains("FUJIFILM SP-500"));
+    }
+
+    #[test]
+    fn exif_embeds_artist_and_copyright_tags() {
+        let info = ExifInfo::for_scan(
+            1751, 2600, "Contax G2", "Planar 45mm f/2", "Portra 400", "Colour negative",
+            "R001_20261217", 1, "frontier-s2", "2026:12:17 02:30:00".into(),
+        )
+        .with_author("S. Chen", "Copyright 2026 S. Chen");
+        let tiff = build_jpeg_exif_tiff(&info);
+        let n = read_le16(&tiff, 8) as usize;
+        let tags: Vec<u16> = (0..n).map(|i| read_le16(&tiff, 10 + i * 12)).collect();
+        assert!(tags.contains(&0x013B), "IFD0 must contain Artist tag 0x013B: {tags:#x?}");
+        assert!(tags.contains(&0x8298), "IFD0 must contain Copyright tag 0x8298: {tags:#x?}");
+        let raw_str = String::from_utf8_lossy(&tiff);
+        assert!(raw_str.contains("S. Chen"));
+        assert!(raw_str.contains("Copyright 2026 S. Chen"));
     }
 }

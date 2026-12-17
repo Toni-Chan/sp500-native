@@ -82,6 +82,7 @@ export function parseRtScanBinary(raw) {
 export const api = {
   getSnapshot: () => invoke("get_snapshot"),
   setDebugMode: (enabled) => invoke("set_debug_mode", { enabled }),
+  setAuthorInfo: (author, copyright) => invoke("set_author_info", { author, copyright }),
   updateConfig: (cfg) => invoke("update_config", { cfg }),
   connect: () => invoke("connect_scanner"),
   disconnect: () => invoke("disconnect_scanner"),

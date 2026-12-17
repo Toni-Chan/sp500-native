@@ -25,6 +25,13 @@ const ui = {
   selLanguage: $("sel-language"),
   btnDebugMode: $("btn-debug-mode"),
   tabLogLabel: $("tab-log-label"),
+  btnAuthor: $("btn-author"),
+  authorDialog: $("author-dialog"),
+  btnCloseAuthor: $("btn-close-author"),
+  btnAuthorCancel: $("btn-author-cancel"),
+  btnAuthorSave: $("btn-author-save"),
+  inpAuthorName: $("inp-author-name"),
+  inpAuthorCopyright: $("inp-author-copyright"),
   btnShortcuts: $("btn-shortcuts"),
   btnExit: $("btn-exit"),
   exitDialog: $("exit-dialog"),
@@ -1923,18 +1930,19 @@ async function refreshLogs() {
     const frag = document.createDocumentFragment();
     for (const line of batch.lines) {
       const isNote = line.includes("\tNOTE\t");
+      const isWarn = line.includes("\tWARN\t");
       const isErr = line.includes("\tERR\t");
       const isDecode = line.includes("\tDECODE\t");
       const isHex = line.includes("\tOUT\t") || line.includes("\tIN\t");
 
-      if (filter === "notes" && !(isNote || isErr)) continue;
+      if (filter === "notes" && !(isNote || isWarn || isErr)) continue;
       if (filter === "decode" && !isDecode) continue;
       if (filter === "hex" && !isHex) continue;
       if (q && !line.toLowerCase().includes(q)) continue;
 
       const div = document.createElement("div");
       div.className = "log-line";
-      if (isErr) div.classList.add("log-err");
+      if (isErr || isWarn) div.classList.add("log-err");
       else if (isDecode) div.classList.add("log-decode");
       else if (isNote) div.classList.add("log-note");
       div.textContent = line.length > 260 ? `${line.slice(0, 260)}…` : line;
@@ -1964,6 +1972,11 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
     document.querySelectorAll("#grp-log-filter .seg-btn").forEach((x) =>
       x.setAttribute("aria-checked", String(x.dataset.filter === "all"))
     );
+  }
+
+  if (ui.btnAuthor) {
+    const hasAuthor = Boolean((cfg.author || "").trim() || (cfg.copyright || "").trim());
+    ui.btnAuthor.classList.toggle("active", hasAuthor);
   }
 
   // Backend & safety
@@ -2708,6 +2721,27 @@ function bindEvents() {
     ui.selLanguage.value = getLang();
     ui.selLanguage.addEventListener("change", () => {
       setLang(ui.selLanguage.value);
+    });
+  }
+  if (ui.btnAuthor && ui.authorDialog) {
+    ui.btnAuthor.addEventListener("click", () => {
+      const cfg = appState.snap?.config;
+      if (ui.inpAuthorName) ui.inpAuthorName.value = cfg?.author || "";
+      if (ui.inpAuthorCopyright) ui.inpAuthorCopyright.value = cfg?.copyright || "";
+      ui.authorDialog.showModal();
+      ui.inpAuthorName?.focus();
+    });
+    const closeAuthor = () => ui.authorDialog.close();
+    ui.btnCloseAuthor?.addEventListener("click", closeAuthor);
+    ui.btnAuthorCancel?.addEventListener("click", closeAuthor);
+    ui.btnAuthorSave?.addEventListener("click", async () => {
+      const author = ui.inpAuthorName?.value || "";
+      const copyright = ui.inpAuthorCopyright?.value || "";
+      if (hasTauri()) {
+        const snap = await api.setAuthorInfo(author, copyright);
+        applySnapshot(snap);
+      }
+      ui.authorDialog.close();
     });
   }
   window.addEventListener("sp500:langchange", () => {

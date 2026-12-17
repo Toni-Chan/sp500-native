@@ -191,7 +191,8 @@ pub fn write_frame_with_base_and_preview(
         frame,
         &r.name(),
         dt.clone(),
-    );
+    )
+    .with_author(&cfg.meta.author, &cfg.meta.copyright);
 
     let mut out = vec![];
     let main = stem.with_extension(cfg.format.ext());
@@ -226,7 +227,8 @@ pub fn write_frame_with_base_and_preview(
             frame,
             "raw-10bit-log-density",
             dt,
-        );
+        )
+        .with_author(&cfg.meta.author, &cfg.meta.copyright);
         raw_exif.description = format!(
             "sp500-native raw 10-bit log-density ((v<<6)|(v>>4)) | {}",
             raw_exif.description

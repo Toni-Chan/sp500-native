@@ -41,7 +41,7 @@ pub fn set_debug_mode(
         let mut g = state.inner.lock().unwrap();
         g.debug_mode = enabled;
         g.cfg.write_sidecar = enabled;
-        state.log.set_verbose_usb(enabled);
+        state.log.set_debug_capture(enabled, &crate::bridge::log_dir());
         if !enabled && !g.busy && !g.connected {
             g.backend = BackendKind::Usb;
         }
@@ -56,17 +56,38 @@ pub fn set_debug_mode(
 }
 
 #[tauri::command]
+pub fn set_author_info(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    author: String,
+    copyright: String,
+) -> SnapshotDto {
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.cfg.meta.author = author.trim().to_string();
+        g.cfg.meta.copyright = copyright.trim().to_string();
+    }
+    state.save_persistent_settings();
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    snap
+}
+
+#[tauri::command]
 pub fn update_config(
     app: AppHandle,
     state: State<'_, AppState>,
     cfg: ConfigDto,
 ) -> Result<SnapshotDto, String> {
+    let mut persist_changed = false;
     {
         let mut g = state.inner.lock().unwrap();
         let locked_job = g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting);
-        g.debug_mode = cfg.debug_mode;
-        g.cfg.write_sidecar = cfg.debug_mode;
-        state.log.set_verbose_usb(cfg.debug_mode);
+        if g.debug_mode != cfg.debug_mode {
+            g.debug_mode = cfg.debug_mode;
+            g.cfg.write_sidecar = cfg.debug_mode;
+            state.log.set_debug_capture(cfg.debug_mode, &crate::bridge::log_dir());
+        }
         // Safety & backend flags allowed when not busy
         if !g.busy {
             g.backend = if g.debug_mode { cfg.backend } else { BackendKind::Usb };
@@ -109,7 +130,10 @@ pub fn update_config(
             g.cfg.prescan_kind = parse_prescan_kind(&cfg.prescan_kind);
             g.cfg.jpeg_quality = cfg.jpeg_quality.clamp(50, 100);
             g.cfg.also_raw = cfg.also_raw;
-            g.cfg.roll = cfg.roll;
+            if g.cfg.roll != cfg.roll {
+                g.cfg.roll = cfg.roll;
+                persist_changed = true;
+            }
             g.cfg.frames = cfg.frames.max(1);
             g.cfg.eject_at_end = cfg.eject_at_end;
             let trimmed = cfg.out_dir.trim();
@@ -118,6 +142,7 @@ pub fn update_config(
                 if next_dir != g.cfg.out_dir {
                     g.cfg.out_dir = next_dir;
                     g.cfg.meta.roll_id = scanflow::next_roll_id(&g.cfg.out_dir);
+                    persist_changed = true;
                 }
             }
             let date = sp500_core::export::local_date();
@@ -128,6 +153,11 @@ pub fn update_config(
             g.cfg.meta.camera = cfg.camera;
             g.cfg.meta.lens = cfg.lens;
             g.cfg.meta.film_stock = cfg.film_stock;
+            if g.cfg.meta.author != cfg.author.trim() || g.cfg.meta.copyright != cfg.copyright.trim() {
+                g.cfg.meta.author = cfg.author.trim().to_string();
+                g.cfg.meta.copyright = cfg.copyright.trim().to_string();
+                persist_changed = true;
+            }
             g.cfg.meta.use_roll_subfolder = cfg.use_roll_subfolder;
             g.cfg.auto_lightexp = cfg.auto_lightexp;
             g.cfg.manual_first_frame = cfg.manual_first_frame;
@@ -146,6 +176,9 @@ pub fn update_config(
                 cfg.afc_feed_half.clamp(1900, 2000),
             );
         }
+    }
+    if persist_changed {
+        state.save_persistent_settings();
     }
     let snap = state.snapshot();
     state.emit_snapshot(&app);
@@ -773,8 +806,7 @@ pub fn get_logs(state: State<'_, AppState>, limit: Option<usize>) -> LogBatchDto
     } else {
         all.into_iter()
             .filter(|line| {
-                let kind = line.split('\t').nth(1).unwrap_or("");
-                matches!(kind, "ERR" | "NOTE")
+                line.contains("\tERR\t") || line.contains("\tWARN\t") || line.contains("\tNOTE\t")
             })
             .collect()
     };
@@ -803,6 +835,7 @@ pub fn pick_output_folder(app: AppHandle, state: State<'_, AppState>) -> Option<
             g.cfg.meta.folder_override = None;
         }
     }
+    state.save_persistent_settings();
     state.emit_snapshot(&app);
     Some(path_str)
 }
