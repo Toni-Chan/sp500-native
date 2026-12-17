@@ -43,7 +43,7 @@ jobs:
       - name: Assemble Windows x64 Portable ZIP & SHA256SUMS
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v1.0.0" }
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v1.1.0" }
           $stage = "dist/SP500-Native-$tag-win64-portable"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "desktop/src-tauri/target/release/sp500-desktop.exe" $stage
@@ -62,13 +62,13 @@ jobs:
           Get-ChildItem "desktop/src-tauri/target/release/bundle" -Recurse -Include *.exe,*.msi -ErrorAction SilentlyContinue |
             ForEach-Object { Copy-Item $_.FullName "dist/" }
 
-          # Generate SHA256SUMS.txt
+          # Generate SHA256SUMS-win64.txt
           Get-ChildItem "dist" -File | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($_.Name)"
-          } | Set-Content "dist/SHA256SUMS.txt"
+          } | Set-Content "dist/SHA256SUMS-win64.txt"
 
-      - name: Upload GitHub Release assets
+      - name: Upload Windows GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
@@ -76,5 +76,48 @@ jobs:
             dist/*.zip
             dist/*.exe
             dist/*.msi
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS-win64.txt
+          generate_release_notes: true
+
+  build-macos:
+    name: Build macOS Universal (Apple Silicon + Intel DMG & Portable Tarball)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (arm64 + x86_64 targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            desktop/src-tauri -> desktop/src-tauri/target
+
+      - name: Run sp500-core tests (macOS)
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml -p sp500-core --lib --test controller --test protocol
+
+      - name: Run sp500-desktop tests (macOS)
+        working-directory: desktop/src-tauri
+        run: cargo test
+
+      - name: Build Universal macOS .app, .dmg, and portable .tar.gz
+        env:
+          SP500_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: |
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh --universal
+
+      - name: Upload macOS GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.dmg
+            dist/*.tar.gz
+            dist/SHA256SUMS-macos-*.txt
           generate_release_notes: true

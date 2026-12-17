@@ -820,12 +820,21 @@ pub fn get_logs(state: State<'_, AppState>, limit: Option<usize>) -> LogBatchDto
 }
 
 #[tauri::command]
-pub fn pick_output_folder(app: AppHandle, state: State<'_, AppState>) -> Option<String> {
+pub async fn pick_output_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     let current = state.inner.lock().unwrap().cfg.out_dir.clone();
-    let picked = rfd::FileDialog::new()
-        .set_title("Choose SP500 Output Folder")
-        .set_directory(&current)
-        .pick_folder()?;
+    let mut dlg = rfd::AsyncFileDialog::new().set_title("Choose SP500 Output Folder");
+    if current.exists() {
+        dlg = dlg.set_directory(&current);
+    } else if let Some(parent) = current.parent().filter(|p| p.exists()) {
+        dlg = dlg.set_directory(parent);
+    }
+    let Some(picked_handle) = dlg.pick_folder().await else {
+        return Ok(None);
+    };
+    let picked = picked_handle.path().to_path_buf();
     let path_str = picked.display().to_string();
     {
         let mut g = state.inner.lock().unwrap();
@@ -837,18 +846,23 @@ pub fn pick_output_folder(app: AppHandle, state: State<'_, AppState>) -> Option<
     }
     state.save_persistent_settings();
     state.emit_snapshot(&app);
-    Some(path_str)
+    Ok(Some(path_str))
 }
 
 #[tauri::command]
-pub fn pick_payload_file(app: AppHandle, state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
-    let Some(path) = rfd::FileDialog::new()
+pub async fn pick_payload_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<SnapshotDto>, String> {
+    let Some(handle) = rfd::AsyncFileDialog::new()
         .set_title("Load Captured XP Payload File (.txt)")
         .add_filter("Text files", &["txt", "log"])
         .pick_file()
+        .await
     else {
         return Ok(None);
     };
+    let path = handle.path().to_path_buf();
     let text = std::fs::read_to_string(&path).map_err(|e| format!("Failed to read file: {e}"))?;
     let parsed = scanflow::load_payload_file(&text)?;
     let count = parsed.len();
@@ -928,7 +942,7 @@ pub fn get_backend_options() -> serde_json::Value {
         ],
         "backends": [
             { "id": BackendKind::Mock, "label": "Simulated (Mock)" },
-            { "id": BackendKind::Usb, "label": "SP500 via WinUSB" }
+            { "id": BackendKind::Usb, "label": crate::bridge::usb_backend_label() }
         ],
         "mock_scenarios": [
             { "id": MockScenario::AppNormal, "label": "Normal Cold Start + Unit ID" },

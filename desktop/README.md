@@ -22,23 +22,39 @@ This directory is completely self-contained (`desktop/src-tauri/Cargo.toml` refe
 
 ## Build & Run (No Node.js Required)
 
-Because the frontend uses native ES modules with Tauri 2 asset embedding, only Rust / Cargo (plus WebView2 on Windows, built into Windows 10/11) is needed:
+Because the frontend uses native ES modules with Tauri 2 asset embedding, only Rust / Cargo (plus WebView2 on Windows, built into Windows 10/11, or WKWebView built into macOS) is needed:
 
 ```bash
 cd desktop/src-tauri
 
 # Run against the simulated SP500 scanner
-cargo run
+SP500_GUI_BACKEND=mock cargo run
 
 # Auto-connect + prescan + pre-confirm demo frames for quick UI testing
-SP500_GUI_AUTOSCAN=1 cargo run
+SP500_GUI_BACKEND=mock SP500_GUI_AUTOSCAN=1 cargo run
 
-# Run unit tests (binary RGBA + histogram renderer)
+# Run unit tests (binary RGBA + histogram renderer + bridge state)
 cargo test
 
-# Release build (Windows 10/11 x64 or macOS)
+# Release build (Windows 10/11 x64 or macOS 13+)
 cargo build --release
 ```
+
+### Packaging for macOS (`.app` + `.dmg`)
+
+From the repository root on macOS (Apple Silicon or Intel):
+
+```bash
+./scripts/build-macos.sh             # Native arch: dist/SP500 Native.app + .dmg + .tar.gz
+./scripts/build-macos.sh --universal # Universal (arm64 + x86_64) via lipo
+```
+
+macOS runtime paths:
+- **Logs:** `~/Library/Logs/SP500Native/`
+- **Settings:** `~/Library/Application Support/SP500Native/settings.json`
+- **Default scan output:** `~/Pictures/SP500/`
+- **USB transport:** Native macOS IOKit via `nusb` (no Zadig or driver install required).
+- **Safe Quit:** `Cmd+Q` and window close prompt to power off the SP500 sensor/LED lamp (`0xb389 → 0x3103`) whenever a scanner session is active.
 
 ## Backend Integration Contract (Ready for Real USB Probing)
 

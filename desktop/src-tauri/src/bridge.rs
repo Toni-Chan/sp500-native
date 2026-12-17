@@ -298,6 +298,8 @@ pub struct SavedFileDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotDto {
     pub version: String,
+    pub platform: String,
+    pub usb_label: String,
     pub config: ConfigDto,
     pub connected: bool,
     pub initialized: bool,
@@ -402,6 +404,7 @@ pub struct BridgeInner {
     pub saved_files: Vec<SavedFileDto>,
 }
 
+#[derive(Clone)]
 pub struct AppState {
     pub dev: Arc<Mutex<Option<Dev>>>,
     pub log: CaptureLog,
@@ -412,16 +415,49 @@ pub struct AppState {
     pub frame_align: scanflow::FrameAlignShared,
     /// 0.3.9: ensures at most one lightweight read-only idle film-detection poller runs.
     pub idle_monitor_started: Arc<std::sync::atomic::AtomicBool>,
+    /// True once clean app exit (`spawn_exit`) has begun so OS close/quit events proceed directly.
+    pub exiting: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Canonical OS identifier exposed to the frontend (`"macos"`, `"windows"`, `"linux"`, ...).
+pub fn platform_id() -> &'static str {
+    std::env::consts::OS
+}
+
+/// Short USB transport badge for segmented controls (`"WinUSB"` on Windows, `"USB"` on macOS/Linux).
+pub fn usb_short_label() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "WinUSB"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "USB"
+    }
+}
+
+/// Descriptive USB backend label for menus and status text.
+pub fn usb_backend_label() -> String {
+    format!("SP500 via {}", usb::transport_label())
 }
 
 pub fn log_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Library").join("Logs").join("SP500Native");
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("sp500-logs")))
         .unwrap_or_else(|| PathBuf::from("sp500-logs"))
 }
 
-/// Persistent operator preferences saved across restarts (`%LOCALAPPDATA%/SP500Native/settings.json`).
+/// Persistent operator preferences saved across restarts:
+/// - Windows: `%LOCALAPPDATA%/SP500Native/settings.json`
+/// - macOS: `~/Library/Application Support/SP500Native/settings.json`
+/// - Linux: `$XDG_CONFIG_HOME/sp500-native/settings.json` (or `~/.config/sp500-native/settings.json`)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistentSettings {
     #[serde(default)]
@@ -434,7 +470,17 @@ pub struct PersistentSettings {
     pub copyright: String,
 }
 
-fn settings_path() -> PathBuf {
+pub fn settings_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("SP500Native")
+                .join("settings.json");
+        }
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local).join("SP500Native").join("settings.json");
     }
@@ -463,7 +509,21 @@ impl PersistentSettings {
         std::fs::write(path, body)
     }
     pub fn load() -> Self {
-        Self::load_from(&settings_path())
+        let primary = settings_path();
+        if primary.exists() {
+            return Self::load_from(&primary);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME") {
+            let legacy = PathBuf::from(home)
+                .join(".config")
+                .join("sp500-native")
+                .join("settings.json");
+            if legacy.exists() {
+                return Self::load_from(&legacy);
+            }
+        }
+        Self::default()
     }
     pub fn save(&self) {
         let _ = self.save_to(&settings_path());
@@ -596,11 +656,19 @@ impl AppState {
             _ => BackendKind::Usb,
         };
         let debug_mode = backend == BackendKind::Mock || std::env::var_os("SP500_DEBUG_MODE").is_some();
-        let log = if debug_mode {
+        let log = if cfg!(test) {
+            let mem = CaptureLog::memory();
+            mem.set_verbose_usb(debug_mode);
+            mem
+        } else if debug_mode {
             CaptureLog::create(&log_dir(), "debug").unwrap_or_else(|_| CaptureLog::memory())
         } else {
             CaptureLog::create_error_log(&log_dir(), sp500_core::capture::MAX_ERROR_LOG_BYTES)
-                .unwrap_or_else(|_| CaptureLog::memory())
+                .unwrap_or_else(|_| {
+                    let mem = CaptureLog::memory();
+                    mem.set_verbose_usb(false);
+                    mem
+                })
         };
         let saved = if cfg!(test) {
             PersistentSettings::default()
@@ -687,6 +755,24 @@ impl AppState {
             film_confirm: Arc::new(Default::default()),
             frame_align: scanflow::new_frame_align(),
             idle_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            exiting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.exiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// True while connected to an initialized SP500 session whose sensor/lamp may still be on.
+    pub fn is_powered_session(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.connected && g.initialized
+    }
+
+    /// Drop the active USB transport handle so macOS IOKit / Windows WinUSB releases interface 0 cleanly.
+    pub fn release_usb(&self) {
+        if let Ok(mut guard) = self.dev.try_lock() {
+            *guard = None;
         }
     }
 
@@ -813,6 +899,8 @@ impl AppState {
 
         SnapshotDto {
             version: env!("CARGO_PKG_VERSION").into(),
+            platform: platform_id().into(),
+            usb_label: usb_short_label().into(),
             config,
             connected: g.connected,
             initialized: g.initialized,
@@ -971,14 +1059,7 @@ impl AppState {
         }
         let dev = self.dev.clone();
         let inner = self.inner.clone();
-        let state_ref = Self {
-            dev: dev.clone(),
-            log: self.log.clone(),
-            inner: inner.clone(),
-            film_confirm: self.film_confirm.clone(),
-            frame_align: self.frame_align.clone(),
-            idle_monitor_started: self.idle_monitor_started.clone(),
-        };
+        let state_ref = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let should_poll = {
@@ -1103,7 +1184,10 @@ impl AppState {
             g.stage = Stage::Unknown;
             g.status = match g.backend {
                 BackendKind::Mock => "Connecting & starting simulated SP500 scanner…".into(),
-                BackendKind::Usb => "Connecting & starting Frontier SP500 over WinUSB (04CB:6121)…".into(),
+                BackendKind::Usb => format!(
+                    "Connecting & starting Frontier SP500 over {} (04CB:6121)…",
+                    usb::transport_label()
+                ),
             };
             g.status_kind = StatusKind::Info;
             let mut cfg = g.cfg.clone();
@@ -1126,17 +1210,7 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
-        let film_confirm = self.film_confirm.clone();
-        let frame_align = self.frame_align.clone();
-        let idle_monitor_started = self.idle_monitor_started.clone();
-        let state_for_auto = Self {
-            dev: dev.clone(),
-            log: log.clone(),
-            inner: inner.clone(),
-            film_confirm: film_confirm.clone(),
-            frame_align: frame_align.clone(),
-            idle_monitor_started,
-        };
+        let state_for_auto = self.clone();
 
         *dev.lock().unwrap() = None;
 
@@ -1422,14 +1496,7 @@ impl AppState {
             g.align_auto_failed = false;
             g.roll_base = None;
         }
-        let state_ref = Self {
-            dev: dev.clone(),
-            log: log.clone(),
-            inner: inner.clone(),
-            film_confirm: film_confirm.clone(),
-            frame_align: frame_align.clone(),
-            idle_monitor_started: self.idle_monitor_started.clone(),
-        };
+        let state_ref = self.clone();
 
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
@@ -1737,14 +1804,7 @@ impl AppState {
                             } else {
                                 let inner2 = inner.clone();
                                 let app2 = app.clone();
-                                let st2 = Self {
-                                    dev: dev.clone(),
-                                    log: log.clone(),
-                                    inner: inner.clone(),
-                                    film_confirm: film_confirm.clone(),
-                                    frame_align: frame_align.clone(),
-                                    idle_monitor_started: state_ref.idle_monitor_started.clone(),
-                                };
+                                let st2 = state_ref.clone();
                                 s.film_confirm = film_confirm.clone();
                                 s.await_film_insert(insert_timeout_ms, &mut |m| {
                                     let mut g = inner2.lock().unwrap();
@@ -1833,16 +1893,7 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
-        let film_confirm = self.film_confirm.clone();
-        let frame_align = self.frame_align.clone();
-        let state_ref = Self {
-            dev: dev.clone(),
-            log: log.clone(),
-            inner: inner.clone(),
-            film_confirm: film_confirm.clone(),
-            frame_align,
-            idle_monitor_started: self.idle_monitor_started.clone(),
-        };
+        let state_ref = self.clone();
 
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
@@ -1960,16 +2011,7 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
-        let film_confirm = self.film_confirm.clone();
-        let frame_align = self.frame_align.clone();
-        let state_ref = Self {
-            dev: dev.clone(),
-            log: log.clone(),
-            inner: inner.clone(),
-            film_confirm,
-            frame_align,
-            idle_monitor_started: self.idle_monitor_started.clone(),
-        };
+        let state_ref = self.clone();
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
             if let Some(s) = guard.as_mut() {
@@ -2036,16 +2078,7 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
-        let film_confirm = self.film_confirm.clone();
-        let frame_align = self.frame_align.clone();
-        let state_ref = Self {
-            dev: dev.clone(),
-            log: log.clone(),
-            inner: inner.clone(),
-            film_confirm,
-            frame_align,
-            idle_monitor_started: self.idle_monitor_started.clone(),
-        };
+        let state_ref = self.clone();
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
             if let Some(s) = guard.as_mut() {
@@ -2138,14 +2171,7 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
-        let state_ref = Self {
-            dev: dev.clone(),
-            log: log.clone(),
-            inner: inner.clone(),
-            film_confirm: self.film_confirm.clone(),
-            frame_align: self.frame_align.clone(),
-            idle_monitor_started: self.idle_monitor_started.clone(),
-        };
+        let state_ref = self.clone();
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
             if let Some(s) = guard.as_mut() {
@@ -2221,14 +2247,7 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
-        let state_ref = Self {
-            dev: dev.clone(),
-            log: log.clone(),
-            inner: inner.clone(),
-            film_confirm: self.film_confirm.clone(),
-            frame_align: self.frame_align.clone(),
-            idle_monitor_started: self.idle_monitor_started.clone(),
-        };
+        let state_ref = self.clone();
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
             if let Some(s) = guard.as_mut() {
@@ -2296,18 +2315,8 @@ impl AppState {
         self.emit_snapshot(&app);
 
         let dev = self.dev.clone();
-        let log = self.log.clone();
         let inner = self.inner.clone();
-        let film_confirm = self.film_confirm.clone();
-        let frame_align = self.frame_align.clone();
-        let state_ref = Self {
-            dev: dev.clone(),
-            log: log.clone(),
-            inner: inner.clone(),
-            film_confirm: film_confirm.clone(),
-            frame_align,
-            idle_monitor_started: self.idle_monitor_started.clone(),
-        };
+        let state_ref = self.clone();
 
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
@@ -2347,6 +2356,7 @@ impl AppState {
     /// film if needed, sends `SK_B389 0xb389` + `POFFCHK 0x3103` to switch off the SP500 sensor
     /// and LED lamp cleanly, releases the USB handle, and exits the process.
     pub fn spawn_exit(&self, app: AppHandle, power_off_scanner: bool) {
+        self.exiting.store(true, std::sync::atomic::Ordering::SeqCst);
         let (allow, sh) = {
             let mut g = self.inner.lock().unwrap();
             let sh = g.shared.clone();
@@ -2391,7 +2401,7 @@ impl AppState {
                     }
                 }
             }
-            // Drop USB handle before process exit so Windows releases the WinUSB interface cleanly
+            // Drop USB handle before process exit so Windows WinUSB / macOS IOKit releases interface 0 cleanly
             *guard = None;
             drop(guard);
             {
@@ -2456,6 +2466,7 @@ mod tests {
                 film_confirm: Arc::new(Default::default()),
                 frame_align: scanflow::new_frame_align(),
                 idle_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                exiting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             let mut emit = |e: Event| {
                 {
@@ -2682,5 +2693,31 @@ mod tests {
         assert_eq!(loaded.author, "S. Chen");
         assert_eq!(loaded.copyright, "© 2026 S. Chen");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn platform_paths_and_snapshot_metadata_match_os() {
+        let state = AppState::new();
+        let snap = state.snapshot();
+        assert_eq!(snap.platform, std::env::consts::OS);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(snap.platform, "macos");
+            assert_eq!(snap.usb_label, "USB");
+            assert!(log_dir().ends_with("Library/Logs/SP500Native"));
+            assert!(settings_path().ends_with("Library/Application Support/SP500Native/settings.json"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(snap.platform, "windows");
+            assert_eq!(snap.usb_label, "WinUSB");
+        }
+        assert!(!state.is_powered_session());
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.connected = true;
+            g.initialized = true;
+        }
+        assert!(state.is_powered_session());
     }
 }

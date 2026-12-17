@@ -1,5 +1,5 @@
 //! Transport abstraction over the four bulk pipes. Backends: `mock::MockScanner` (tests),
-//! WinUSB (Windows, Phase 2), libusb/nusb (Linux, optional). [ESTIMATE] design.
+//! `usb::UsbScanner` via `nusb` (WinUSB on Windows, IOKit on macOS, usbfs on Linux).
 use crate::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

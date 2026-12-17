@@ -1,4 +1,4 @@
-//! sp500-probe: bring-up and diagnostics for the Fujifilm Frontier SP500 over WinUSB/libusb.
+//! sp500-probe: bring-up and diagnostics for the Fujifilm Frontier SP500 over USB (WinUSB/IOKit/usbfs).
 //! Read-only by default. Every USB transfer is hex-logged to a capture file.
 use sp500_core::capture::{CaptureLog, Logged};
 use sp500_core::handshake::{self, Outcome, ProbeOptions};
@@ -83,7 +83,7 @@ OPTIONS:
                         unit (operation-time counters + SetDate echoed). Default: all zero (0.2.4 behaviour)
   --dry-run             log the EDBs that would be sent, send nothing (after link-up steps)
   --payload-file <f>    payloads captured from XP: lines '<ec hex> <payload hex>'
-  --log-dir <dir>       capture log folder (default: sp500-logs next to the exe)
+  --log-dir <dir>       capture log folder (default: ~/Library/Logs/SP500Native on macOS, sp500-logs next to exe elsewhere)
   --allow-full-speed    do not refuse a Full-Speed (USB 1.1) link
   --no-int              do not poll interrupt endpoint 0x85
   --index <n>           pick the n-th SP500 if several are connected (default 0)
@@ -248,6 +248,12 @@ fn parse() -> Result<Args, String> {
 }
 
 fn default_log_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Library").join("Logs").join("SP500Native");
+        }
+    }
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("sp500-logs"))).unwrap_or_else(|| PathBuf::from("sp500-logs"))
 }
 

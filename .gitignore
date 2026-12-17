@@ -4,6 +4,8 @@
 /out/
 /dist/
 *.zip
+*.dmg
+.DS_Store
 
 # ---- NEVER commit proprietary Fujifilm binaries or data ----
 *.exe

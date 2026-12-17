@@ -278,6 +278,8 @@ const ui = {
   // Shortcuts Modal
   shortcutsDialog: $("shortcuts-dialog"),
   btnCloseShortcuts: $("btn-close-shortcuts"),
+  kbdAltF5: $("kbd-alt-f5"),
+  shortcutsMacNote: $("shortcuts-mac-note"),
 };
 
 const appState = {
@@ -1375,7 +1377,7 @@ function updateInitScreen(snap) {
     ui.initBadgeLink.className = "pill pill-muted";
     ui.initBadgeLink.textContent = "Ready";
     ui.initDescLink.textContent = isUsb
-      ? "Opens SP500 over WinUSB (04CB:6121), boots firmware if needed, and checks live state."
+      ? `Opens SP500 over ${snap.usb_label || "USB"} (04CB:6121), boots firmware if needed, and checks live state.`
       : "Connects to the simulated SP500 scanner to test the full darkroom workflow.";
   }
 
@@ -2121,11 +2123,36 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   ui.lblFilenamePreview.textContent = `${folderPart}${cleanRoll}_${localDateStamp()}_F01.${formatExt(cfg.format)}${rawPart}${sidecarPart}`;
 }
 
+let platformUiApplied = null;
+function syncPlatformUi(snap) {
+  const plat = snap?.platform || "";
+  if (!plat || plat === platformUiApplied) return;
+  platformUiApplied = plat;
+  document.body.dataset.platform = plat;
+
+  const isMac = plat === "macos";
+  const isWin = plat === "windows";
+  const shortUsb = snap.usb_label || (isWin ? "WinUSB" : "USB");
+  const fullUsb = isMac ? "SP500 via USB (IOKit)" : isWin ? "SP500 via WinUSB" : "SP500 via USB";
+
+  document.querySelectorAll('[data-backend="usb"]').forEach((b) => {
+    b.textContent = shortUsb;
+  });
+  document.querySelectorAll('[data-init-backend="usb"]').forEach((b) => {
+    b.textContent = fullUsb;
+  });
+  if (ui.kbdAltF5) ui.kbdAltF5.textContent = isMac ? "⌥+F5" : "Alt+F5";
+  if (ui.shortcutsMacNote) ui.shortcutsMacNote.classList.toggle("hidden", !isMac);
+  if (ui.btnCopyAdj) ui.btnCopyAdj.title = isMac ? "Copy frame grade (⌘C)" : "Copy frame grade (Ctrl+C)";
+  if (ui.btnPasteAdj) ui.btnPasteAdj.title = isMac ? "Paste copied grade (⌘V)" : "Paste copied grade (Ctrl+V)";
+}
+
 function applySnapshot(snap) {
   const prevPhase = appState.lastPhase;
   const prevFilm = appState.snap?.config.film;
   appState.snap = snap;
   appState.lastPhase = snap.phase;
+  syncPlatformUi(snap);
 
   // Clear cached images if film type changed, roll reset, or whole-roll BaseDensity just finalized after prescan
   const prescanJustFinished = prevPhase === "prescanning" && snap.phase === "adjusting";
@@ -2928,39 +2955,17 @@ function bindEvents() {
   ui.btnShortcuts.addEventListener("click", () => ui.shortcutsDialog.showModal());
   ui.btnCloseShortcuts.addEventListener("click", () => ui.shortcutsDialog.close());
 
-  // Clean Exit / Sensor Power-Off Modal
-  ui.btnExit.addEventListener("click", async () => {
-    const snap = appState.snap;
-    const isPowered = Boolean(snap && snap.connected && snap.initialized);
-    if (!isPowered) {
-      try {
-        await api.exitApp(false);
-      } catch (err) {
-        console.error("exit_app failed:", err);
-      }
-      return;
-    }
-    const warnings = [];
-    if (snap.busy || snap.phase === "prescanning" || snap.phase === "adjusting") {
-      warnings.push("A roll session is currently active — exiting will stop the active scan job.");
-    }
-    if (snap.film_detected) {
-      warnings.push(`Film is currently detected in the carrier (${snap.film_detected}) — Power Off will eject it first before shutting down the sensor.`);
-    }
-    if (warnings.length > 0) {
-      ui.exitDialogWarn.textContent = warnings.join(" ");
-      ui.exitDialogWarn.classList.remove("hidden");
-    } else {
-      ui.exitDialogWarn.textContent = "";
-      ui.exitDialogWarn.classList.add("hidden");
-    }
-    const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
-    ui.btnExitPoweroff.disabled = !hwAllowed;
-    ui.btnExitPoweroff.title = hwAllowed
-      ? "Eject film if loaded, switch off SP500 sensor/LED lamp, and exit"
-      : "Arm hardware commands (Safety popover) to send sensor power-off";
-    ui.exitDialog.showModal();
-  });
+  // Fallback light-dismiss for `<dialog closedby="any">` on WebKit / Safari builds without `closedBy`
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    document.querySelectorAll('dialog[closedby="any"]').forEach((dlg) => {
+      dlg.addEventListener("click", (e) => {
+        if (e.target === dlg) dlg.close();
+      });
+    });
+  }
+
+  // Clean Exit / Sensor Power-Off Modal (shared by Exit button, window close, and macOS Cmd+Q)
+  ui.btnExit.addEventListener("click", () => openExitDialog());
   ui.btnCloseExit.addEventListener("click", () => ui.exitDialog.close());
   ui.btnExitCancel.addEventListener("click", () => ui.exitDialog.close());
   ui.btnExitOnly.addEventListener("click", async () => {
@@ -2976,6 +2981,39 @@ function bindEvents() {
 
   bindBipolarSliders();
   bindKeyboardShortcuts();
+}
+
+async function openExitDialog() {
+  const snap = appState.snap;
+  const isPowered = Boolean(snap && snap.connected && snap.initialized);
+  if (!isPowered) {
+    try {
+      await api.exitApp(false);
+    } catch (err) {
+      console.error("exit_app failed:", err);
+    }
+    return;
+  }
+  const warnings = [];
+  if (snap.busy || snap.phase === "prescanning" || snap.phase === "adjusting") {
+    warnings.push("A roll session is currently active — exiting will stop the active scan job.");
+  }
+  if (snap.film_detected) {
+    warnings.push(`Film is currently detected in the carrier (${snap.film_detected}) — Power Off will eject it first before shutting down the sensor.`);
+  }
+  if (warnings.length > 0) {
+    ui.exitDialogWarn.textContent = warnings.join(" ");
+    ui.exitDialogWarn.classList.remove("hidden");
+  } else {
+    ui.exitDialogWarn.textContent = "";
+    ui.exitDialogWarn.classList.add("hidden");
+  }
+  const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
+  ui.btnExitPoweroff.disabled = !hwAllowed;
+  ui.btnExitPoweroff.title = hwAllowed
+    ? "Eject film if loaded, switch off SP500 sensor/LED lamp, and exit"
+    : "Arm hardware commands (Safety popover) to send sensor power-off";
+  if (!ui.exitDialog.open) ui.exitDialog.showModal();
 }
 
 function bindKeyboardShortcuts() {
@@ -3224,6 +3262,7 @@ async function init() {
   }
 
   await listen("sp500:snapshot", (snap) => applySnapshot(snap));
+  await listen("sp500:request-exit", () => openExitDialog());
   await listen("sp500:step", async () => {
     const snap = await api.getSnapshot();
     applySnapshot(snap);

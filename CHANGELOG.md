@@ -4,7 +4,16 @@ All notable changes to **SP500 Native** are documented in this file.
 
 ## [1.1.0] — 2026-12-17
 
-Adds full **135 Half-Frame (`135H`)** scanning mask & calibration support, plus full **carrier removal / film jam detection and re-identification** using the decoded Frontier `ErrorScn.tbl` and `ScanMain` mask-change protocols.
+Adds full **macOS 13+ (Apple Silicon & Intel)** native support, **135 Half-Frame (`135H`)** scanning mask & calibration support, plus full **carrier removal / film jam detection and re-identification** using the decoded Frontier `ErrorScn.tbl` and `ScanMain` mask-change protocols.
+
+### macOS Support (Apple Silicon & Intel)
+- **Native IOKit USB Backend (`sp500-core`)**: Hardened `nusb` USB open path for macOS IOKit — automatically selects USB configuration 1 when vendor-specific `04CB:6121` enumerates unconfigured, retries briefly while IOKit registers interface 0 after configuration/re-enumeration, exits reader threads cleanly on USB disconnect, and surfaces macOS-specific troubleshooting hints (no Zadig or driver install needed).
+- **Native macOS Desktop Integration (`sp500-desktop`)**:
+  - Uses standard macOS paths (`~/Library/Logs/SP500Native` for logs, `~/Library/Application Support/SP500Native/settings.json` for persistent settings, `~/Pictures/SP500` for default scan output) so `.app` bundles stay read-only and signed.
+  - Switched native folder/file pickers to non-blocking `rfd::AsyncFileDialog` sheet modals for macOS WKWebView safety.
+  - Intercepts `Cmd+Q` / Quit menu and window close (`Cmd+W` / red button) when an SP500 session is active to prompt for clean sensor & LED lamp power-off (`0xb389 → 0x3103`), and always releases the USB interface on exit.
+  - WebKit/WKWebView frontend polish (`-webkit-backdrop-filter`, `-webkit-user-select`, `<dialog closedby="any">` fallback light-dismiss, platform-aware USB and `⌘`/`⌥` shortcut labels).
+- **Packaging & Release CI**: Added full multi-resolution Retina `icon.icns`, `bundle.macOS` config in `tauri.conf.json`, standalone `./scripts/build-macos.sh` builder (producing signed `SP500 Native.app`, drag-to-Applications `.dmg`, portable `.tar.gz`, and `SHA256SUMS` for native or `--universal` arm64+x86_64 builds without Node.js), and a Universal macOS release job in `docs/github-release-workflow.yml`.
 
 ### 135 Half-Frame (`135H`) Support
 - **Hardware Mask & Calibration Protocol (`sp500-core`)**: Added `ScanMask` (`Full135` / `Half135`) implementing the exact `WRT_MODE (0x3130)` mask word (`0x0000` vs `0x0003`), `NoticeMask2Gmb (0xb38a)` mask ID (`1` vs `2`), and `SCANNERCORRECT (0x311a)` calibration mode (`1` for `135F`, `3` for `135H`).

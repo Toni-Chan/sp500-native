@@ -1,4 +1,4 @@
-//! sp500-gui: minimal Quick-scan front end (mock or real WinUSB backend).
+//! sp500-gui: minimal Quick-scan front end (mock or real USB backend).
 //! Not a replica of the legacy Frontier UI. Per-roll flow (docs/SCAN_FLOW.md):
 //!   1. "Prescan roll": the scanner prescans the whole roll forward, thumbnails appear as they arrive.
 //!   2. Adjust view: frames are shown in reverse (scan) order, last frame first. Enter confirms a
@@ -57,6 +57,12 @@ struct App {
 }
 
 fn log_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Library").join("Logs").join("SP500Native");
+        }
+    }
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("sp500-logs"))).unwrap_or_else(|| PathBuf::from("sp500-logs"))
 }
 fn default_out() -> PathBuf {
@@ -289,7 +295,7 @@ impl eframe::App for App {
                 ui.label("Backend:");
                 ui.add_enabled_ui(!self.busy, |ui| {
                     ui.radio_value(&mut self.backend, Backend::Mock, "Simulated (mock)");
-                    ui.radio_value(&mut self.backend, Backend::Usb, "SP500 via WinUSB");
+                    ui.radio_value(&mut self.backend, Backend::Usb, format!("SP500 via {}", usb::transport_label()));
                     if ui.button("Connect").clicked() { self.connect(&ctx); }
                 });
                 if self.backend == Backend::Usb {

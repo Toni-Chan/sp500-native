@@ -1,4 +1,4 @@
-//! Real USB backend (feature `usb`), built on `nusb`: WinUSB on Windows, usbfs on Linux.
+//! Real USB backend (feature `usb`), built on `nusb`: WinUSB on Windows, IOKit on macOS, usbfs on Linux.
 //!
 //! * Enumerates 04CB:6121 and refuses Full-Speed links unless overridden (LukeUsbDp requires
 //!   High-Speed [CODE] FUN_00401740).
@@ -69,6 +69,34 @@ pub struct UsbScanner {
     log: CaptureLog,
 }
 
+/// Short OS-appropriate USB backend label for UI and logs.
+pub fn transport_label() -> &'static str {
+    #[cfg(target_os = "windows")]
+    { "WinUSB" }
+    #[cfg(target_os = "macos")]
+    { "USB (IOKit)" }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { "USB" }
+}
+
+fn not_found_hint() -> &'static str {
+    #[cfg(target_os = "windows")]
+    { "Is it powered and connected, and is WinUSB bound to it (Zadig)?" }
+    #[cfg(target_os = "macos")]
+    { "Is it powered and connected via a direct USB 2.0/3.x cable (no unpowered hub), and are USB accessories allowed in macOS System Settings?" }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { "Is it powered and connected, and do udev permissions allow access to 04cb:6121?" }
+}
+
+fn open_error_hint() -> &'static str {
+    #[cfg(target_os = "windows")]
+    { "On Windows this usually means the device is not bound to WinUSB (see README_HARDWARE_TEST.md)" }
+    #[cfg(target_os = "macos")]
+    { "On macOS, ensure no other app or VM has claimed the SP500 USB interface and allow USB accessories if macOS prompted" }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { "On Linux, check udev permissions for USB device 04cb:6121 and ensure no other process has claimed interface 0" }
+}
+
 /// Round up to a non-zero multiple of `m` (nusb requires that for IN transfers).
 fn round_up(n: usize, m: usize) -> usize { n.max(1).div_ceil(m) * m }
 
@@ -79,7 +107,7 @@ impl UsbScanner {
             .filter(|d| d.vendor_id() == ids::USB_VID && d.product_id() == ids::USB_PID).collect();
         log.note(format!("enumerate: {} device(s) with VID {:04x} PID {:04x}", devs.len(), ids::USB_VID, ids::USB_PID));
         let info = devs.get(opts.index).ok_or_else(|| Error::Io(format!(
-            "SP500 (04CB:6121) not found ({} matching device(s)). Is it powered and connected, and is WinUSB bound to it (Zadig)?", devs.len())))?;
+            "SP500 (04CB:6121) not found ({} matching device(s)). {}", devs.len(), not_found_hint())))?;
         rep.speed = speed_str(info.speed());
         log.note(format!("device bus={} addr={} speed={} bcdUSB={:04x}", info.bus_id(), info.device_address(), rep.speed, info.usb_version()));
         if info.speed() != Some(nusb::Speed::High) {
@@ -88,9 +116,27 @@ impl UsbScanner {
             else { log.err(&msg); return Err(Error::Io(msg + "; use a direct USB 2.0/3.x port and cable without a hub, or pass --allow-full-speed")); }
         }
         let dev = info.open().wait().map_err(|e| Error::Io(format!(
-            "open failed: {e}. On Windows this usually means the device is not bound to WinUSB (see README_HARDWARE_TEST.md)")))?;
+            "open failed: {e}. {}", open_error_hint())))?;
         rep.device_descriptor = dev.device_descriptor().as_bytes().to_vec();
         log.note(format!("device descriptor: {}", crate::capture::hex(&rep.device_descriptor)));
+
+        // On macOS (IOKit) and Linux, vendor-specific devices (bDeviceClass=0xFF) with no kernel
+        // driver may enumerate unconfigured (bConfigurationValue == 0). Select the first
+        // configuration before claiming interface 0 so the OS exposes the interface endpoints.
+        #[cfg(not(target_os = "windows"))]
+        if dev.active_configuration().is_err() {
+            let cfg_val = dev.configurations().next().map(|c| c.configuration_value()).unwrap_or(1);
+            log.note(format!("device has no active USB configuration; selecting configuration {cfg_val}"));
+            match dev.set_configuration(cfg_val).wait() {
+                Ok(()) => log.note(format!("selected USB configuration {cfg_val}")),
+                Err(e) => {
+                    let msg = format!("set_configuration({cfg_val}) failed: {e}");
+                    rep.warnings.push(msg.clone());
+                    log.note(format!("WARNING {msg}"));
+                }
+            }
+        }
+
         if let Ok(cfg) = dev.active_configuration() {
             rep.config_descriptor = cfg.as_bytes().to_vec();
             log.note(format!("config descriptor: {}", crate::capture::hex(&rep.config_descriptor)));
@@ -100,7 +146,37 @@ impl UsbScanner {
                 }
             }
         } else { rep.warnings.push("could not read active configuration".into()); }
-        let iface = dev.claim_interface(0).wait().map_err(|e| Error::Io(format!("claim interface 0: {e}")))?;
+
+        // On macOS IOKit, interface services can take a few milliseconds to appear in the registry
+        // right after set_configuration or Loader->Application USB re-enumeration.
+        let iface = {
+            let mut last_err = None;
+            let mut claimed = None;
+            let max_attempts = if cfg!(target_os = "macos") { 10 } else { 1 };
+            for attempt in 0..max_attempts {
+                match dev.claim_interface(0).wait() {
+                    Ok(i) => { claimed = Some(i); break; }
+                    Err(e) if attempt + 1 < max_attempts && e.kind() == nusb::ErrorKind::NotFound => {
+                        if attempt == 0 {
+                            log.note("interface 0 not yet registered in IOKit; waiting briefly…");
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                        last_err = Some(e);
+                    }
+                    Err(e) => { last_err = Some(e); break; }
+                }
+            }
+            match claimed {
+                Some(i) => i,
+                None => {
+                    let e = last_err.unwrap();
+                    let extra = if e.kind() == nusb::ErrorKind::Busy {
+                        " (another application or VM may already be using the SP500)"
+                    } else { "" };
+                    return Err(Error::Io(format!("claim interface 0: {e}{extra}")));
+                }
+            }
+        };
         log.note("claimed interface 0");
         let ep_data_out = iface.endpoint::<Bulk, Out>(ids::ep::DATA_OUT).map_err(|e| Error::Io(format!("EP 0x01: {e}")))?;
         let ep_data_in = iface.endpoint::<Bulk, In>(ids::ep::DATA_IN).map_err(|e| Error::Io(format!("EP 0x82: {e}")))?;
@@ -124,6 +200,11 @@ impl UsbScanner {
                         let data = c.buffer.into_vec();
                         match st {
                             Ok(()) => { log.transfer("IN", 0x84, &data, "ok"); if tx.send(Ok(data)).is_err() { break; } }
+                            Err(nusb::transfer::TransferError::Disconnected) => {
+                                log.err("IN ep84 Disconnected");
+                                let _ = tx.send(Err("Disconnected".into()));
+                                break;
+                            }
                             Err(e) => { log.err(format!("IN ep84 {e:?}")); let _ = tx.send(Err(format!("{e:?}")));
                                         std::thread::sleep(Duration::from_millis(100)); }
                         }
@@ -145,8 +226,14 @@ impl UsbScanner {
                         while !stop.load(Ordering::Relaxed) {
                             if let Some(c) = ep85.wait_next_complete(Duration::from_millis(200)) {
                                 let st = c.status.clone(); let data = c.buffer.into_vec();
-                                match st { Ok(()) => log.transfer("IN", 0x85, &data, "ok"),
-                                           Err(e) => { log.err(format!("IN ep85 {e:?}")); std::thread::sleep(Duration::from_millis(500)); } }
+                                match st {
+                                    Ok(()) => log.transfer("IN", 0x85, &data, "ok"),
+                                    Err(nusb::transfer::TransferError::Disconnected) => {
+                                        log.err("IN ep85 Disconnected");
+                                        break;
+                                    }
+                                    Err(e) => { log.err(format!("IN ep85 {e:?}")); std::thread::sleep(Duration::from_millis(500)); }
+                                }
                                 if !stop.load(Ordering::Relaxed) { ep85.submit(Buffer::new(mp)); }
                             }
                         }

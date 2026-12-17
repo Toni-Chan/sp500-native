@@ -29,7 +29,7 @@
         <div class="divider-v debug-only" aria-hidden="true"></div>
 
         <div class="segmented debug-only" role="radiogroup" aria-label="Scanner Backend">
-          <button type="button" class="seg-btn" data-backend="usb" aria-checked="true">WinUSB</button>
+          <button type="button" class="seg-btn" data-backend="usb" aria-checked="true">USB</button>
           <button type="button" class="seg-btn" data-backend="mock" aria-checked="false">Mock</button>
         </div>
 
@@ -547,7 +547,7 @@
                   <span class="led led-off" id="init-led-link"></span>
                   <div class="init-check-body">
                     <strong data-i18n="stage1.row1_title">1. USB Link &amp; Live State Check</strong>
-                    <span id="init-desc-link" data-i18n="stage1.row1_desc">Opens SP500 over WinUSB, boots firmware if in Loader, and checks whether already initialized.</span>
+                    <span id="init-desc-link" data-i18n="stage1.row1_desc">Opens SP500 over USB, boots firmware if in Loader, and checks whether already initialized.</span>
                   </div>
                   <span id="init-badge-link" class="pill pill-muted" data-i18n="status.ready">Ready</span>
                 </div>
@@ -568,7 +568,7 @@
                 <div class="init-control-row debug-only">
                   <span class="init-control-label" data-i18n="stage1.conn_label">Connection</span>
                   <div class="segmented" role="radiogroup" aria-label="Init Backend Selector">
-                    <button type="button" class="seg-btn" data-init-backend="usb" aria-checked="true">SP500 via WinUSB</button>
+                    <button type="button" class="seg-btn" data-init-backend="usb" aria-checked="true">SP500 via USB</button>
                     <button type="button" class="seg-btn" data-init-backend="mock" aria-checked="false">Simulated (Mock)</button>
                   </div>
                 </div>
@@ -1307,7 +1307,7 @@
         <div class="sc-row"><span>Rotate 90° CW / CCW</span><span><kbd>F2</kbd> / <kbd>Shift+F2</kbd></span></div>
         <div class="sc-row"><span>Next Unconfirmed Frame</span><span><kbd>F3</kbd> / <kbd>W</kbd></span></div>
         <div class="sc-row"><span>Auto Correction (Reset All)</span><span><kbd>F4</kbd></span></div>
-        <div class="sc-row"><span>Cycle Sharpness / Monotone</span><span><kbd>F5</kbd> / <kbd>Alt+F5</kbd></span></div>
+        <div class="sc-row"><span>Cycle Sharpness / Monotone</span><span><kbd>F5</kbd> / <kbd id="kbd-alt-f5">Alt+F5</kbd></span></div>
         <div class="sc-row"><span>Toggle 6-Up ↔ Loupe</span><span><kbd>F6</kbd> / <kbd>F12</kbd> / <kbd>G</kbd></span></div>
         <div class="sc-row"><span>Apply Grade to Remaining</span><span><kbd>F7</kbd></span></div>
         <div class="sc-row"><span>Rotate ALL Remaining 90°</span><span><kbd>F8</kbd></span></div>
@@ -1316,6 +1316,9 @@
         <div class="sc-row"><span>Split / Clipping / Logs</span><span><kbd>S</kbd> / <kbd>K</kbd> / <kbd>`</kbd></span></div>
       </div>
     </div>
+    <p id="shortcuts-mac-note" class="shortcuts-footnote hidden">
+      macOS tip: use <kbd>⌘C</kbd> / <kbd>⌘V</kbd> to copy &amp; paste frame grades. If macOS intercepts <kbd>F3</kbd>/<kbd>F11</kbd>/<kbd>F12</kbd>, hold <kbd>Fn</kbd> (or enable “Use F1, F2, etc. keys as standard function keys” in System Settings → Keyboard) or use the single-key aliases <kbd>W</kbd>, <kbd>G</kbd>, <kbd>\</kbd>, and <kbd>[</kbd> / <kbd>]</kbd>.
+    </p>
   </dialog>
 
   <!-- Native Dialog: Persistent Author / Photographer EXIF Info -->

@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["export"]
-# WinUSB / libusb backend (nusb: WinUSB on Windows, usbfs on Linux)
+# Native USB backend (nusb: WinUSB on Windows, IOKit on macOS, usbfs on Linux)
 usb = ["dep:nusb"]
 # JPEG/PNG/TIFF writers and the Quick scan flow
 export = ["dep:image", "dep:chrono"]

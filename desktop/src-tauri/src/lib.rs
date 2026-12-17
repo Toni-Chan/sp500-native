@@ -3,14 +3,14 @@ pub mod commands;
 pub mod imaging;
 
 use bridge::AppState;
-use tauri::Manager;
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::new();
     let auto = std::env::var_os("SP500_GUI_AUTOSCAN").is_some();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
             if auto {
@@ -19,6 +19,19 @@ pub fn run() {
                 st.spawn_connect(handle, true);
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.state::<AppState>();
+                if !st.is_exiting() && st.is_powered_session() {
+                    api.prevent_close();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                    let _ = window.app_handle().emit("sp500:request-exit", ());
+                } else if !st.is_exiting() {
+                    st.release_usb();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -62,6 +75,26 @@ pub fn run() {
             commands::open_folder,
             commands::get_backend_options,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running sp500-desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building sp500-desktop");
+
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { code, api, .. } => {
+            if code.is_none() {
+                let st = app_handle.state::<AppState>();
+                if !st.is_exiting() && st.is_powered_session() {
+                    api.prevent_exit();
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    let _ = app_handle.emit("sp500:request-exit", ());
+                }
+            }
+        }
+        RunEvent::Exit => {
+            app_handle.state::<AppState>().release_usb();
+        }
+        _ => {}
+    });
 }

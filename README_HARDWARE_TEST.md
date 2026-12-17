@@ -1,4 +1,4 @@
-# SP500 prototype: hardware test instructions (Windows 10/11 x64)
+# SP500 prototype: hardware test instructions (Windows 10/11 x64 & macOS 13+)
 
 This is a **prototype**. It has only been tested against the built-in simulator. The goal of the
 first hardware run is to **collect capture logs**, not to scan film. Defaults are read-only:
@@ -28,6 +28,21 @@ Package contents: `sp500-probe.exe` (command line), `sp500-gui.exe` (Quick scan 
 - Windows 10/11 has no driver for this device (the original LukeUsbDrv.sys is a 32-bit XP driver), so after reverting it appears as an unknown device. That is the original state on this PC.
 - Optional clean-up: `pnputil /enum-drivers` in an admin prompt lists the `oemNN.inf` Zadig created (provider "libwdi"). `pnputil /delete-driver oemNN.inf /uninstall` removes it.
 - Your XP Frontier PC is not affected by any of this.
+
+## 1b. macOS 13+ (Apple Silicon & Intel) — No Driver Setup Needed
+
+On macOS, `nusb` talks directly to the SP500's vendor-specific USB interface (`04CB:6121`, class `0xFF`) through **IOKit** — **do not install Zadig, kexts, or libusb drivers**:
+
+1. Connect the SP500 directly to a Mac USB port with a short USB 2.0/3.x cable (avoid unpowered hubs).
+2. On Apple Silicon Macs, click **Allow** if macOS prompts to allow the USB accessory to connect.
+3. Verify the Mac sees the scanner at High-Speed (480 Mbps):
+   ```bash
+   ./sp500-probe list
+   # Or inspect macOS IORegistry directly:
+   ioreg -p IOUSB -l | grep -A 15 -i "0x4cb\|6121"
+   ```
+4. Capture logs are written to `~/Library/Logs/SP500Native/` by default (override with `--log-dir`).
+5. All `sp500-probe` commands below (`list`, `info`, `linkup`, `probe`, `roll`, `decode`) work identically on macOS (use `./sp500-probe` instead of `sp500-probe.exe`).
 
 ## 2. Step 1: list (opens nothing)
 
