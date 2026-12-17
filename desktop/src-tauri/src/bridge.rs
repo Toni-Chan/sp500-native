@@ -1193,15 +1193,27 @@ impl AppState {
                         g.initialized = rep.initialized;
                         g.resumed_session = rep.resumed;
                         g.calibrated_this_session = rep.calibrated;
+                        g.active_mask = s.active_mask;
                         g.calib_requested = rep.calib_requested && !rep.calibrated;
                         g.ready_for_prescan = rep.ready_for_prescan && !link_err;
+
+                        let calib_failed_detail = rep
+                            .steps
+                            .iter()
+                            .find(|st| st.id == "CALIB" && st.outcome == Outcome::Failed)
+                            .map(|st| st.detail.clone());
 
                         if link_err {
                             g.status = "Carrier link error (0x14b4): remove and firmly re-seat the film carrier, then reconnect.".into();
                             g.status_kind = StatusKind::Error;
                         } else if rep.initialized {
-                            g.status = rep.summary.clone();
-                            g.status_kind = StatusKind::Ok;
+                            if let Some(err_detail) = calib_failed_detail {
+                                g.status = format!("Initialized, but white calibration failed — {err_detail}");
+                                g.status_kind = StatusKind::Error;
+                            } else {
+                                g.status = rep.summary.clone();
+                                g.status_kind = StatusKind::Ok;
+                            }
                             emit_ready = Some((rep.initialized, g.ready_for_prescan, rep.resumed, rep.calibrated));
                             should_auto_scan = auto_demo;
                         } else if rep.stage == Stage::Application && !allow_hw {

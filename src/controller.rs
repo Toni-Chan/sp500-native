@@ -672,8 +672,14 @@ impl<T: Transport> ScannerController<T> {
         let calib_requested = self.scanner.calib_requested
             || rd.as_ref().and_then(|r| r.calibration).map_or(false, |c| c.requested());
 
-        // 4. Optional startup White Calibration (`SCANNERCORRECT 0x311a`, mode 1)
+        // 4. Apply non-default mask & optional startup White Calibration (`SCANNERCORRECT 0x311a`)
         let mut calibrated = false;
+        if initialized && !link_err && self.arming.allow_hw && opts.scan.mask != crate::payload::ScanMask::Full135 {
+            self.scanner.c.policy.allow_hw = true;
+            let _ = self.scanner.wrt_mode_for_mask(opts.scan.mask, 1);
+            let _ = self.scanner.sk_notice_mask(opts.scan.mask);
+            self.active_mask = opts.scan.mask;
+        }
         if initialized && opts.calibrate {
             if link_err {
                 push_step(
@@ -706,14 +712,10 @@ impl<T: Transport> ScannerController<T> {
                     opts.scan.mask.code()
                 ));
                 self.scanner.c.policy.allow_hw = true;
-                if opts.scan.mask != crate::payload::ScanMask::Full135 {
-                    let _ = self.scanner.wrt_mode_for_mask(opts.scan.mask, 1);
-                    let _ = self.scanner.sk_notice_mask(opts.scan.mask);
-                }
-                match self.scanner.scanner_correct_opt(mode, true, self.resumed_session) {
+                match self.calibrate_for_mask(opts.scan.mask) {
                     Ok(_) => {
                         calibrated = true;
-                        self.active_mask = opts.scan.mask;
+                        let _ = self.scanner.wrt_mode_for_mask(opts.scan.mask, 1);
                         push_step(
                             on_step,
                             &mut steps,
@@ -722,7 +724,7 @@ impl<T: Transport> ScannerController<T> {
                                 title: "White calibration (SCANNERCORRECT 0x311a)",
                                 confidence: "verified",
                                 outcome: Outcome::Ok,
-                                detail: "White adjustment calibration completed cleanly.".into(),
+                                detail: format!("White calibration completed cleanly for {}.", opts.scan.mask.label()),
                             },
                         );
                     }

@@ -217,7 +217,10 @@
             </div>
 
             <div class="field">
-              <label>135 Scanning Mask</label>
+              <div class="field-head">
+                <label>135 Scanning Mask</label>
+                <button type="button" id="btn-sidebar-apply-mask" class="link-btn" disabled title="Send 0x3130 + 0xb38a + 0x311a calibration for the selected mask (carrier must be empty)">Apply &amp; Calibrate</button>
+              </div>
               <div class="segmented segmented-full" id="grp-mask" role="radiogroup" aria-label="135 scanning mask">
                 <button type="button" class="seg-btn" data-mask="135f" aria-checked="true">135 Full</button>
                 <button type="button" class="seg-btn" data-mask="135h" aria-checked="false">135 Half</button>
@@ -558,6 +561,14 @@
                   <div class="segmented" role="radiogroup" aria-label="Init Backend Selector">
                     <button type="button" class="seg-btn" data-init-backend="usb" aria-checked="true">SP500 via WinUSB</button>
                     <button type="button" class="seg-btn" data-init-backend="mock" aria-checked="false">Simulated (Mock)</button>
+                  </div>
+                </div>
+
+                <div class="init-control-row">
+                  <span class="init-control-label">135 Scanning Mask</span>
+                  <div class="segmented" role="radiogroup" aria-label="Init 135 Mask Selector">
+                    <button type="button" class="seg-btn" data-init-mask="135f" aria-checked="true">135 Full (24×36)</button>
+                    <button type="button" class="seg-btn" data-init-mask="135h" aria-checked="false">135 Half (24×18)</button>
                   </div>
                 </div>
 

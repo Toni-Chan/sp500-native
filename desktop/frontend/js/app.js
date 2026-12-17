@@ -142,6 +142,7 @@ const ui = {
   setupMaskActivePill: $("setup-mask-active-pill"),
   setupMaskNote: $("setup-mask-note"),
   btnApplyMask: $("btn-apply-mask"),
+  btnSidebarApplyMask: $("btn-sidebar-apply-mask"),
   lblMaskHint: $("lbl-mask-hint"),
   lblResMode0: $("lbl-res-mode0"),
   lblResMode1: $("lbl-res-mode1"),
@@ -2024,10 +2025,20 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
     b.setAttribute("aria-checked", String(b.dataset.mask === selMask));
     b.disabled = lockedJob;
   });
+  document.querySelectorAll("[data-init-mask]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.initMask === selMask));
+    b.disabled = busy || lockedJob;
+  });
+  if (ui.btnSidebarApplyMask) {
+    const snap = appState.snap;
+    ui.btnSidebarApplyMask.disabled =
+      !snap || !snap.initialized || busy || lockedJob || snap.carrier_link_error || Boolean(snap.film_seen);
+  }
   if (ui.lblMaskHint) {
+    const active = appState.snap?.active_mask === "135h" ? "135 Half" : "135 Full";
     ui.lblMaskHint.textContent = selMask === "135h"
-      ? "135 Half (241×212 pre · 1703×1224 / 3406×2446)"
-      : "135 Full (241×384 pre · 1751×2600 / 3502×5198)";
+      ? `Scanner: ${active} · 241×212 pre · 1703×1224 / 3406×2446`
+      : `Scanner: ${active} · 241×384 pre · 1751×2600 / 3502×5198`;
   }
   ui.selResolution.value = cfg.resolution;
   ui.selResolution.disabled = lockedJob;
@@ -2333,6 +2344,18 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   });
+  document.querySelectorAll("[data-init-mask]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.initMask;
+      document.querySelectorAll("[data-mask]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.mask === val))
+      );
+      document.querySelectorAll("[data-init-mask]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.initMask === val))
+      );
+      pushConfigUpdate(true);
+    });
+  });
   document.querySelectorAll("[data-setup-mask]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const val = btn.dataset.setupMask;
@@ -2344,6 +2367,12 @@ function bindEvents() {
   });
   if (ui.btnApplyMask) {
     ui.btnApplyMask.addEventListener("click", () => {
+      const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
+      api.applyScanMask(sel, true);
+    });
+  }
+  if (ui.btnSidebarApplyMask) {
+    ui.btnSidebarApplyMask.addEventListener("click", () => {
       const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
       api.applyScanMask(sel, true);
     });
