@@ -128,6 +128,25 @@ const ui = {
   setupConfigCard: $("setup-config-card"),
   setupReadyPill: $("setup-ready-pill"),
   setupErrorCallout: $("setup-error-callout"),
+  carrierRecoveryCard: $("carrier-recovery-card"),
+  carrierRecoveryLed: $("carrier-recovery-led"),
+  carrierRecoveryTitle: $("carrier-recovery-title"),
+  carrierRecoveryCode: $("carrier-recovery-code"),
+  carrierRecoveryAction: $("carrier-recovery-action"),
+  btnReidentifyCalib: $("btn-reidentify-calib"),
+  btnReidentifyOnly: $("btn-reidentify-only"),
+  btnRecoveryMockReinstall: $("btn-recovery-mock-reinstall"),
+  btnMockCarrierRemove: $("btn-mock-carrier-remove"),
+  btnMockCarrierJam: $("btn-mock-carrier-jam"),
+  btnMockCarrierReinstall: $("btn-mock-carrier-reinstall"),
+  setupMaskActivePill: $("setup-mask-active-pill"),
+  setupMaskNote: $("setup-mask-note"),
+  btnApplyMask: $("btn-apply-mask"),
+  lblMaskHint: $("lbl-mask-hint"),
+  lblResMode0: $("lbl-res-mode0"),
+  lblResMode1: $("lbl-res-mode1"),
+  lblResMode2: $("lbl-res-mode2"),
+  lblResMode3: $("lbl-res-mode3"),
   inpSetupRoll: $("inp-setup-roll"),
   inpSetupCamera: $("inp-setup-camera"),
   inpSetupLens: $("inp-setup-lens"),
@@ -543,6 +562,7 @@ function readConfigFromDom() {
     prescan_force: ui.chkPrescanForce.checked,
     carrier_init: ui.chkCarrierInit.checked,
     carrier: ui.selCarrier.value,
+    mask: document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || cur.mask || "135f",
     film: document.querySelector('[data-film][aria-checked="true"]')?.dataset.film || cur.film,
     resolution: ui.selResolution.value,
     format: document.querySelector('[data-format][aria-checked="true"]')?.dataset.format || cur.format,
@@ -1446,12 +1466,97 @@ function updateRollSetupStage(snap) {
   }
 
   // Error callout if a previous attempt timed out / refused
-  if (!snap.busy && snap.status_kind === "error" && snap.roll_stage === "idle") {
+  if (!snap.busy && snap.status_kind === "error" && snap.roll_stage === "idle" && !snap.carrier_link_error) {
     ui.setupErrorCallout.textContent = snap.status;
     ui.setupErrorCallout.classList.remove("hidden");
   } else {
     ui.setupErrorCallout.classList.add("hidden");
   }
+
+  // Live Carrier Health & Jam Recovery Card
+  const activeErrors = snap.active_errors || [];
+  const topErr = activeErrors.length > 0 ? activeErrors[activeErrors.length - 1] : null;
+  const showRecovery =
+    Boolean(snap.carrier_link_error) ||
+    Boolean(snap.carrier_syncing) ||
+    Boolean(snap.carrier_needs_reidentify) ||
+    Boolean(topErr);
+  if (ui.carrierRecoveryCard) {
+    ui.carrierRecoveryCard.classList.toggle("hidden", !showRecovery);
+    if (showRecovery) {
+      ui.carrierRecoveryCard.classList.remove("state-error", "state-sync", "state-ready");
+      if (snap.carrier_syncing) {
+        ui.carrierRecoveryCard.classList.add("state-sync");
+        ui.carrierRecoveryLed.className = "led led-info led-pulse";
+        ui.carrierRecoveryCode.className = "pill pill-sky mono";
+        ui.carrierRecoveryCode.textContent = topErr ? topErr.error_id : "I-SP-7214";
+        ui.carrierRecoveryTitle.textContent = "Carrier Syncing Calibration Data…";
+        ui.carrierRecoveryAction.textContent =
+          "Keep connected while the carrier uploads calibration files (0x3128). Ready signal arrives automatically.";
+      } else if (snap.carrier_link_error || (topErr && topErr.requires_carrier_reseat && !snap.carrier?.ready)) {
+        ui.carrierRecoveryCard.classList.add("state-error");
+        ui.carrierRecoveryLed.className = "led led-error led-pulse";
+        ui.carrierRecoveryCode.className = "pill pill-crimson mono";
+        ui.carrierRecoveryCode.textContent = topErr ? `${topErr.error_id} (${topErr.code_hex})` : "E-SP-7074 (0x14b4)";
+        ui.carrierRecoveryTitle.textContent = topErr ? topErr.title : "Carrier Removed or Link Error";
+        ui.carrierRecoveryAction.textContent = topErr
+          ? topErr.action
+          : "Remove the film carrier tray, clear any film or swap mask, and firmly reinstall it until latched.";
+      } else if (snap.carrier_needs_reidentify) {
+        ui.carrierRecoveryCard.classList.add("state-ready");
+        ui.carrierRecoveryLed.className = "led led-ok";
+        ui.carrierRecoveryCode.className = "pill pill-emerald mono";
+        ui.carrierRecoveryCode.textContent = "0xb105 READY";
+        ui.carrierRecoveryTitle.textContent = "Carrier Seated — Re-identification Ready";
+        ui.carrierRecoveryAction.textContent =
+          `Carrier is online. Click “Re-identify & Calibrate” below to configure & calibrate for ${cfg.mask === "135h" ? "135 Half Frame" : "135 Full Frame"}.`;
+      } else if (topErr) {
+        ui.carrierRecoveryCard.classList.add("state-error");
+        ui.carrierRecoveryLed.className = "led led-warn";
+        ui.carrierRecoveryCode.className = "pill pill-amber mono";
+        ui.carrierRecoveryCode.textContent = `${topErr.error_id} (${topErr.code_hex})`;
+        ui.carrierRecoveryTitle.textContent = topErr.title;
+        ui.carrierRecoveryAction.textContent = topErr.action;
+      }
+      if (ui.btnReidentifyCalib) ui.btnReidentifyCalib.disabled = snap.busy || Boolean(snap.film_detected);
+      if (ui.btnReidentifyOnly) ui.btnReidentifyOnly.disabled = snap.busy;
+      if (ui.btnRecoveryMockReinstall) {
+        ui.btnRecoveryMockReinstall.classList.toggle("hidden", cfg.backend !== "mock" || !snap.carrier_link_error);
+        ui.btnRecoveryMockReinstall.disabled = snap.busy;
+      }
+    }
+  }
+
+  // Sync Stage 2 Scanning Mask tiles + dynamic resolution labels
+  const selMask = cfg.mask || "135f";
+  const activeMask = snap.active_mask || "135f";
+  const isHalf = selMask === "135h";
+  const maskNeedsApply = selMask !== activeMask;
+  document.querySelectorAll("[data-setup-mask]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupMask === selMask));
+    b.disabled = locked;
+  });
+  if (ui.setupMaskActivePill) {
+    ui.setupMaskActivePill.textContent = `Scanner: ${activeMask === "135h" ? "135 Half" : "135 Full"}`;
+    ui.setupMaskActivePill.className = maskNeedsApply ? "pill pill-amber mono" : "pill pill-emerald mono";
+  }
+  if (ui.setupMaskNote) {
+    ui.setupMaskNote.textContent = maskNeedsApply
+      ? `Selected ${isHalf ? "135 Half" : "135 Full"} differs from calibrated scanner mask (${activeMask === "135h" ? "135 Half" : "135 Full"}). Ensure physical mask is installed (carrier empty) and click Apply Mask & Calibrate.`
+      : `Active mask: ${isHalf ? "135 Half (241×212 pre · 0x311a mode 3)" : "135 Full (241×384 pre · 0x311a mode 1)"}. Cannot be swapped mid-roll.`;
+  }
+  if (ui.btnApplyMask) {
+    ui.btnApplyMask.disabled = locked || snap.busy || Boolean(snap.film_detected) || snap.carrier_link_error;
+    ui.btnApplyMask.classList.toggle("btn-primary", maskNeedsApply);
+    ui.btnApplyMask.classList.toggle("btn-subtle", !maskNeedsApply);
+    ui.btnApplyMask.textContent = maskNeedsApply
+      ? `Apply ${isHalf ? "135 Half" : "135 Full"} & Calibrate`
+      : "Calibrate Active Mask";
+  }
+  if (ui.lblResMode0) ui.lblResMode0.textContent = isHalf ? "~1703×1223 (1-shot)" : "~1751×2599 (1-shot)";
+  if (ui.lblResMode1) ui.lblResMode1.textContent = isHalf ? "~1703×1224 (2-shot)" : "~1751×2600 (2-shot)";
+  if (ui.lblResMode2) ui.lblResMode2.textContent = isHalf ? "~3406×2446 (4-shot)" : "~3502×5198 (4-shot)";
+  if (ui.lblResMode3) ui.lblResMode3.textContent = isHalf ? "~3406×2447 (8-shot)" : "~3502×5199 (8-shot)";
 
   // Sync setup resolution & film tiles + inputs
   document.querySelectorAll("[data-setup-res]").forEach((b) => {
@@ -1582,8 +1687,25 @@ function updateWorkerBanner(snap) {
   if (snap.carrier_link_error) {
     b.classList.add("error");
     ui.workerBannerDot.className = "led led-error led-pulse";
-    ui.workerBannerText.textContent =
-      "Carrier serial-link error (0x14b4): switch scanner off, re-seat film carrier until latched, then reconnect.";
+    const err = (snap.active_errors || []).slice(-1)[0];
+    ui.workerBannerText.textContent = err
+      ? `[${err.error_id}] ${err.title} — ${err.action}`
+      : "Carrier removed or serial-link error (0x14b4): remove carrier, clear film/swap mask, and reinstall firmly.";
+    if (snap.initialized && !snap.busy) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-subtle btn-xs";
+      btn.textContent = "Re-identify Carrier";
+      btn.addEventListener("click", () => api.reidentifyCarrier(snap.config.mask || "135f", true));
+      ui.workerBannerActions.appendChild(btn);
+    }
+    return;
+  }
+
+  if (snap.carrier_syncing) {
+    b.classList.add("waiting");
+    ui.workerBannerDot.className = "led led-info led-pulse";
+    ui.workerBannerText.textContent = "Carrier reinstalled — servicing carrier calibration upload (0x3128)…";
     return;
   }
 
@@ -1897,6 +2019,16 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   });
   ui.selCarrier.value = cfg.carrier;
   ui.selCarrier.disabled = lockedJob;
+  const selMask = cfg.mask || "135f";
+  document.querySelectorAll("[data-mask]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.mask === selMask));
+    b.disabled = lockedJob;
+  });
+  if (ui.lblMaskHint) {
+    ui.lblMaskHint.textContent = selMask === "135h"
+      ? "135 Half (241×212 pre · 1703×1224 / 3406×2446)"
+      : "135 Full (241×384 pre · 1751×2600 / 3502×5198)";
+  }
   ui.selResolution.value = cfg.resolution;
   ui.selResolution.disabled = lockedJob;
   document.querySelectorAll("[data-ir]").forEach((b) => {
@@ -2192,7 +2324,55 @@ function bindEvents() {
     });
   });
 
-  // Film & Format segmented toggles
+  // Film, Mask & Format segmented toggles
+  document.querySelectorAll("[data-mask]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-mask]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b === btn))
+      );
+      pushConfigUpdate(true);
+    });
+  });
+  document.querySelectorAll("[data-setup-mask]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.setupMask;
+      document.querySelectorAll("[data-mask]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.mask === val))
+      );
+      pushConfigUpdate(true);
+    });
+  });
+  if (ui.btnApplyMask) {
+    ui.btnApplyMask.addEventListener("click", () => {
+      const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
+      api.applyScanMask(sel, true);
+    });
+  }
+  if (ui.btnReidentifyCalib) {
+    ui.btnReidentifyCalib.addEventListener("click", () => {
+      const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
+      api.reidentifyCarrier(sel, true);
+    });
+  }
+  if (ui.btnReidentifyOnly) {
+    ui.btnReidentifyOnly.addEventListener("click", () => {
+      const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
+      api.reidentifyCarrier(sel, false);
+    });
+  }
+  if (ui.btnRecoveryMockReinstall) {
+    ui.btnRecoveryMockReinstall.addEventListener("click", () => api.simulateMockCarrierEvent("reinstall"));
+  }
+  if (ui.btnMockCarrierRemove) {
+    ui.btnMockCarrierRemove.addEventListener("click", () => api.simulateMockCarrierEvent("remove"));
+  }
+  if (ui.btnMockCarrierJam) {
+    ui.btnMockCarrierJam.addEventListener("click", () => api.simulateMockCarrierEvent("jam"));
+  }
+  if (ui.btnMockCarrierReinstall) {
+    ui.btnMockCarrierReinstall.addEventListener("click", () => api.simulateMockCarrierEvent("reinstall"));
+  }
+
   document.querySelectorAll("[data-film]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("[data-film]").forEach((b) =>

@@ -55,6 +55,7 @@ pub fn update_config(
             let cur_date = sp500_core::export::local_date();
             let cur_folder = g.cfg.meta.resolved_folder_name(&cur_date, &g.cfg.roll);
             let job_changed = parse_carrier(&cfg.carrier) != g.cfg.carrier
+                || sp500_core::payload::ScanMask::parse(&cfg.mask).unwrap_or(g.cfg.mask) != g.cfg.mask
                 || parse_film(&cfg.film) != g.cfg.film
                 || parse_resolution(&cfg.resolution) != g.cfg.resolution
                 || parse_format(&cfg.format) != g.cfg.format
@@ -72,6 +73,9 @@ pub fn update_config(
             }
         } else {
             g.cfg.carrier = parse_carrier(&cfg.carrier);
+            if let Some(m) = sp500_core::payload::ScanMask::parse(&cfg.mask) {
+                g.cfg.mask = m;
+            }
             g.cfg.film = parse_film(&cfg.film);
             g.cfg.resolution = parse_resolution(&cfg.resolution);
             g.cfg.format = parse_format(&cfg.format);
@@ -219,6 +223,52 @@ pub fn eject_film(app: AppHandle, state: State<'_, AppState>) {
 #[tauri::command]
 pub fn calibrate_scanner(app: AppHandle, state: State<'_, AppState>) {
     state.spawn_calibrate(app);
+}
+
+#[tauri::command]
+pub fn apply_scan_mask(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mask: String,
+    calibrate: bool,
+) -> Result<(), String> {
+    let parsed = sp500_core::payload::ScanMask::parse(&mask)
+        .ok_or_else(|| format!("Unknown scanning mask '{mask}' (expected 135f or 135h)"))?;
+    state.spawn_apply_mask(app, parsed, calibrate);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reidentify_carrier(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mask: Option<String>,
+    calibrate: bool,
+) -> Result<(), String> {
+    let chosen = match mask {
+        Some(ref s) => sp500_core::payload::ScanMask::parse(s)
+            .ok_or_else(|| format!("Unknown scanning mask '{s}'"))?,
+        None => state.inner.lock().unwrap().cfg.mask,
+    };
+    state.spawn_reidentify_carrier(app, chosen, calibrate);
+    Ok(())
+}
+
+/// Mock-only helper: simulate carrier removal (`remove`), film jam (`jam`), or carrier reinstall (`reinstall`).
+#[tauri::command]
+pub fn simulate_mock_carrier_event(state: State<'_, AppState>, action: String) -> bool {
+    let is_mock = state.inner.lock().unwrap().backend == BackendKind::Mock;
+    if !is_mock {
+        return false;
+    }
+    let code: u8 = match action.trim().to_ascii_lowercase().as_str() {
+        "remove" => 1,
+        "jam" => 2,
+        "reinstall" => 3,
+        _ => return false,
+    };
+    sp500_core::mock::MOCK_CARRIER_EVENT.store(code, std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 #[tauri::command]

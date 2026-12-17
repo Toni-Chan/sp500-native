@@ -396,6 +396,15 @@ mod tests {
     }
 
     #[test]
+    fn prescan_241x212_135h_is_cropped_to_active_half_frame_for_preview() {
+        let f = MockScanner::synthetic_negative(241, 212, 1);
+        let buf = render_binary(&f, FilmType::ColorNeg, Adjust::default(), false);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 213);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 154);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 213 * 154 * 4);
+    }
+
+    #[test]
     fn pack_rgb8_binary_sets_hires_flag_and_histogram() {
         let rgb8 = vec![128u8, 64, 200, 0, 10, 20, 255, 250, 240, 100, 100, 100];
         let buf = pack_rgb8_binary(2, 2, &rgb8, true, false, true);

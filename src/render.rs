@@ -481,10 +481,15 @@ impl RollBaseDensity {
             if raw.w < 16 || raw.h < 16 || raw.rgb.len() < raw.w * raw.h * 3 {
                 continue;
             }
-            // If this is a raw 241x384 SP500 full-gate prescan, sample the clear inter-frame film-base
-            // strip just outside the top/bottom active gate (excluding the center black notch & white rails).
+            // If this is a raw SP500 135 prescan (241x384 full or 241x212 half), sample the clear
+            // inter-frame film-base strip just outside the top/bottom active gate.
             if raw.is_raw_135_prescan() {
-                for y in (10..19).chain(364..374) {
+                let (top_range, bot_range) = if raw.is_raw_135_half_prescan() {
+                    (8..18, 194..204)
+                } else {
+                    (10..19, 364..374)
+                };
+                for y in top_range.chain(bot_range) {
                     let row = y * raw.w;
                     for x in 24..216 {
                         let i = (row + x) * 3;

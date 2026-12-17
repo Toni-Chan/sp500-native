@@ -2,6 +2,24 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.1.0] — 2026-12-17
+
+Adds full **135 Half-Frame (`135H`)** scanning mask & calibration support, plus full **carrier removal / film jam detection and re-identification** using the decoded Frontier `ErrorScn.tbl` and `ScanMain` mask-change protocols.
+
+### 135 Half-Frame (`135H`) Support
+- **Hardware Mask & Calibration Protocol (`sp500-core`)**: Added `ScanMask` (`Full135` / `Half135`) implementing the exact `WRT_MODE (0x3130)` mask word (`0x0000` vs `0x0003`), `NoticeMask2Gmb (0xb38a)` mask ID (`1` vs `2`), and `SCANNERCORRECT (0x311a)` calibration mode (`1` for `135F`, `3` for `135H`).
+- **Exact Half-Frame Geometry**:
+  - `RTSCAN (0x3107)`: `(4, 48, 121, 97)` (vs `121×181` for `135F`).
+  - `PRESCAN (0x310c)`: `241×212` (`306,552` bytes, `cond(8, 86)`, `rect_a=(169, 116, 1711, 153)`), active preview crop `213×154`, and half-frame inter-frame clear-strip sampling for `RollBaseDensity`.
+  - `FINESCAN (0x3110)`: CCD window `(172, 462, 1704, 612)` yielding `~1703×1224` (Mode 1) and `~3406×2446` (Mode 2) output dimensions.
+- **Mask Safety & Locking**: Mask switching is only permitted during roll setup while the carrier is empty and locks automatically once prescan starts. Detects missing physical half-frame mask (`0xb129 0x0fb8` / `W-SP-4424`) during calibration.
+- **Desktop & CLI Controls**: Added Stage 2 **135 Scanning Mask** selector (`135 Full` / `135 Half`) with **Apply Mask & Calibrate**, dynamic resolution labels, sidebar mask toggle, and `--mask 135f|135h` in `sp500-probe`.
+
+### Carrier Removal, Film Jam & Re-Identification Recovery
+- **Decoded `ErrorScn.tbl` Table (`sp500-core::status`)**: Categorized lookup for carrier removal/missing (`0x1388`, `0x13c8`, `0x14b4`, `0x1518`, `0x1519`, `0x15e7`), upper cover/lock (`0x13cc`, `0x145b`), film jam/feed/remains (`0x13ba`, `0x13ee..0x13ff`, `0x1526..0x1566`, `0x15e2..0x15e6`), mask mismatch (`0x0fb8..0x0fba`, `0x1451`, `0x1452`, `0x1ba6`), calibration (`0x1392`, `0x15e0`, `0x15e1`), carrier data sync (`0x15ed`, `0x15ee`), and CMM/protocol errors (`0x3201..0x3210`).
+- **Live Carrier Recovery (`reidentify_carrier`)**: Idle monitor automatically services `0x3128` carrier calibration/error-log uploads (`CyA...Aj.dat` / `CyA...Err.dat`) on tray reseat, detects `0xb105` ready (`kind=1`, `not_initialised=false`, `comm_error=false`), and re-applies `0x3130` → `0xb38a` → optional `0x311a` calibration without restarting the app or scanner.
+- **Desktop UI & Mock Testing**: Added Live Carrier Health & Jam Recovery card with `ErrorScn.tbl` error badge, recovery guidance, live `0x15ee` sync indicator, **Re-identify & Calibrate Carrier** / **Re-identify Only** buttons, plus Mock mode buttons to simulate carrier removal, film jam, and carrier reinstall.
+
 ## [1.0.0] — 2026-12-16
 
 First public production release for Windows 10/11 (x64, WinUSB) with full Fujifilm Frontier SP500 hardware support.

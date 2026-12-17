@@ -23,7 +23,7 @@
           </svg>
           <span class="brand-name">SP500</span>
           <span class="brand-sub">NATIVE</span>
-          <span id="app-version" class="pill pill-muted mono">v1.0.0</span>
+          <span id="app-version" class="pill pill-muted mono">v1.1.0</span>
         </div>
 
         <div class="divider-v" aria-hidden="true"></div>
@@ -149,6 +149,14 @@
         <input type="number" id="inp-mock-frames" min="1" value="6" class="mono" />
         <div class="field-hint">Real hardware discovers frame count automatically during prescan.</div>
       </div>
+      <div class="field">
+        <label>Simulate Carrier Events (Mock only)</label>
+        <div class="action-row">
+          <button type="button" id="btn-mock-carrier-remove" class="btn btn-subtle btn-xs" style="flex:1;">Remove</button>
+          <button type="button" id="btn-mock-carrier-jam" class="btn btn-subtle btn-xs" style="flex:1;">Film Jam</button>
+          <button type="button" id="btn-mock-carrier-reinstall" class="btn btn-subtle btn-xs" style="flex:1;">Reinstall</button>
+        </div>
+      </div>
     </div>
 
     <!-- ==================== MAIN 3-COLUMN WORKBENCH ==================== -->
@@ -206,6 +214,15 @@
                 <option value="Mount135">135 Mounted Slides (SC)</option>
                 <option value="Aps240">240 / APS (IX)</option>
               </select>
+            </div>
+
+            <div class="field">
+              <label>135 Scanning Mask</label>
+              <div class="segmented segmented-full" id="grp-mask" role="radiogroup" aria-label="135 scanning mask">
+                <button type="button" class="seg-btn" data-mask="135f" aria-checked="true">135 Full</button>
+                <button type="button" class="seg-btn" data-mask="135h" aria-checked="false">135 Half</button>
+              </div>
+              <div id="lbl-mask-hint" class="field-hint mono">Active: 135 Full (241×384 pre)</div>
             </div>
 
             <div class="field">
@@ -580,30 +597,80 @@
 
               <div id="setup-error-callout" class="callout-error hidden"></div>
 
-              <div class="setup-section">
-                <label class="setup-label">1. Output Resolution (Fine-Scan Mode)</label>
-                <div class="option-grid option-grid-4" id="setup-res-grid" role="radiogroup" aria-label="Output resolution">
-                  <button type="button" class="opt-tile" data-setup-res="Mode0" aria-checked="false">
-                    <strong>Mode 0</strong>
-                    <small>~1751×2599 (1-shot)</small>
+              <!-- Live Carrier Health / Jam Recovery Card (shown on carrier removal, jam, sync, or reseat) -->
+              <div id="carrier-recovery-card" class="carrier-recovery-card hidden" role="alert">
+                <div class="carrier-recovery-head">
+                  <div class="carrier-recovery-title-wrap">
+                    <span id="carrier-recovery-led" class="led led-error led-pulse"></span>
+                    <strong id="carrier-recovery-title">Carrier Attention Required</strong>
+                    <span id="carrier-recovery-code" class="pill pill-crimson mono">0x1388</span>
+                  </div>
+                </div>
+                <p id="carrier-recovery-action" class="carrier-recovery-action">
+                  Remove the film carrier tray, clear any film or exchange the mask, and reinstall it firmly.
+                </p>
+                <div class="carrier-recovery-actions">
+                  <button type="button" id="btn-reidentify-calib" class="btn btn-primary btn-sm">
+                    Re-identify &amp; Calibrate Carrier
                   </button>
-                  <button type="button" class="opt-tile" data-setup-res="Mode1" aria-checked="true">
-                    <strong>Mode 1</strong>
-                    <small>~1751×2600 (2-shot)</small>
+                  <button type="button" id="btn-reidentify-only" class="btn btn-subtle btn-sm" title="Re-identify carrier without running 45 s white calibration">
+                    Re-identify Only
                   </button>
-                  <button type="button" class="opt-tile" data-setup-res="Mode2" aria-checked="false">
-                    <strong>Mode 2</strong>
-                    <small>~3502×5198 (4-shot)</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-res="Mode3" aria-checked="false">
-                    <strong>Mode 3</strong>
-                    <small>Maximum (8-shot)</small>
+                  <button type="button" id="btn-recovery-mock-reinstall" class="btn btn-subtle btn-xs hidden">
+                    Mock: Reinstall Carrier
                   </button>
                 </div>
               </div>
 
               <div class="setup-section">
-                <label class="setup-label">2. Film Type</label>
+                <div class="setup-label-row">
+                  <label class="setup-label">1. 135 Scanning Mask (before scanning roll)</label>
+                  <span id="setup-mask-active-pill" class="pill pill-muted mono">Scanner: 135 Full</span>
+                </div>
+                <div class="option-grid option-grid-2" id="setup-mask-grid" role="radiogroup" aria-label="135 scanning mask">
+                  <button type="button" class="opt-tile" data-setup-mask="135f" aria-checked="true">
+                    <strong>135 Full Frame (24×36)</strong>
+                    <small>Prescan 241×384 · Fine up to 3502×5198</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-mask="135h" aria-checked="false">
+                    <strong>135 Half Frame (24×18)</strong>
+                    <small>Prescan 241×212 · Fine up to 3406×2446</small>
+                  </button>
+                </div>
+                <div class="mask-action-bar">
+                  <span id="setup-mask-note" class="field-hint">
+                    Swap physical mask with carrier empty, then click Apply &amp; Calibrate (0x3130 + 0xb38a + 0x311a).
+                  </span>
+                  <button type="button" id="btn-apply-mask" class="btn btn-subtle btn-sm">
+                    Apply Mask &amp; Calibrate
+                  </button>
+                </div>
+              </div>
+
+              <div class="setup-section">
+                <label class="setup-label">2. Output Resolution (Fine-Scan Mode)</label>
+                <div class="option-grid option-grid-4" id="setup-res-grid" role="radiogroup" aria-label="Output resolution">
+                  <button type="button" class="opt-tile" data-setup-res="Mode0" aria-checked="false">
+                    <strong>Mode 0</strong>
+                    <small id="lbl-res-mode0">~1751×2599 (1-shot)</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-res="Mode1" aria-checked="true">
+                    <strong>Mode 1</strong>
+                    <small id="lbl-res-mode1">~1751×2600 (2-shot)</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-res="Mode2" aria-checked="false">
+                    <strong>Mode 2</strong>
+                    <small id="lbl-res-mode2">~3502×5198 (4-shot)</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-res="Mode3" aria-checked="false">
+                    <strong>Mode 3</strong>
+                    <small id="lbl-res-mode3">~3502×5199 (8-shot)</small>
+                  </button>
+                </div>
+              </div>
+
+              <div class="setup-section">
+                <label class="setup-label">3. Film Type</label>
                 <div class="option-grid option-grid-3" id="setup-film-grid" role="radiogroup" aria-label="Film type">
                   <button type="button" class="opt-tile" data-setup-film="ColorNeg" aria-checked="true">
                     <strong>C-41 Negative</strong>

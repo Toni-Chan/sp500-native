@@ -9,6 +9,127 @@ use crate::layouts::{RECV_LAYOUTS, SEND_LAYOUTS};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir { ToScanner, FromScanner }
 
+/// Physical 135 film-carrier scanning mask installed in the NC100AY/AR 135 AFC.
+///
+/// The 135 Half-Frame mask is a mechanical overlap mask (`SetOvLapMask`) with no separate
+/// electrical sensor on the carrier itself; the host selects it via `WRT_MODE 0x3130`
+/// (`+0x04 = 0x0003`), notifies `sk0` via `NoticeMask2Gmb 0xb38a` (`+0x04 = 0x0002`), and
+/// runs `SCANNERCORRECT 0x311a` (`mode = 3`) so the CCD verifies the half-frame opening
+/// (`0xb129 0x0fb8` if missing) [CODE ScanMain 0x4483f5, 0x44cc4f, 0x442b79, PARAM-NC100AY-135-Half.ini].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScanMask {
+    /// Standard 135 Full Frame (24×36 mm; prescan 241×384, RTSCAN 121×181, fine CCD 1752×1300).
+    #[default]
+    Full135,
+    /// 135 Half Frame overlap mask (24×18 mm; prescan 241×212, RTSCAN 121×97, fine CCD 1704×612).
+    Half135,
+}
+
+impl ScanMask {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Full135 => "135f",
+            Self::Half135 => "135h",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Full135 => "135 Full (24×36)",
+            Self::Half135 => "135 Half (24×18)",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "135f" | "full" | "full135" | "135-f" | "135_f" | "135full" => Some(Self::Full135),
+            "135h" | "half" | "half135" | "135-h" | "135_h" | "135half" | "135-half" => Some(Self::Half135),
+            _ => None,
+        }
+    }
+
+    /// `WRT_MODE (0x3130)` `+0x04` u16 overlap-mask selector [CODE ScanMain 0x448414..0x44841f].
+    pub fn wrt_mode_mask_word(&self) -> u16 {
+        match self {
+            Self::Full135 => 0x0000,
+            Self::Half135 => 0x0003,
+        }
+    }
+
+    /// `NoticeMask2Gmb (0xb38a)` `+0x04` u16 mask ID sent to `sk0` [CODE ScanMain 0x44cc4f + 0x45ece0].
+    pub fn gmb_mask_id(&self) -> u16 {
+        match self {
+            Self::Full135 => 0x0001,
+            Self::Half135 => 0x0002,
+        }
+    }
+
+    /// `SCANNERCORRECT (0x311a)` `+0x04` u16 calibration mode [CODE ScanMain 0x442b79..0x442b8b].
+    pub fn calibrate_mode(&self) -> u16 {
+        match self {
+            Self::Full135 => 0x0001,
+            Self::Half135 => 0x0003,
+        }
+    }
+
+    /// Prescan (`0x310c`) output `(width, height)` in pixels [CODE ScanMain 0x457d15 + PARAM-NC100AY-135-{F,Half}.ini].
+    pub fn prescan_dims(&self) -> (usize, usize) {
+        match self {
+            Self::Full135 => (prescan::DEFAULT_WIDTH, prescan::DEFAULT_HEIGHT),
+            Self::Half135 => (prescan::HALF_WIDTH, prescan::HALF_HEIGHT),
+        }
+    }
+
+    /// Prescan (`0x310c`) `(cond_x0, cond_y0)` origin inside `256 x 384` [CODE ScanMain 0x457d93..0x457dab].
+    pub fn prescan_cond_origin(&self) -> (u32, u32) {
+        match self {
+            Self::Full135 => (8, 0),
+            Self::Half135 => (8, 86),
+        }
+    }
+
+    /// Prescan (`0x310c`) primary `STD_SCAN_RANGE` rect `[x0, y0, w, h]` [CODE ScanMain 0x457e26..0x457edd].
+    pub fn prescan_rect_a(&self) -> [u32; 4] {
+        match self {
+            Self::Full135 => [148, 30, 1752, 325],
+            Self::Half135 => [169, 116, 1711, 153],
+        }
+    }
+
+    /// Real-time strip scan (`0x3107`) `(x0, y0, w, h)` [CODE ScanMain 0x457aa4..0x457b3e].
+    pub fn rtscan_rect(&self) -> (u32, u32, usize, usize) {
+        match self {
+            Self::Full135 => (4, 6, 121, 181),
+            Self::Half135 => (4, 48, 121, 97),
+        }
+    }
+
+    /// Fine-scan (`0x3110`) CCD ROI `(x0, y0, w, h)` centered on `1024 x 768` (`w` divisible by 24, `h` by 4)
+    /// [CODE ScanMain 0x458fd4 + PARAM-NC100AY-135-{F,Half}.ini].
+    pub fn finescan_ccd_rect(&self) -> (u32, u32, u32, u32) {
+        match self {
+            Self::Full135 => (
+                finescan::DEFAULT_CCD_X0,
+                finescan::DEFAULT_CCD_Y0,
+                finescan::DEFAULT_CCD_W,
+                finescan::DEFAULT_CCD_H,
+            ),
+            Self::Half135 => (
+                finescan::HALF_CCD_X0,
+                finescan::HALF_CCD_Y0,
+                finescan::HALF_CCD_W,
+                finescan::HALF_CCD_H,
+            ),
+        }
+    }
+
+    /// Reconstructed square-pixel fine-scan output `(w, h)` for mode `0..=3` [CODE ScanMain 0x45bb60].
+    pub fn finescan_output_dims(&self, mode: u32) -> (u32, u32) {
+        let (_, _, w, h) = self.finescan_ccd_rect();
+        finescan::output_dims(mode, w, h)
+    }
+}
+
 pub fn layout(ec: u16, dir: Dir) -> Option<&'static [(u16, u8)]> {
     let t = match dir { Dir::ToScanner => SEND_LAYOUTS, Dir::FromScanner => RECV_LAYOUTS };
     t.iter().find(|(e, _)| *e == ec).map(|(_, l)| *l)
@@ -108,6 +229,12 @@ pub mod finescan {
     pub const DEFAULT_CCD_Y0: u32 = 118;
     pub const DEFAULT_CCD_W: u32 = 1752;
     pub const DEFAULT_CCD_H: u32 = 1300;
+    /// Verified 135 half-frame CCD ROI from `PARAM-NC100AY-135-Half.ini` (`STD_SCAN_RANGE` 22.50×16.10 mm
+    /// at `m = 0.584`, centered on `1024 x 768`, `1704` divisible by 24, `612 = 153*4` divisible by 4) [CODE].
+    pub const HALF_CCD_X0: u32 = 172;
+    pub const HALF_CCD_Y0: u32 = 462;
+    pub const HALF_CCD_W: u32 = 1704;
+    pub const HALF_CCD_H: u32 = 612;
     pub const DEFAULT_MAGNI: u32 = 58; // 0x3a = (0.584 * 100)
 
     /// Number of pixel-shift shots per fine-scan mode (`0 -> 1, 1 -> 2, 2 -> 4, 3 -> 8`) [CODE ScanMain 0x410e10].
@@ -133,11 +260,23 @@ pub mod finescan {
 
     /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload with per-frame `FineKoryo` hardware
     /// LED exposure `[LightexpR, LightexpG, LightexpB]` (`0..=4000` in `0.001 D`) and Digital ICE mode
-    /// (`0` = off, `1` = on) [DATA vmware_recovery.log + CODE ScanMain 0x434be0].
+    /// (`0` = off, `1` = on) for 135 full-frame [DATA vmware_recovery.log + CODE ScanMain 0x434be0].
     pub fn s2_135_with_exp(frame: u32, mode: u32, lightexp_rgb: [u32; 3], ice_mode: u32) -> Vec<u8> {
+        s2_with_mask_and_exp(super::ScanMask::Full135, frame, mode, lightexp_rgb, ice_mode)
+    }
+
+    /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload for any supported [`ScanMask`]
+    /// (`Full135` or `Half135`) with per-frame `FineKoryo` LED exposure and Digital ICE mode [CODE ScanMain].
+    pub fn s2_with_mask_and_exp(
+        mask: super::ScanMask,
+        frame: u32,
+        mode: u32,
+        lightexp_rgb: [u32; 3],
+        ice_mode: u32,
+    ) -> Vec<u8> {
         let mode_bit: u32 = match mode { 0 => 0x0400, 1 => 0x0800, 2 => 0x1000, _ => 0x2000 };
         let mode_flags = mode_bit | 0x000f; // [CODE ScanMain 0x458f6b..0x459223]
-        let (x0, y0, w, h) = (DEFAULT_CCD_X0, DEFAULT_CCD_Y0, DEFAULT_CCD_W, DEFAULT_CCD_H);
+        let (x0, y0, w, h) = mask.finescan_ccd_rect();
         let round_f64 = |v: f64| -> i32 { if v > 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 } };
         let cx = round_f64(1023.5 - x0 as f64); // [CODE ScanMain 0x45bc38]
         let cy_base = if mode == 0 { 1535.5 } else { 1536.0 }; // [CODE ScanMain 0x45bc4e / 0x45bc87]
@@ -222,27 +361,41 @@ pub mod prescan {
     pub const F30_4X: usize = 0x30;
     pub const LEN: usize = 0x40;
 
-    /// Verified 135 prescan geometry from Fujifilm S2 USB trace: 241 x 384 interleaved u16 LE RGB (10-bit values) [DATA].
+    /// Verified 135 full-frame prescan geometry from Fujifilm S2 USB trace: 241 x 384 interleaved u16 LE RGB [DATA].
     pub const DEFAULT_WIDTH: usize = 241;
     pub const DEFAULT_HEIGHT: usize = 384;
     pub const DEFAULT_BYTES: usize = DEFAULT_WIDTH * DEFAULT_HEIGHT * 6; // 555_264 = 0x87900
+    /// Verified 135 half-frame prescan geometry from `ScanMain 0x457d15` + `PARAM-NC100AY-135-Half.ini`:
+    /// 241 x 212 interleaved u16 LE RGB (306,552 bytes) [CODE].
+    pub const HALF_WIDTH: usize = 241;
+    pub const HALF_HEIGHT: usize = 212;
+    pub const HALF_BYTES: usize = HALF_WIDTH * HALF_HEIGHT * 6; // 306_552 = 0x4ad78
 
-    /// Exact 64-byte PRESCAN_EXECUTION (0x310c) payload sent by Fujifilm S2 for a 135 strip [DATA vmware.log #152].
+    /// Exact 64-byte PRESCAN_EXECUTION (0x310c) payload sent by Fujifilm S2 for a 135 full-frame strip [DATA vmware.log #152].
     pub fn s2_default_135() -> Vec<u8> {
+        s2_for_mask(super::ScanMask::Full135)
+    }
+
+    /// Exact 64-byte PRESCAN_EXECUTION (0x310c) payload for `Full135` (`241x384`) or `Half135` (`241x212`)
+    /// [DATA vmware.log #152 + CODE ScanMain 0x41d430 / 0x457c90].
+    pub fn s2_for_mask(mask: super::ScanMask) -> Vec<u8> {
+        let (cx, cy) = mask.prescan_cond_origin();
+        let (pw, ph) = mask.prescan_dims();
+        let ra = mask.prescan_rect_a();
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
         for w in [
             0x0000_0207u32, // +0x04 job/cond[0]
             0x0000_0001,    // +0x08 cond[0x12]
-            0x0000_0008,    // +0x0c cond[1]
-            0x0000_0000,    // +0x10 cond[2]
-            DEFAULT_WIDTH as u32,  // +0x14 width = 241 (0xf1)
-            DEFAULT_HEIGHT as u32, // +0x18 height = 384 (0x180)
-            0x0000_0094,    // +0x1c 148
-            0x0000_001e,    // +0x20 30
-            0x0000_06d8,    // +0x24 1752
-            0x0000_0145,    // +0x28 325
+            cx,             // +0x0c cond_x0 (8)
+            cy,             // +0x10 cond_y0 (0 for 135F, 86 for 135H)
+            pw as u32,      // +0x14 width = 241 (0xf1)
+            ph as u32,      // +0x18 height = 384 (135F) or 212 (135H)
+            ra[0],          // +0x1c rect_a.x0
+            ra[1],          // +0x20 rect_a.y0
+            ra[2],          // +0x24 rect_a.w
+            ra[3],          // +0x28 rect_a.h
             0x0000_000f,    // +0x2c mode_bits = 0x0f
-            0x0000_023b,    // +0x30 571
+            0x0000_023b,    // +0x30 rect_b (135P panorama, always populated by ScanMain 0x41d505)
             0x0000_001e,    // +0x34 30
             0x0000_038a,    // +0x38 906
             0x0000_0145,    // +0x3c 325
@@ -266,18 +419,36 @@ pub mod s2 {
     use super::Builder;
     use crate::ids;
 
-    /// WRT_MODE (0x3130, 16 bytes): sent with `mode = 0` before INITIALIZE (#65) and `mode = 1` before
-    /// scanning (#99) [DATA vmware.log].
+    /// WRT_MODE (0x3130, 16 bytes): six `u16` fields [CODE ScanMain 0x4483f5..0x4485a3]:
+    /// `+0x04` overlap mask (`0x0000` = 135F, `0x0003` = 135H), `+0x06` film type (`0` pre-init, `1` CN, `2` CR, `3` B&W),
+    /// `+0x08` = 0, `+0x0a` = 1, `+0x0c` = 1, `+0x0e` = 0.
     pub fn wrt_mode(mode: u32) -> Vec<u8> {
+        wrt_mode_for_mask(super::ScanMask::Full135, mode as u16)
+    }
+
+    /// WRT_MODE (0x3130, 16 bytes) with explicit [`ScanMask`] (`+0x04`) and film-type word (`+0x06`)
+    /// [CODE ScanMain 0x4483f5..0x4485a3].
+    pub fn wrt_mode_for_mask(mask: super::ScanMask, film_mode: u16) -> Vec<u8> {
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
-        b.u32(mode).u32(1).u16(1).u16(0);
+        b.u16(mask.wrt_mode_mask_word())
+         .u16(film_mode)
+         .u16(0)
+         .u16(1)
+         .u16(1)
+         .u16(0);
         b.finish()
     }
 
-    /// SK_B38A (0xb38a, 8 bytes): pass-through indication to sk0 (0x3301) sent right after INITIALIZE OK (#90) [DATA].
+    /// NoticeMask2Gmb / SK_B38A (0xb38a, 8 bytes): notifies `sk0` (0x3301) of active mask (`0x0001` = 135F, `0x0002` = 135H)
+    /// [DATA vmware.log #90 + CODE ScanMain 0x44cc4f / 0x45ece0].
     pub fn sk_start_ind() -> Vec<u8> {
+        sk_notice_mask(super::ScanMask::Full135)
+    }
+
+    /// NoticeMask2Gmb (0xb38a, 8 bytes) for a specific [`ScanMask`] [CODE ScanMain 0x44cc4f + 0x45ece0].
+    pub fn sk_notice_mask(mask: super::ScanMask) -> Vec<u8> {
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, 0x3301);
-        b.u16(1).u16(0);
+        b.u16(mask.gmb_mask_id()).u16(0);
         b.finish()
     }
 
@@ -286,11 +457,18 @@ pub mod s2 {
         Builder::new(ids::oid::PC_SCANMAIN, 0x3301).finish()
     }
 
-    /// RTSCAN_EXECUTION (0x3107, 40 bytes): starts real-time 121 x 181 8-bit strip scanning during film intake (#103) [DATA].
+    /// RTSCAN_EXECUTION (0x3107, 40 bytes): starts real-time 121 x 181 (135F) strip scanning during film intake (#103) [DATA].
     pub fn rtscan_execution() -> Vec<u8> {
+        rtscan_execution_for_mask(super::ScanMask::Full135)
+    }
+
+    /// RTSCAN_EXECUTION (0x3107, 40 bytes) for `Full135` (`4, 6, 121, 181`) or `Half135` (`4, 48, 121, 97`)
+    /// [CODE ScanMain 0x457aa4..0x457ba4].
+    pub fn rtscan_execution_for_mask(mask: super::ScanMask) -> Vec<u8> {
+        let (x0, y0, w, h) = mask.rtscan_rect();
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
-        for w in [0x110u32, 1, 4, 6, 121, 181, 58, 7, 0] {
-            b.u32(w);
+        for word in [0x110u32, 1, x0, y0, w as u32, h as u32, 58, 7, 0] {
+            b.u32(word);
         }
         b.finish()
     }

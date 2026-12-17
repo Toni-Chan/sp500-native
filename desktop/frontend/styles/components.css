@@ -1908,3 +1908,78 @@ kbd {
   font-size: 10px;
   opacity: 0.8;
 }
+
+/* ---------------- v1.1.0: 135H Mask Bar & Carrier Recovery Card ---------------- */
+.setup-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.setup-label-row .setup-label {
+  margin-bottom: 0;
+}
+.option-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.mask-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-subtle);
+}
+.mask-action-bar .field-hint {
+  margin: 0;
+  white-space: normal;
+  line-height: 1.35;
+}
+.mask-action-bar .btn {
+  flex-shrink: 0;
+}
+.carrier-recovery-card {
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.carrier-recovery-card.state-sync {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
+}
+.carrier-recovery-card.state-ready {
+  border-color: rgba(16, 201, 126, 0.45);
+  background: rgba(16, 201, 126, 0.08);
+}
+.carrier-recovery-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.carrier-recovery-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.carrier-recovery-action {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.carrier-recovery-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}

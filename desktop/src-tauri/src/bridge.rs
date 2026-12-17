@@ -19,7 +19,7 @@ use sp500_core::scanflow::{
     Resolution, Scanner, Shared,
 };
 use sp500_core::session::EdbClient;
-use sp500_core::status::{CarrierStatus, MsgDisplay};
+use sp500_core::status::{CarrierStatus, ErrorInfo, MsgDisplay};
 use sp500_core::transport::Transport;
 use sp500_core::{ec, mock, usb};
 use std::path::PathBuf;
@@ -98,6 +98,8 @@ pub struct ConfigDto {
     pub prescan_force: bool,
     pub carrier_init: bool,
     pub carrier: String,
+    #[serde(default = "default_mask")]
+    pub mask: String,
     pub film: String,
     pub resolution: String,
     pub format: String,
@@ -138,6 +140,32 @@ pub struct ConfigDto {
 
 fn default_true() -> bool { true }
 fn default_ir() -> String { "normal".into() }
+fn default_mask() -> String { "135f".into() }
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ScannerErrorDto {
+    pub code: u16,
+    pub code_hex: String,
+    pub error_id: String,
+    pub category: String,
+    pub title: String,
+    pub action: String,
+    pub requires_carrier_reseat: bool,
+}
+
+impl From<ErrorInfo> for ScannerErrorDto {
+    fn from(e: ErrorInfo) -> Self {
+        Self {
+            code: e.code,
+            code_hex: format!("{:#06x}", e.code),
+            error_id: e.error_id.to_string(),
+            category: e.category.as_str().to_string(),
+            title: e.title.to_string(),
+            action: e.action.to_string(),
+            requires_carrier_reseat: e.requires_carrier_reseat,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StepResultDto {
@@ -288,6 +316,10 @@ pub struct SnapshotDto {
     pub handshake_steps: Vec<StepResultDto>,
     pub carrier: Option<CarrierDto>,
     pub carrier_link_error: bool,
+    pub carrier_syncing: bool,
+    pub carrier_needs_reidentify: bool,
+    pub active_mask: String,
+    pub active_errors: Vec<ScannerErrorDto>,
     pub film_detected: Option<String>,
     pub unit_id: Option<UnitIdDto>,
     pub watch_lines: Vec<String>,
@@ -348,6 +380,10 @@ pub struct BridgeInner {
     pub handshake_steps: Vec<StepResultDto>,
     pub carrier: Option<CarrierDto>,
     pub carrier_link_error: bool,
+    pub carrier_syncing: bool,
+    pub carrier_needs_reidentify: bool,
+    pub active_mask: sp500_core::payload::ScanMask,
+    pub active_errors: Vec<ScannerErrorDto>,
     pub film_detected: Option<String>,
     pub unit_id: Option<UnitIdDto>,
     pub watch_lines: Vec<String>,
@@ -549,6 +585,10 @@ impl AppState {
             handshake_steps: vec![],
             carrier: None,
             carrier_link_error: false,
+            carrier_syncing: false,
+            carrier_needs_reidentify: false,
+            active_mask: sp500_core::payload::ScanMask::Full135,
+            active_errors: vec![],
             film_detected: None,
             unit_id: None,
             watch_lines: vec![],
@@ -587,6 +627,7 @@ impl AppState {
             prescan_force: g.cfg.prescan_force,
             carrier_init: g.cfg.carrier_init,
             carrier: carrier_code(g.cfg.carrier).into(),
+            mask: g.cfg.mask.code().into(),
             film: film_code(g.cfg.film).into(),
             resolution: resolution_code(g.cfg.resolution).into(),
             format: format_code(g.cfg.format).into(),
@@ -697,6 +738,10 @@ impl AppState {
             handshake_steps: g.handshake_steps.clone(),
             carrier: g.carrier.clone(),
             carrier_link_error: g.carrier_link_error,
+            carrier_syncing: g.carrier_syncing,
+            carrier_needs_reidentify: g.carrier_needs_reidentify,
+            active_mask: g.active_mask.code().into(),
+            active_errors: g.active_errors.clone(),
             film_detected: g.film_detected.clone(),
             unit_id: g.unit_id.clone(),
             watch_lines: g.watch_lines.clone(),
@@ -721,8 +766,10 @@ impl AppState {
 
     pub fn extract_telemetry_from_scanner(inner: &mut BridgeInner, s: &Scanner<Link>) {
         inner.stage = s.c.evidence().stage();
-        // Inspect state_history in chronological order for carrier block, link errors, and live film presence
+        // Inspect state_history in chronological order for carrier block, link errors, ErrorScn.tbl codes, and live film presence
         let mut live_film: Option<String> = None;
+        let mut active_errors: Vec<ErrorInfo> = vec![];
+        let mut carrier_syncing = false;
         for e in &s.c.state_history {
             match e.ec {
                 ec::IND_STATE if e.payload.len() >= 0x44 => {
@@ -732,6 +779,12 @@ impl AppState {
                         }
                         if c.ready() {
                             inner.carrier_link_error = false;
+                            carrier_syncing = false;
+                            active_errors.retain(|err| !matches!(
+                                err.category,
+                                sp500_core::status::ErrorCategory::CarrierRemoved
+                                    | sp500_core::status::ErrorCategory::CarrierSyncing
+                            ));
                         }
                         if c.film_in_carrier() || (c.kind() == 1 && (c.w[4] >> 12) == 3) {
                             live_film = Some(format!(
@@ -763,16 +816,37 @@ impl AppState {
                 ec::IND_FILM_135 | ec::IND_FILM_240 => {
                     live_film = Some(ec::name(e.ec).to_string());
                 }
-                ec::IND_MSG_DISPLAY => {
+                ec::IND_MSG_DISPLAY | ec::IND_MSG_CLEAR => {
                     if let Some(m) = MsgDisplay::decode(&e.payload) {
-                        if m.msg == 0x14b4 {
-                            inner.carrier_link_error = true;
+                        if e.ec == ec::IND_MSG_DISPLAY {
+                            if let Some(info) = m.info() {
+                                if info.category == sp500_core::status::ErrorCategory::CarrierRemoved {
+                                    inner.carrier_link_error = true;
+                                }
+                                if info.category == sp500_core::status::ErrorCategory::CarrierSyncing {
+                                    carrier_syncing = true;
+                                }
+                                if info.category != sp500_core::status::ErrorCategory::Info
+                                    && !active_errors.iter().any(|x| x.code == info.code)
+                                {
+                                    active_errors.push(info);
+                                }
+                            } else if m.msg == 0x14b4 {
+                                inner.carrier_link_error = true;
+                            }
+                        } else {
+                            active_errors.retain(|x| x.code != m.msg);
+                            if matches!(m.msg, 0x15ed | 0x15ee) {
+                                carrier_syncing = false;
+                            }
                         }
                     }
                 }
                 _ => {}
             }
         }
+        inner.carrier_syncing = carrier_syncing;
+        inner.active_errors = active_errors.into_iter().map(ScannerErrorDto::from).collect();
         inner.film_detected = live_film;
         // Inspect uploaded unit ID file (Luke_U_idfile.bin) if present
         for u in &s.c.uploads {
@@ -828,6 +902,9 @@ impl AppState {
                 }
                 let prev_film = g.film_detected.clone();
                 let prev_err = g.carrier_link_error;
+                let prev_sync = g.carrier_syncing;
+                let prev_errors = g.active_errors.clone();
+                let prev_reid = g.carrier_needs_reidentify;
                 if let Some(ref r) = rd {
                     if let Some(c) = r.carrier {
                         let next_c: CarrierDto = c.into();
@@ -839,16 +916,41 @@ impl AppState {
                         }
                     }
                     g.carrier_link_error = r.carrier_link_error;
+                    g.carrier_syncing = r.carrier_syncing;
+                    g.active_errors = r.active_errors.iter().copied().map(ScannerErrorDto::from).collect();
+                    if prev_err && !g.carrier_link_error && r.carrier.map_or(false, |c| c.ready()) {
+                        g.carrier_needs_reidentify = true;
+                        g.status = "Film carrier re-seated and synced — click Re-identify & Calibrate to resume.".into();
+                        g.status_kind = StatusKind::Ok;
+                    } else if !prev_err && g.carrier_link_error {
+                        g.carrier_needs_reidentify = true;
+                        if let Some(err) = g.active_errors.last() {
+                            g.status = format!("[{}] {} — {}", err.error_id, err.title, err.action);
+                        } else {
+                            g.status = "Film carrier removed or link lost — reinstall the carrier tray.".into();
+                        }
+                        g.status_kind = StatusKind::Error;
+                    } else if !prev_sync && g.carrier_syncing {
+                        g.status = "Carrier reinstalled — uploading calibration data from carrier (please wait)…".into();
+                        g.status_kind = StatusKind::Info;
+                    }
                 }
                 g.film_detected = film.clone();
-                if g.film_detected != prev_film || g.carrier_link_error != prev_err {
+                if g.film_detected != prev_film
+                    || g.carrier_link_error != prev_err
+                    || g.carrier_syncing != prev_sync
+                    || g.active_errors != prev_errors
+                    || g.carrier_needs_reidentify != prev_reid
+                {
                     changed = true;
-                    if prev_film.is_none() && g.film_detected.is_some() && g.roll_stage == RollStageDto::Idle {
-                        g.status = "Film inserted — starting scan automatically in 10 s (or click Start Scan Now)".into();
-                        g.status_kind = StatusKind::Ok;
-                    } else if prev_film.is_some() && g.film_detected.is_none() && g.roll_stage == RollStageDto::Idle {
-                        g.status = "Carrier empty — insert a film strip to enable scanning".into();
-                        g.status_kind = StatusKind::Info;
+                    if !g.carrier_link_error && !g.carrier_syncing {
+                        if prev_film.is_none() && g.film_detected.is_some() && g.roll_stage == RollStageDto::Idle {
+                            g.status = "Film inserted — starting scan automatically in 10 s (or click Start Scan Now)".into();
+                            g.status_kind = StatusKind::Ok;
+                        } else if prev_film.is_some() && g.film_detected.is_none() && g.roll_stage == RollStageDto::Idle {
+                            g.status = "Carrier empty — insert a film strip to enable scanning".into();
+                            g.status_kind = StatusKind::Info;
+                        }
                     }
                 }
             }
@@ -864,6 +966,8 @@ impl AppState {
             inner.carrier = Some(c.into());
         }
         inner.carrier_link_error = rd.carrier_link_error;
+        inner.carrier_syncing = rd.carrier_syncing;
+        inner.active_errors = rd.active_errors.iter().copied().map(ScannerErrorDto::from).collect();
         if let Some(f) = rd.film {
             inner.film_detected = Some(ec::name(f).to_string());
         }
@@ -1839,12 +1943,212 @@ impl AppState {
                     Ok(_) => {
                         g.calibrated_this_session = true;
                         g.calib_requested = false;
-                        g.status = "White calibration (SCANNERCORRECT 0x311a) completed cleanly.".into();
+                        g.active_mask = s.active_mask;
+                        g.cfg.mask = s.active_mask;
+                        g.carrier_needs_reidentify = false;
+                        g.status = format!(
+                            "White calibration ({}, SCANNERCORRECT 0x311a mode {}) completed cleanly.",
+                            s.active_mask.label(),
+                            s.active_mask.calibrate_mode()
+                        );
                         g.status_kind = StatusKind::Ok;
                     }
                     Err(e) => {
                         log.err(format!("calibration failed: {e:?}"));
                         g.status = format!("White calibration failed: {e:?}");
+                        g.status_kind = StatusKind::Error;
+                    }
+                }
+            }
+            {
+                let mut g = inner.lock().unwrap();
+                g.busy = false;
+            }
+            state_ref.emit_snapshot(&app);
+        });
+    }
+
+    /// Switch the 135 scanning mask (`Full135` <-> `Half135`) on Stage 2 (before scanning) and
+    /// optionally run mask verification + white calibration (`0x3130` -> `0xb38a` -> `0x311a` mode 1/3).
+    pub fn spawn_apply_mask(
+        &self,
+        app: AppHandle,
+        mask: sp500_core::payload::ScanMask,
+        calibrate: bool,
+    ) {
+        let allow = {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy || !g.connected || !g.initialized {
+                return;
+            }
+            if matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
+                g.status = "Cannot change scanning mask while a roll is active.".into();
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            let allow = g.allow_hw || g.backend == BackendKind::Mock;
+            if !allow {
+                g.status = "Hardware commands are locked. Arm “Allow hardware commands” in Safety to switch mask.".into();
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            if calibrate && g.film_detected.is_some() {
+                g.status = "Remove film from the carrier before calibrating the new mask.".into();
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            g.busy = true;
+            g.status = if calibrate {
+                format!(
+                    "Switching mask to {} & running calibration (0x3130 -> 0xb38a -> 0x311a mode {}) — keep carrier empty…",
+                    mask.label(),
+                    mask.calibrate_mode()
+                )
+            } else {
+                format!("Switching scanning mask to {} (0x3130 -> 0xb38a)…", mask.label())
+            };
+            g.status_kind = StatusKind::Info;
+            allow
+        };
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let state_ref = Self {
+            dev: dev.clone(),
+            log: log.clone(),
+            inner: inner.clone(),
+            film_confirm: self.film_confirm.clone(),
+            frame_align: self.frame_align.clone(),
+            idle_monitor_started: self.idle_monitor_started.clone(),
+        };
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            if let Some(s) = guard.as_mut() {
+                s.arming.allow_hw = allow;
+                s.scanner.c.policy.allow_hw = allow;
+                let r = s.apply_mask_and_calibrate(mask, calibrate);
+                s.scanner.c.policy.allow_hw = false;
+                s.arming.allow_hw = false;
+                let mut g = inner.lock().unwrap();
+                Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                match r {
+                    Ok(()) => {
+                        g.active_mask = mask;
+                        g.cfg.mask = mask;
+                        if calibrate {
+                            g.calibrated_this_session = true;
+                            g.calib_requested = false;
+                        }
+                        g.carrier_needs_reidentify = false;
+                        g.status = if calibrate {
+                            format!("{} mask active & calibrated — ready to insert film.", mask.label())
+                        } else {
+                            format!("{} mask selected — run calibration if you swapped the physical mask.", mask.label())
+                        };
+                        g.status_kind = StatusKind::Ok;
+                    }
+                    Err(e) => {
+                        log.err(format!("apply_mask_and_calibrate failed: {e:?}"));
+                        g.status = format!("Mask switch failed: {e}");
+                        g.status_kind = StatusKind::Error;
+                    }
+                }
+            }
+            {
+                let mut g = inner.lock().unwrap();
+                g.busy = false;
+            }
+            state_ref.emit_snapshot(&app);
+        });
+    }
+
+    /// Wait for a removed/jammed carrier to be reinstalled (servicing autonomous `0x3128` uploads),
+    /// then re-identify the carrier and calibrate for `mask` (`0x3130` -> `0xb38a` -> `0x311a` mode 1/3).
+    pub fn spawn_reidentify_carrier(
+        &self,
+        app: AppHandle,
+        mask: sp500_core::payload::ScanMask,
+        calibrate: bool,
+    ) {
+        let allow = {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy || !g.connected || !g.initialized {
+                return;
+            }
+            let allow = g.allow_hw || g.backend == BackendKind::Mock;
+            if !allow {
+                g.status = "Hardware commands are locked. Arm “Allow hardware commands” in Safety to re-identify carrier.".into();
+                g.status_kind = StatusKind::Warn;
+                drop(g);
+                self.emit_snapshot(&app);
+                return;
+            }
+            g.busy = true;
+            g.status = format!(
+                "Re-identifying carrier for {} (waiting for carrier ready & servicing uploads)…",
+                mask.label()
+            );
+            g.status_kind = StatusKind::Info;
+            allow
+        };
+        self.emit_snapshot(&app);
+
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let state_ref = Self {
+            dev: dev.clone(),
+            log: log.clone(),
+            inner: inner.clone(),
+            film_confirm: self.film_confirm.clone(),
+            frame_align: self.frame_align.clone(),
+            idle_monitor_started: self.idle_monitor_started.clone(),
+        };
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            if let Some(s) = guard.as_mut() {
+                s.arming.allow_hw = allow;
+                s.scanner.c.policy.allow_hw = allow;
+                let mut prompt_cb = |msg: &str| {
+                    let mut g = inner.lock().unwrap();
+                    g.status = msg.to_string();
+                    g.status_kind = StatusKind::Warn;
+                    drop(g);
+                    state_ref.emit_snapshot(&app);
+                };
+                let r = s.reidentify_carrier(mask, calibrate, 90_000, &mut prompt_cb);
+                s.scanner.c.policy.allow_hw = false;
+                s.arming.allow_hw = false;
+                let mut g = inner.lock().unwrap();
+                Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                match r {
+                    Ok(rd) => {
+                        Self::apply_readiness(&mut g, &rd);
+                        g.active_mask = mask;
+                        g.cfg.mask = mask;
+                        g.carrier_needs_reidentify = false;
+                        g.ready_for_prescan = rd.ready_for_prescan();
+                        if calibrate {
+                            g.calibrated_this_session = true;
+                            g.calib_requested = false;
+                        }
+                        g.status = format!(
+                            "Carrier re-identified & ready for {} — insert film to begin.",
+                            mask.label()
+                        );
+                        g.status_kind = StatusKind::Ok;
+                    }
+                    Err(e) => {
+                        log.err(format!("reidentify_carrier failed: {e:?}"));
+                        g.status = format!("Carrier re-identification failed: {e}");
                         g.status_kind = StatusKind::Error;
                     }
                 }

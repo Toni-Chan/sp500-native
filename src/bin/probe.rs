@@ -31,8 +31,8 @@ USAGE:
   sp500-probe rerender <scan.bin> [--out <dir>] [--format jpg|tif|png] [--raw] [--film neg|pos|bw]
                                        re-render a saved raw fine-scan (.bin) or prescan (.bin) offline
                                        using the current rendering pipeline (opens no USB device)
-  sp500-probe calibrate [opts]         scanner white calibration (SCANNERCORRECT 0x311a, mode 1).
-                                       Auto-resumes if already initialized; refused if film is in carrier.
+  sp500-probe calibrate [opts]         scanner white calibration (SCANNERCORRECT 0x311a, mode 1 for 135F
+                                       or mode 3 for --mask 135h). Auto-resumes if initialized; refused if film loaded.
   sp500-probe scan   [opts] --allow-hw quick scan: prescan roll forward, then fine scan N..1 (moves hardware)
   sp500-probe roll   [opts]            unified Frontier SP500 roll workflow:
                                        1) Connects cleanly from scratch (auto-boots Loader if needed),
@@ -96,7 +96,7 @@ OPTIONS:
  scan options:
   --out <dir> (default ./scans)  --roll <name>  --frames <n> (default 6)
   --format jpg|tif|png (default jpg)  --quality <1-100> (default 92)  --raw
-  --mode 0|1|2|3 (FINESCAN mode bit, default 1)  --film neg|pos|bw  --eject
+  --mode 0|1|2|3 (FINESCAN mode bit, default 1)  --film neg|pos|bw  --mask 135f|135h (default 135f)  --eject
   --ir off|low|normal|high   IR dust & scratch removal strength (default normal; auto-off for bw)
   --no-auto-exp              disable per-frame FineKoryo LED exposure in 0x3110 & PreFine LUT reconciliation
   --scene normal|cloudy|backlight|strobe   Frontier light-weighting / subject metering preset (default normal)
@@ -127,7 +127,7 @@ OPTIONS:
 
 struct Args { mock_silent: bool, mock_loader: bool, mock_resumed: bool, calibrate: bool, cmd: String, file: Option<PathBuf>, start_app: bool, listen: Option<u32>, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
-              quality: u8, raw: bool, mode: Resolution, film: FilmType, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
+              quality: u8, raw: bool, mode: Resolution, film: FilmType, mask: sp500_core::payload::ScanMask, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
               no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool,
               prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, loop_rolls: bool,
@@ -139,7 +139,7 @@ struct Args { mock_silent: bool, mock_loader: bool, mock_resumed: bool, calibrat
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, mock_resumed: false, calibrate: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
-                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
+                       quality: 92, raw: false, mode: Resolution::Mode1, film: FilmType::ColorNeg, mask: sp500_core::payload::ScanMask::Full135, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
                        no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false,
                        prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, loop_rolls: false,
@@ -231,6 +231,8 @@ fn parse() -> Result<Args, String> {
             "--raw" => a.raw = true,
             "--mode" => a.mode = Resolution::ALL[val("--mode")?.parse::<usize>().map_err(|_| "bad --mode")?.min(3)],
             "--film" => a.film = match val("--film")?.as_str() { "neg" => FilmType::ColorNeg, "pos" => FilmType::ColorPos, "bw" => FilmType::BwNeg, f => return Err(format!("unknown film {f}")) },
+            "--mask" => a.mask = sp500_core::payload::ScanMask::parse(&val("--mask")?)
+                .ok_or_else(|| "unknown --mask (use 135f or 135h)".to_string())?,
             "--eject" => a.eject = true,
             "--prescan-kind" => a.pk = match val("--prescan-kind")?.as_str() { "first-then-normal" => scanflow::PrescanKind::FirstThenNormal, "normal" => scanflow::PrescanKind::AllNormal, "fast" => scanflow::PrescanKind::AllFast, f => return Err(format!("unknown prescan kind {f}")) },
             "--geom" => { let v: Vec<usize> = val("--geom")?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
@@ -322,8 +324,15 @@ fn main() {
             let fr = packed::Frame10 { w, h, rgb: rgb10, ir: None };
             let pi = packed::PackInfo { xsize: w, ysize: h, dummy: 0, planes: 3 };
             (fr, pi, None)
-        } else if bytes.len() == sp500_core::payload::prescan::DEFAULT_BYTES {
-            let raw = packed::unpack_u16le_rgb(&bytes, sp500_core::payload::prescan::DEFAULT_WIDTH, sp500_core::payload::prescan::DEFAULT_HEIGHT)
+        } else if bytes.len() == sp500_core::payload::prescan::DEFAULT_BYTES
+            || bytes.len() == sp500_core::payload::prescan::HALF_BYTES
+        {
+            let (pw, ph) = if bytes.len() == sp500_core::payload::prescan::HALF_BYTES {
+                (sp500_core::payload::prescan::HALF_WIDTH, sp500_core::payload::prescan::HALF_HEIGHT)
+            } else {
+                (sp500_core::payload::prescan::DEFAULT_WIDTH, sp500_core::payload::prescan::DEFAULT_HEIGHT)
+            };
+            let raw = packed::unpack_u16le_rgb(&bytes, pw, ph)
                 .unwrap_or_else(|e| { eprintln!("prescan decode failed: {e:?}"); std::process::exit(1); });
             let rb = if a.film == FilmType::ColorNeg {
                 sp500_core::render::RollBaseDensity::estimate_from_prescans(&[&raw], true, 1.08)
@@ -334,7 +343,10 @@ fn main() {
             let pi = packed::PackInfo { xsize: fr.w, ysize: fr.h, dummy: 0, planes: 3 };
             (fr, pi, rb)
         } else {
-            let (cw, ch) = a.geom.map(|g| (g.xsize, g.ysize)).unwrap_or((1752, 1300));
+            let (cw, ch) = a.geom.map(|g| (g.xsize, g.ysize)).unwrap_or_else(|| {
+                let (_, _, mw, mh) = a.mask.finescan_ccd_rect();
+                (mw as usize, mh as usize)
+            });
             let shot_bytes = packed::PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 }.total_bytes();
             let avail_shots = if shot_bytes > 0 { bytes.len() / shot_bytes } else { 1 };
             let auto_mode = if std::env::args().any(|x| x == "--mode") {
@@ -490,7 +502,7 @@ fn main() {
         folder_override: a.roll_folder.clone(),
         use_roll_subfolder: a.cmd == "roll" && !a.no_roll_subfolder,
     };
-    let mut scan_cfg = QuickScanConfig { film: a.film, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
+    let mut scan_cfg = QuickScanConfig { film: a.film, mask: a.mask, resolution: a.mode, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
                                      roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
                                      carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake,
@@ -593,9 +605,9 @@ fn main() {
                 let _ = ctl.watch(ms);
             }
             if let Some(rd) = &rep.readiness { println!("readiness: {}", rd.summary()); }
-            if rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error) {
+            if rep.readiness.as_ref().map_or(false, |r| r.needs_carrier_recovery()) {
                 println!("\n==================================================");
-                let rec = ctl.await_carrier_ready(a.insert_timeout * 1000, scan_cfg.s2_mode_init, &mut |m| {
+                let rec = ctl.reidentify_carrier(scan_cfg.mask, true, a.insert_timeout * 1000, &mut |m| {
                     println!("  >>> {m} <<<");
                     println!("  waiting up to {} s for the carrier to be re-seated and recognised...", a.insert_timeout);
                     let _ = std::io::stdout().flush();
@@ -717,11 +729,11 @@ fn main() {
                         if scan_cfg.meta.camera.is_empty() { "(none)" } else { &scan_cfg.meta.camera },
                         if scan_cfg.meta.lens.is_empty() { "(none)" } else { &scan_cfg.meta.lens },
                         if scan_cfg.meta.film_stock.is_empty() { "(none)" } else { &scan_cfg.meta.film_stock });
-                    println!("  scan   : {} | {} | {} | IR={} | scene={} | rotate={} | raw={}",
-                        scan_cfg.film.label(), scan_cfg.resolution.label(), scan_cfg.format.label(),
+                    println!("  scan   : {} | {} | {} | {} | IR={} | scene={} | rotate={} | raw={}",
+                        scan_cfg.film.label(), scan_cfg.mask.label(), scan_cfg.resolution.label(), scan_cfg.format.label(),
                         scan_cfg.ir_scratch.label(), scan_cfg.frontier.scene.as_str(),
                         scan_cfg.frontier.orientation.degrees(), scan_cfg.also_raw);
-                    print!("Press Enter to start roll R{:03}, or edit (camera=... lens=... stock=... folder=... mode=0..3 film=neg|pos|bw format=jpg|tif|png scene=... rotate=0|90|180|270 ir=... raw=on|off, or 'q' to stop): ", scan_cfg.meta.roll_id);
+                    print!("Press Enter to start roll R{:03}, or edit (camera=... lens=... stock=... folder=... mask=135f|135h mode=0..3 film=neg|pos|bw format=jpg|tif|png scene=... rotate=0|90|180|270 ir=... raw=on|off, or 'q' to stop): ", scan_cfg.meta.roll_id);
                     let _ = std::io::stdout().flush();
                     let Ok(line) = line_rx.recv() else { quit_loop = true; break; };
                     let t = line.trim();
@@ -742,6 +754,16 @@ fn main() {
                                 "pos" => scan_cfg.film = FilmType::ColorPos,
                                 "bw" => scan_cfg.film = FilmType::BwNeg,
                                 _ => println!("  use film=neg|pos|bw"),
+                            },
+                            "mask" => match sp500_core::payload::ScanMask::parse(val) {
+                                Some(m) => {
+                                    println!("  switching scanner mask to {} and calibrating (carrier must be empty)...", m.label());
+                                    match ctl.apply_mask_and_calibrate(m, true) {
+                                        Ok(()) => { scan_cfg.mask = m; println!("  mask {} active & calibrated", m.label()); }
+                                        Err(e) => println!("  mask switch failed: {e:?}"),
+                                    }
+                                }
+                                None => println!("  use mask=135f|135h"),
                             },
                             "format" => match val.to_ascii_lowercase().as_str() {
                                 "jpg" | "jpeg" => scan_cfg.format = Format::Jpeg,
@@ -773,7 +795,7 @@ fn main() {
                 auto_start_app: true,
                 listen_ms: a.listen.unwrap_or(2) * 1000,
             };
-            println!("--- starting Frontier SP500 + white calibration (keep NO film in carrier) ---");
+            println!("--- starting Frontier SP500 + {} white calibration (keep NO film in carrier) ---", a.mask.label());
             let mut rep = ctl.startup(&startup_opts, &mut |r| {
                 println!("[{:<7}] {:<5} {} — {}", r.outcome.tag(), r.id, r.title, r.detail);
             });

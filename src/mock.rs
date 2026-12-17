@@ -7,6 +7,10 @@
 pub static MOCK_INSERT_PROMPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// Monotonic counter incremented when the desktop Mock UI clicks "Simulate Insert Film".
 pub static MOCK_INSERT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pending carrier mock event queued by the desktop Mock UI:
+/// `0` = none, `1` = simulate carrier removed (`0xb129 0x1388`), `2` = simulate film jam (`0xb129 0x13ee`),
+/// `3` = simulate carrier reinstalled (`0xb12a` + two `0x3128` carrier uploads + `0xb105` ready).
+pub static MOCK_CARRIER_EVENT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 use crate::edb::{self, Edb};
 use crate::lch::{self, LchHeader, LchType};
@@ -56,8 +60,18 @@ pub struct MockScanner {
     pub frame_decisions: usize,
     /// 0.2.16: WRT_MODE 0x3130 mode words received (0 before INITIALIZE, 1 before scan).
     pub wrt_modes: Vec<u32>,
-    /// 0.2.16: SK_B38A 0xb38a indications received.
+    /// 0.2.16: SK_B38A / NoticeMask2Gmb (0xb38a) indications received.
     pub sk_starts: usize,
+    /// 1.1.0: Mask IDs received in `0xb38a NoticeMask2Gmb` (`1` = 135F, `2` = 135H).
+    pub sk_mask_ids: Vec<u16>,
+    /// 1.1.0: Current RTSCAN strip dimensions `(w, h)` parsed from `0x3107` (`121x181` or `121x97`).
+    pub rtscan_dims: (usize, usize),
+    /// 1.1.0: When false, `SCANNERCORRECT 0x311a` mode `3` (135H) emits `0xb129 0x0fb8` (`W-SP-4424`) and fails.
+    pub half_mask_installed: bool,
+    /// 1.1.0: Queued carrier-reinstall `0x3128 UPLOAD` files `(name, data)` emitted on carrier reseat.
+    pending_carrier_uploads: VecDeque<(String, Vec<u8>)>,
+    /// 1.1.0: Active carrier-reinstall upload awaiting `0x7128`.
+    pending_carrier_upload_active: Option<(String, u32)>,
     /// 0.2.16: models firmware `Gsgb_FlgRealTimeScan` (set by 0x3107, cleared by 0x310a; refuses 0x310c if set).
     pub rtscan_active: bool,
     pub rtscan_starts: usize,
@@ -163,7 +177,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -248,7 +262,95 @@ impl MockScanner {
         }
     }
 
+    /// Simulate physically removing the film carrier (emits `0xb105` uninitialized + `0xb129` `code`,
+    /// e.g. `0x1388` carrier removed or `0x13ee` film jam) [DATA vmware_recovery.log].
+    pub fn simulate_carrier_error(&mut self, msg_code: u16) {
+        self.carrier_link_error = true;
+        self.film_inserted = false;
+        self.frame_loaded = false;
+        // Carrier block matching vmware_recovery.log L2112 (kind=0, not_initialised, comm_error)
+        self.carrier_block = vec![0; 0x1c];
+        self.carrier_block[5] = 0x40;
+        self.carrier_block[9] = 0x30;
+        self.carrier_block[12] = 0xff;
+        self.carrier_block[13] = 0xff;
+        self.carrier_block[15] = 0x0e;
+        let mut st = vec![0x32, 0x01, 0x31, 0x01];
+        st.extend_from_slice(&self.carrier_block);
+        st.resize(0x44, 0);
+        st[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+        self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, st));
+        let mut m = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x01];
+        m.extend_from_slice(&msg_code.to_be_bytes());
+        self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, m));
+    }
+
+    /// Simulate reinstalling the film carrier tray: emits `0xb12a` clear (`0x15ee`), initiates the
+    /// two autonomous `0x3128 UPLOAD` carrier calibration/error files (`CyA10605006Aj.dat`, `CyA10605006Err.dat`),
+    /// and once both `0x7128` replies arrive, emits `0xb105` ready (`kind=1`, `ver=0x1060/0x5006`)
+    /// matching `vmware_recovery.log` L2147-L2305 [DATA].
+    pub fn simulate_carrier_reinstall(&mut self) {
+        // Clear any prior carrier-removed / jam / sync prompt
+        for code in [0x15eeu16, 0x1388, 0x14b4, 0x13ee] {
+            let mut m = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x00];
+            m.extend_from_slice(&code.to_be_bytes());
+            self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_CLEAR, m));
+        }
+        // Display 0x15ee (Uploading data from carrier) while 0x3128 uploads run
+        let mut sync_m = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x00];
+        sync_m.extend_from_slice(&0x15eeu16.to_be_bytes());
+        self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, sync_m));
+        self.pending_carrier_uploads.clear();
+        self.pending_carrier_uploads.push_back(("CyA10605006Aj.dat".into(), vec![0xA5; 388]));
+        self.pending_carrier_uploads.push_back(("CyA10605006Err.dat".into(), vec![0x5A; 2272]));
+        self.start_next_carrier_upload();
+    }
+
+    fn start_next_carrier_upload(&mut self) {
+        if let Some((name, data)) = self.pending_carrier_uploads.pop_front() {
+            let tag = self.next_tag;
+            self.next_tag += 1;
+            self.blocks.insert(tag, data.clone());
+            let mut p = vec![0x32, 0x01, 0x31, 0x01];
+            let mut n = name.as_bytes().to_vec();
+            n.resize(32, 0);
+            p.extend(n);
+            for w in [tag, data.len() as u32, data.len() as u32, 1, 0, 0] {
+                p.extend(w.to_be_bytes());
+            }
+            self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::UPLOAD, p));
+            self.pending_carrier_upload_active = Some((name, tag));
+        } else {
+            // Both carrier uploads complete -> clear 0x15ee and emit 0xb105 ready [DATA vmware_recovery.log L2305]
+            let mut clr = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x00];
+            clr.extend_from_slice(&0x15eeu16.to_be_bytes());
+            self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_CLEAR, clr));
+            self.carrier_link_error = false;
+            self.carrier_block = vec![
+                0x00, 0x00, 0x00, 0x00, 0x12, 0x01, 0x10, 0x04,
+                0x02, 0x10, 0x00, 0x00, 0xff, 0xff, 0x00, 0x0e,
+                0x10, 0x60, 0x50, 0x06, 0x00, 0x52, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+            ];
+            let mut st = vec![0x32, 0x01, 0x31, 0x01];
+            st.extend_from_slice(&self.carrier_block);
+            st.resize(0x44, 0);
+            st[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+            st[0x3c..0x40].copy_from_slice(&0u32.to_be_bytes());
+            st[0x40..0x44].copy_from_slice(&1u32.to_be_bytes());
+            self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, st));
+        }
+    }
+
     fn mock_film_insert(&mut self) {
+        if self.listen_manual_insert {
+            match MOCK_CARRIER_EVENT.swap(0, std::sync::atomic::Ordering::SeqCst) {
+                1 => { self.simulate_carrier_error(0x1388); return; }
+                2 => { self.simulate_carrier_error(0x13ee); return; }
+                3 => { self.simulate_carrier_reinstall(); return; }
+                _ => {}
+            }
+        }
         let cur_seq = MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst);
         let manual_trigger = self.listen_manual_insert && cur_seq != self.last_insert_seq;
         if manual_trigger {
@@ -318,33 +420,34 @@ impl MockScanner {
         Frame10 { w, h, rgb, ir: Some(ir) }
     }
 
-    /// Synthetic `121 x 181` (padded to `21,904 B`) 8-bit greyscale `GET_RTSCAN 0x3109` live film strip
-    /// for testing manual first-frame positioning (`0xb440 CY_FILM_ADJUST`). Shows sprocket rails,
-    /// inter-frame gaps every 150 lines, and a frame window centered when `offset == 0`. [MOCK]
+    /// Synthetic `w x h` 8-bit greyscale `GET_RTSCAN 0x3109` live film strip (`121 x 181` for 135F,
+    /// `121 x 97` for 135H), padded to a 4-byte boundary. [MOCK]
     pub fn synthetic_rtscan_strip(offset: i32) -> Vec<u8> {
-        const W: usize = 121;
-        const H: usize = 181;
-        let mut buf = vec![0u8; 21_904];
-        for y in 0..H {
+        Self::synthetic_rtscan_strip_sized(offset, 121, 181)
+    }
+
+    pub fn synthetic_rtscan_strip_sized(offset: i32, w: usize, h: usize) -> Vec<u8> {
+        let actual = w * h;
+        let alloc = (actual + 3) & !3;
+        let mut buf = vec![0u8; alloc];
+        let pitch: i32 = if h <= 110 { 80 } else { 156 };
+        let gap_half: i32 = if h <= 110 { 5 } else { 8 };
+        let active_span = (pitch - 2 * gap_half) as f32;
+        for y in 0..h {
             let fy = y as i32 + offset;
-            // Frame pitch = 156 lines: 140-line active image + 16-line clear inter-frame gap
-            let phase = fy.rem_euclid(156);
-            let in_gap = phase < 8 || phase >= 148;
-            let row = y * W;
-            for x in 0..W {
-                let v = if x < 8 || x >= W - 8 {
-                    // Carrier metal mask edge
+            let phase = fy.rem_euclid(pitch);
+            let in_gap = phase < gap_half || phase >= pitch - gap_half;
+            let row = y * w;
+            for x in 0..w {
+                let v = if x < 8 || x >= w - 8 {
                     245u8
-                } else if (x < 16 || x >= W - 16) && (fy.rem_euclid(24) < 10) {
-                    // Sprocket holes (bright light through perforation)
+                } else if (x < 16 || x >= w - 16) && (fy.rem_euclid(24) < 10) {
                     235u8
                 } else if in_gap {
-                    // Clear unexposed inter-frame gap (low density on negative -> dark in 0x3109 strip)
                     38u8
                 } else {
-                    // Exposed negative image density with simple horizon + subject silhouette
-                    let u = x.saturating_sub(16) as f32 / (W - 32) as f32;
-                    let v_rel = (phase - 8) as f32 / 140.0;
+                    let u = x.saturating_sub(16) as f32 / (w.saturating_sub(32).max(1)) as f32;
+                    let v_rel = (phase - gap_half) as f32 / active_span;
                     let sky = if v_rel < 0.45 { 185.0 } else { 110.0 + 35.0 * (u * 6.0).sin().abs() };
                     let dx = u - 0.50;
                     let dy = v_rel - 0.52;
@@ -515,6 +618,8 @@ impl MockScanner {
                     self.send_edb(Edb::new(ids::oid::GMB_MAIN, sid, 0x7102, p));
                     self.init_at.get_or_insert_with(std::time::Instant::now);
                     if good && self.film_on_init { self.send_edb(Edb::new(ids::oid::GMB_MAIN, sid, ec::IND_FILM_135, vec![0x32, 0x01, 0x31, 0x01, 0, 0, 0, 0])); }
+                } else if let Some((_name, _t)) = self.pending_carrier_upload_active.take() {
+                    self.start_next_carrier_upload();
                 }
             }
             ec::INITIALIZE => {
@@ -529,6 +634,9 @@ impl MockScanner {
             }
             ec::SK_START_IND => {
                 self.sk_starts += 1;
+                if let Some(id) = e.payload.get(4..6).and_then(|s| s.try_into().ok()).map(u16::from_be_bytes) {
+                    self.sk_mask_ids.push(id);
+                }
             }
             ec::CY_FILM_ADJUST => {
                 if e.payload.len() >= 8 {
@@ -553,15 +661,23 @@ impl MockScanner {
                 self.rtscan_active = true;
                 self.rtscan_starts += 1;
                 self.rtscan_pulls = 0;
+                if e.payload.len() >= 0x1c {
+                    let w = u32::from_be_bytes(e.payload[0x14..0x18].try_into().unwrap()) as usize;
+                    let h = u32::from_be_bytes(e.payload[0x18..0x1c].try_into().unwrap()) as usize;
+                    if w > 0 && h > 0 && w <= 512 && h <= 512 {
+                        self.rtscan_dims = (w, h);
+                    }
+                }
                 self.reply(&e, resp(e.ec), 8, |_| {});
             }
             ec::GET_RTSCAN => {
                 if self.rtscan_active && self.frame_loaded {
                     self.rtscan_pulls += 1;
                     let tag = self.next_tag; self.next_tag += 1;
-                    let alloc: u32 = 21_904; // 0x5590 = 121*181 + 3 B pad [DATA vmware.log]
-                    let actual: u32 = 21_901; // 0x558d = 121x181 8-bit greyscale live strip
-                    let strip = Self::synthetic_rtscan_strip(self.mock_film_offset);
+                    let (rw, rh) = self.rtscan_dims;
+                    let strip = Self::synthetic_rtscan_strip_sized(self.mock_film_offset, rw, rh);
+                    let alloc = strip.len() as u32;
+                    let actual = (rw * rh) as u32;
                     self.blocks.insert(tag, strip);
                     self.reply(&e, resp(e.ec), 0x24, |p| {
                         p[8..12].copy_from_slice(&tag.to_be_bytes());
@@ -758,8 +874,22 @@ impl MockScanner {
             ec::SCANNERCORRECT => {
                 let mode = u16::from_be_bytes(e.payload.get(4..6).and_then(|s| s.try_into().ok()).unwrap_or([0; 2]));
                 self.scanner_correct.push(mode);
-                self.calib_words = (1, 1);
-                self.reply(&e, resp(e.ec), 8, |_| {});
+                if mode == 3 && !self.half_mask_installed {
+                    // Simulate sk0/PPC25 detecting that the physical 135H overlap mask is NOT installed [CODE]
+                    let mut m = vec![0x33, 0x01, 0x31, 0x01, 0x33, 0x01];
+                    m.extend_from_slice(&0x0fb8u16.to_be_bytes());
+                    self.send_edb(Edb::new(ids::oid::GMB_MAIN, e.sid, ec::IND_MSG_DISPLAY, m));
+                    self.reply(&e, resp(e.ec), 8, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                } else {
+                    self.calib_words = (1, 1);
+                    let cb = self.carrier_block.clone();
+                    self.reply(&e, ec::IND_STATE, 0x44, |p| {
+                        if cb.len() >= 0x1c { p[4..0x20].copy_from_slice(&cb[..0x1c]); }
+                        p[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+                        p[0x3c..0x40].copy_from_slice(&2u32.to_be_bytes());
+                    });
+                    self.reply(&e, resp(e.ec), 8, |_| {});
+                }
             }
             other if other & 0xc000 == 0 => self.reply(&e, resp(other), 8, |_| {}),
             _ => {}

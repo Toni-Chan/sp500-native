@@ -232,6 +232,7 @@ mod roll_meta_tests {
 #[derive(Debug, Clone)]
 pub struct QuickScanConfig {
     pub carrier: Carrier,
+    pub mask: crate::payload::ScanMask,
     pub film: FilmType,
     pub resolution: Resolution,
     pub format: Format,
@@ -308,7 +309,7 @@ impl QuickScanConfig {
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
-        Self { carrier: Carrier::Strip135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, format: Format::Jpeg,
+        Self { carrier: Carrier::Strip135, mask: crate::payload::ScanMask::Full135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, format: Format::Jpeg,
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
                eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
@@ -409,6 +410,9 @@ impl RtScanFrame {
     pub const DEFAULT_W: usize = 121;
     pub const DEFAULT_H: usize = 181;
     pub const DEFAULT_PIXELS: usize = Self::DEFAULT_W * Self::DEFAULT_H;
+    pub const HALF_W: usize = 121;
+    pub const HALF_H: usize = 97;
+    pub const HALF_PIXELS: usize = Self::HALF_W * Self::HALF_H;
 
     pub fn from_dtm_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() >= Self::DEFAULT_PIXELS {
@@ -417,8 +421,24 @@ impl RtScanFrame {
                 h: Self::DEFAULT_H,
                 luma: bytes[..Self::DEFAULT_PIXELS].to_vec(),
             })
+        } else if bytes.len() >= Self::HALF_PIXELS {
+            Some(Self {
+                w: Self::HALF_W,
+                h: Self::HALF_H,
+                luma: bytes[..Self::HALF_PIXELS].to_vec(),
+            })
         } else {
             None
+        }
+    }
+
+    pub fn from_dtm_bytes_for_mask(bytes: &[u8], mask: crate::payload::ScanMask) -> Option<Self> {
+        let (_, _, w, h) = mask.rtscan_rect();
+        let px = w * h;
+        if bytes.len() >= px {
+            Some(Self { w, h, luma: bytes[..px].to_vec() })
+        } else {
+            Self::from_dtm_bytes(bytes)
         }
     }
 }
@@ -695,6 +715,11 @@ impl Block {
                 .ok()
                 .map(|f| (f, packed::IrCleanStats::default()));
         }
+        if self.bytes.len() == crate::payload::prescan::HALF_BYTES {
+            return packed::unpack_u16le_rgb(&self.bytes, crate::payload::prescan::HALF_WIDTH, crate::payload::prescan::HALF_HEIGHT)
+                .ok()
+                .map(|f| (f, packed::IrCleanStats::default()));
+        }
         None
     }
 }
@@ -731,6 +756,12 @@ pub struct Readiness {
     pub notes: Vec<String>,
     /// Calibration ("white adjustment") request level from the last 0xb105 [CODE ScanMain FUN_0044b3d0].
     pub calibration: Option<crate::status::CalibrationStatus>,
+    /// Scanner startup word at `0xb105 +0x3c` (`1` = starting, `2` = ready/calibrated).
+    pub startup_word: Option<u32>,
+    /// Currently active (uncleared) `0xb129` error/warning entries decoded via `ErrorScn.tbl`.
+    pub active_errors: Vec<crate::status::ErrorInfo>,
+    /// True while carrier data download/upload (`0x15ed`/`0x15ee`) is in progress after reseating.
+    pub carrier_syncing: bool,
 }
 impl Readiness {
     /// Film indication, or a carrier that is identified, initialised and has no link error.
@@ -738,6 +769,16 @@ impl Readiness {
     /// carried the link-error bits, so that is no longer enough.)
     pub fn ready_for_prescan(&self) -> bool {
         !self.carrier_link_error && (self.film.is_some() || self.carrier.map_or(false, |c| c.ready()))
+    }
+    /// True if any active error requires physically removing & reinstalling the carrier tray
+    /// (e.g. carrier removed, serial link error, film jam, or missing half-frame mask).
+    pub fn needs_carrier_recovery(&self) -> bool {
+        self.carrier_link_error
+            || self.active_errors.iter().any(|e| e.requires_carrier_reseat)
+    }
+    /// Most recent active error (if any).
+    pub fn latest_error(&self) -> Option<crate::status::ErrorInfo> {
+        self.active_errors.last().copied()
     }
     pub fn carrier_text(&self) -> String {
         match (&self.carrier, self.carrier_link_error) {
@@ -756,10 +797,12 @@ impl Readiness {
 
 pub struct Scanner<T: Transport> { pub c: EdbClient<T>, pub film_seen: Option<u16>,
     /// Last calibration level decoded from 0xb105, and whether level 2 (calibration requested) was seen.
-    pub calib_level: Option<u16>, others: std::collections::VecDeque<Edb>, pub calib_last: Option<crate::status::CalibrationStatus>, pub calib_requested: bool }
+    pub calib_level: Option<u16>, others: std::collections::VecDeque<Edb>, pub calib_last: Option<crate::status::CalibrationStatus>, pub calib_requested: bool,
+    /// Last mask sent via `NoticeMask2Gmb (0xb38a)` so intake avoids sending redundant `0xb38a` notifications.
+    pub last_notified_mask: Option<crate::payload::ScanMask> }
 
 impl<T: Transport> Scanner<T> {
-    pub fn new(c: EdbClient<T>) -> Self { Self { c, film_seen: None, calib_level: None, others: Default::default(), calib_last: None, calib_requested: false } }
+    pub fn new(c: EdbClient<T>) -> Self { Self { c, film_seen: None, calib_level: None, others: Default::default(), calib_last: None, calib_requested: false, last_notified_mask: None } }
     fn o() -> (u16, u16) { (ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN) }
 
     fn payload(&self, cfg: Option<&QuickScanConfig>, ec_: u16, len: usize) -> Vec<u8> {
@@ -1055,8 +1098,17 @@ impl<T: Transport> Scanner<T> {
     /// On real hardware 0x7130 answers in ~15-25 ms; a 2 s timeout is treated as non-fatal so historical replay logs
     /// captured without 0x3130 still succeed.
     pub fn wrt_mode(&mut self, mode: u32) -> Result<Option<Edb>> {
-        let p = crate::payload::s2::wrt_mode(mode);
-        self.c.log.note(format!("WRT_MODE 0x3130 mode={mode} (16 bytes) [DATA vmware.log]"));
+        self.wrt_mode_for_mask(crate::payload::ScanMask::Full135, mode as u16)
+    }
+
+    /// 1.1.0: WRT_MODE 0x3130 (16 bytes) with explicit [`ScanMask`] (`+0x04`: `0x0000` = 135F, `0x0003` = 135H)
+    /// and film-type word (`+0x06`: `0` pre-init, `1` CN, `2` CR, `3` B&W) [CODE ScanMain 0x4483f5..0x4485a3].
+    pub fn wrt_mode_for_mask(&mut self, mask: crate::payload::ScanMask, film_mode: u16) -> Result<Option<Edb>> {
+        let p = crate::payload::s2::wrt_mode_for_mask(mask, film_mode);
+        self.c.log.note(format!(
+            "WRT_MODE 0x3130 mask={} ({:#06x}) film_mode={film_mode} (16 bytes) [CODE ScanMain]",
+            mask.code(), mask.wrt_mode_mask_word()
+        ));
         match self.c.request_timeout(ids::oid::GMB_MAIN, ec::WRT_MODE, p, 2_000) {
             Ok(r) => {
                 let st = rd32(&r.payload, 4);
@@ -1072,11 +1124,21 @@ impl<T: Transport> Scanner<T> {
         }
     }
 
-    /// 0.2.16: SK_B38A (0xb38a, 8 bytes): pass-through indication to sk0 (0x3301) sent right after INITIALIZE OK
+    /// 0.2.16: SK_B38A / NoticeMask2Gmb (0xb38a, 8 bytes): pass-through indication to sk0 (0x3301) sent right after INITIALIZE OK
     /// (`docs/VMWARE_LOG_TRACE_DECODED.md` #90) [DATA]. No reply is expected.
     pub fn sk_start_ind(&mut self) -> Result<()> {
-        let p = crate::payload::s2::sk_start_ind();
-        self.c.log.note("SK_B38A 0xb38a -> sk0 (0x3301): engine start indication after INITIALIZE [DATA vmware.log]");
+        self.sk_notice_mask(crate::payload::ScanMask::Full135)
+    }
+
+    /// 1.1.0: NoticeMask2Gmb (0xb38a, 8 bytes) notifying `sk0` of the active [`ScanMask`]
+    /// (`0x0001` = 135F, `0x0002` = 135H) [CODE ScanMain 0x44cc4f + 0x45ece0].
+    pub fn sk_notice_mask(&mut self, mask: crate::payload::ScanMask) -> Result<()> {
+        let p = crate::payload::s2::sk_notice_mask(mask);
+        self.c.log.note(format!(
+            "NoticeMask2Gmb 0xb38a -> sk0 (0x3301): mask={} (id {:#06x}) [CODE ScanMain]",
+            mask.code(), mask.gmb_mask_id()
+        ));
+        self.last_notified_mask = Some(mask);
         self.c.send(ids::oid::GMB_MAIN, ec::SK_START_IND, p)
     }
 
@@ -1088,11 +1150,17 @@ impl<T: Transport> Scanner<T> {
         self.c.send(ids::oid::GMB_MAIN, ec::SK_STOP_IND, p)
     }
 
-    /// 0.2.16: RTSCAN_EXECUTION 0x3107 (40 bytes) [DATA vmware.log #103]: starts real-time 121 x 181 8-bit strip
-    /// scanning during film intake (`Gsgb_FlgRealTimeScan = 1`). Must be paired with [`Self::rtscan_stop`].
+    /// 0.2.16 / 1.1.0: RTSCAN_EXECUTION 0x3107 (40 bytes): starts real-time strip scanning
+    /// (`121 x 181` for 135F, `121 x 97` for 135H) during film intake (`Gsgb_FlgRealTimeScan = 1`).
     pub fn rtscan_start(&mut self, cfg: &QuickScanConfig) -> Result<Edb> {
-        let p = cfg.payloads.get(&ec::RTSCAN_EXECUTION).cloned().unwrap_or_else(crate::payload::s2::rtscan_execution);
-        self.c.log.note("RTSCAN_EXECUTION 0x3107: start real-time strip scan (121x181) before film load [DATA vmware.log]");
+        let p = cfg.payloads.get(&ec::RTSCAN_EXECUTION)
+            .cloned()
+            .unwrap_or_else(|| crate::payload::s2::rtscan_execution_for_mask(cfg.mask));
+        let (x0, y0, w, h) = cfg.mask.rtscan_rect();
+        self.c.log.note(format!(
+            "RTSCAN_EXECUTION 0x3107: start real-time strip scan ({w}x{h} @ {x0},{y0}, mask={}) before film load [CODE ScanMain]",
+            cfg.mask.code()
+        ));
         let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::RTSCAN_EXECUTION, p, 10_000)?;
         let st = rd32(&r.payload, 4);
         self.c.log.note(format!("RTSCAN_EXECUTION reply 0x7107 status {st}"));
@@ -1209,7 +1277,15 @@ impl<T: Transport> Scanner<T> {
         emit: &mut dyn FnMut(Event),
     ) -> Result<()> {
         if cfg.s2_mode_init {
-            let _ = self.wrt_mode(1)?;
+            let film_mode = match cfg.film {
+                FilmType::ColorNeg => 1,
+                FilmType::ColorPos => 2,
+                FilmType::BwNeg => 3,
+            };
+            let _ = self.wrt_mode_for_mask(cfg.mask, film_mode)?;
+            if self.last_notified_mask != Some(cfg.mask) {
+                let _ = self.sk_notice_mask(cfg.mask);
+            }
         }
         if !cfg.rtscan_intake && !cfg.manual_first_frame {
             emit(Event::Step("FRAME_EXECUTION 0x311b: loading the film into the frame-search state".into()));
@@ -1247,7 +1323,7 @@ impl<T: Transport> Scanner<T> {
                 }
                 if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
                     rt_pulled += 1;
-                    if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes(&bytes)) {
+                    if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask)) {
                         al.0.lock().unwrap().latest_frame = Some(frame.clone());
                         emit(Event::RtScan { frame });
                     }
@@ -1266,7 +1342,7 @@ impl<T: Transport> Scanner<T> {
             // Pull one live strip right after 0x711b (matching S2 #140-#145)
             if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
                 rt_pulled += 1;
-                if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes(&bytes)) {
+                if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask)) {
                     al.0.lock().unwrap().latest_frame = Some(frame.clone());
                     emit(Event::RtScan { frame });
                 }
@@ -1327,7 +1403,7 @@ impl<T: Transport> Scanner<T> {
                                 std::thread::sleep(std::time::Duration::from_millis(80));
                             }
                             if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
-                                if let Some(frame) = RtScanFrame::from_dtm_bytes(&bytes) {
+                                if let Some(frame) = RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask) {
                                     al.0.lock().unwrap().latest_frame = Some(frame.clone());
                                     emit(Event::RtScan { frame });
                                 }
@@ -1386,7 +1462,7 @@ impl<T: Transport> Scanner<T> {
             (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, 0x710cu16, ec::PRESCAN_CANCEL)
         };
         let mut p = if !fast && !cfg.payloads.contains_key(&req) {
-            crate::payload::prescan::s2_default_135()
+            crate::payload::prescan::s2_for_mask(cfg.mask)
         } else {
             self.payload(Some(cfg), req, len)
         };
@@ -1566,10 +1642,18 @@ impl<T: Transport> Scanner<T> {
         match e.ec {
             ec::IND_STATE if e.payload.len() >= 0x44 => {
                 rd.gmb_state = Some(rd32(&e.payload, 0x38));
+                rd.startup_word = Some(rd32(&e.payload, 0x3c));
                 rd.carrier_reported = e.payload[4..0x20].iter().any(|&b| b != 0);
                 rd.carrier = crate::status::CarrierStatus::decode(&e.payload[4..0x20]);
                 if rd.carrier.map_or(false, |c| c.comm_error()) { rd.carrier_link_error = true; }
-                if rd.carrier.map_or(false, |c| c.ready()) { rd.carrier_link_error = false; }
+                if rd.carrier.map_or(false, |c| c.ready()) {
+                    rd.carrier_link_error = false;
+                    rd.carrier_syncing = false;
+                    rd.active_errors.retain(|err| !matches!(
+                        err.category,
+                        crate::status::ErrorCategory::CarrierRemoved | crate::status::ErrorCategory::CarrierSyncing
+                    ));
+                }
                 rd.notes.push(crate::status::ind_state(&e.payload).unwrap_or_default());
                 if let Some(c) = crate::status::CalibrationStatus::from_ind_state(&e.payload) {
                     rd.calibration = Some(c);
@@ -1579,7 +1663,31 @@ impl<T: Transport> Scanner<T> {
             ec::IND_FILM_135 | ec::IND_FILM_240 => { rd.film = Some(e.ec); rd.notes.push(format!("{} payload {}", ec::name(e.ec), crate::capture::hex(&e.payload))); }
             ec::IND_MSG_DISPLAY | ec::IND_MSG_CLEAR => {
                 let m = crate::status::MsgDisplay::decode(&e.payload);
-                if e.ec == ec::IND_MSG_DISPLAY && m.map_or(false, |m| m.msg == 0x14b4) { rd.carrier_link_error = true; }
+                if let Some(msg) = m {
+                    if e.ec == ec::IND_MSG_DISPLAY {
+                        if let Some(info) = msg.info() {
+                            if info.category == crate::status::ErrorCategory::CarrierRemoved {
+                                rd.carrier_link_error = true;
+                            }
+                            if info.category == crate::status::ErrorCategory::CarrierSyncing {
+                                rd.carrier_syncing = true;
+                            }
+                            if info.category != crate::status::ErrorCategory::Info
+                                && !rd.active_errors.iter().any(|x| x.code == info.code)
+                            {
+                                rd.active_errors.push(info);
+                            }
+                        } else if msg.msg == 0x14b4 {
+                            rd.carrier_link_error = true;
+                        }
+                    } else {
+                        // IND_MSG_CLEAR 0xb12a
+                        rd.active_errors.retain(|x| x.code != msg.msg);
+                        if matches!(msg.msg, 0x15ed | 0x15ee) {
+                            rd.carrier_syncing = false;
+                        }
+                    }
+                }
                 rd.notes.push(m.map(|m| format!("{} {}", ec::name(e.ec), m.describe())).unwrap_or_default());
             }
             0x7493 => {
@@ -1633,14 +1741,15 @@ impl<T: Transport> Scanner<T> {
     pub fn finescan_with_exp(&mut self, cfg: &QuickScanConfig, frame: u32, lightexp: crate::expcorr::FineExposure) -> Result<Edb> {
         let p = if !cfg.payloads.contains_key(&ec::FINESCAN_EXECUTION) && cfg.s2_mode_init {
             let ice_flag = if cfg.film != FilmType::BwNeg && cfg.ir_scratch != packed::IrScratchStrength::Off { 1 } else { 0 };
-            let p = finescan::s2_135_with_exp(frame, cfg.resolution as u32, lightexp.as_array(), ice_flag);
-            let (cw, ch) = finescan::ccd_dims_from_payload(&p).unwrap_or((finescan::DEFAULT_CCD_W as usize, finescan::DEFAULT_CCD_H as usize));
+            let p = finescan::s2_with_mask_and_exp(cfg.mask, frame, cfg.resolution as u32, lightexp.as_array(), ice_flag);
+            let (x0, y0, def_w, def_h) = cfg.mask.finescan_ccd_rect();
+            let (cw, ch) = finescan::ccd_dims_from_payload(&p).unwrap_or((def_w as usize, def_h as usize));
             let (ow, oh) = finescan::output_dims(cfg.resolution as u32, cw as u32, ch as u32);
             self.c.log.note(format!(
-                "FINESCAN_EXECUTION 0x3110 frame {frame} mode {} (shots {}, flags {:#06x}, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
-                cfg.resolution as u32, finescan::shots_for_mode(cfg.resolution as u32),
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} mode {} (shots {}, flags {:#06x}, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                cfg.mask.code(), cfg.resolution as u32, finescan::shots_for_mode(cfg.resolution as u32),
                 cfg.resolution.bit() | 0x0f, lightexp.r, lightexp.g, lightexp.b, ice_flag,
-                cw, ch, finescan::DEFAULT_CCD_X0, finescan::DEFAULT_CCD_Y0, ow, oh, finescan::DEFAULT_MAGNI
+                cw, ch, x0, y0, ow, oh, finescan::DEFAULT_MAGNI
             ));
             p
         } else {
@@ -1739,7 +1848,7 @@ impl<T: Transport> Scanner<T> {
     /// 0xb10e / 0xb115: tag + size from the [CODE] tag area (see `prescan.rs`), all blocks.
     /// Other replies: the MOCK-DEFINED `geom` offsets (size from the geometry) [ESTIMATE].
     pub fn fetch(&mut self, info: &Edb, cfg: &QuickScanConfig, timeout_ms: u32) -> Result<Block> {
-        self.fetch_with_dims(info, cfg, Some((crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT)), timeout_ms)
+        self.fetch_with_dims(info, cfg, Some(cfg.mask.prescan_dims()), timeout_ms)
     }
 
     /// Like [`Self::fetch`], with optional `(w, h)` hint for real-hardware interleaved u16 LE RGB prescan blocks.
@@ -2016,7 +2125,10 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     }
     let ccd_dims = cfg.payloads.get(&ec::FINESCAN_EXECUTION)
         .and_then(|p| finescan::ccd_dims_from_payload(p))
-        .or_else(|| cfg.s2_mode_init.then_some((finescan::DEFAULT_CCD_W as usize, finescan::DEFAULT_CCD_H as usize)));
+        .or_else(|| {
+            let (_, _, cw, ch) = cfg.mask.finescan_ccd_rect();
+            cfg.s2_mode_init.then_some((cw as usize, ch as usize))
+        });
     for frame in (1..=n_frames).rev() {
         // wait until this frame is confirmed or passed (skipped)
         let mut announced = false;

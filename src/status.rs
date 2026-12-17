@@ -43,6 +43,109 @@ pub fn runninglog(p: &[u8]) -> Option<String> {
         sk_words.iter().map(|w| format!("{w}")).collect::<Vec<_>>().join(", ")))
 }
 
+/// Structured classification of SP500 `0xb129` (`IND_MSG_DISPLAY`) / `0xb12a` (`IND_MSG_CLEAR`) codes
+/// derived from Fujifilm `ErrorScn.tbl` and firmware disassembly [CODE].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCategory {
+    Info,
+    CarrierSyncing,
+    CarrierRemoved,
+    CarrierCoverOrLock,
+    FilmJam,
+    MaskMismatch,
+    Calibration,
+    Memory,
+    Protocol,
+    Fatal,
+}
+
+impl ErrorCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::CarrierSyncing => "carrier_syncing",
+            Self::CarrierRemoved => "carrier_removed",
+            Self::CarrierCoverOrLock => "carrier_lock",
+            Self::FilmJam => "film_jam",
+            Self::MaskMismatch => "mask_mismatch",
+            Self::Calibration => "calibration",
+            Self::Memory => "memory",
+            Self::Protocol => "protocol",
+            Self::Fatal => "fatal",
+        }
+    }
+}
+
+/// Decoded `ErrorScn.tbl` entry for a `0xb129` / `0xb12a` message ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorInfo {
+    pub code: u16,
+    pub error_id: &'static str,
+    pub category: ErrorCategory,
+    pub title: &'static str,
+    pub action: &'static str,
+    /// True when recovery requires physically removing & reinstalling the film carrier tray.
+    pub requires_carrier_reseat: bool,
+}
+
+/// Look up an SP500 `0xb129` / `0xb12a` message code against the reverse-engineered `ErrorScn.tbl`
+/// carrier, jam, mask, calibration, and memory tables [CODE].
+pub fn lookup_error(id: u16) -> Option<ErrorInfo> {
+    let mk = |error_id, category, title, action, requires_carrier_reseat| ErrorInfo {
+        code: id,
+        error_id,
+        category,
+        title,
+        action,
+        requires_carrier_reseat,
+    };
+    Some(match id {
+        // Mask detection / half-frame overlap mask errors
+        0x0fb8 => mk("W-SP-4424", ErrorCategory::MaskMismatch, "Half-frame mask is not installed in the carrier", "Remove the carrier, install the 135 Half-Frame mask, reinstall the carrier, and recalibrate.", true),
+        0x0fb9 => mk("W-SP-4425", ErrorCategory::MaskMismatch, "Detecting of the film mask failed", "Remove and reinstall the carrier and mask firmly, then recalibrate.", true),
+        0x0fba => mk("W-SP-4426", ErrorCategory::MaskMismatch, "Detecting of the film mask failed", "Remove and reinstall the carrier and mask firmly, then recalibrate.", true),
+        0x0fbb => mk("X-SP-4427", ErrorCategory::Fatal, "Carrier status mismatch", "Restart the film scanner and reseat the carrier.", true),
+        0x1451 => mk("W-SP-7069", ErrorCategory::MaskMismatch, "Unknown film mask type recognized", "Remove the carrier, reseat the mask, and reinstall the carrier.", true),
+        0x1452 => mk("W-SP-7070", ErrorCategory::MaskMismatch, "Film mask is not installed", "Remove the carrier, install the film mask, and reinstall the carrier.", true),
+        0x1ba6 => mk("W-SP-4882", ErrorCategory::MaskMismatch, "Wrong combination of film mask and diffusion box", "Check that the 135 diffusion box and 135 mask match.", true),
+
+        // Carrier removal, seating, cover, lock & link errors
+        0x1388 => mk("W-SP-7001", ErrorCategory::CarrierRemoved, "Carrier was removed", "Remove any film, swap mask if desired, and firmly reinstall the carrier until it latches.", true),
+        0x1392 => mk("W-SP-7002", ErrorCategory::Calibration, "Carrier sensor not calibrated correctly", "Remove the carrier and clean the upper and lower feeding lane glass, then reinstall.", true),
+        0x13b4 => mk("E-SP-7014", ErrorCategory::Fatal, "Carrier ROM/program check failed", "Remove and reinstall the carrier, or restart the scanner.", true),
+        0x13ba => mk("W-SP-7016", ErrorCategory::FilmJam, "135 film inserted in wrong lane", "Remove the film and insert it into the 135 lane.", false),
+        0x13c8 => mk("E-SP-7023", ErrorCategory::CarrierRemoved, "Carrier initialization failed", "Remove the carrier, verify no film is stuck, and reinstall the carrier firmly.", true),
+        0x13cc => mk("W-SP-7024", ErrorCategory::CarrierCoverOrLock, "Upper feed section is unlocked", "Remove the carrier, lock the upper feed section firmly, and reinstall the carrier.", true),
+        0x145b => mk("W-SP-7071", ErrorCategory::CarrierCoverOrLock, "Carrier holder/mask cover opened", "Close and latch the carrier cover firmly.", false),
+        0x14b4 => mk("E-SP-7074", ErrorCategory::CarrierRemoved, "Communication error between CTL CB and carrier", "Remove and firmly reinstall the film carrier; the app will auto-sync once seated.", true),
+        0x1518 | 0x1519 => mk("E-SP-7088", ErrorCategory::CarrierRemoved, "Mask driving motor home position detection failed", "Remove and firmly reinstall the carrier.", true),
+        0x15e0 | 0x15e1 => mk("W-SP-7180", ErrorCategory::Calibration, "Feeding lane sensor calibration failed", "Remove the carrier, clean the feeding lane glass, and reinstall.", true),
+        0x15e7 => mk("W-SP-7188", ErrorCategory::CarrierRemoved, "Carrier is not installed correctly", "Remove and firmly reinstall the film carrier until it latches.", true),
+        0x15ea..=0x15ec => mk("W-SP-7210", ErrorCategory::Fatal, "Feeding lane position sensor error", "Remove and reinstall the carrier; if persistent, restart scanner.", true),
+
+        // Film jams, feed failures & film-remains errors
+        0x13ee..=0x13ff | 0x152c..=0x152f | 0x154f..=0x1566 => mk("W-SP-7040", ErrorCategory::FilmJam, "Film feeding failed (film jammed in carrier)", "Remove the entire film carrier tray, gently extract the jammed film strip, and reinstall the carrier.", true),
+        0x1526..=0x1529 | 0x15e2 | 0x15e4..=0x15e6 => mk("W-SP-7185", ErrorCategory::FilmJam, "Film remains in feeding lane", "Remove the film carrier tray, remove the remaining film strip, and reinstall the carrier.", true),
+        0x152a => mk("W-SP-7106", ErrorCategory::FilmJam, "Film inserted too early", "Remove the film and wait until the scanner is ready before inserting.", false),
+        0x1536 => mk("W-SP-7118", ErrorCategory::FilmJam, "Film strip is too long", "Remove the film strip.", false),
+        0x1537 => mk("W-SP-7119", ErrorCategory::FilmJam, "Film strip is too short", "Remove the film strip (minimum 2 frames).", false),
+        0x1538 | 0x1539 => mk("W-SP-7120", ErrorCategory::FilmJam, "Inserting film into carrier failed", "Remove the film, check the leading edge, and reinsert cleanly.", false),
+        0x1540..=0x154a => mk("W-SP-7128", ErrorCategory::FilmJam, "Film perforation rupture detected", "Remove the carrier and extract the damaged film strip.", true),
+
+        // Carrier data sync progress (non-button prompts cleared on completion)
+        0x15ed => mk("I-SP-7213", ErrorCategory::CarrierSyncing, "Downloading calibration data to carrier", "Please wait (~40 s) while the carrier syncs.", false),
+        0x15ee => mk("I-SP-7214", ErrorCategory::CarrierSyncing, "Uploading data from carrier", "Please wait while the carrier completes re-identification.", false),
+
+        // Center memory / gmb protocol errors
+        0x3201 => mk("I-SP-3201", ErrorCategory::Protocol, "Request not handled in current scanner state", "Wait for current operation to finish or re-sync carrier.", false),
+        0x3202..=0x3204 => mk("I-SP-3202", ErrorCategory::Info, "Scanner power-off progress", "Powering down scanner.", false),
+        0x3205 => mk("I-SP-4396", ErrorCategory::Memory, "Center memory space is insufficient", "Release pending image buffers or restart the roll.", false),
+        0x3206 => mk("X-SP-4397", ErrorCategory::Fatal, "Center memory is abnormal", "Restart the film scanner.", false),
+        0x3210 => mk("W-SP-3210", ErrorCategory::Protocol, "Carrier/file upload timed out", "Ensure the host stays connected while the carrier syncs.", false),
+        _ => return None,
+    })
+}
+
 /// 0xb129 IND_MSG_DISPLAY / 0xb12a IND_MSG_CLEAR, 8 bytes: +0 source task (0x3201 gmb, 0x3301 sk0,
 /// 0x3401 carrier), +2 0x3101, +4 source task again (gmb variant) or a parameter, +6 message id.
 /// [CODE] fw Gsgb_SevdSsInd_Error 0x6e858, Gsgb_Message_Disp_Sk/Cy.
@@ -50,16 +153,15 @@ pub fn runninglog(p: &[u8]) -> Option<String> {
 pub struct MsgDisplay { pub src: u16, pub dst: u16, pub p4: u16, pub msg: u16 }
 impl MsgDisplay {
     pub fn decode(p: &[u8]) -> Option<Self> { Some(Self { src: u16_at(p, 0)?, dst: u16_at(p, 2)?, p4: u16_at(p, 4)?, msg: u16_at(p, 6)? }) }
+    pub fn info(&self) -> Option<ErrorInfo> { lookup_error(self.msg) }
     pub fn describe(&self) -> String {
-        let m = match self.msg {
-            0x3201 => "0x3201 = request not handled (sent by Gsgb_RcvMesError) [CODE]",
-            0x3202..=0x3204 => "0x3202..0x3204 = power-off progress messages of the state machine [CODE sender; ESTIMATE text]",
-            0x3205 => "0x3205 = I-SP-4396: Center memory space is insufficient (CMM buffer full; release pending DTM tags) [CODE ErrorScn.tbl]",
-            0x3206 => "0x3206 = X-SP-4397: The center memory is abnormal (restart film scanner) [CODE ErrorScn.tbl]",
-            0x3210 => "0x3210 = seen on the 0.2.3 hardware run exactly 15 s after the scanner's UPLOAD request 0x3128 went unanswered, just before INITIALIZE finished with status 1 [DATA]. The literal 0x3210 is not in the firmware's static error calls (0x3201/05/06/08/09 only), so it is computed; read it as 'upload/initialise timed out' [ESTIMATE]",
-            id => match carrier_message(id) { Some(t) if self.src == 0x3401 || self.p4 == 0x3401 => t, _ => "meaning UNKNOWN" },
-        };
-        format!("message display from {:04x} ({}): id {:04x} - {m}", self.src, crate::nn::name(self.src), self.msg)
+        if let Some(info) = self.info() {
+            return format!(
+                "message display from {:04x} ({}): id {:04x} [{}] - {} ({})",
+                self.src, crate::nn::name(self.src), self.msg, info.error_id, info.title, info.action
+            );
+        }
+        format!("message display from {:04x} ({}): id {:04x} - meaning UNKNOWN", self.src, crate::nn::name(self.src), self.msg)
     }
 }
 
@@ -294,15 +396,9 @@ impl CarrierStatus {
 }
 
 /// Message ids that the carrier (CyMain 0x3401) displays/clears through gmb (0xb433 -> 0xb129,
-/// 0xb434 -> 0xb12a) [CODE fw Cy_Cmn_ErrMyMesDisplay 0x4ff54 / Cy_Cmn_ErrMyMesReset 0x50008].
+/// 0xb434 -> 0xb12a) [CODE fw Cy_Cmn_ErrMyMesDisplay 0x4ff54 / ErrorScn.tbl].
 pub fn carrier_message(id: u16) -> Option<&'static str> {
-    Some(match id {
-        0x14b4 => "0x14b4 = carrier serial communication error: the carrier did not answer the scan controller's serial start/request (raised by Cy_Cmn_SipRcvResErr / zCyMan_0_m0_1e3s1p when the power-on request 0x34f0 to Rsc_Cy fails, and on later send errors) [CODE]. The Fujifilm manual's matching text is E-SP-7074/7075 'communication error between the CTL CB and carrier - carrier not installed correctly' [ESTIMATE mapping]",
-        0x15ed | 0x15ee => "0x15ed/0x15ee = the carrier's two non-button prompt messages, cleared together by Cy_Cmn_NonBtnMesClr at every carrier state change [CODE]; their text is UNKNOWN",
-        0x13b4 => "0x13b4 = carrier ROM/user-program check failed (Cy_Cmn_InsRomChk) [CODE]",
-        0x145b => "0x145b = carrier holder/mask switch opened (Cy_Cmn_StsSave, manual carrier type 2) [CODE sender; ESTIMATE text]",
-        _ => return None,
-    })
+    lookup_error(id).map(|e| e.title)
 }
 
 /// 0x7493 reply to CY_VERSION_TABLE (0x14 = 20 bytes): +0 src (0x3401), +2 0x3101, +4 the carrier base

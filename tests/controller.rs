@@ -328,5 +328,152 @@ fn idle_film_insert_is_detected_and_accepted_without_timeout() {
     assert_eq!(c.roll_stage, sp500_core::controller::RollStage::FilmIn);
 }
 
+#[test]
+fn half_frame_135h_mask_switch_calibration_and_full_roll_scan() {
+    use sp500_core::payload::{finescan, prescan, ScanMask};
+
+    let mut m = MockScanner::app();
+    m.film_on_init = false;
+    m.real_wire_prescan = true;
+    m.real_wire_finescan = true;
+    m.frames_on_strip = 2;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 80 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "{}", rep.summary);
+    assert_eq!(c.active_mask, ScanMask::Full135);
+
+    // 1. Switch to 135 Half-Frame mask and calibrate (carrier empty)
+    c.apply_mask_and_calibrate(ScanMask::Half135, true).expect("135H mask switch + calibrate");
+    assert_eq!(c.active_mask, ScanMask::Half135);
+    assert!(c.scanner.c.link.t.wrt_modes.contains(&0x0003_0001), "0x3130 must carry 0x0003 (135H) + 0x0001 (CN): {:x?}", c.scanner.c.link.t.wrt_modes);
+    assert!(c.scanner.c.link.t.sk_mask_ids.contains(&2), "0xb38a must notify sk0 mask_id=2 (135H): {:?}", c.scanner.c.link.t.sk_mask_ids);
+    assert_eq!(c.scanner.c.link.t.scanner_correct, vec![3], "0x311a must run mode=3 for 135H");
+
+    // 2. Configure 135H roll, insert film, prescan (241x212) + fine scan (1704x612 -> 1703x1224 Mode 1)
+    let mut rcfg = cfg();
+    rcfg.mask = ScanMask::Half135;
+    rcfg.resolution = scanflow::Resolution::Mode1;
+    rcfg.frames = 2;
+    let out_dir = std::env::temp_dir().join(format!("sp500_135h_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    rcfg.out_dir = out_dir.clone();
+    c.configure(&rcfg).expect("configure 135H");
+
+    // Simulate film insertion and confirm
+    c.roll_stage = sp500_core::controller::RollStage::FilmIn;
+    let sh = scanflow::new_pipeline(2);
+    let mut prescan_dims = vec![];
+    let mut rtscan_dims = vec![];
+    c.intake_prescan(&rcfg, &sh, &mut |ev| match ev {
+        scanflow::Event::Prescan { img, .. } => prescan_dims.push((img.w, img.h)),
+        scanflow::Event::RtScan { frame } => rtscan_dims.push((frame.w, frame.h)),
+        _ => {}
+    })
+    .expect("135H intake prescan");
+
+    assert_eq!(prescan_dims, vec![(prescan::HALF_WIDTH, prescan::HALF_HEIGHT); 2], "135H prescan must be 241x212");
+    assert_eq!(c.scanner.c.link.t.rtscan_dims, (121, 97), "135H RTSCAN must be 121x97");
+    let _ = rtscan_dims;
+    // Active crop of 241x212 must be 213x154
+    let sample_135h = sp500_core::packed::Frame10 { w: 241, h: 212, rgb: vec![200u16; 241 * 212 * 3], ir: None };
+    let cropped = sample_135h.crop_135_prescan_active();
+    assert_eq!((cropped.w, cropped.h), (213, 154));
+
+    // Confirm all frames and fine-scan in reverse order
+    assert_eq!(scanflow::confirm_all(&sh), 2);
+    let mut fine_dims = vec![];
+    let saved = c.fine_worker(&rcfg, &sh, &mut |ev| {
+        if let scanflow::Event::FinePreview { full_w, full_h, .. } = ev {
+            fine_dims.push((full_w, full_h));
+        }
+    })
+    .expect("135H fine scan");
+    assert_eq!(saved, 2);
+    assert_eq!(c.scanner.c.link.t.finescan_payloads.len(), 2);
+    for p in &c.scanner.c.link.t.finescan_payloads {
+        assert_eq!(finescan::ccd_dims_from_payload(p), Some((finescan::HALF_CCD_W as usize, finescan::HALF_CCD_H as usize)));
+    }
+    assert_eq!(fine_dims, vec![(1703, 1224); 2], "Mode 1 135H fine output must be 1703x1224");
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn half_frame_mask_missing_surfaces_w_sp_4424_error() {
+    use sp500_core::payload::ScanMask;
+
+    let mut m = MockScanner::app();
+    m.film_on_init = false;
+    m.half_mask_installed = false;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 80 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized);
+
+    let err = c.apply_mask_and_calibrate(ScanMask::Half135, true).unwrap_err();
+    let msg = format!("{err:?}");
+    assert!(msg.contains("W-SP-4424"), "expected W-SP-4424 (0x0fb8) when half mask missing, got: {msg}");
+    assert_eq!(c.active_mask, ScanMask::Full135, "active_mask must remain Full135 on failure");
+}
+
+#[test]
+fn carrier_remove_jam_and_reinstall_reidentifies_and_services_uploads() {
+    use sp500_core::payload::ScanMask;
+    use sp500_core::status::ErrorCategory;
+
+    let mut m = MockScanner::app();
+    m.film_on_init = false;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 80 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized);
+
+    // 1. Simulate film jam + carrier removed
+    c.scanner.c.link.t.simulate_carrier_error(0x13ee); // Feeding of film failed (jam)
+    let (_, rd_jam) = c.poll_idle_film(60);
+    let rd_jam = rd_jam.unwrap();
+    assert!(rd_jam.carrier_link_error);
+    assert!(rd_jam.needs_carrier_recovery());
+    assert_eq!(rd_jam.latest_error().unwrap().category, ErrorCategory::FilmJam);
+
+    // 2. Simulate operator removing carrier, clearing film, installing 135H mask, and reinstalling tray
+    c.scanner.c.link.t.simulate_carrier_reinstall();
+    let mut prompts = vec![];
+    let rd_ok = c
+        .reidentify_carrier(ScanMask::Half135, true, 5_000, &mut |p| prompts.push(p.to_string()))
+        .expect("carrier re-identification + 135H calibration must succeed");
+    assert!(!rd_ok.carrier_link_error);
+    assert!(rd_ok.carrier.unwrap().ready());
+    assert!(!rd_ok.carrier_syncing);
+    assert_eq!(c.active_mask, ScanMask::Half135);
+    // Both autonomous 0x3128 carrier uploads (Aj.dat + Err.dat) must have been serviced with status 0
+    let uploaded: Vec<&str> = c.scanner.c.link.t.upload_replies.iter().map(|(_, n, _)| n.as_str()).collect();
+    assert!(uploaded.contains(&"CyA10605006Aj.dat"), "expected Aj.dat upload reply: {uploaded:?}");
+    assert!(uploaded.contains(&"CyA10605006Err.dat"), "expected Err.dat upload reply: {uploaded:?}");
+    assert_eq!(c.scanner.c.link.t.scanner_correct, vec![3]);
+}
+
+#[test]
+fn error_scn_table_decodes_carrier_jam_mask_and_sync_codes() {
+    use sp500_core::status::{lookup_error, ErrorCategory};
+
+    assert_eq!(lookup_error(0x1388).unwrap().category, ErrorCategory::CarrierRemoved);
+    assert_eq!(lookup_error(0x14b4).unwrap().category, ErrorCategory::CarrierRemoved);
+    assert_eq!(lookup_error(0x13cc).unwrap().category, ErrorCategory::CarrierCoverOrLock);
+    assert_eq!(lookup_error(0x13ee).unwrap().category, ErrorCategory::FilmJam);
+    assert_eq!(lookup_error(0x1526).unwrap().category, ErrorCategory::FilmJam);
+    assert_eq!(lookup_error(0x0fb8).unwrap().category, ErrorCategory::MaskMismatch);
+    assert_eq!(lookup_error(0x1452).unwrap().category, ErrorCategory::MaskMismatch);
+    assert_eq!(lookup_error(0x15ee).unwrap().category, ErrorCategory::CarrierSyncing);
+    assert_eq!(lookup_error(0x3205).unwrap().category, ErrorCategory::Memory);
+}
+
+
 
 

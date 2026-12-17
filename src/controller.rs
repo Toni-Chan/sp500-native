@@ -144,6 +144,8 @@ pub struct ScannerController<T: Transport> {
     pub film_confirm: std::sync::Arc<FilmConfirm>,
     /// True when `startup()` resumed an already-powered/initialized scanner from an earlier session.
     pub resumed_session: bool,
+    /// Currently active physical 135 scanning mask (`Full135` or `Half135`).
+    pub active_mask: crate::payload::ScanMask,
 }
 
 /// Shared flag the operator sets when the film is in but the scanner has not reported it. 0.2.12.
@@ -207,7 +209,8 @@ fn skipped(id: &'static str, title: &'static str, why: String) -> StepResult {
 impl<T: Transport> ScannerController<T> {
     pub fn new(scanner: Scanner<T>, arming: Arming) -> Self {
         Self { scanner, arming, phase: Phase::Open, stage: Stage::Unknown, last_steps: vec![], readiness: None, roll_stage: RollStage::Idle,
-               film_before_insert: false, roll_cfg: None, film_confirm: std::sync::Arc::new(Default::default()), resumed_session: false }
+               film_before_insert: false, roll_cfg: None, film_confirm: std::sync::Arc::new(Default::default()), resumed_session: false,
+               active_mask: crate::payload::ScanMask::Full135 }
     }
     pub fn from_transport(t: T, policy: Policy, log: CaptureLog, arming: Arming) -> Self {
         Self::new(Scanner::new(EdbClient::with(t, policy, log)), arming)
@@ -697,11 +700,20 @@ impl<T: Transport> ScannerController<T> {
                     },
                 );
             } else if self.arming.allow_hw {
-                self.log().note("STARTUP 4/4: running white calibration (SCANNERCORRECT 0x311a mode 1)");
+                let mode = opts.scan.mask.calibrate_mode();
+                self.log().note(format!(
+                    "STARTUP 4/4: running white calibration (SCANNERCORRECT 0x311a mode {mode} for mask {})",
+                    opts.scan.mask.code()
+                ));
                 self.scanner.c.policy.allow_hw = true;
-                match self.scanner.scanner_correct_opt(1, true, self.resumed_session) {
+                if opts.scan.mask != crate::payload::ScanMask::Full135 {
+                    let _ = self.scanner.wrt_mode_for_mask(opts.scan.mask, 1);
+                    let _ = self.scanner.sk_notice_mask(opts.scan.mask);
+                }
+                match self.scanner.scanner_correct_opt(mode, true, self.resumed_session) {
                     Ok(_) => {
                         calibrated = true;
+                        self.active_mask = opts.scan.mask;
                         push_step(
                             on_step,
                             &mut steps,
@@ -761,9 +773,16 @@ impl<T: Transport> ScannerController<T> {
         }
     }
 
-    /// Run optical white calibration (`SCANNERCORRECT 0x311a`, mode 1) on an already-initialized scanner
-    /// (refused if film is in the carrier or a carrier link error is active).
+    /// Run optical white calibration (`SCANNERCORRECT 0x311a`, mode 1 for 135F or mode 3 for 135H)
+    /// on an already-initialized scanner (refused if film is in the carrier or a carrier link error is active).
     pub fn calibrate(&mut self) -> Result<Edb> {
+        self.calibrate_for_mask(self.active_mask)
+    }
+
+    /// Run optical white calibration (`SCANNERCORRECT 0x311a`) for a specific [`ScanMask`]
+    /// (`mode = 1` for 135F, `mode = 3` for 135H). Checks for `0xb129 0x0fb8` ("Half-frame mask
+    /// is not installed in the carrier") if calibration fails [CODE ScanMain 0x442b79].
+    pub fn calibrate_for_mask(&mut self, mask: crate::payload::ScanMask) -> Result<Edb> {
         self.require_hw("calibration")?;
         if self.phase != Phase::Initialized {
             return Err(Error::Refused("calibrate: connect and initialize the scanner first".into()));
@@ -771,8 +790,99 @@ impl<T: Transport> ScannerController<T> {
         if self.readiness_now().map_or(false, |r| r.carrier_link_error) {
             return Err(Error::Refused("calibrate: carrier link error (0x14b4)".into()));
         }
-        self.log().note("CONTROLLER calibrate: SCANNERCORRECT 0x311a mode 1");
-        self.scanner.scanner_correct_opt(1, true, self.resumed_session)
+        let mode = mask.calibrate_mode();
+        let before_errs = self.scanner.c.state_history.len();
+        self.log().note(format!("CONTROLLER calibrate: SCANNERCORRECT 0x311a mode {mode} (mask={})", mask.code()));
+        let res = self.scanner.scanner_correct_opt(mode, true, self.resumed_session);
+        // Check whether sk0/PPC25 emitted 0xb129 0x0fb8 (W-SP-4424: half mask not installed)
+        let mask_err = self.scanner.c.state_history[before_errs..]
+            .iter()
+            .filter(|e| e.ec == ec::IND_MSG_DISPLAY)
+            .filter_map(|e| crate::status::MsgDisplay::decode(&e.payload))
+            .filter_map(|m| m.info())
+            .find(|info| info.category == crate::status::ErrorCategory::MaskMismatch);
+        match res {
+            Ok(r) => {
+                if let Some(info) = mask_err {
+                    return Err(Error::Refused(format!("{} ({}): {}", info.error_id, info.title, info.action)));
+                }
+                self.active_mask = mask;
+                Ok(r)
+            }
+            Err(e) => {
+                if let Some(info) = mask_err {
+                    return Err(Error::Refused(format!("{} ({}): {}", info.error_id, info.title, info.action)));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Switch the 135 scanning mask (`Full135` <-> `Half135`) before scanning a roll, following the
+    /// exact `ScanMain` `SetOvLapMask` sequence [CODE ScanMain 0x4477b0..0x448ab1, 0x442b79]:
+    /// 1. `WRT_MODE 0x3130` (`+0x04 = 0x0000` for 135F or `0x0003` for 135H, `+0x06 = 1`)
+    /// 2. `NoticeMask2Gmb 0xb38a` (`+0x04 = 0x0001` for 135F or `0x0002` for 135H)
+    /// 3. Optional `SCANNERCORRECT 0x311a` (`mode = 1` for 135F, `mode = 3` for 135H) to verify the
+    ///    physical mask opening and build white calibration for the new mask.
+    ///
+    /// Refused if a roll is currently being scanned (half-frame mask cannot be swapped mid-roll).
+    pub fn apply_mask_and_calibrate(&mut self, mask: crate::payload::ScanMask, calibrate: bool) -> Result<()> {
+        self.require_hw("mask switch")?;
+        if self.phase != Phase::Initialized {
+            return Err(Error::Refused("mask switch: connect and initialize the scanner first".into()));
+        }
+        if matches!(self.roll_stage, RollStage::WaitingForFilm | RollStage::FilmIn | RollStage::IntakePrescanned) {
+            return Err(Error::Refused("mask switch: cannot change scanning mask while a roll is active".into()));
+        }
+        if self.readiness_now().map_or(false, |r| r.carrier_link_error) {
+            return Err(Error::Refused("mask switch: carrier link error active — reinstall carrier first".into()));
+        }
+        if calibrate {
+            if let Some(film) = self.film_present_now() {
+                return Err(Error::Refused(format!(
+                    "mask switch & calibration refused: film detected in carrier ({film}). Eject or remove film first."
+                )));
+            }
+        }
+        self.log().note(format!(
+            "CONTROLLER apply_mask_and_calibrate: mask={} calibrate={calibrate} (0x3130 -> 0xb38a{})",
+            mask.code(),
+            if calibrate { format!(" -> 0x311a mode {}", mask.calibrate_mode()) } else { String::new() }
+        ));
+        let _ = self.scanner.wrt_mode_for_mask(mask, 1)?;
+        self.scanner.sk_notice_mask(mask)?;
+        if calibrate {
+            self.calibrate_for_mask(mask)?;
+            // Re-affirm WRT_MODE after calibration, matching recovery trace L2348 [DATA]
+            let _ = self.scanner.wrt_mode_for_mask(mask, 1)?;
+        }
+        self.active_mask = mask;
+        Ok(())
+    }
+
+    /// Re-identify the film carrier after removal / jam clearing / physical mask exchange
+    /// [DATA vmware_recovery.log L2147-L2355]:
+    /// 1. Waits (servicing autonomous `0x3128 UPLOAD` carrier calibration/error files) until `0xb105`
+    ///    reports `carrier.ready()` (`kind = 1`, `not_initialised = false`, `comm_error = false`).
+    /// 2. Sends `0x3130 WRT_MODE` + `0xb38a NoticeMask2Gmb` for `mask`.
+    /// 3. Optionally runs `0x311a SCANNERCORRECT` (`mode = 1` for 135F, `mode = 3` for 135H) + final `0x3130`.
+    pub fn reidentify_carrier(
+        &mut self,
+        mask: crate::payload::ScanMask,
+        calibrate: bool,
+        timeout_ms: u32,
+        prompt: &mut dyn FnMut(&str),
+    ) -> Result<Readiness> {
+        self.require_hw("carrier re-identification")?;
+        if self.phase != Phase::Initialized {
+            return Err(Error::Refused("reidentify_carrier: scanner must be initialized first".into()));
+        }
+        let rd = self.await_carrier_ready(timeout_ms, false, prompt)?;
+        self.roll_stage = RollStage::Idle;
+        self.apply_mask_and_calibrate(mask, calibrate)?;
+        let final_rd = self.readiness_now().unwrap_or(rd);
+        self.readiness = Some(final_rd.clone());
+        Ok(final_rd)
     }
 
     /// Read-only watch: log every state / carrier / message / film indication for `ms`. Sends nothing.
@@ -912,7 +1022,8 @@ impl<T: Transport> ScannerController<T> {
         let goal_dir = cfg.out_dir.clone();
         let mut settings = vec![
             format!("roll ID R{:03}", cfg.meta.roll_id.max(1)),
-            format!("carrier {}", cfg.carrier.label()), format!("film {}", cfg.film.label()),
+            format!("carrier {}", cfg.carrier.label()), format!("mask {}", cfg.mask.label()),
+            format!("film {}", cfg.film.label()),
             format!("resolution {}", cfg.resolution.label()), format!("output {}", cfg.format.label()),
             format!("JPEG quality {}", cfg.jpeg_quality), format!("also raw {}", cfg.also_raw),
             format!("frames {}", cfg.frames), format!("roll {}", cfg.roll),
@@ -1126,7 +1237,7 @@ impl<T: Transport> ScannerController<T> {
                 if !rd.carrier_link_error && rd.carrier.map_or(false, |c| c.ready()) {
                     self.log().note(format!("CONTROLLER carrier recovered after {} ms: {}", t0.elapsed().as_millis(), rd.summary()));
                     if s2_mode_init {
-                        let _ = self.scanner.sk_start_ind();
+                        let _ = self.scanner.sk_notice_mask(self.active_mask);
                     }
                     self.readiness = Some(rd.clone());
                     return Ok(rd);

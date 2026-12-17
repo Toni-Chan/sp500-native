@@ -36,12 +36,28 @@ impl Frame10 {
     /// Result `218 x 326` (aspect `1 : 1.495`) matches the `1751 x 2599` / `3502 x 5198` (`1 : 1.484`) fine scan
     /// cleanly even with +/-3 px carrier alignment tolerance.
     pub const PRESCAN_135_ACTIVE_RECT: (usize, usize, usize, usize) = (11, 28, 218, 326);
+    /// Active 35mm half-frame image window inside a raw SP500 135H prescan (`241 x 212`):
+    /// matches `STD_SCAN_RANGE` 22.50×16.10 mm inside 25.00×22.00 mm (`213 x 154`, aspect `1.383`
+    /// matching `1703 x 1223` / `3406 x 2446` fine scans `1.392`) [CODE PARAM-NC100AY-135-Half.ini].
+    pub const PRESCAN_135H_ACTIVE_RECT: (usize, usize, usize, usize) = (14, 29, 213, 154);
 
     /// True if this frame has the raw uncropped SP500 135 full-gate prescan geometry (`241 x 384`).
-    pub fn is_raw_135_prescan(&self) -> bool {
+    pub fn is_raw_135_full_prescan(&self) -> bool {
         self.w == crate::payload::prescan::DEFAULT_WIDTH
             && self.h == crate::payload::prescan::DEFAULT_HEIGHT
             && self.rgb.len() >= self.w * self.h * 3
+    }
+
+    /// True if this frame has the raw uncropped SP500 135 half-frame prescan geometry (`241 x 212`).
+    pub fn is_raw_135_half_prescan(&self) -> bool {
+        self.w == crate::payload::prescan::HALF_WIDTH
+            && self.h == crate::payload::prescan::HALF_HEIGHT
+            && self.rgb.len() >= self.w * self.h * 3
+    }
+
+    /// True if this frame is a raw uncropped SP500 135 prescan (either `241 x 384` full or `241 x 212` half).
+    pub fn is_raw_135_prescan(&self) -> bool {
+        self.is_raw_135_full_prescan() || self.is_raw_135_half_prescan()
     }
 
     /// Crop a sub-rectangle `(x0, y0, cw, ch)` cleanly from this frame (clamped to bounds).
@@ -64,15 +80,16 @@ impl Frame10 {
         Frame10 { w: cw, h: ch, rgb, ir }
     }
 
-    /// For a raw SP500 135 full-gate prescan (`241 x 384`), crop to the metal-carrier-free active
-    /// 35mm window (`224 x 332`) so preview tone/AWB/levels and `FineKoryo` match the fine scan 1:1.
+    /// For a raw SP500 135 prescan (`241 x 384` full or `241 x 212` half), crop to the
+    /// metal-carrier-free active window (`218 x 326` full or `213 x 154` half) so preview
+    /// tone/AWB/levels and `FineKoryo` match the fine scan 1:1.
     /// Other frame sizes (e.g. mock `300 x 200` or already-cropped frames) are returned unchanged.
     pub fn crop_135_prescan_active(&self) -> Frame10 {
-        if self.w == crate::payload::prescan::DEFAULT_WIDTH
-            && self.h == crate::payload::prescan::DEFAULT_HEIGHT
-            && self.rgb.len() >= self.w * self.h * 3
-        {
+        if self.is_raw_135_full_prescan() {
             let (x0, y0, cw, ch) = Self::PRESCAN_135_ACTIVE_RECT;
+            self.crop(x0, y0, cw, ch)
+        } else if self.is_raw_135_half_prescan() {
+            let (x0, y0, cw, ch) = Self::PRESCAN_135H_ACTIVE_RECT;
             self.crop(x0, y0, cw, ch)
         } else {
             self.clone()
