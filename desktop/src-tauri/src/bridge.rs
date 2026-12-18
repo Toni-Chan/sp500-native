@@ -120,6 +120,12 @@ pub struct ConfigDto {
     #[serde(default)]
     pub roll_id: u32,
     #[serde(default)]
+    pub order_id_str: String,
+    #[serde(default)]
+    pub request_user: String,
+    #[serde(default = "default_folder_template")]
+    pub folder_template: String,
+    #[serde(default)]
     pub camera: String,
     #[serde(default)]
     pub lens: String,
@@ -148,6 +154,7 @@ pub struct ConfigDto {
 fn default_true() -> bool { true }
 fn default_ir() -> String { "normal".into() }
 fn default_mask() -> String { "135f".into() }
+fn default_folder_template() -> String { scanflow::DEFAULT_FOLDER_TEMPLATE.into() }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ScannerErrorDto {
@@ -515,6 +522,12 @@ pub struct PersistentSettings {
     #[serde(default)]
     pub roll_prefix: Option<String>,
     #[serde(default)]
+    pub order_id: Option<u32>,
+    #[serde(default)]
+    pub request_user: String,
+    #[serde(default)]
+    pub folder_template: Option<String>,
+    #[serde(default)]
     pub author: String,
     #[serde(default)]
     pub copyright: String,
@@ -738,13 +751,32 @@ impl AppState {
         if let Some(o) = std::env::var_os("SP500_GUI_OUT") {
             cfg.out_dir = PathBuf::from(o);
         }
-        if let Some(prefix) = saved.roll_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.roll = prefix.to_string();
-        }
+        let order_id = saved.order_id.map(|v| v % 10_000).unwrap_or(1);
+        cfg.meta.roll_id = order_id;
+        cfg.roll = if saved.order_id.is_some() {
+            saved
+                .roll_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| scanflow::format_order_id(order_id))
+        } else {
+            scanflow::format_order_id(order_id)
+        };
+        cfg.meta.request_user = saved.request_user;
+        cfg.meta.folder_template = Some(
+            saved
+                .folder_template
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(scanflow::DEFAULT_FOLDER_TEMPLATE)
+                .to_string(),
+        );
         cfg.meta.author = saved.author;
         cfg.meta.copyright = saved.copyright;
         cfg.meta.use_roll_subfolder = true;
-        cfg.meta.roll_id = scanflow::next_roll_id(&cfg.out_dir);
         cfg.eject_at_end = true;
         cfg.write_sidecar = debug_mode;
         let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
@@ -831,7 +863,7 @@ impl AppState {
         }
     }
 
-    /// Persist storage location, roll prefix, and author info so they survive restarts.
+    /// Persist storage location, order ID, roll prefix, requested user, folder template, and author info across restarts.
     pub fn save_persistent_settings(&self) {
         if cfg!(test) {
             return;
@@ -840,6 +872,9 @@ impl AppState {
         let s = PersistentSettings {
             out_dir: Some(g.cfg.out_dir.display().to_string()),
             roll_prefix: Some(g.cfg.roll.clone()),
+            order_id: Some(g.cfg.meta.roll_id % 10_000),
+            request_user: g.cfg.meta.request_user.clone(),
+            folder_template: g.cfg.meta.folder_template.clone(),
             author: g.cfg.meta.author.clone(),
             copyright: g.cfg.meta.copyright.clone(),
         };
@@ -850,9 +885,23 @@ impl AppState {
     pub fn snapshot(&self) -> SnapshotDto {
         let g = self.inner.lock().unwrap();
         let date = sp500_core::export::local_date();
-        let default_roll_folder = g.cfg.meta.default_folder_name(&date, &g.cfg.roll);
-        let roll_folder = g.cfg.meta.resolved_folder_name(&date, &g.cfg.roll);
+        let folder_template = g
+            .cfg
+            .meta
+            .folder_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(scanflow::DEFAULT_FOLDER_TEMPLATE)
+            .to_string();
+        let default_roll_folder = g
+            .cfg
+            .meta
+            .expand_folder_template(&folder_template, &date, &g.cfg.roll, g.cfg.film, g.cfg.mask);
+        let roll_folder = g.cfg.resolved_folder_name(&date);
         let effective_out_dir = g.cfg.effective_out_dir(&date).display().to_string();
+        let order_id = g.cfg.meta.roll_id % 10_000;
+        let order_id_str = scanflow::format_order_id(order_id);
         let roll_settings_locked = g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting);
         let config = ConfigDto {
             backend: g.backend,
@@ -880,7 +929,10 @@ impl AppState {
             afc_feed_half: g.cfg.afc_feed.1,
             payload_file: g.payload_file.clone(),
             payload_count: g.cfg.payloads.len(),
-            roll_id: g.cfg.meta.roll_id.max(1),
+            roll_id: order_id,
+            order_id_str,
+            request_user: g.cfg.meta.request_user.clone(),
+            folder_template,
             camera: g.cfg.meta.camera.clone(),
             lens: g.cfg.meta.lens.clone(),
             film_stock: g.cfg.meta.film_stock.clone(),
@@ -1742,7 +1794,7 @@ impl AppState {
                                     let done_date = sp500_core::export::local_date();
                                     let goal_dir = cfg.effective_out_dir(&done_date);
                                     let summary = RollCompleteDto {
-                                        roll: cfg.meta.resolved_folder_name(&done_date, &cfg.roll),
+                                        roll: cfg.resolved_folder_name(&done_date),
                                         saved,
                                         out_dir: goal_dir.display().to_string(),
                                         file_count: g.saved_files.len(),
@@ -1750,15 +1802,17 @@ impl AppState {
                                     };
                                     g.last_roll_summary = Some(summary.clone());
                                     roll_complete_ev = Some(summary);
-                                    // Roll fully output: auto-increment roll ID & clear one-off folder override
-                                    // so the next roll offers a fresh incrementing folder name and unlocked settings.
-                                    let next_id = scanflow::next_roll_id(&g.cfg.out_dir)
-                                        .max(cfg.meta.roll_id.saturating_add(1));
+                                    // Roll fully output: advance 4-digit wrapping Order ID (9999 -> 0000),
+                                    // sync roll prefix to the new Order ID, clear any one-off override,
+                                    // and keep `request_user` + `folder_template` persistent across rolls.
+                                    let next_id = scanflow::next_order_id_wrapped(cfg.meta.roll_id);
+                                    let next_id_str = scanflow::format_order_id(next_id);
                                     g.cfg.meta.roll_id = next_id;
+                                    g.cfg.roll = next_id_str.clone();
                                     g.cfg.meta.folder_override = None;
                                     let ej_note = if cfg.eject_at_end { " · Film ejected" } else { " · Auto-eject off" };
                                     g.status = format!(
-                                        "Roll complete — {saved} frame(s) written to {}{ej_note} (next roll R{next_id:03} ready)",
+                                        "Roll complete — {saved} frame(s) written to {}{ej_note} (next order #{next_id_str} ready)",
                                         goal_dir.display()
                                     );
                                     g.status_kind = StatusKind::Ok;
@@ -1813,6 +1867,7 @@ impl AppState {
                             let _ = app.emit("sp500:prescan-frame", f);
                         }
                         if let Some(summary) = roll_complete_ev {
+                            state_ref.save_persistent_settings();
                             let _ = app.emit("sp500:roll-complete", summary);
                         }
                     };
@@ -2746,16 +2801,24 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let s = PersistentSettings {
             out_dir: Some("D:\\Scans\\Film".into()),
-            roll_prefix: Some("leica_m6".into()),
+            roll_prefix: Some("9999".into()),
+            order_id: Some(9999),
+            request_user: "Alice Chen".into(),
+            folder_template: Some("{ID}_{RequestUser}_{FilmType}_{Date}".into()),
             author: "S. Chen".into(),
             copyright: "© 2026 S. Chen".into(),
         };
         s.save_to(&p).expect("save_to");
         let loaded = PersistentSettings::load_from(&p);
         assert_eq!(loaded.out_dir.as_deref(), Some("D:\\Scans\\Film"));
-        assert_eq!(loaded.roll_prefix.as_deref(), Some("leica_m6"));
+        assert_eq!(loaded.roll_prefix.as_deref(), Some("9999"));
+        assert_eq!(loaded.order_id, Some(9999));
+        assert_eq!(loaded.request_user, "Alice Chen");
+        assert_eq!(loaded.folder_template.as_deref(), Some("{ID}_{RequestUser}_{FilmType}_{Date}"));
         assert_eq!(loaded.author, "S. Chen");
         assert_eq!(loaded.copyright, "© 2026 S. Chen");
+        assert_eq!(scanflow::next_order_id_wrapped(loaded.order_id.unwrap()), 0);
+        assert_eq!(scanflow::format_order_id(0), "0000");
         let _ = std::fs::remove_file(&p);
     }
 

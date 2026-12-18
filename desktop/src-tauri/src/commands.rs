@@ -188,7 +188,13 @@ pub fn update_config(
         }
         if locked_job {
             let cur_date = sp500_core::export::local_date();
-            let cur_folder = g.cfg.meta.resolved_folder_name(&cur_date, &g.cfg.roll);
+            let cur_folder = g.cfg.resolved_folder_name(&cur_date);
+            let cur_tpl = g
+                .cfg
+                .meta
+                .folder_template
+                .as_deref()
+                .unwrap_or(scanflow::DEFAULT_FOLDER_TEMPLATE);
             let job_changed = parse_carrier(&cfg.carrier) != g.cfg.carrier
                 || sp500_core::payload::ScanMask::parse(&cfg.mask).unwrap_or(g.cfg.mask) != g.cfg.mask
                 || parse_film(&cfg.film) != g.cfg.film
@@ -196,6 +202,9 @@ pub fn update_config(
                 || parse_format(&cfg.format) != g.cfg.format
                 || cfg.also_raw != g.cfg.also_raw
                 || cfg.roll != g.cfg.roll
+                || (cfg.roll_id % 10_000) != (g.cfg.meta.roll_id % 10_000)
+                || cfg.request_user.trim() != g.cfg.meta.request_user
+                || (!cfg.folder_template.trim().is_empty() && cfg.folder_template.trim() != cur_tpl)
                 || cfg.camera != g.cfg.meta.camera
                 || cfg.lens != g.cfg.meta.lens
                 || cfg.film_stock != g.cfg.meta.film_stock
@@ -217,10 +226,6 @@ pub fn update_config(
             g.cfg.prescan_kind = parse_prescan_kind(&cfg.prescan_kind);
             g.cfg.jpeg_quality = cfg.jpeg_quality.clamp(50, 100);
             g.cfg.also_raw = cfg.also_raw;
-            if g.cfg.roll != cfg.roll {
-                g.cfg.roll = cfg.roll;
-                persist_changed = true;
-            }
             g.cfg.frames = cfg.frames.max(1);
             g.cfg.eject_at_end = cfg.eject_at_end;
             let trimmed = cfg.out_dir.trim();
@@ -228,14 +233,43 @@ pub fn update_config(
                 let next_dir = PathBuf::from(trimmed);
                 if next_dir != g.cfg.out_dir {
                     g.cfg.out_dir = next_dir;
-                    g.cfg.meta.roll_id = scanflow::next_roll_id(&g.cfg.out_dir);
                     persist_changed = true;
                 }
             }
-            let date = sp500_core::export::local_date();
-            let prev_auto_name = g.cfg.meta.default_folder_name(&date, &g.cfg.roll);
-            if cfg.roll_id >= 1 {
-                g.cfg.meta.roll_id = cfg.roll_id;
+            let prev_id = g.cfg.meta.roll_id % 10_000;
+            let prev_id_str = scanflow::format_order_id(prev_id);
+            let next_id = cfg.roll_id % 10_000;
+            let id_changed = next_id != prev_id;
+            if id_changed {
+                g.cfg.meta.roll_id = next_id;
+                persist_changed = true;
+            }
+            let next_id_str = scanflow::format_order_id(next_id);
+            // Keep roll prefix synced with the 4-digit Order ID when Order ID changes or prefix is blank
+            let next_roll = if cfg.roll.trim().is_empty()
+                || (id_changed && (cfg.roll.trim() == g.cfg.roll || cfg.roll.trim() == prev_id_str))
+            {
+                next_id_str.clone()
+            } else {
+                cfg.roll.trim().to_string()
+            };
+            if g.cfg.roll != next_roll {
+                g.cfg.roll = next_roll;
+                persist_changed = true;
+            }
+            let req_user = cfg.request_user.trim().to_string();
+            if g.cfg.meta.request_user != req_user {
+                g.cfg.meta.request_user = req_user;
+                persist_changed = true;
+            }
+            let next_tpl = if cfg.folder_template.trim().is_empty() {
+                scanflow::DEFAULT_FOLDER_TEMPLATE.to_string()
+            } else {
+                cfg.folder_template.trim().to_string()
+            };
+            if g.cfg.meta.folder_template.as_deref() != Some(next_tpl.as_str()) {
+                g.cfg.meta.folder_template = Some(next_tpl);
+                persist_changed = true;
             }
             g.cfg.meta.camera = cfg.camera;
             g.cfg.meta.lens = cfg.lens;
@@ -251,13 +285,8 @@ pub fn update_config(
             if let Some(ir) = IrScratchStrength::from_str_opt(&cfg.ir_scratch) {
                 g.cfg.ir_scratch = ir;
             }
-            let auto_name = g.cfg.meta.default_folder_name(&date, &g.cfg.roll);
-            let rf = cfg.roll_folder.trim();
-            if rf.is_empty() || rf == auto_name || rf == prev_auto_name {
-                g.cfg.meta.folder_override = None;
-            } else {
-                g.cfg.meta.folder_override = Some(rf.to_string());
-            }
+            // Folder name is driven by `folder_template`; clear any legacy manual override
+            g.cfg.meta.folder_override = None;
             g.cfg.afc_feed = (
                 cfg.afc_feed_full.clamp(3600, 4000),
                 cfg.afc_feed_half.clamp(1900, 2000),
@@ -927,7 +956,6 @@ pub async fn pick_output_folder(
         let mut g = state.inner.lock().unwrap();
         if !g.busy && !matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
             g.cfg.out_dir = picked;
-            g.cfg.meta.roll_id = scanflow::next_roll_id(&g.cfg.out_dir);
             g.cfg.meta.folder_override = None;
         }
     }

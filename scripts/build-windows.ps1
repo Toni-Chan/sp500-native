@@ -74,9 +74,14 @@ if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "driver") | Out-Null
 
-$DesktopExe = Join-Path $TauriDir "target\release\sp500-desktop.exe"
-$WebViewDll = Join-Path $TauriDir "target\release\WebView2Loader.dll"
-$ProbeExe   = Join-Path $RepoRoot "target\release\sp500-probe.exe"
+$TauriTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $TauriDir "target" }
+$DesktopExe = Join-Path $TauriTarget "release\sp500-desktop.exe"
+$WebViewDll = Join-Path $TauriTarget "release\WebView2Loader.dll"
+$ProbeExe   = if ($env:CARGO_TARGET_DIR -and (Test-Path (Join-Path $env:CARGO_TARGET_DIR "release\sp500-probe.exe"))) {
+    Join-Path $env:CARGO_TARGET_DIR "release\sp500-probe.exe"
+} else {
+    Join-Path $RepoRoot "target\release\sp500-probe.exe"
+}
 
 Copy-Item $DesktopExe $StageDir -Force
 if (Test-Path $WebViewDll) {
@@ -94,7 +99,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($StageDir, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
 # Copy NSIS Setup Wizard alongside the portable ZIP
-$BundleDir = Join-Path $TauriDir "target\release\bundle"
+$BundleDir = Join-Path $TauriTarget "release\bundle"
 $SetupCopied = @()
 if (Test-Path $BundleDir) {
     Get-ChildItem -Path $BundleDir -Recurse -Include *.exe,*.msi -ErrorAction SilentlyContinue | ForEach-Object {

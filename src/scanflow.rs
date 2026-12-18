@@ -100,13 +100,27 @@ impl Format {
     pub fn label(self) -> &'static str { match self { Self::Jpeg => "JPEG (8-bit)", Self::Tiff16 => "TIFF 16-bit", Self::Png => "PNG 8-bit" } }
 }
 
-/// Per-roll photographic & folder metadata (camera, lens, film stock, incrementing roll ID, and
-/// optional custom roll subfolder name). Embedded into EXIF + JSON sidecars and used to generate
-/// the default per-roll output folder name.
+/// Default lab-style roll folder naming template using collected roll fields.
+pub const DEFAULT_FOLDER_TEMPLATE: &str = "{ID}_{RequestUser}_{FilmType}_{Date}";
+
+/// Format a 4-digit zero-padded Order ID (`0000`..`9999`).
+pub fn format_order_id(id: u32) -> String {
+    format!("{:04}", id % 10_000)
+}
+
+/// Increment a 4-digit Order ID (`0000`..`9999`), wrapping `9999 -> 0000`.
+pub fn next_order_id_wrapped(id: u32) -> u32 {
+    (id % 10_000 + 1) % 10_000
+}
+
+/// Per-roll photographic & folder metadata (4-digit order ID, requested user, camera, lens,
+/// film stock, author, and customizable folder template). Embedded into EXIF + JSON sidecars.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollMeta {
-    /// 1-based incrementing roll number (`R001`, `R002`, ...).
+    /// 4-digit incrementing order / roll ID (`0000`..`9999`, wraps `9999 -> 0000`).
     pub roll_id: u32,
+    /// Persistent requested user / customer name for this roll (kept across rolls unless changed).
+    pub request_user: String,
     /// Camera body used to shoot this roll (e.g. `"Contax G2"`, `"Nikon FM2"`).
     pub camera: String,
     /// Lens used to shoot this roll (e.g. `"Carl Zeiss Planar 45mm f/2"`).
@@ -117,8 +131,10 @@ pub struct RollMeta {
     pub author: String,
     /// Optional copyright notice written to EXIF `Copyright` (`0x8298`).
     pub copyright: String,
-    /// Optional explicit roll folder name; when `None` or blank, auto-generated from
-    /// `roll_id`, date, camera, lens, and film stock / roll name.
+    /// Optional customizable folder name template using `{ID}`, `{RequestUser}`, `{FilmType}`,
+    /// `{FilmStock}`, `{Camera}`, `{Lens}`, `{Date}`, `{Mask}`, `{Author}`, `{Roll}`.
+    pub folder_template: Option<String>,
+    /// Optional explicit one-off roll folder override; takes precedence if non-empty.
     pub folder_override: Option<String>,
     /// When `true`, write frames into `out_dir/<roll_folder>/` instead of directly into `out_dir/`.
     pub use_roll_subfolder: bool,
@@ -128,23 +144,26 @@ impl Default for RollMeta {
     fn default() -> Self {
         Self {
             roll_id: 1,
+            request_user: String::new(),
             camera: String::new(),
             lens: String::new(),
             film_stock: String::new(),
             author: String::new(),
             copyright: String::new(),
+            folder_template: None,
             folder_override: None,
             use_roll_subfolder: false,
         }
     }
 }
 
-/// Sanitize a camera/lens/folder token into clean, cross-platform filesystem characters.
+/// Sanitize a camera/lens/user/folder token into clean, cross-platform filesystem characters
+/// (preserves Unicode letters/digits for international customer names while stripping unsafe chars).
 pub fn sanitize_folder_token(s: &str) -> String {
     let mut out = String::new();
     let mut prev_sep = false;
     for c in s.trim().chars() {
-        let keep = c.is_ascii_alphanumeric() || c == '-' || c == '.';
+        let keep = c.is_alphanumeric() || c == '-' || c == '.';
         if keep {
             out.push(c);
             prev_sep = false;
@@ -200,11 +219,110 @@ impl RollMeta {
         parts.join("_")
     }
 
-    /// Resolved folder name (using `folder_override` if non-empty, else `default_folder_name`).
+    /// Expand a customizable folder template such as `{ID}_{RequestUser}_{FilmType}_{Date}`
+    /// using all collected roll fields, cleanly collapsing separators around any blank fields.
+    pub fn expand_folder_template(
+        &self,
+        template: &str,
+        date: &str,
+        roll_name: &str,
+        film: FilmType,
+        mask: crate::payload::ScanMask,
+    ) -> String {
+        let id_str = format_order_id(self.roll_id);
+        let film_short = match film {
+            FilmType::ColorNeg => "C41",
+            FilmType::ColorPos => "Slide",
+            FilmType::BwNeg => "BW",
+        };
+        let mask_short = match mask {
+            crate::payload::ScanMask::Full135 => "135F",
+            crate::payload::ScanMask::Half135 => "135H",
+        };
+        let req_user = sanitize_folder_token(&self.request_user);
+        let cam = sanitize_folder_token(&self.camera);
+        let lns = sanitize_folder_token(&self.lens);
+        let stk = sanitize_folder_token(&self.film_stock);
+        let auth = sanitize_folder_token(&self.author);
+        let rn = sanitize_folder_token(roll_name);
+        let dt = sanitize_folder_token(date);
+
+        // Parse `{Token}` placeholders case-insensitively
+        let mut raw = String::with_capacity(template.len() + 32);
+        let chars: Vec<char> = template.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '{' {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
+                    let key: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                    let val: Option<&str> = match key.trim().to_ascii_lowercase().as_str() {
+                        "id" | "orderid" | "order_id" | "rollid" | "roll_id" => Some(&id_str),
+                        "requestuser" | "request_user" | "user" | "customer" => Some(&req_user),
+                        "filmtype" | "film_type" | "film" => Some(film_short),
+                        "filmstock" | "film_stock" | "stock" => Some(&stk),
+                        "camera" => Some(&cam),
+                        "lens" => Some(&lns),
+                        "date" => Some(&dt),
+                        "mask" => Some(mask_short),
+                        "author" | "artist" => Some(&auth),
+                        "roll" | "prefix" => Some(&rn),
+                        _ => None,
+                    };
+                    if let Some(v) = val {
+                        raw.push_str(v);
+                        i = i + 1 + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+            raw.push(chars[i]);
+            i += 1;
+        }
+        // Collapse duplicate separators (`--`, `__`, `_-`, `-_`) produced when an optional token is blank
+        let mut collapsed = String::with_capacity(raw.len());
+        let mut prev_sep_char: Option<char> = None;
+        for c in raw.chars() {
+            if c == '-' || c == '_' || c == ' ' {
+                if prev_sep_char.is_none() && !collapsed.is_empty() {
+                    let s = if c == ' ' { '_' } else { c };
+                    collapsed.push(s);
+                    prev_sep_char = Some(s);
+                }
+            } else {
+                collapsed.push(c);
+                prev_sep_char = None;
+            }
+        }
+        let cleaned = sanitize_folder_token(&collapsed);
+        if cleaned.is_empty() { id_str } else { cleaned }
+    }
+
+    /// Resolved folder name (using `folder_override` if non-empty, else `folder_template` if set,
+    /// else `default_folder_name`).
     pub fn resolved_folder_name(&self, date: &str, roll_name: &str) -> String {
+        self.resolved_folder_name_full(date, roll_name, FilmType::ColorNeg, crate::payload::ScanMask::Full135)
+    }
+
+    /// Full resolved folder name with film type & mask context for template expansion.
+    pub fn resolved_folder_name_full(
+        &self,
+        date: &str,
+        roll_name: &str,
+        film: FilmType,
+        mask: crate::payload::ScanMask,
+    ) -> String {
         if let Some(ov) = &self.folder_override {
-            let clean = sanitize_folder_token(ov);
+            let clean = if ov.contains('{') && ov.contains('}') {
+                self.expand_folder_template(ov, date, roll_name, film, mask)
+            } else {
+                sanitize_folder_token(ov)
+            };
             if !clean.is_empty() { return clean; }
+        }
+        if let Some(tpl) = &self.folder_template {
+            if !tpl.trim().is_empty() {
+                return self.expand_folder_template(tpl, date, roll_name, film, mask);
+            }
         }
         self.default_folder_name(date, roll_name)
     }
@@ -218,11 +336,13 @@ mod roll_meta_tests {
     fn default_folder_includes_roll_id_camera_and_lens_and_increments() {
         let m = RollMeta {
             roll_id: 1,
+            request_user: String::new(),
             camera: "Contax G2".into(),
             lens: "Planar 45mm f/2".into(),
             film_stock: "Portra 400".into(),
             author: String::new(),
             copyright: String::new(),
+            folder_template: None,
             folder_override: None,
             use_roll_subfolder: true,
         };
@@ -234,6 +354,49 @@ mod roll_meta_tests {
         std::fs::create_dir_all(dir.join("R003_20261215_Leica_M6")).unwrap();
         assert_eq!(next_roll_id(&dir), 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_id_formats_4_digits_wraps_9999_to_0000_and_expands_folder_template() {
+        assert_eq!(format_order_id(0), "0000");
+        assert_eq!(format_order_id(7), "0007");
+        assert_eq!(format_order_id(9999), "9999");
+        assert_eq!(next_order_id_wrapped(9998), 9999);
+        assert_eq!(next_order_id_wrapped(9999), 0);
+        assert_eq!(next_order_id_wrapped(0), 1);
+
+        let m = RollMeta {
+            roll_id: 42,
+            request_user: "Alice Chen".into(),
+            camera: "Contax G2".into(),
+            lens: "Planar 45mm f/2".into(),
+            film_stock: "Portra 400".into(),
+            author: "Lab01".into(),
+            copyright: String::new(),
+            folder_template: Some("{ID}_{RequestUser}_{FilmType}_{Date}".into()),
+            folder_override: None,
+            use_roll_subfolder: true,
+        };
+        assert_eq!(
+            m.resolved_folder_name_full("20261217", "0042", FilmType::ColorNeg, crate::payload::ScanMask::Half135),
+            "0042_Alice_Chen_C41_20261217"
+        );
+        // All collected tokens expanded cleanly
+        assert_eq!(
+            m.expand_folder_template(
+                "{ID}_{RequestUser}_{Camera}_{Lens}_{FilmStock}_{Mask}_{Author}_{Date}",
+                "20261217", "0042", FilmType::ColorPos, crate::payload::ScanMask::Half135
+            ),
+            "0042_Alice_Chen_Contax_G2_Planar_45mm_f2_Portra_400_135H_Lab01_20261217"
+        );
+        // Empty RequestUser collapses double separator cleanly (no "__")
+        let mut m2 = m.clone();
+        m2.request_user.clear();
+        m2.roll_id = 0;
+        assert_eq!(
+            m2.resolved_folder_name_full("20261217", "0000", FilmType::BwNeg, crate::payload::ScanMask::Full135),
+            "0000_BW_20261217"
+        );
     }
 }
 
@@ -307,11 +470,18 @@ pub struct QuickScanConfig {
     pub write_sidecar: bool,
 }
 impl QuickScanConfig {
+    /// Resolved roll subfolder name using `meta.folder_override` / `meta.folder_template` (with all
+    /// collected fields: `{ID}`, `{RequestUser}`, `{FilmType}`, `{FilmStock}`, `{Camera}`, `{Lens}`,
+    /// `{Date}`, `{Mask}`, `{Author}`, `{Roll}`) or `default_folder_name`.
+    pub fn resolved_folder_name(&self, date: &str) -> String {
+        self.meta.resolved_folder_name_full(date, &self.roll, self.film, self.mask)
+    }
+
     /// Target output directory for this roll: `out_dir/<roll_folder>` when `meta.use_roll_subfolder`
     /// is enabled, otherwise `out_dir` directly.
     pub fn effective_out_dir(&self, date: &str) -> PathBuf {
         if self.meta.use_roll_subfolder {
-            self.out_dir.join(self.meta.resolved_folder_name(date, &self.roll))
+            self.out_dir.join(self.resolved_folder_name(date))
         } else {
             self.out_dir.clone()
         }

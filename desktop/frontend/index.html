@@ -185,10 +185,21 @@
               <span id="job-lock-badge" class="pill pill-muted hidden" data-i18n="badge.locked">Locked</span>
             </div>
 
+            <div class="field-pair">
+              <div class="field">
+                <label for="inp-order-id" data-i18n="lbl.order_id">Order ID (0000–9999)</label>
+                <input type="text" id="inp-order-id" class="mono" value="0001" maxlength="4" inputmode="numeric" placeholder="0001" spellcheck="false" />
+              </div>
+              <div class="field">
+                <label for="inp-roll" data-i18n="lbl.roll_name">File Prefix</label>
+                <input type="text" id="inp-roll" class="mono" value="0001" placeholder="0001" spellcheck="false" />
+              </div>
+            </div>
+
             <div class="field">
-              <label for="inp-roll" data-i18n="lbl.roll_name">Roll Name</label>
-              <input type="text" id="inp-roll" value="roll" placeholder="e.g. portra400_tokyo" spellcheck="false" />
-              <div id="lbl-filename-preview" class="field-hint mono">R001_YYYYMMDD_roll/roll_YYYYMMDD_F01.jpg</div>
+              <label for="inp-request-user" data-i18n="lbl.request_user">Requested User</label>
+              <input type="text" id="inp-request-user" value="" placeholder="e.g. Alice / Customer" spellcheck="false" />
+              <div class="field-hint" data-i18n="lbl.request_user_hint">Stays persistent across rolls until changed</div>
             </div>
 
             <div class="field">
@@ -207,9 +218,24 @@
             </div>
 
             <div class="field">
-              <label for="inp-roll-folder" data-i18n="lbl.roll_folder">Roll Folder Name</label>
-              <input type="text" id="inp-roll-folder" class="mono" value="" placeholder="Auto: R001_YYYYMMDD_..." spellcheck="false" />
-              <div id="lbl-roll-folder-hint" class="field-hint mono" data-i18n="lbl.roll_folder_hint">Auto-increments R001, R002… after each roll</div>
+              <div class="field-head">
+                <label for="inp-folder-template" data-i18n="lbl.folder_template">Folder Name Template</label>
+                <button type="button" id="btn-reset-folder-template" class="link-btn" data-i18n="btn.default_tpl" title="Reset to {ID}_{RequestUser}_{FilmType}_{Date}">Default</button>
+              </div>
+              <input type="text" id="inp-folder-template" class="mono" value="{ID}_{RequestUser}_{FilmType}_{Date}" placeholder="{ID}_{RequestUser}_{FilmType}_{Date}" spellcheck="false" />
+              <div class="token-chips" data-token-target="sidebar">
+                <button type="button" class="token-chip mono" data-tpl-token="{ID}">{ID}</button>
+                <button type="button" class="token-chip mono" data-tpl-token="{RequestUser}">{RequestUser}</button>
+                <button type="button" class="token-chip mono" data-tpl-token="{FilmType}">{FilmType}</button>
+                <button type="button" class="token-chip mono" data-tpl-token="{FilmStock}">{FilmStock}</button>
+                <button type="button" class="token-chip mono" data-tpl-token="{Camera}">{Camera}</button>
+                <button type="button" class="token-chip mono" data-tpl-token="{Lens}">{Lens}</button>
+                <button type="button" class="token-chip mono" data-tpl-token="{Date}">{Date}</button>
+                <button type="button" class="token-chip mono" data-tpl-token="{Mask}">{Mask}</button>
+                <button type="button" class="token-chip mono" data-tpl-token="{Author}">{Author}</button>
+              </div>
+              <div id="lbl-roll-folder-hint" class="field-hint mono" data-i18n="lbl.roll_folder_hint">Counts 0001–9999 then wraps to 0000</div>
+              <div id="lbl-filename-preview" class="field-hint mono">0001_C41_YYYYMMDD/0001_YYYYMMDD_F01.jpg</div>
             </div>
 
             <div class="field">
@@ -733,6 +759,34 @@
 
               <div class="setup-grid-2">
                 <div class="field">
+                  <label for="inp-setup-order-id" data-i18n="lbl.order_id">Order ID (0000–9999)</label>
+                  <input type="text" id="inp-setup-order-id" class="mono" value="0001" maxlength="4" inputmode="numeric" placeholder="0001" spellcheck="false" />
+                  <div class="field-hint" data-i18n="lbl.order_id_hint">Auto-counts 0001 → 9999 → 0000 and syncs file prefix</div>
+                </div>
+                <div class="field">
+                  <label for="inp-setup-request-user" data-i18n="lbl.request_user">Requested User</label>
+                  <input type="text" id="inp-setup-request-user" value="" placeholder="e.g. Alice / Lab Customer" spellcheck="false" />
+                  <div class="field-hint" data-i18n="lbl.request_user_hint">Stays persistent across rolls until changed</div>
+                </div>
+              </div>
+
+              <div class="setup-grid-2">
+                <div class="field">
+                  <label for="inp-setup-roll" data-i18n="stage2.file_prefix">File Prefix (Roll Name)</label>
+                  <input type="text" id="inp-setup-roll" class="mono" value="0001" placeholder="0001" spellcheck="false" />
+                </div>
+                <div class="field">
+                  <label data-i18n="lbl.output_format">Output Format</label>
+                  <div class="segmented segmented-full" id="grp-setup-format" role="radiogroup" aria-label="Roll setup output format">
+                    <button type="button" class="seg-btn" data-setup-format="Jpeg" aria-checked="true">JPEG</button>
+                    <button type="button" class="seg-btn" data-setup-format="Tiff16" aria-checked="false">TIFF 16</button>
+                    <button type="button" class="seg-btn" data-setup-format="Png" aria-checked="false">PNG</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="setup-grid-2">
+                <div class="field">
                   <label for="inp-setup-camera" data-i18n="lbl.camera">Camera (EXIF &amp; Folder)</label>
                   <input type="text" id="inp-setup-camera" value="" placeholder="e.g. Contax G2" spellcheck="false" />
                 </div>
@@ -748,28 +802,6 @@
                   <input type="text" id="inp-setup-film-stock" value="" placeholder="e.g. Portra 400" spellcheck="false" />
                 </div>
                 <div class="field">
-                  <label for="inp-setup-roll-folder" data-i18n="lbl.roll_folder">Roll Folder Name</label>
-                  <input type="text" id="inp-setup-roll-folder" class="mono" value="" placeholder="Auto: R001_YYYYMMDD_..." spellcheck="false" />
-                </div>
-              </div>
-
-              <div class="setup-grid-2">
-                <div class="field">
-                  <label for="inp-setup-roll" data-i18n="stage2.file_prefix">File Prefix (Roll Name)</label>
-                  <input type="text" id="inp-setup-roll" value="roll" placeholder="e.g. portra400_01" spellcheck="false" />
-                </div>
-                <div class="field">
-                  <label data-i18n="lbl.output_format">Output Format</label>
-                  <div class="segmented segmented-full" id="grp-setup-format" role="radiogroup" aria-label="Roll setup output format">
-                    <button type="button" class="seg-btn" data-setup-format="Jpeg" aria-checked="true">JPEG</button>
-                    <button type="button" class="seg-btn" data-setup-format="Tiff16" aria-checked="false">TIFF 16</button>
-                    <button type="button" class="seg-btn" data-setup-format="Png" aria-checked="false">PNG</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="setup-grid-2">
-                <div class="field">
                   <label data-i18n="lbl.ir">IR Dust &amp; Scratch Removal</label>
                   <div class="segmented segmented-full" id="grp-setup-ir" role="radiogroup" aria-label="IR dust removal">
                     <button type="button" class="seg-btn" data-setup-ir="off" aria-checked="false" data-i18n="ir.off">Off</button>
@@ -778,8 +810,34 @@
                     <button type="button" class="seg-btn" data-setup-ir="high" aria-checked="false" data-i18n="ir.high">High</button>
                   </div>
                 </div>
+              </div>
+
+              <div class="field folder-template-box">
+                <div class="field-head">
+                  <label for="inp-setup-folder-template" data-i18n="lbl.folder_template">Folder Name Template</label>
+                  <button type="button" id="btn-setup-reset-folder-template" class="link-btn" data-i18n="btn.default_tpl" title="Reset to {ID}_{RequestUser}_{FilmType}_{Date}">Default</button>
+                </div>
+                <input type="text" id="inp-setup-folder-template" class="mono" value="{ID}_{RequestUser}_{FilmType}_{Date}" placeholder="{ID}_{RequestUser}_{FilmType}_{Date}" spellcheck="false" />
+                <div class="field-hint folder-template-hint" data-i18n="lbl.folder_template_hint">
+                  Combine any collected fields with {Tag} placeholders (empty fields are skipped automatically). Click a tag to insert:
+                </div>
+                <div class="token-chips" data-token-target="setup">
+                  <button type="button" class="token-chip mono" data-tpl-token="{ID}" title="4-digit Order ID (0000–9999)">{ID}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{RequestUser}" title="Requested User / Customer">{RequestUser}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{FilmType}" title="Film Type (C41 / Slide / BW)">{FilmType}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{FilmStock}" title="Film Stock">{FilmStock}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{Camera}" title="Camera">{Camera}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{Lens}" title="Lens">{Lens}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{Date}" title="Scan Date (YYYYMMDD)">{Date}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{Mask}" title="Scanning Mask (135F / 135H)">{Mask}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{Author}" title="Operator / Author">{Author}</button>
+                  <button type="button" class="token-chip mono" data-tpl-token="{Roll}" title="File Prefix / Roll Name">{Roll}</button>
+                </div>
+              </div>
+
+              <div class="setup-grid-2">
                 <div class="field">
-                  <label class="toggle-row compact" style="margin-top:8px;">
+                  <label class="toggle-row compact">
                     <span class="toggle-copy">
                       <strong data-i18n="lbl.auto_exp_short">Auto LED Exposure</strong>
                       <small>FineKoryo + PreFine LUT</small>
@@ -793,7 +851,9 @@
                     </span>
                     <input type="checkbox" id="chk-setup-eject" class="switch" checked />
                   </label>
-                  <label class="toggle-row compact" style="margin-top:6px;">
+                </div>
+                <div class="field">
+                  <label class="toggle-row compact">
                     <span class="toggle-copy">
                       <strong data-i18n="lbl.manual_align">Manual 1st-frame align</strong>
                       <small data-i18n="lbl.manual_align_short_sub">Live gate + arrow keys (auto on F01 miss)</small>
