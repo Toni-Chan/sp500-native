@@ -142,6 +142,53 @@ pub fn set_debug_mode(
     snap
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UserSettingsInput {
+    pub author: String,
+    pub copyright: String,
+    pub contact_sheet_enabled: bool,
+    pub contact_sheet_style: String,
+    pub contact_sheet_title: String,
+    pub contact_sheet_subtitle: String,
+    pub contact_sheet_accent: String,
+    pub contact_sheet_logo_path: String,
+    pub contact_sheet_bg_path: String,
+    pub contact_sheet_footer: String,
+}
+
+#[tauri::command]
+pub fn set_user_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: UserSettingsInput,
+) -> SnapshotDto {
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.cfg.meta.author = settings.author.trim().to_string();
+        g.cfg.meta.copyright = settings.copyright.trim().to_string();
+        g.contact_sheet_enabled = settings.contact_sheet_enabled;
+        g.contact_sheet_style = if settings.contact_sheet_style.trim().is_empty() {
+            "fuji".into()
+        } else {
+            settings.contact_sheet_style.trim().to_ascii_lowercase()
+        };
+        g.contact_sheet_title = settings.contact_sheet_title.trim().to_string();
+        g.contact_sheet_subtitle = settings.contact_sheet_subtitle.trim().to_string();
+        g.contact_sheet_accent = if settings.contact_sheet_accent.trim().is_empty() {
+            "#00915A".into()
+        } else {
+            settings.contact_sheet_accent.trim().to_string()
+        };
+        g.contact_sheet_logo_path = settings.contact_sheet_logo_path.trim().to_string();
+        g.contact_sheet_bg_path = settings.contact_sheet_bg_path.trim().to_string();
+        g.contact_sheet_footer = settings.contact_sheet_footer.trim().to_string();
+    }
+    state.save_persistent_settings();
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    snap
+}
+
 #[tauri::command]
 pub fn set_author_info(
     app: AppHandle,
@@ -933,6 +980,24 @@ pub fn get_logs(state: State<'_, AppState>, limit: Option<usize>) -> LogBatchDto
         path: state.log.path().map(|p| p.display().to_string()),
         lines: filtered[start..].to_vec(),
     }
+}
+
+#[tauri::command]
+pub async fn pick_contact_sheet_image(kind: String) -> Result<Option<String>, String> {
+    let title = if kind.eq_ignore_ascii_case("background") {
+        "Choose Custom Contact Sheet Background Template (2:3 Vertical PNG/JPG)"
+    } else {
+        "Choose Custom Lab Logo Image (PNG/JPG)"
+    };
+    let Some(handle) = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter("Image files", &["png", "jpg", "jpeg"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    Ok(Some(handle.path().display().to_string()))
 }
 
 #[tauri::command]

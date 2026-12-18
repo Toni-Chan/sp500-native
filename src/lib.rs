@@ -40,6 +40,8 @@ pub mod pcapimport;
 pub mod usb;
 #[cfg(feature = "export")]
 pub mod export;
+#[cfg(feature = "export")]
+pub mod contact_sheet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

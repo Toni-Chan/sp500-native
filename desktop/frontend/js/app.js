@@ -32,6 +32,26 @@ const ui = {
   btnAuthorSave: $("btn-author-save"),
   inpAuthorName: $("inp-author-name"),
   inpAuthorCopyright: $("inp-author-copyright"),
+  chkCsEnabled: $("chk-cs-enabled"),
+  csSettingsFields: $("cs-settings-fields"),
+  selCsStyle: $("sel-cs-style"),
+  inpCsAccentColor: $("inp-cs-accent-color"),
+  inpCsAccent: $("inp-cs-accent"),
+  inpCsTitle: $("inp-cs-title"),
+  inpCsSubtitle: $("inp-cs-subtitle"),
+  inpCsFooter: $("inp-cs-footer"),
+  inpCsLogo: $("inp-cs-logo"),
+  btnCsLogoBrowse: $("btn-cs-logo-browse"),
+  btnCsLogoClear: $("btn-cs-logo-clear"),
+  inpCsBg: $("inp-cs-bg"),
+  btnCsBgBrowse: $("btn-cs-bg-browse"),
+  btnCsBgClear: $("btn-cs-bg-clear"),
+  csMiniPreview: $("cs-mini-preview"),
+  csMiniBar: $("cs-mini-bar"),
+  csMiniBadge: $("cs-mini-badge"),
+  csMiniTitle: $("cs-mini-title"),
+  csMiniSub: $("cs-mini-sub"),
+  csMiniFoot: $("cs-mini-foot"),
   btnShortcuts: $("btn-shortcuts"),
   btnExit: $("btn-exit"),
   exitDialog: $("exit-dialog"),
@@ -316,6 +336,10 @@ const appState = {
   alignAutoPaused: false,
   alignAutoTimer: null,
   prevAlignStage: false,
+  nextRollSec: null,
+  nextRollPaused: false,
+  nextRollTimer: null,
+  prevCompleteStage: false,
   drawerOpen: false,
   drawerTab: "log",
   logFilter: "all",
@@ -437,14 +461,19 @@ function filmLabel(film) {
 
 async function startNextRoll() {
   stopAutoStartCountdown();
+  stopNextRollCountdown();
   appState.stickyLook = null;
   const prevName = appState.snap?.config?.roll || "roll";
   const snap = await api.resetRoll();
   applySnapshot(snap);
-  const bumped = nextRollName(prevName);
-  ui.inpRoll.value = bumped;
-  ui.inpSetupRoll.value = bumped;
-  pushConfigUpdate(true);
+  // Keep 4-digit Order ID prefix intact if bridge.rs already advanced it on Event::Done
+  const curRoll = snap?.config?.roll || "";
+  if (!/^\d{4}$/.test(curRoll)) {
+    const bumped = nextRollName(prevName);
+    ui.inpRoll.value = bumped;
+    ui.inpSetupRoll.value = bumped;
+    pushConfigUpdate(true);
+  }
 }
 
 function stopAutoStartCountdown() {
@@ -499,6 +528,51 @@ function resetAutoStartCountdownIfActive() {
 }
 
 const ALIGN_AUTO_START_SECONDS = 5;
+const NEXT_ROLL_AUTO_SECONDS = 30;
+
+function stopNextRollCountdown() {
+  if (appState.nextRollTimer !== null) {
+    clearInterval(appState.nextRollTimer);
+    appState.nextRollTimer = null;
+  }
+  appState.nextRollSec = null;
+  appState.nextRollPaused = false;
+}
+
+function startNextRollCountdown(seconds = NEXT_ROLL_AUTO_SECONDS) {
+  stopNextRollCountdown();
+  appState.nextRollSec = seconds;
+  appState.nextRollPaused = false;
+  appState.nextRollTimer = window.setInterval(() => {
+    const snap = appState.snap;
+    if (!snap || snap.roll_stage !== "complete" || snap.busy || !snap.connected || !snap.initialized) {
+      stopNextRollCountdown();
+      if (snap) {
+        updateWorkerBanner(snap);
+        updateAutoStartUi(snap);
+      }
+      return;
+    }
+    // Pause automatically while operator has a modal dialog open (e.g. User & Lab Settings)
+    if (
+      appState.nextRollPaused ||
+      ui.authorDialog?.open ||
+      ui.exitDialog?.open ||
+      ui.shortcutsDialog?.open
+    ) {
+      return;
+    }
+    if (appState.nextRollSec === null) return;
+    appState.nextRollSec -= 1;
+    if (appState.nextRollSec <= 0) {
+      stopNextRollCountdown();
+      startNextRoll();
+    } else {
+      updateWorkerBanner(snap);
+      updateAutoStartUi(snap);
+    }
+  }, 1000);
+}
 
 function stopAlignAutoConfirm() {
   if (appState.alignAutoTimer !== null) {
@@ -611,7 +685,10 @@ function updateAutoStartUi(snap) {
         : canStartNow;
     ui.btnStartRoll.disabled = !canSidebarStart;
     if (snap.roll_stage === "complete") {
-      ui.btnStartRollLabel.textContent = t("btn.prepare_next");
+      ui.btnStartRollLabel.textContent =
+        appState.nextRollSec !== null && !appState.nextRollPaused
+          ? t("done.next_countdown", { sec: appState.nextRollSec })
+          : t("btn.prepare_next");
     } else if (!hasFilm) {
       ui.btnStartRollLabel.textContent = t("stage2.btn_insert_to_scan");
     } else if (appState.autoStartSec !== null && !appState.autoStartPaused) {
@@ -1923,18 +2000,42 @@ function updateWorkerBanner(snap) {
     b.classList.add("complete");
     ui.workerBannerDot.className = "led led-ok";
     const ejectNote = sum.ejected ? " • film ejected" : "";
-    ui.workerBannerText.textContent = `Roll “${sum.roll}” complete — ${sum.saved} frame(s) (${sum.file_count} files) saved to ${sum.out_dir}${ejectNote}`;
+    const csNote = sum.contact_sheet_path ? " • contact sheet saved" : "";
+    const autoNote =
+      appState.nextRollSec !== null && !appState.nextRollPaused
+        ? ` • next roll in ${appState.nextRollSec}s`
+        : appState.nextRollPaused
+          ? " • auto-next paused"
+          : "";
+    ui.workerBannerText.textContent = `Roll “${sum.roll}” complete — ${sum.saved} frame(s) (${sum.file_count} files) saved to ${sum.out_dir}${csNote}${ejectNote}${autoNote}`;
     const openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "btn btn-subtle btn-xs";
     openBtn.textContent = "Open Folder";
     openBtn.addEventListener("click", () => api.openFolder(sum.out_dir));
+    const actions = [openBtn];
+    if (appState.nextRollSec !== null) {
+      const pauseBtn = document.createElement("button");
+      pauseBtn.type = "button";
+      pauseBtn.className = "btn btn-subtle btn-xs";
+      pauseBtn.textContent = appState.nextRollPaused ? t("done.resume_auto") : t("done.pause_auto");
+      pauseBtn.addEventListener("click", () => {
+        appState.nextRollPaused = !appState.nextRollPaused;
+        updateWorkerBanner(snap);
+        updateAutoStartUi(snap);
+      });
+      actions.push(pauseBtn);
+    }
     const nextBtn = document.createElement("button");
     nextBtn.type = "button";
     nextBtn.className = "btn btn-primary btn-xs";
-    nextBtn.textContent = "Start Next Roll →";
+    nextBtn.textContent =
+      appState.nextRollSec !== null && !appState.nextRollPaused
+        ? `Next Roll (${appState.nextRollSec}s) →`
+        : "Start Next Roll →";
     nextBtn.addEventListener("click", () => startNextRoll());
-    ui.workerBannerActions.append(openBtn, nextBtn);
+    actions.push(nextBtn);
+    ui.workerBannerActions.append(...actions);
     return;
   }
 
@@ -2392,6 +2493,22 @@ function applySnapshot(snap) {
     stopAlignAutoConfirm();
   }
   appState.prevAlignStage = isAlignNow;
+
+  // 30-second auto-next-roll countdown when a roll finishes
+  const isCompleteNow =
+    snap.roll_stage === "complete" &&
+    snap.connected &&
+    snap.initialized &&
+    !snap.busy &&
+    !snap.carrier_link_error;
+  if (isCompleteNow) {
+    if (!appState.prevCompleteStage && appState.nextRollTimer === null) {
+      startNextRollCountdown(NEXT_ROLL_AUTO_SECONDS);
+    }
+  } else {
+    stopNextRollCountdown();
+  }
+  appState.prevCompleteStage = isCompleteNow;
 
   // Track film insert/removal on Stage 2 for 10-second auto-start countdown
   const onSetupIdle =
@@ -3095,21 +3212,117 @@ function bindEvents() {
     });
   }
   if (ui.btnAuthor && ui.authorDialog) {
+    const updateCsMiniPreview = () => {
+      const enabled = Boolean(ui.chkCsEnabled?.checked);
+      if (ui.csSettingsFields) {
+        ui.csSettingsFields.classList.toggle("disabled-block", !enabled);
+      }
+      const style = ui.selCsStyle?.value || "fuji";
+      const accent = /^#[0-9a-fA-F]{6}$/.test(ui.inpCsAccent?.value?.trim() || "")
+        ? ui.inpCsAccent.value.trim()
+        : "#00915A";
+      const rawTitle = (ui.inpCsTitle?.value || "").trim();
+      const title = rawTitle || (style === "fuji" ? "FUJIFILM" : "INDEX PRINT");
+      const sub = (ui.inpCsSubtitle?.value || "").trim();
+      const hasLogo = Boolean((ui.inpCsLogo?.value || "").trim());
+      if (ui.csMiniPreview) {
+        ui.csMiniPreview.classList.toggle("dark", style === "dark");
+      }
+      if (ui.csMiniBar) {
+        ui.csMiniBar.style.background = accent;
+        ui.csMiniBar.style.display = style === "minimal" ? "none" : "block";
+      }
+      if (ui.csMiniBadge) {
+        ui.csMiniBadge.style.background = accent;
+        ui.csMiniBadge.textContent = hasLogo ? "IMG" : "F";
+        ui.csMiniBadge.style.display = style === "minimal" && !hasLogo ? "none" : "inline-flex";
+      }
+      if (ui.csMiniTitle) ui.csMiniTitle.textContent = title;
+      if (ui.csMiniSub) ui.csMiniSub.textContent = sub || "INDEX PRINT";
+      if (ui.csMiniFoot) {
+        const foot = (ui.inpCsFooter?.value || "").trim();
+        ui.csMiniFoot.textContent = foot || "2:3 • 6×7 (42) / 6×14 (84)";
+      }
+    };
+
     ui.btnAuthor.addEventListener("click", () => {
       const cfg = appState.snap?.config;
       if (ui.inpAuthorName) ui.inpAuthorName.value = cfg?.author || "";
       if (ui.inpAuthorCopyright) ui.inpAuthorCopyright.value = cfg?.copyright || "";
+      if (ui.chkCsEnabled) ui.chkCsEnabled.checked = cfg?.contact_sheet_enabled !== false;
+      if (ui.selCsStyle) ui.selCsStyle.value = cfg?.contact_sheet_style || "fuji";
+      const acc = cfg?.contact_sheet_accent || "#00915A";
+      if (ui.inpCsAccent) ui.inpCsAccent.value = acc;
+      if (ui.inpCsAccentColor) ui.inpCsAccentColor.value = /^#[0-9a-fA-F]{6}$/.test(acc) ? acc : "#00915a";
+      if (ui.inpCsTitle) ui.inpCsTitle.value = cfg?.contact_sheet_title || "";
+      if (ui.inpCsSubtitle) ui.inpCsSubtitle.value = cfg?.contact_sheet_subtitle ?? "FRONTIER SP500 - INDEX PRINT";
+      if (ui.inpCsFooter) ui.inpCsFooter.value = cfg?.contact_sheet_footer || "";
+      if (ui.inpCsLogo) ui.inpCsLogo.value = cfg?.contact_sheet_logo_path || "";
+      if (ui.inpCsBg) ui.inpCsBg.value = cfg?.contact_sheet_bg_path || "";
+      updateCsMiniPreview();
       ui.authorDialog.showModal();
-      ui.inpAuthorName?.focus();
     });
+
+    ui.chkCsEnabled?.addEventListener("change", updateCsMiniPreview);
+    ui.selCsStyle?.addEventListener("change", updateCsMiniPreview);
+    ui.inpCsTitle?.addEventListener("input", updateCsMiniPreview);
+    ui.inpCsSubtitle?.addEventListener("input", updateCsMiniPreview);
+    ui.inpCsFooter?.addEventListener("input", updateCsMiniPreview);
+    ui.inpCsLogo?.addEventListener("input", updateCsMiniPreview);
+    ui.inpCsAccentColor?.addEventListener("input", () => {
+      if (ui.inpCsAccent) ui.inpCsAccent.value = ui.inpCsAccentColor.value.toUpperCase();
+      updateCsMiniPreview();
+    });
+    ui.inpCsAccent?.addEventListener("input", () => {
+      const v = ui.inpCsAccent.value.trim();
+      if (/^#[0-9a-fA-F]{6}$/.test(v) && ui.inpCsAccentColor) {
+        ui.inpCsAccentColor.value = v;
+      }
+      updateCsMiniPreview();
+    });
+    ui.btnCsLogoBrowse?.addEventListener("click", async () => {
+      if (!hasTauri()) return;
+      const picked = await api.pickContactSheetImage("logo");
+      if (picked && ui.inpCsLogo) {
+        ui.inpCsLogo.value = picked;
+        updateCsMiniPreview();
+      }
+    });
+    ui.btnCsLogoClear?.addEventListener("click", () => {
+      if (ui.inpCsLogo) ui.inpCsLogo.value = "";
+      updateCsMiniPreview();
+    });
+    ui.btnCsBgBrowse?.addEventListener("click", async () => {
+      if (!hasTauri()) return;
+      const picked = await api.pickContactSheetImage("background");
+      if (picked && ui.inpCsBg) {
+        ui.inpCsBg.value = picked;
+        updateCsMiniPreview();
+      }
+    });
+    ui.btnCsBgClear?.addEventListener("click", () => {
+      if (ui.inpCsBg) ui.inpCsBg.value = "";
+      updateCsMiniPreview();
+    });
+
     const closeAuthor = () => ui.authorDialog.close();
     ui.btnCloseAuthor?.addEventListener("click", closeAuthor);
     ui.btnAuthorCancel?.addEventListener("click", closeAuthor);
     ui.btnAuthorSave?.addEventListener("click", async () => {
-      const author = ui.inpAuthorName?.value || "";
-      const copyright = ui.inpAuthorCopyright?.value || "";
+      const settings = {
+        author: ui.inpAuthorName?.value || "",
+        copyright: ui.inpAuthorCopyright?.value || "",
+        contact_sheet_enabled: Boolean(ui.chkCsEnabled?.checked),
+        contact_sheet_style: ui.selCsStyle?.value || "fuji",
+        contact_sheet_title: ui.inpCsTitle?.value || "",
+        contact_sheet_subtitle: ui.inpCsSubtitle?.value || "",
+        contact_sheet_accent: ui.inpCsAccent?.value || "#00915A",
+        contact_sheet_logo_path: ui.inpCsLogo?.value || "",
+        contact_sheet_bg_path: ui.inpCsBg?.value || "",
+        contact_sheet_footer: ui.inpCsFooter?.value || "",
+      };
       if (hasTauri()) {
-        const snap = await api.setAuthorInfo(author, copyright);
+        const snap = await api.setUserSettings(settings);
         applySnapshot(snap);
       }
       ui.authorDialog.close();

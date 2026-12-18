@@ -76,6 +76,7 @@ pub struct RollCompleteDto {
     pub out_dir: String,
     pub file_count: usize,
     pub ejected: bool,
+    pub contact_sheet_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,12 +150,31 @@ pub struct ConfigDto {
     pub auto_lightexp: bool,
     #[serde(default)]
     pub manual_first_frame: bool,
+    #[serde(default = "default_true")]
+    pub contact_sheet_enabled: bool,
+    #[serde(default = "default_cs_style")]
+    pub contact_sheet_style: String,
+    #[serde(default)]
+    pub contact_sheet_title: String,
+    #[serde(default = "default_cs_subtitle")]
+    pub contact_sheet_subtitle: String,
+    #[serde(default = "default_cs_accent")]
+    pub contact_sheet_accent: String,
+    #[serde(default)]
+    pub contact_sheet_logo_path: String,
+    #[serde(default)]
+    pub contact_sheet_bg_path: String,
+    #[serde(default)]
+    pub contact_sheet_footer: String,
 }
 
 fn default_true() -> bool { true }
 fn default_ir() -> String { "normal".into() }
 fn default_mask() -> String { "135f".into() }
 fn default_folder_template() -> String { scanflow::DEFAULT_FOLDER_TEMPLATE.into() }
+fn default_cs_style() -> String { "fuji".into() }
+fn default_cs_subtitle() -> String { "FRONTIER SP500 - INDEX PRINT".into() }
+fn default_cs_accent() -> String { "#00915A".into() }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ScannerErrorDto {
@@ -412,6 +432,42 @@ pub struct BridgeInner {
     pub scanning: Option<u32>,
     pub frames: Vec<FrameSlotData>,
     pub saved_files: Vec<SavedFileDto>,
+    pub contact_sheet_enabled: bool,
+    pub contact_sheet_style: String,
+    pub contact_sheet_title: String,
+    pub contact_sheet_subtitle: String,
+    pub contact_sheet_accent: String,
+    pub contact_sheet_logo_path: String,
+    pub contact_sheet_bg_path: String,
+    pub contact_sheet_footer: String,
+}
+
+impl BridgeInner {
+    pub fn contact_sheet_config(&self) -> sp500_core::contact_sheet::ContactSheetConfig {
+        let non_empty = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+        };
+        sp500_core::contact_sheet::ContactSheetConfig {
+            enabled: self.contact_sheet_enabled,
+            style: if self.contact_sheet_style.trim().is_empty() {
+                "fuji".into()
+            } else {
+                self.contact_sheet_style.trim().to_string()
+            },
+            title: self.contact_sheet_title.clone(),
+            subtitle: self.contact_sheet_subtitle.clone(),
+            accent_hex: if self.contact_sheet_accent.trim().is_empty() {
+                "#00915A".into()
+            } else {
+                self.contact_sheet_accent.trim().to_string()
+            },
+            logo_path: non_empty(&self.contact_sheet_logo_path),
+            background_path: non_empty(&self.contact_sheet_bg_path),
+            footer: self.contact_sheet_footer.clone(),
+            jpeg_quality: self.cfg.jpeg_quality,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -515,7 +571,7 @@ pub fn log_dir() -> PathBuf {
 /// - Windows: `%LOCALAPPDATA%/SP500Native/settings.json`
 /// - macOS: `~/Library/Application Support/SP500Native/settings.json`
 /// - Linux: `$XDG_CONFIG_HOME/sp500-native/settings.json` (or `~/.config/sp500-native/settings.json`)
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistentSettings {
     #[serde(default)]
     pub out_dir: Option<String>,
@@ -531,6 +587,44 @@ pub struct PersistentSettings {
     pub author: String,
     #[serde(default)]
     pub copyright: String,
+    #[serde(default = "default_true")]
+    pub contact_sheet_enabled: bool,
+    #[serde(default = "default_cs_style")]
+    pub contact_sheet_style: String,
+    #[serde(default)]
+    pub contact_sheet_title: String,
+    #[serde(default = "default_cs_subtitle")]
+    pub contact_sheet_subtitle: String,
+    #[serde(default = "default_cs_accent")]
+    pub contact_sheet_accent: String,
+    #[serde(default)]
+    pub contact_sheet_logo_path: String,
+    #[serde(default)]
+    pub contact_sheet_bg_path: String,
+    #[serde(default)]
+    pub contact_sheet_footer: String,
+}
+
+impl Default for PersistentSettings {
+    fn default() -> Self {
+        Self {
+            out_dir: None,
+            roll_prefix: None,
+            order_id: None,
+            request_user: String::new(),
+            folder_template: None,
+            author: String::new(),
+            copyright: String::new(),
+            contact_sheet_enabled: true,
+            contact_sheet_style: default_cs_style(),
+            contact_sheet_title: String::new(),
+            contact_sheet_subtitle: default_cs_subtitle(),
+            contact_sheet_accent: default_cs_accent(),
+            contact_sheet_logo_path: String::new(),
+            contact_sheet_bg_path: String::new(),
+            contact_sheet_footer: String::new(),
+        }
+    }
 }
 
 pub fn settings_path() -> PathBuf {
@@ -833,6 +927,14 @@ impl AppState {
             scanning: None,
             frames: vec![],
             saved_files: vec![],
+            contact_sheet_enabled: saved.contact_sheet_enabled,
+            contact_sheet_style: saved.contact_sheet_style,
+            contact_sheet_title: saved.contact_sheet_title,
+            contact_sheet_subtitle: saved.contact_sheet_subtitle,
+            contact_sheet_accent: saved.contact_sheet_accent,
+            contact_sheet_logo_path: saved.contact_sheet_logo_path,
+            contact_sheet_bg_path: saved.contact_sheet_bg_path,
+            contact_sheet_footer: saved.contact_sheet_footer,
         };
 
         Self {
@@ -877,6 +979,14 @@ impl AppState {
             folder_template: g.cfg.meta.folder_template.clone(),
             author: g.cfg.meta.author.clone(),
             copyright: g.cfg.meta.copyright.clone(),
+            contact_sheet_enabled: g.contact_sheet_enabled,
+            contact_sheet_style: g.contact_sheet_style.clone(),
+            contact_sheet_title: g.contact_sheet_title.clone(),
+            contact_sheet_subtitle: g.contact_sheet_subtitle.clone(),
+            contact_sheet_accent: g.contact_sheet_accent.clone(),
+            contact_sheet_logo_path: g.contact_sheet_logo_path.clone(),
+            contact_sheet_bg_path: g.contact_sheet_bg_path.clone(),
+            contact_sheet_footer: g.contact_sheet_footer.clone(),
         };
         drop(g);
         s.save();
@@ -945,6 +1055,14 @@ impl AppState {
             ir_scratch: g.cfg.ir_scratch.label().to_ascii_lowercase(),
             auto_lightexp: g.cfg.auto_lightexp,
             manual_first_frame: g.cfg.manual_first_frame,
+            contact_sheet_enabled: g.contact_sheet_enabled,
+            contact_sheet_style: g.contact_sheet_style.clone(),
+            contact_sheet_title: g.contact_sheet_title.clone(),
+            contact_sheet_subtitle: g.contact_sheet_subtitle.clone(),
+            contact_sheet_accent: g.contact_sheet_accent.clone(),
+            contact_sheet_logo_path: g.contact_sheet_logo_path.clone(),
+            contact_sheet_bg_path: g.contact_sheet_bg_path.clone(),
+            contact_sheet_footer: g.contact_sheet_footer.clone(),
         };
 
         // IMPORTANT: Never lock `g.shared` (sh.0) here!
@@ -1793,12 +1911,111 @@ impl AppState {
                                     g.roll_stage = RollStageDto::Complete;
                                     let done_date = sp500_core::export::local_date();
                                     let goal_dir = cfg.effective_out_dir(&done_date);
+                                    let mut contact_sheet_path: Option<String> = None;
+                                    if g.contact_sheet_enabled && saved > 0 {
+                                        let cs_cfg = g.contact_sheet_config();
+                                        let mut cs_slots: Vec<&FrameSlotData> = g
+                                            .frames
+                                            .iter()
+                                            .filter(|s| s.state != FrameState::Passed && (s.fine_img.is_some() || s.img.is_some()))
+                                            .collect();
+                                        cs_slots.sort_by_key(|s| s.frame);
+                                        let mut cs_frames = Vec::with_capacity(cs_slots.len());
+                                        for s in cs_slots {
+                                            if let Some((fw, fh, ref rgb8)) = s.fine_img {
+                                                cs_frames.push(sp500_core::contact_sheet::ContactFrame {
+                                                    frame: s.frame,
+                                                    w: fw,
+                                                    h: fh,
+                                                    rgb8: rgb8.clone(),
+                                                    current_orientation: Some(s.frontier.orientation),
+                                                });
+                                            } else if let Some(ref raw) = s.img {
+                                                let active = raw.crop_135_prescan_active();
+                                                let mut fp = s.frontier;
+                                                fp.orientation = match cfg.mask {
+                                                    sp500_core::payload::ScanMask::Full135 => sp500_core::render::Orientation::Rot90Cw,
+                                                    sp500_core::payload::ScanMask::Half135 => sp500_core::render::Orientation::Rot0,
+                                                };
+                                                let rend = sp500_core::export::renderer_for_with_base(cfg.film, s.adjust, fp, g.roll_base);
+                                                let px16 = sp500_core::render::Renderer::render(&rend, &active);
+                                                let (ow, oh) = fp.orientation.output_dims(active.w, active.h);
+                                                cs_frames.push(sp500_core::contact_sheet::ContactFrame {
+                                                    frame: s.frame,
+                                                    w: ow,
+                                                    h: oh,
+                                                    rgb8: sp500_core::export::to8(&px16),
+                                                    current_orientation: Some(fp.orientation),
+                                                });
+                                            }
+                                        }
+                                        let film_type_lbl = match cfg.film {
+                                            FilmType::ColorNeg => "C-41",
+                                            FilmType::ColorPos => "E-6",
+                                            FilmType::BwNeg => "B&W",
+                                        };
+                                        let cs_meta = sp500_core::contact_sheet::ContactSheetMeta {
+                                            order_id: scanflow::format_order_id(cfg.meta.roll_id),
+                                            roll_name: cfg.resolved_folder_name(&done_date),
+                                            request_user: cfg.meta.request_user.clone(),
+                                            date: done_date.clone(),
+                                            camera: cfg.meta.camera.clone(),
+                                            lens: cfg.meta.lens.clone(),
+                                            film_stock: cfg.meta.film_stock.clone(),
+                                            film_type: film_type_lbl.into(),
+                                            author: cfg.meta.author.clone(),
+                                            copyright: cfg.meta.copyright.clone(),
+                                        };
+                                        let dt = sp500_core::export::local_exif_datetime();
+                                        let exif = sp500_core::exif::ExifInfo::for_scan(
+                                            sp500_core::contact_sheet::SHEET_W as u32,
+                                            sp500_core::contact_sheet::SHEET_H as u32,
+                                            &cfg.meta.camera,
+                                            &cfg.meta.lens,
+                                            &cfg.meta.film_stock,
+                                            film_type_lbl,
+                                            &cs_meta.roll_name,
+                                            0,
+                                            "Frontier SP500 Contact Sheet",
+                                            dt,
+                                        )
+                                        .with_author(&cfg.meta.author, &cfg.meta.copyright);
+                                        match sp500_core::contact_sheet::write_contact_sheets(
+                                            &goal_dir,
+                                            &cfg.roll,
+                                            &cs_frames,
+                                            cfg.mask,
+                                            &cs_cfg,
+                                            &cs_meta,
+                                            Some(&exif),
+                                        ) {
+                                            Ok(paths) => {
+                                                for p in paths {
+                                                    let path_str = p.display().to_string();
+                                                    if contact_sheet_path.is_none() {
+                                                        contact_sheet_path = Some(path_str.clone());
+                                                    }
+                                                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                                                    g.saved_files.push(SavedFileDto {
+                                                        frame: 0,
+                                                        path: path_str,
+                                                        name,
+                                                        kind: "contact_sheet".into(),
+                                                    });
+                                                }
+                                            }
+                                            Err(err) => {
+                                                log.warn(&format!("Contact sheet generation failed: {err}"));
+                                            }
+                                        }
+                                    }
                                     let summary = RollCompleteDto {
                                         roll: cfg.resolved_folder_name(&done_date),
                                         saved,
                                         out_dir: goal_dir.display().to_string(),
                                         file_count: g.saved_files.len(),
                                         ejected: cfg.eject_at_end,
+                                        contact_sheet_path: contact_sheet_path.clone(),
                                     };
                                     g.last_roll_summary = Some(summary.clone());
                                     roll_complete_ev = Some(summary);
@@ -1811,8 +2028,9 @@ impl AppState {
                                     g.cfg.roll = next_id_str.clone();
                                     g.cfg.meta.folder_override = None;
                                     let ej_note = if cfg.eject_at_end { " · Film ejected" } else { " · Auto-eject off" };
+                                    let cs_note = if contact_sheet_path.is_some() { " · Contact sheet saved" } else { "" };
                                     g.status = format!(
-                                        "Roll complete — {saved} frame(s) written to {}{ej_note} (next order #{next_id_str} ready)",
+                                        "Roll complete — {saved} frame(s) written to {}{cs_note}{ej_note} (next order #{next_id_str} ready)",
                                         goal_dir.display()
                                     );
                                     g.status_kind = StatusKind::Ok;
@@ -2760,6 +2978,7 @@ mod tests {
                 out_dir: "/tmp/out".into(),
                 file_count: 12,
                 ejected: true,
+                contact_sheet_path: None,
             });
         }
         let s2 = state.snapshot();
@@ -2807,6 +3026,14 @@ mod tests {
             folder_template: Some("{ID}_{RequestUser}_{FilmType}_{Date}".into()),
             author: "S. Chen".into(),
             copyright: "© 2026 S. Chen".into(),
+            contact_sheet_enabled: false,
+            contact_sheet_style: "dark".into(),
+            contact_sheet_title: "TOKYO FILM LAB".into(),
+            contact_sheet_subtitle: "CUSTOM INDEX".into(),
+            contact_sheet_accent: "#E11D48".into(),
+            contact_sheet_logo_path: "C:\\Lab\\logo.png".into(),
+            contact_sheet_bg_path: "C:\\Lab\\sheet_bg.png".into(),
+            contact_sheet_footer: "Thank you for shooting film".into(),
         };
         s.save_to(&p).expect("save_to");
         let loaded = PersistentSettings::load_from(&p);
@@ -2817,6 +3044,13 @@ mod tests {
         assert_eq!(loaded.folder_template.as_deref(), Some("{ID}_{RequestUser}_{FilmType}_{Date}"));
         assert_eq!(loaded.author, "S. Chen");
         assert_eq!(loaded.copyright, "© 2026 S. Chen");
+        assert!(!loaded.contact_sheet_enabled);
+        assert_eq!(loaded.contact_sheet_style, "dark");
+        assert_eq!(loaded.contact_sheet_title, "TOKYO FILM LAB");
+        assert_eq!(loaded.contact_sheet_accent, "#E11D48");
+        assert_eq!(loaded.contact_sheet_logo_path, "C:\\Lab\\logo.png");
+        assert_eq!(loaded.contact_sheet_bg_path, "C:\\Lab\\sheet_bg.png");
+        assert_eq!(loaded.contact_sheet_footer, "Thank you for shooting film");
         assert_eq!(scanflow::next_order_id_wrapped(loaded.order_id.unwrap()), 0);
         assert_eq!(scanflow::format_order_id(0), "0000");
         let _ = std::fs::remove_file(&p);

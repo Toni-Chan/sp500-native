@@ -1404,28 +1404,119 @@
     </p>
   </dialog>
 
-  <!-- Native Dialog: Persistent Author / Photographer EXIF Info -->
-  <dialog id="author-dialog" class="modal-dialog modal-dialog-sm" closedby="any">
+  <!-- Native Dialog: Persistent User & Lab Settings (EXIF Author + Contact Sheet Template) -->
+  <dialog id="author-dialog" class="modal-dialog modal-dialog-settings" closedby="any">
     <div class="modal-head">
-      <h3 data-i18n="dlg.author_title">Author &amp; Photographer Info</h3>
+      <h3 data-i18n="dlg.author_title">User &amp; Lab Settings</h3>
       <button type="button" id="btn-close-author" class="icon-btn" aria-label="Close">×</button>
     </div>
-    <div class="modal-body">
+    <div class="modal-body modal-body-scroll">
+      <div class="settings-section-title" data-i18n="dlg.sec_exif">Author &amp; EXIF Metadata</div>
       <p class="modal-copy" data-i18n="dlg.author_desc">
         Saved permanently across restarts and embedded into EXIF Artist (0x013B) and Copyright (0x8298) of every exported JPEG and TIFF.
       </p>
-      <div class="field">
-        <label for="inp-author-name" data-i18n="dlg.author_name">Author / Photographer (EXIF Artist)</label>
-        <input type="text" id="inp-author-name" data-i18n-placeholder="dlg.author_name_ph" placeholder="e.g. Jane Doe" spellcheck="false" />
+      <div class="field-row">
+        <div class="field">
+          <label for="inp-author-name" data-i18n="dlg.author_name">Author / Photographer (EXIF Artist)</label>
+          <input type="text" id="inp-author-name" data-i18n-placeholder="dlg.author_name_ph" placeholder="e.g. Jane Doe" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="inp-author-copyright" data-i18n="dlg.author_copyright">Copyright Notice (Optional)</label>
+          <input type="text" id="inp-author-copyright" data-i18n-placeholder="dlg.author_copyright_ph" placeholder="e.g. Copyright 2026 Jane Doe" spellcheck="false" />
+        </div>
       </div>
-      <div class="field">
-        <label for="inp-author-copyright" data-i18n="dlg.author_copyright">Copyright Notice (Optional)</label>
-        <input type="text" id="inp-author-copyright" data-i18n-placeholder="dlg.author_copyright_ph" placeholder="e.g. Copyright 2026 Jane Doe" spellcheck="false" />
+
+      <div class="settings-divider"></div>
+
+      <div class="settings-section-title" data-i18n="dlg.sec_cs">Contact Sheet (2:3 Vertical Index Print)</div>
+      <label class="toggle-row" style="margin-bottom:4px;">
+        <span>
+          <strong data-i18n="dlg.cs_enabled">Generate contact sheet on roll complete</strong>
+          <small data-i18n="dlg.cs_enabled_sub">2:3 vertical sheet (1800×2700), 6 horizontal frames per row — up to 42 full-frame or 84 half-frame per page.</small>
+        </span>
+        <input type="checkbox" id="chk-cs-enabled" class="switch" checked />
+      </label>
+
+      <div id="cs-settings-fields" class="cs-settings-fields">
+        <div class="cs-settings-layout">
+          <div class="cs-settings-form">
+            <div class="field-row">
+              <div class="field">
+                <label for="sel-cs-style" data-i18n="dlg.cs_style">Template Style</label>
+                <select id="sel-cs-style">
+                  <option value="fuji" data-i18n="dlg.cs_style_fuji">Fuji Frontier (Default)</option>
+                  <option value="dark" data-i18n="dlg.cs_style_dark">Darkroom Proof (Black)</option>
+                  <option value="minimal" data-i18n="dlg.cs_style_minimal">Minimal White</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="inp-cs-accent" data-i18n="dlg.cs_accent">Accent Color</label>
+                <div class="cs-color-row">
+                  <input type="color" id="inp-cs-accent-color" value="#00915a" />
+                  <input type="text" id="inp-cs-accent" class="mono" value="#00915A" maxlength="7" spellcheck="false" />
+                </div>
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="inp-cs-title" data-i18n="dlg.cs_title">Lab / Brand Title</label>
+                <input type="text" id="inp-cs-title" placeholder="FUJIFILM (default)" spellcheck="false" />
+              </div>
+              <div class="field">
+                <label for="inp-cs-subtitle" data-i18n="dlg.cs_subtitle">Subtitle</label>
+                <input type="text" id="inp-cs-subtitle" value="FRONTIER SP500 - INDEX PRINT" spellcheck="false" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="inp-cs-footer" data-i18n="dlg.cs_footer">Footer Note (Optional)</label>
+              <input type="text" id="inp-cs-footer" placeholder="Defaults to Copyright / Photographer" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="inp-cs-logo" data-i18n="dlg.cs_logo">Custom Header Logo (PNG/JPG, Optional)</label>
+              <div class="input-with-btn">
+                <input type="text" id="inp-cs-logo" class="mono" placeholder="Built-in Fuji Frontier emblem" spellcheck="false" />
+                <button type="button" id="btn-cs-logo-browse" class="btn btn-subtle btn-sm" data-i18n="btn.browse">Browse</button>
+                <button type="button" id="btn-cs-logo-clear" class="btn btn-subtle btn-sm" title="Use default logo">×</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="inp-cs-bg" data-i18n="dlg.cs_bg">Custom 2:3 Background Template (PNG/JPG, Optional)</label>
+              <div class="input-with-btn">
+                <input type="text" id="inp-cs-bg" class="mono" placeholder="None (uses built-in template)" spellcheck="false" />
+                <button type="button" id="btn-cs-bg-browse" class="btn btn-subtle btn-sm" data-i18n="btn.browse">Browse</button>
+                <button type="button" id="btn-cs-bg-clear" class="btn btn-subtle btn-sm" title="Clear custom template">×</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="cs-mini-wrap" aria-hidden="true">
+            <div id="cs-mini-preview" class="cs-mini-preview">
+              <div id="cs-mini-bar" class="cs-mini-bar"></div>
+              <div class="cs-mini-head">
+                <span id="cs-mini-badge" class="cs-mini-badge">F</span>
+                <div class="cs-mini-titles">
+                  <div id="cs-mini-title" class="cs-mini-title">FUJIFILM</div>
+                  <div id="cs-mini-sub" class="cs-mini-sub">FRONTIER SP500</div>
+                </div>
+              </div>
+              <div class="cs-mini-grid">
+                <span></span><span></span><span></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span><span></span><span></span>
+              </div>
+              <div id="cs-mini-foot" class="cs-mini-foot">2:3 • 6×7 (42) / 6×14 (84)</div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
     <div class="modal-actions">
       <button type="button" id="btn-author-cancel" class="btn btn-subtle" data-i18n="dlg.exit_cancel">Cancel</button>
-      <button type="button" id="btn-author-save" class="btn btn-primary" data-i18n="dlg.author_save">Save Author Info</button>
+      <button type="button" id="btn-author-save" class="btn btn-primary" data-i18n="dlg.author_save">Save Settings</button>
     </div>
   </dialog>
 
