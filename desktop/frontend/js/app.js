@@ -88,9 +88,13 @@ const ui = {
   lblFilenamePreview: $("lbl-filename-preview"),
   selCarrier: $("sel-carrier"),
   selOutputDef: $("sel-output-def"),
+  lblOutputDefHint: $("lbl-output-def-hint"),
+  sidebarNativeModeRow: $("sidebar-native-mode-row"),
   selResolution: $("sel-resolution"),
   chkFullGate: $("chk-full-gate"),
+  lblFullGateSub: $("lbl-full-gate-sub"),
   chkSetupFullGate: $("chk-setup-full-gate"),
+  lblSetupFullGateSub: $("lbl-setup-full-gate-sub"),
   chkAutoExp: $("chk-auto-exp"),
   chkManualAlign: $("chk-manual-align"),
   chkSetupAutoExp: $("chk-setup-auto-exp"),
@@ -187,6 +191,8 @@ const ui = {
   btnMockCarrierReinstall: $("btn-mock-carrier-reinstall"),
   setupMaskActivePill: $("setup-mask-active-pill"),
   setupMaskNote: $("setup-mask-note"),
+  lblMaskFullDims: $("lbl-mask-full-dims"),
+  lblMaskHalfDims: $("lbl-mask-half-dims"),
   btnApplyMask: $("btn-apply-mask"),
   btnSidebarApplyMask: $("btn-sidebar-apply-mask"),
   lblMaskHint: $("lbl-mask-hint"),
@@ -463,6 +469,19 @@ function resolutionLabel(res) {
     Mode3: "Mode 3 — Maximum",
   };
   return map[res] || res;
+}
+
+function nativeSensorDims(res, isHalf, fullGate) {
+  if (isHalf) {
+    if (fullGate) {
+      return res === "Mode0" ? "1775×1287 · Mode 0" : res === "Mode2" ? "3550×2574 · Mode 2" : "1775×1288 · Mode 1";
+    }
+    return res === "Mode0" ? "1703×1223 · Mode 0" : res === "Mode2" ? "3406×2446 · Mode 2" : "1703×1224 · Mode 1";
+  }
+  if (fullGate) {
+    return res === "Mode0" ? "2735×1823 · Mode 0" : res === "Mode2" ? "5470×3646 · Mode 2" : "2736×1823 · Mode 1";
+  }
+  return res === "Mode0" ? "2599×1751 · Mode 0" : res === "Mode2" ? "5198×3502 · Mode 2" : "2600×1751 · Mode 1";
 }
 
 function outputDefLabel(def, res, isHalf, fullGate) {
@@ -869,6 +888,11 @@ function readConfigFromDom() {
   const parsedOrderId = ui.inpOrderId
     ? parseOrderIdInput(ui.inpOrderId.value, cur.roll_id ?? 1)
     : (cur.roll_id ?? 1);
+  const nextOutputDef = ui.selOutputDef ? ui.selOutputDef.value : (cur.output_def || "16base");
+  const nextResolution =
+    nextOutputDef === "native" && cur.output_def === "native"
+      ? ui.selResolution.value
+      : (cur.resolution || ui.selResolution.value);
   return {
     ...cur,
     backend: document.querySelector('[data-backend][aria-checked="true"]')?.dataset.backend || cur.backend,
@@ -883,8 +907,8 @@ function readConfigFromDom() {
     carrier: ui.selCarrier.value,
     mask: document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || cur.mask || "135f",
     film: document.querySelector('[data-film][aria-checked="true"]')?.dataset.film || cur.film,
-    output_def: ui.selOutputDef ? ui.selOutputDef.value : (cur.output_def || "16base"),
-    resolution: ui.selResolution.value,
+    output_def: nextOutputDef,
+    resolution: nextResolution,
     full_gate: ui.chkFullGate ? ui.chkFullGate.checked : Boolean(cur.full_gate),
     format: document.querySelector('[data-format][aria-checked="true"]')?.dataset.format || cur.format,
     prescan_kind: ui.selPrescanKind.value,
@@ -1978,13 +2002,13 @@ function updateRollSetupStage(snap) {
   const selDef = cfg.output_def || "16base";
   const nativeRes = cfg.resolution || "Mode1";
   const fullGate = Boolean(cfg.full_gate);
-  const nativeDimsText = isHalf
-    ? (fullGate
-      ? (nativeRes === "Mode0" ? "1775×1287 · Mode 0" : nativeRes === "Mode2" ? "3550×2574 · Mode 2" : "1775×1288 · Mode 1")
-      : (nativeRes === "Mode0" ? "1703×1223 · Mode 0" : nativeRes === "Mode2" ? "3406×2446 · Mode 2" : "1703×1224 · Mode 1"))
-    : (fullGate
-      ? (nativeRes === "Mode0" ? "2735×1823 · Mode 0" : nativeRes === "Mode2" ? "5470×3646 · Mode 2" : "2736×1823 · Mode 1")
-      : (nativeRes === "Mode0" ? "2599×1751 · Mode 0" : nativeRes === "Mode2" ? "5198×3502 · Mode 2" : "2600×1751 · Mode 1"));
+  const nativeDimsText = nativeSensorDims(nativeRes, isHalf, fullGate);
+  if (ui.lblMaskFullDims) {
+    ui.lblMaskFullDims.textContent = `Prescan 241×384 · Fine ${fullGate ? "5470×3646 (Full Gate)" : "5198×3502"}`;
+  }
+  if (ui.lblMaskHalfDims) {
+    ui.lblMaskHalfDims.textContent = `Prescan 241×212 · Fine ${fullGate ? "3550×2574 (Full Gate)" : "3406×2446"}`;
+  }
   if (ui.lblDef1Base) ui.lblDef1Base.textContent = isHalf ? "600 px · Mode 0 AA" : "600×400 · Mode 0 AA";
   if (ui.lblDef4Base) ui.lblDef4Base.textContent = isHalf ? "1840 px · Mode 1" : "1840×1232 · Mode 1 AA";
   if (ui.lblDef16Base) ui.lblDef16Base.textContent = isHalf ? "3360 px · Mode 2 AA" : "3360×2240 · Mode 2 AA";
@@ -1998,6 +2022,9 @@ function updateRollSetupStage(snap) {
   if (ui.chkSetupFullGate) {
     ui.chkSetupFullGate.checked = fullGate;
     ui.chkSetupFullGate.disabled = locked;
+  }
+  if (ui.lblSetupFullGateSub) {
+    ui.lblSetupFullGateSub.textContent = t(isHalf ? "lbl.full_gate_sub_half" : "lbl.full_gate_sub");
   }
 
   // Sync setup output definition, native scan mode & film tiles + inputs
@@ -2574,35 +2601,70 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
     ui.btnSidebarApplyMask.disabled =
       !snap || !snap.initialized || busy || lockedJob || snap.carrier_link_error || Boolean(snap.film_seen);
   }
+  const isHalfSide = selMask === "135h";
+  const fgSide = Boolean(cfg.full_gate);
   if (ui.lblMaskHint) {
     const active = appState.snap?.active_mask === "135h" ? "135 Half" : "135 Full";
-    const fg = Boolean(cfg.full_gate);
-    ui.lblMaskHint.textContent = selMask === "135h"
-      ? `Scanner: ${active} · 241×212 pre · ${fg ? "1775×1288 / 3550×2574 (Full Gate)" : "1703×1224 / 3406×2446"}`
-      : `Scanner: ${active} · 241×384 pre · ${fg ? "1823×2736 / 3646×5470 (Full Gate)" : "1751×2600 / 3502×5198"}`;
+    ui.lblMaskHint.textContent = isHalfSide
+      ? `Scanner: ${active} · 241×212 pre · ${fgSide ? "1775×1288 / 3550×2574 (Full Gate)" : "1703×1224 / 3406×2446"}`
+      : `Scanner: ${active} · 241×384 pre · ${fgSide ? "2736×1823 / 5470×3646 (Full Gate)" : "2600×1751 / 5198×3502"}`;
   }
   const sideDef = cfg.output_def || "16base";
+  const sideNativeRes = cfg.resolution || "Mode1";
   if (ui.selOutputDef) {
+    const optLabels = {
+      "1base": isHalfSide ? "1-Base — 600 px (Mode 0 AA)" : "1-Base — 600×400 (Mode 0 AA)",
+      "4base": isHalfSide ? "4-Base — 1840 px (Mode 1)" : "4-Base — 1840×1232 (Mode 1 AA)",
+      "16base": isHalfSide ? "16-Base — 3360 px (Mode 2 AA)" : "16-Base — 3360×2240 (Mode 2 AA)",
+      "10x15": isHalfSide ? "10×15\" — Native (Mode 2)" : "10×15\" — 4500×3000 (Mode 2 AA)",
+      "12x18": isHalfSide
+        ? "Max 12×18\" — Native (Mode 2)"
+        : (fgSide ? "Max 12×18\" — 5400×3600 (Full Gate AA)" : "Max 12×18\" — 5400×3600 (Mode 2 +3.9%)"),
+      "native": `Native 1:1 — ${nativeSensorDims(sideNativeRes, isHalfSide, fgSide)}`,
+    };
+    Array.from(ui.selOutputDef.options || []).forEach((opt) => {
+      if (optLabels[opt.value]) opt.textContent = optLabels[opt.value];
+    });
     ui.selOutputDef.value = sideDef;
     ui.selOutputDef.disabled = lockedJob;
   }
-  ui.selResolution.value = sideDef === "native" ? cfg.resolution : (cfg.effective_resolution || cfg.resolution);
+  if (ui.lblOutputDefHint) {
+    const effRes = sideDef === "native" ? sideNativeRes : (cfg.effective_resolution || sideNativeRes);
+    const modeShort = effRes === "Mode0" ? "Mode 0" : effRes === "Mode2" ? "Mode 2" : "Mode 1";
+    const shots = effRes === "Mode0" ? "1-shot" : effRes === "Mode2" ? "4-shot" : "2-shot";
+    const capDims = nativeSensorDims(effRes, isHalfSide, fgSide).split(" · ")[0];
+    const gateTag = fgSide ? " Full Gate" : "";
+    const targetText =
+      sideDef === "1base" ? (isHalfSide ? "600 px AA" : "600×400 AA")
+        : sideDef === "4base" ? (isHalfSide ? "1840 px" : "1840×1232 AA")
+          : sideDef === "16base" ? (isHalfSide ? "3360 px AA" : "3360×2240 AA")
+            : sideDef === "10x15" ? (isHalfSide ? "native 135H" : "4500×3000 AA")
+              : sideDef === "12x18" ? (isHalfSide ? "native 135H" : (fgSide ? "5400×3600 AA" : "5400×3600 (+3.9%)"))
+                : "1:1 raw";
+    ui.lblOutputDefHint.textContent = `Sensor: ${modeShort} (${shots}, ${capDims}${gateTag}) → ${targetText}`;
+  }
+  if (ui.sidebarNativeModeRow) {
+    ui.sidebarNativeModeRow.classList.toggle("hidden", sideDef !== "native");
+  }
+  ui.selResolution.value = sideNativeRes;
   ui.selResolution.disabled = lockedJob || sideDef !== "native";
   if (ui.selResolution.options?.length >= 3) {
-    const fg = Boolean(cfg.full_gate);
-    if (selMask === "135h") {
-      ui.selResolution.options[0].textContent = fg ? "Mode 0 — Base (~1775×1287, 1-shot)" : "Mode 0 — Base (~1703×1223, 1-shot)";
-      ui.selResolution.options[1].textContent = fg ? "Mode 1 — Standard (~1775×1288, 2-shot)" : "Mode 1 — Standard (~1703×1224, 2-shot)";
-      ui.selResolution.options[2].textContent = fg ? "Mode 2 — High (~3550×2574, 4-shot)" : "Mode 2 — High (~3406×2446, 4-shot)";
+    if (isHalfSide) {
+      ui.selResolution.options[0].textContent = fgSide ? "Mode 0 — Base (~1775×1287, 1-shot)" : "Mode 0 — Base (~1703×1223, 1-shot)";
+      ui.selResolution.options[1].textContent = fgSide ? "Mode 1 — Standard (~1775×1288, 2-shot)" : "Mode 1 — Standard (~1703×1224, 2-shot)";
+      ui.selResolution.options[2].textContent = fgSide ? "Mode 2 — High (~3550×2574, 4-shot)" : "Mode 2 — High (~3406×2446, 4-shot)";
     } else {
-      ui.selResolution.options[0].textContent = fg ? "Mode 0 — Base (~1823×2735, 1-shot)" : "Mode 0 — Base (~1751×2599, 1-shot)";
-      ui.selResolution.options[1].textContent = fg ? "Mode 1 — Standard (~1823×2736, 2-shot)" : "Mode 1 — Standard (~1751×2600, 2-shot)";
-      ui.selResolution.options[2].textContent = fg ? "Mode 2 — High (~3646×5470, 4-shot)" : "Mode 2 — High (~3502×5198, 4-shot)";
+      ui.selResolution.options[0].textContent = fgSide ? "Mode 0 — Base (~2735×1823, 1-shot)" : "Mode 0 — Base (~2599×1751, 1-shot)";
+      ui.selResolution.options[1].textContent = fgSide ? "Mode 1 — Standard (~2736×1823, 2-shot)" : "Mode 1 — Standard (~2600×1751, 2-shot)";
+      ui.selResolution.options[2].textContent = fgSide ? "Mode 2 — High (~5470×3646, 4-shot)" : "Mode 2 — High (~5198×3502, 4-shot)";
     }
   }
   if (ui.chkFullGate) {
-    ui.chkFullGate.checked = Boolean(cfg.full_gate);
+    ui.chkFullGate.checked = fgSide;
     ui.chkFullGate.disabled = lockedJob;
+  }
+  if (ui.lblFullGateSub) {
+    ui.lblFullGateSub.textContent = t(isHalfSide ? "lbl.full_gate_sub_half" : "lbl.full_gate_sub");
   }
   document.querySelectorAll("[data-ir]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.ir === (cfg.ir_scratch || "normal")));
@@ -3138,7 +3200,12 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   });
-  if (ui.chkFullGate) ui.chkFullGate.addEventListener("change", () => pushConfigUpdate(true));
+  if (ui.chkFullGate) {
+    ui.chkFullGate.addEventListener("change", () => {
+      if (ui.chkSetupFullGate) ui.chkSetupFullGate.checked = ui.chkFullGate.checked;
+      pushConfigUpdate(true);
+    });
+  }
   if (ui.chkSetupFullGate) {
     ui.chkSetupFullGate.addEventListener("change", () => {
       if (ui.chkFullGate) ui.chkFullGate.checked = ui.chkSetupFullGate.checked;
