@@ -7,6 +7,9 @@ All notable changes to **SP500 Native** are documented in this file.
 Refines the Frontier SP500 darkroom workflow, per-frame framing safety, Hold grading behavior, first-frame alignment reliability, and lab production features.
 
 ### Fixes & Improvements
+- **macOS 11+ (Big Sur & Newer) Support for Apple Silicon (`arm64`) & Intel 64-bit (`x64`):**
+  - Lowered `MACOSX_DEPLOYMENT_TARGET` / `LSMinimumSystemVersion` from `13.0` to **`11.0`** (`tauri.conf.json` & `scripts/build-macos.sh`) and added dedicated release builds for both **Apple Silicon (`aarch64-apple-darwin`)** and **Intel 64-bit (`x86_64-apple-darwin`)** Macs.
+  - Added automatic legacy WKWebView fallbacks for macOS 11 Big Sur & macOS 12 Monterey (Safari 14–16): Popover API toggle/light-dismiss fallback, `<dialog>` `showModal()`/`close()` backdrop fallback, and explicit `top/right/bottom/left` + fixed preview dimensions alongside `aspect-ratio`.
 - **Non-Interrupting Per-Frame Positioning (`Z` / `X` / `C` / `V` & Inspector `Frame Pos`):**
   - Per-frame framing shifts now update the **1-Up Loupe, 6-Up Light Table, and Filmstrip preview immediately at 60 fps** (graded first in sensor coordinates so AE/AWB never flicker, shifted along the film-advance axis at `9.60 px/mm` matching `ScanMain 0x458529`, and rotated cleanly with the frame's orientation).
   - **Zero mid-roll scanner interruption:** Instead of sending `REPRESCAN_EXECUTION 0x310f` while the background worker is fine-scanning earlier confirmed frames, each frame's signed `0.01 mm` offset is stored on `FrameSlot` and applied directly on the scanner via **`FINESCAN_EXECUTION 0x3110 +0x10`** when that frame is actually fine-scanned.

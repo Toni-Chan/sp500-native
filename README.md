@@ -2,11 +2,11 @@
 
 **Clean-room native host driver & Frontier darkroom desktop application for the Fujifilm Frontier SP500 film scanner (USB 2.0 High-Speed, VID `04CB` / PID `6121`).**
 
-Scan 35mm film natively on **Windows 10/11 (x64)** over **WinUSB** and on **macOS 13+ (Apple Silicon & Intel)** over native **IOKit USB** — no Windows XP virtual machine, no legacy Fujifilm drivers, and no proprietary Fujifilm binaries required.
+Scan 35mm film natively on **Windows 10/11 (x64)** over **WinUSB** and on **macOS 11+ Big Sur and newer (Apple Silicon `arm64` & Intel 64-bit `x64`)** over native **IOKit USB** — no Windows XP virtual machine, no legacy Fujifilm drivers, and no proprietary Fujifilm binaries required.
 
 ---
 
-## Highlights (`v1.1.0`)
+## Highlights (`v1.2.0`)
 
 - **Native Cross-Platform USB SP500 Driver (`sp500-core`, `nusb`):** Direct WinUSB (Windows) and IOKit (macOS — zero driver installation needed) transport with cold-boot from Loader (`0x1077`), carrier power-on (`0x3493`/`0x3440`), Unit ID calibration upload (`0x3128`), optional cold-boot white calibration (`0x311a`), session resume after app restart, 135 Full & Half-Frame (`135H`) mask support, and clean sensor/lamp power-off on Exit (`0xb389` → `0x3103`).
 - **Complete SP500 Scan Workflow:**
@@ -21,7 +21,7 @@ Scan 35mm film natively on **Windows 10/11 (x64)** over **WinUSB** and on **macO
 
 ---
 
-## Quick Start (macOS 13+ — Apple Silicon & Intel)
+## Quick Start (macOS 11+ Big Sur & Newer — Apple Silicon & Intel x64)
 
 ### 1. Plug In the SP500 (No Driver Install Needed)
 Because the SP500 exposes a vendor-specific USB interface (`04CB:6121`, class `0xFF`), macOS does not require Zadig, kexts, or third-party USB drivers — `sp500-native` talks to the scanner directly via macOS **IOKit**:
@@ -30,8 +30,14 @@ Because the SP500 exposes a vendor-specific USB interface (`04CB:6121`, class `0
 3. On Apple Silicon Macs, if macOS displays **"Allow accessory to connect?"**, click **Allow** (or check *System Settings → Privacy & Security → Allow accessories to connect*).
 
 ### 2. Install & Run SP500 Native
-1. Download **`SP500-Native-v1.1.0-macos-universal.dmg`** (or build locally with `./scripts/build-macos.sh`) and drag **`SP500 Native.app`** into **Applications**.
-   > **First launch (unsigned/ad-hoc builds):** If macOS Gatekeeper warns about an unidentified developer, right-click `SP500 Native.app` → **Open** (or run `xattr -dr com.apple.quarantine "/Applications/SP500 Native.app"`).
+1. Download the `.dmg` matching your Mac from the Releases page:
+   - **Apple Silicon (M1 / M2 / M3 / M4):** **`SP500-Native-v1.2.0-macos-arm64.dmg`**
+   - **Intel 64-bit Mac (macOS 11.0 Big Sur and newer):** **`SP500-Native-v1.2.0-macos-x64.dmg`**
+   - *(Or build locally with `./scripts/build-macos.sh`)* and drag **`SP500 Native.app`** into **Applications**.
+   > **First launch (unsigned/ad-hoc builds):** Because open-source release builds are not notarized with a paid Apple Developer ID, clear the macOS quarantine attribute once in Terminal before opening:
+   > ```bash
+   > xattr -dr com.apple.quarantine "/Applications/SP500 Native.app"
+   > ```
 2. Launch **SP500 Native**, click **Connect & Start SP500**, configure your roll, insert a film strip, and scan.
 3. Press **`⌘Q`** or click **Exit** when done to cleanly power off the SP500 sensor and LED lamp before closing.
 
@@ -45,7 +51,7 @@ Because the SP500 exposes a vendor-specific USB interface (`04CB:6121`, class `0
 
 ### 1. Run the Windows Setup Wizard (Automatic USB Driver Setup)
 No manual Zadig or Device Manager steps are required:
-1. Download and run **`SP500 Native_1.1.0_x64-setup.exe`** from the Releases page (accept the single Windows Administrator prompt).
+1. Download and run **`SP500-Native-v1.2.0-win64-setup.exe`** from the Releases page (accept the single Windows Administrator prompt).
 2. The Setup Wizard installs **SP500 Native** **and automatically pre-installs Microsoft's inbox WinUSB driver** for the Fujifilm Frontier SP500 (`USB\VID_04CB&PID_6121`) — this works whether the scanner is already plugged in or connected later.
 3. Connect your **Fujifilm Frontier SP500** directly to a USB 2.0/3.x port (avoid unpowered hubs) and power it on with **no film** inside the carrier.
 4. Launch **SP500 Native**, click **Connect & Start SP500**, configure your roll, insert a film strip, and scan.
@@ -93,7 +99,7 @@ No manual Zadig or Device Manager steps are required:
 
 Requires Rust (stable) — no Node.js or frontend bundler needed.
 
-### macOS (Apple Silicon & Intel, macOS 13+)
+### macOS (Apple Silicon & Intel x64, macOS 11+ Big Sur and newer)
 
 ```bash
 # Run core unit + protocol + controller tests
@@ -111,8 +117,8 @@ cd ../..
 
 Outputs in `dist/`:
 - App bundle: `dist/SP500 Native.app` (ad-hoc signed; pass `--sign-identity "..."` for Developer ID signing)
-- Disk image: `dist/SP500-Native-v1.1.0-macos-<arch>.dmg`
-- Portable archive: `dist/SP500-Native-v1.1.0-macos-<arch>.tar.gz` (includes `sp500-probe` CLI)
+- Disk image: `dist/SP500-Native-v1.2.0-macos-<arch>.dmg`
+- Portable archive: `dist/SP500-Native-v1.2.0-macos-<arch>.tar.gz` (includes `sp500-probe` CLI)
 
 ### Windows 10/11 (x64)
 
@@ -137,7 +143,7 @@ cargo tauri build
 ```
 
 Release outputs:
-- Windows Setup Wizard (recommended): `desktop\src-tauri\target\release\bundle\nsis\SP500 Native_1.1.0_x64-setup.exe`
+- Windows Setup Wizard (recommended): `desktop\src-tauri\target\release\bundle\nsis\SP500 Native_1.2.0_x64-setup.exe`
 - Desktop binary: `desktop\src-tauri\target\release\sp500-desktop.exe` (+ `WebView2Loader.dll` + `driver\`)
 - CLI tool: `target\release\sp500-probe.exe`
 

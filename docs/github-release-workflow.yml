@@ -47,7 +47,7 @@ jobs:
       - name: Assemble Windows x64 Portable ZIP & SHA256SUMS
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v1.1.0" }
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v1.2.0" }
           $stage = "dist/SP500-Native-$tag-win64-portable"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           New-Item -ItemType Directory -Force -Path "$stage/driver" | Out-Null

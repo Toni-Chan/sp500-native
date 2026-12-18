@@ -2864,7 +2864,92 @@ function bindBipolarSliders() {
   });
 }
 
+function installLegacyWebKitFallbacks() {
+  // 1. Popover API fallback for macOS 11 Big Sur / macOS 12 Monterey (Safari < 17)
+  if (!("popover" in HTMLElement.prototype)) {
+    document.body.classList.add("no-native-popover");
+    const popovers = Array.from(document.querySelectorAll("[popover]"));
+    const closeAllPopovers = (exceptEl = null) => {
+      for (const p of popovers) {
+        if (p !== exceptEl) p.classList.remove("is-open-fallback");
+      }
+    };
+    for (const p of popovers) {
+      p.hidePopover = () => p.classList.remove("is-open-fallback");
+      p.showPopover = () => {
+        closeAllPopovers(p);
+        p.classList.add("is-open-fallback");
+      };
+    }
+    document.querySelectorAll("[popovertarget]").forEach((btn) => {
+      const targetId = btn.getAttribute("popovertarget");
+      const target = targetId ? document.getElementById(targetId) : null;
+      if (!target) return;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const willOpen = !target.classList.contains("is-open-fallback");
+        closeAllPopovers();
+        if (willOpen) {
+          target.classList.add("is-open-fallback");
+          positionPopover(target, btn);
+        }
+      });
+    });
+    document.addEventListener("click", (e) => {
+      if (e.target.closest("[popover]") || e.target.closest("[popovertarget]")) return;
+      closeAllPopovers();
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeAllPopovers();
+    });
+  }
+
+  // 2. HTML <dialog> showModal() fallback for macOS 11 Big Sur (Safari < 15.4)
+  if (typeof HTMLDialogElement === "undefined" || !("showModal" in HTMLDialogElement.prototype)) {
+    document.body.classList.add("no-native-dialog");
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-fallback-backdrop hidden";
+    document.body.appendChild(backdrop);
+
+    const dialogs = Array.from(document.querySelectorAll("dialog"));
+    const syncBackdrop = () => {
+      const anyOpen = dialogs.some((d) => d.classList.contains("is-open-fallback"));
+      backdrop.classList.toggle("hidden", !anyOpen);
+    };
+    const closeAllDialogs = () => {
+      for (const d of dialogs) d.close();
+    };
+    for (const dlg of dialogs) {
+      Object.defineProperty(dlg, "open", {
+        configurable: true,
+        get() {
+          return dlg.classList.contains("is-open-fallback");
+        },
+      });
+      dlg.showModal = () => {
+        dlg.classList.add("is-open-fallback");
+        dlg.setAttribute("open", "");
+        syncBackdrop();
+      };
+      dlg.close = () => {
+        dlg.classList.remove("is-open-fallback");
+        dlg.removeAttribute("open");
+        syncBackdrop();
+      };
+    }
+    backdrop.addEventListener("click", closeAllDialogs);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && dialogs.some((d) => d.open)) {
+        e.preventDefault();
+        closeAllDialogs();
+      }
+    });
+  }
+}
+
 function bindEvents() {
+  installLegacyWebKitFallbacks();
+
   // Position native popovers cleanly under their buttons
   ui.safetyPopover.addEventListener("toggle", (e) => {
     if (e.newState === "open") positionPopover(ui.safetyPopover, ui.btnSafety);

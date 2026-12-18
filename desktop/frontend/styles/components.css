@@ -949,7 +949,10 @@ input[type="range"] {
 }
 .insert-beacon-ring {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   border-radius: 50%;
   border: 2px solid var(--accent-emerald);
   opacity: 0.55;
@@ -1381,7 +1384,10 @@ input[type="range"] {
 .bipolar-track::before {
   content: "";
   position: absolute;
-  inset: 5px 2px;
+  top: 5px;
+  right: 2px;
+  bottom: 5px;
+  left: 2px;
   border-radius: 99px;
   opacity: 0.42;
 }
@@ -1745,6 +1751,41 @@ input[type="range"] {
   flex-direction: column;
   gap: 10px;
 }
+/* Fallback for macOS 11-12 / Safari < 17 without native Popover API */
+body.no-native-popover .popover-panel {
+  display: none;
+  position: fixed;
+  z-index: 60;
+}
+body.no-native-popover .popover-panel.is-open-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+/* Fallback for macOS 11 / Safari < 15.4 without native <dialog> showModal() */
+.modal-fallback-backdrop {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 95;
+  background: rgba(6, 7, 10, 0.7);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+body.no-native-dialog .modal-dialog {
+  display: none;
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 100;
+  margin: 0;
+}
+body.no-native-dialog .modal-dialog.is-open-fallback {
+  display: block;
+}
 .popover-head {
   display: flex;
   align-items: center;
@@ -1825,6 +1866,7 @@ input[type="range"] {
 }
 .cs-mini-preview {
   width: 136px;
+  height: 204px;
   aspect-ratio: 2 / 3;
   background: #ffffff;
   color: #161a20;
@@ -2076,6 +2118,7 @@ kbd {
   position: relative;
   width: 100%;
   max-width: 480px;
+  min-height: 280px;
   aspect-ratio: 181 / 121;
   background: #090b0f;
   border: 1px solid var(--border-default);

@@ -18,7 +18,7 @@ TAURI_MANIFEST="$TAURI_DIR/Cargo.toml"
 
 PRODUCT_NAME="SP500 Native"
 BUNDLE_ID="io.sp500native.desktop"
-MIN_MACOS="13.0"
+MIN_MACOS="11.0"
 APP_BIN_NAME="sp500-desktop"
 CLI_BIN_NAME="sp500-probe"
 

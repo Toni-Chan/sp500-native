@@ -36,7 +36,7 @@ SP500_GUI_BACKEND=mock SP500_GUI_AUTOSCAN=1 cargo run
 # Run unit tests (binary RGBA + histogram renderer + bridge state)
 cargo test
 
-# Release build (Windows 10/11 x64 or macOS 13+)
+# Release build (Windows 10/11 x64 or macOS 11+ Big Sur and newer)
 cargo build --release
 ```
 
