@@ -1737,7 +1737,30 @@ impl<T: Transport> Scanner<T> {
     /// normal-prescan state, not in the fast-prescan state [CODE fw m0_4 maps 0x3110, m0_5 does not].
     /// Each completion's image is pulled before the next message is handled. Returns the completions in
     /// arrival order with their images, numbered 1..N by the caller.
+    /// 0.2.13: one whole-roll prescan request (0x310c normal or 0x3112 fast) [CODE fw m0_3/m0_4/m0_5].
+    /// Returns all `(completion_edb, image_block)` pairs after the roll completes.
     pub fn prescan_whole_roll(&mut self, cfg: &QuickScanConfig, fast: bool, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<Vec<(Edb, Block)>> {
+        let mut out = vec![];
+        self.prescan_whole_roll_streaming(cfg, fast, sh, emit, |_frame, ind, blk, _emit| {
+            out.push((ind, blk));
+        })?;
+        Ok(out)
+    }
+
+    /// Real-time streaming whole-roll prescan: invokes `on_frame` immediately after each frame's
+    /// completion indication (`0xb10e` / `0xb115`) and DTM block pull completes, so UI filmstrips
+    /// can stack previews live as the scanner advances through the roll.
+    pub fn prescan_whole_roll_streaming<F>(
+        &mut self,
+        cfg: &QuickScanConfig,
+        fast: bool,
+        sh: &Shared,
+        emit: &mut dyn FnMut(Event),
+        mut on_frame: F,
+    ) -> Result<u32>
+    where
+        F: FnMut(u32, Edb, Block, &mut dyn FnMut(Event)),
+    {
         let (req, len, ind, resp_, cancel) = if fast {
             (ec::FIRST_PRESCAN_EXECUTION, 0xd4, ec::IND_FIRST_PRESCAN_COMPLETION, 0x7112u16, ec::FIRST_PRESCAN_CANCEL)
         } else {
@@ -1777,7 +1800,7 @@ impl<T: Transport> Scanner<T> {
         }
         self.c.log.note(format!("{} {:#06x}: one request for the whole roll; the scanner advances the film itself and reports each frame", ec::name(req), req));
         self.c.send(ids::oid::GMB_MAIN, req, p)?;
-        let mut out: Vec<(Edb, Block)> = vec![];
+        let mut received: u32 = 0;
         let mut reply_seen = false;
         let mut end_seen = false;
         // generous per-frame wait: a frame takes seconds on hardware [ESTIMATE]; the whole roll must finish
@@ -1811,7 +1834,7 @@ impl<T: Transport> Scanner<T> {
         loop {
             if sh.0.lock().unwrap().cancel {
                 stop(self, "cancelled by the operator during the prescan".into());
-                return Ok(out);
+                return Ok(received);
             }
             // messages already queued first
             let e = if let Some(i) = self.c.inbox.iter().position(|e| e.ec == ind || e.ec == resp_ || e.ec == ec::IND_STATE) {
@@ -1821,9 +1844,9 @@ impl<T: Transport> Scanner<T> {
                     Ok(e) => e,
                     Err(Error::Timeout) => {
                         if std::time::Instant::now() > deadline {
-                            let why = format!("no prescan completion or reply for {} s ({} frame(s) received)", per_frame.as_secs(), out.len());
+                            let why = format!("no prescan completion or reply for {} s ({received} frame(s) received)", per_frame.as_secs());
                             if !reply_seen { stop(self, why.clone()); }
-                            if reply_seen && !out.is_empty() { break; }
+                            if reply_seen && received > 0 { break; }
                             return Err(Error::Refused(format!("whole-roll prescan incomplete: {why}")));
                         }
                         continue;
@@ -1834,14 +1857,14 @@ impl<T: Transport> Scanner<T> {
             if e.ec == ec::IND_STATE { self.note_calibration(&e, emit); continue; }
             if e.ec == resp_ {
                 let st = rd32(&e.payload, 4);
-                self.c.log.note(format!("{} reply {:#06x} status {st} after {} frame(s)", ec::name(req), e.ec, out.len()));
+                self.c.log.note(format!("{} reply {:#06x} status {st} after {received} frame(s)", ec::name(req), e.ec));
                 if st != 0 {
-                    if out.is_empty() {
+                    if received == 0 {
                         self.c.log.note(format!("{} refused with status {st}: no prescan was started (nothing to cancel)", ec::name(req)));
                         let why = self.diagnose_prescan_refusal(req);
                         return Err(Error::Refused(format!("{} {:#06x} refused with status {st}: {why}", ec::name(req), req)));
                     }
-                    emit(Event::Warn(format!("Prescan reply {:#06x} status {st} after {} frame(s)", e.ec, out.len())));
+                    emit(Event::Warn(format!("Prescan reply {:#06x} status {st} after {received} frame(s)", e.ec)));
                 }
                 reply_seen = true;
                 // the reply comes at the end of the film [CODE]; give a late last completion a moment
@@ -1852,15 +1875,16 @@ impl<T: Transport> Scanner<T> {
             if e.ec == ind {
                 let c = crate::prescan::Completion::decode(e.ec, &e.payload);
                 let end = c.as_ref().map_or(false, |c| c.is_film_end());
-                let n = out.len() as u32 + 1;
+                let n = received + 1;
                 emit(Event::Step(format!("Prescan frame {n} (forward, scanner-advanced){}", if end { ": film-end flag set" } else { "" })));
                 let blk = self.fetch_with_dims(&e, cfg, prescan_dims, 60_000)?;
-                out.push((e, blk));
+                received = n;
+                on_frame(n, e, blk, emit);
                 deadline = std::time::Instant::now() + per_frame;
                 if end { end_seen = true; }
                 if end_seen && reply_seen { break; }
                 // 135 Half-Frame 36-exp rolls yield 72-76 frames; SP500 firmware table holds 98 slots (1..=96 safe cap).
-                if out.len() >= 96 { stop(self, "96 frames received without an end-of-film indication".into()); break; }
+                if received >= 96 { stop(self, "96 frames received without an end-of-film indication".into()); break; }
                 continue;
             }
             self.c.log.note(format!("during the whole-roll prescan: {}", crate::status::describe_ec(e.ec, &e.payload)
@@ -1870,9 +1894,9 @@ impl<T: Transport> Scanner<T> {
         // unrelated messages go back to the inbox for the later steps
         while let Some(e) = self.others.pop_front() { self.c.inbox.push_back(e); }
         if !end_seen {
-            emit(Event::Warn(format!("Prescan ended ({} reply) without a completion carrying the film-end flag; {} frame(s) received", if reply_seen { "final" } else { "no" }, out.len())));
+            emit(Event::Warn(format!("Prescan ended ({} reply) without a completion carrying the film-end flag; {received} frame(s) received", if reply_seen { "final" } else { "no" })));
         }
-        Ok(out)
+        Ok(received)
     }
 
     /// Decode the scanner's calibration ("white adjustment") request level from a 0xb105 indication and
@@ -2320,25 +2344,14 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     }
     emit(Event::Step(format!("Whole-roll prescan: one {} request; the scanner advances the film frame by frame until the end of the film",
         if fast { "FIRST_PRESCAN 0x3112" } else { "PRESCAN 0x310c" })));
-    let got = s.prescan_whole_roll(cfg, fast, sh, emit)?;
-    let found = got.len() as u32;
-    {
-        let (m, _) = &**sh;
-        let mut g = m.lock().unwrap();
-        // pipeline sized to the frames found; slots beyond them (if the UI pre-created some) are marked Done
-        while g.frames.len() < got.len() { g.frames.push(FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None }); }
-        // slots the UI pre-created beyond the frames found are dropped, so the reverse fine scans start at
-        // the last frame actually found
-        if got.len() < g.frames.len() { g.frames.truncate(got.len()); }
-    }
-    let mut decoded_prescans: Vec<Frame10> = Vec::with_capacity(got.len());
+    let mut decoded_prescans: Vec<Frame10> = Vec::new();
     let mut warned_uncalibrated_prescan = false;
-    for (i, (_ind, pre)) in got.into_iter().enumerate() {
-        let frame = i as u32 + 1;
+    let log_ref = s.c.log.clone();
+    let found = s.prescan_whole_roll_streaming(cfg, fast, sh, emit, |frame, _ind, pre, emit_inner| {
         let sig = match pre.decode_frame() {
             Some(img) => {
                 let sig = crate::expcorr::compute_fine_exposure(&img);
-                s.c.log.note(format!(
+                log_ref.note(format!(
                     "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?})",
                     sig.lightexp.r, sig.lightexp.g, sig.lightexp.b, sig.p_min, sig.p_ave
                 ));
@@ -2347,24 +2360,43 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     && sig.p_ave[0] < 65 && sig.p_ave[1] < 65 && sig.p_ave[2] < 65
                 {
                     warned_uncalibrated_prescan = true;
-                    emit(Event::Warn(
+                    emit_inner(Event::Warn(
                         "Prescan is clipped at hardware floor (10) — run White Calibration (0x311a) with empty carrier to restore full prescan dynamic range and auto Lightexp.".into()
                     ));
                 }
                 decoded_prescans.push(img.clone());
-                emit(Event::Prescan { frame, img });
+                emit_inner(Event::Prescan { frame, img });
                 Some(sig)
             }
             None => {
-                emit(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len())));
+                emit_inner(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len())));
                 None
             }
         };
         let (m, _) = &**sh;
         let mut g = m.lock().unwrap();
-        let slot = &mut g.frames[frame as usize - 1];
+        let idx = frame as usize;
+        while g.frames.len() < idx {
+            g.frames.push(FrameSlot {
+                state: FrameState::Pending,
+                adjust: Adjust::default(),
+                frontier: None,
+                outputs: vec![],
+                error: None,
+                prescan_sig: None,
+            });
+        }
+        let slot = &mut g.frames[idx - 1];
         slot.state = FrameState::Prescanned;
         slot.prescan_sig = sig;
+    })?;
+    {
+        let (m, _) = &**sh;
+        let mut g = m.lock().unwrap();
+        // Drop any pre-allocated slots beyond the actual number of frames found so reverse fine scans start at `found`.
+        if (found as usize) < g.frames.len() {
+            g.frames.truncate(found as usize);
+        }
     }
     // 0.3.3: Estimate roll-level clear film-base density & channel gamma balance (`CalculateBaseDensity`)
     if cfg.film == FilmType::ColorNeg && !decoded_prescans.is_empty() {

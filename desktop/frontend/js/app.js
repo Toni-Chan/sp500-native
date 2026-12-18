@@ -607,6 +607,7 @@ function startAlignAutoConfirm(seconds = ALIGN_AUTO_START_SECONDS) {
     if (appState.alignAutoSec <= 0) {
       stopAlignAutoConfirm();
       updateAlignAutoUi(snap);
+      if (ui.alignFrameCard) ui.alignFrameCard.classList.add("hidden");
       api.confirmFirstFrame();
     } else {
       updateAlignAutoUi(snap);
@@ -2466,9 +2467,16 @@ function syncPlatformUi(snap) {
 function applySnapshot(snap) {
   const prevPhase = appState.lastPhase;
   const prevFilm = appState.snap?.config.film;
+  const prevFrameCount = appState.snap?.frames?.length || 0;
   appState.snap = snap;
   appState.lastPhase = snap.phase;
   syncPlatformUi(snap);
+
+  // During live prescanning, track newly arriving frames immediately so the filmstrip and
+  // loupe display each frame in real time as the scanner advances through the roll.
+  if (snap.phase === "prescanning" && snap.frames.length > prevFrameCount) {
+    appState.selectedFrame = snap.frames[snap.frames.length - 1].frame;
+  }
 
   // Clear cached images if film type changed, roll reset, or whole-roll BaseDensity just finalized after prescan
   const prescanJustFinished = prevPhase === "prescanning" && snap.phase === "adjusting";
@@ -3118,6 +3126,7 @@ function bindEvents() {
   if (ui.btnAlignConfirm) {
     ui.btnAlignConfirm.addEventListener("click", () => {
       stopAlignAutoConfirm();
+      if (ui.alignFrameCard) ui.alignFrameCard.classList.add("hidden");
       api.confirmFirstFrame();
     });
   }
@@ -3702,6 +3711,7 @@ function bindKeyboardShortcuts() {
         e.preventDefault();
         e.stopPropagation();
         stopAlignAutoConfirm();
+        if (ui.alignFrameCard) ui.alignFrameCard.classList.add("hidden");
         api.confirmFirstFrame();
         return;
       }
@@ -3939,6 +3949,9 @@ async function init() {
     if (appState.thumbCache.get(frameNum)?.key !== key || (appState.selectedFrame === frameNum && appState.loupeCache.get(frameNum)?.key !== key)) {
       await ensureFrameRendered(frameNum, true, appState.selectedFrame === frameNum);
       renderFilmstripView();
+      if (appState.snap?.phase === "prescanning") {
+        scrollSelectedThumbIntoView(ui.filmstripRail, frameNum);
+      }
       if (appState.viewMode === "contact") renderContactView();
       if (appState.selectedFrame === frameNum) refreshSelectedFrameDisplay(false);
     }

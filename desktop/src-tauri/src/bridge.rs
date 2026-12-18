@@ -1754,6 +1754,16 @@ impl AppState {
                             let mut g = inner.lock().unwrap();
                             match e {
                                 Event::Step(msg) => {
+                                    if g.roll_stage == RollStageDto::AligningFrame
+                                        && (msg.contains("FRAME_DECISION")
+                                            || msg.contains("RTSCAN_COMPLETION")
+                                            || msg.contains("Whole-roll prescan")
+                                            || msg.contains("Prescan frame"))
+                                    {
+                                        g.roll_stage = RollStageDto::Prescanning;
+                                        g.align_prompt = None;
+                                        g.align_auto_failed = false;
+                                    }
                                     g.status = msg;
                                     g.status_kind = StatusKind::Info;
                                 }

@@ -505,8 +505,19 @@ pub fn shift_film(state: State<'_, AppState>, key: String) -> Result<(), String>
 }
 
 #[tauri::command]
-pub fn confirm_first_frame(state: State<'_, AppState>) {
+pub fn confirm_first_frame(app: AppHandle, state: State<'_, AppState>) {
     scanflow::align_confirm(&state.frame_align);
+    {
+        let mut g = state.inner.lock().unwrap();
+        if g.roll_stage == RollStageDto::AligningFrame {
+            g.roll_stage = RollStageDto::Prescanning;
+            g.align_prompt = None;
+            g.align_auto_failed = false;
+            g.status = "Locking Frame 1 and starting prescan…".into();
+            g.status_kind = StatusKind::Info;
+        }
+    }
+    state.emit_snapshot(&app);
 }
 
 #[tauri::command]

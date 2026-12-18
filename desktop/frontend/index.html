@@ -692,28 +692,48 @@
                 </div>
               </div>
 
-              <div class="setup-section">
-                <div class="setup-label-row">
-                  <label class="setup-label" data-i18n="stage2.s1_mask">1. 135 Scanning Mask (before scanning roll)</label>
-                  <span id="setup-mask-active-pill" class="pill pill-muted mono">Scanner: 135 Full</span>
+              <div class="setup-top-row">
+                <div class="setup-section">
+                  <div class="setup-label-row">
+                    <label class="setup-label" data-i18n="stage2.s1_mask">1. 135 Scanning Mask</label>
+                    <span id="setup-mask-active-pill" class="pill pill-muted mono">Scanner: 135 Full</span>
+                  </div>
+                  <div class="option-grid option-grid-2" id="setup-mask-grid" role="radiogroup" aria-label="135 scanning mask">
+                    <button type="button" class="opt-tile" data-setup-mask="135f" aria-checked="true">
+                      <strong data-i18n="mask.full_card">135 Full Frame (24×36)</strong>
+                      <small>Prescan 241×384 · Fine 3502×5198</small>
+                    </button>
+                    <button type="button" class="opt-tile" data-setup-mask="135h" aria-checked="false">
+                      <strong data-i18n="mask.half_card">135 Half Frame (24×18)</strong>
+                      <small>Prescan 241×212 · Fine 3406×2446</small>
+                    </button>
+                  </div>
+                  <div class="mask-action-bar">
+                    <span id="setup-mask-note" class="field-hint" data-i18n="mask.note">
+                      Swap physical mask with carrier empty, then click Apply &amp; Calibrate (0x3130 + 0xb38a + 0x311a).
+                    </span>
+                    <button type="button" id="btn-apply-mask" class="btn btn-subtle btn-xs" data-i18n="mask.apply_calib_long">
+                      Apply Mask &amp; Calibrate
+                    </button>
+                  </div>
                 </div>
-                <div class="option-grid option-grid-2" id="setup-mask-grid" role="radiogroup" aria-label="135 scanning mask">
-                  <button type="button" class="opt-tile" data-setup-mask="135f" aria-checked="true">
-                    <strong data-i18n="mask.full_card">135 Full Frame (24×36)</strong>
-                    <small>Prescan 241×384 · Fine up to 3502×5198</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-mask="135h" aria-checked="false">
-                    <strong data-i18n="mask.half_card">135 Half Frame (24×18)</strong>
-                    <small>Prescan 241×212 · Fine up to 3406×2446</small>
-                  </button>
-                </div>
-                <div class="mask-action-bar">
-                  <span id="setup-mask-note" class="field-hint" data-i18n="mask.note">
-                    Swap physical mask with carrier empty, then click Apply &amp; Calibrate (0x3130 + 0xb38a + 0x311a).
-                  </span>
-                  <button type="button" id="btn-apply-mask" class="btn btn-subtle btn-sm" data-i18n="mask.apply_calib_long">
-                    Apply Mask &amp; Calibrate
-                  </button>
+
+                <div class="setup-section">
+                  <label class="setup-label" data-i18n="stage2.s3_film">3. Film Type</label>
+                  <div class="option-grid option-grid-3" id="setup-film-grid" role="radiogroup" aria-label="Film type">
+                    <button type="button" class="opt-tile" data-setup-film="ColorNeg" aria-checked="true">
+                      <strong data-i18n="film.c41">C-41 Negative</strong>
+                      <small data-i18n="film.c41_sub">Colour negative</small>
+                    </button>
+                    <button type="button" class="opt-tile" data-setup-film="ColorPos" aria-checked="false">
+                      <strong data-i18n="film.slide">Colour Slide</strong>
+                      <small data-i18n="film.slide_sub">E-6 reversal</small>
+                    </button>
+                    <button type="button" class="opt-tile" data-setup-film="BwNeg" aria-checked="false">
+                      <strong data-i18n="film.bw">B&amp;W Negative</strong>
+                      <small data-i18n="film.bw_sub">Monochrome</small>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -739,38 +759,15 @@
                 </div>
               </div>
 
-              <div class="setup-section">
-                <label class="setup-label" data-i18n="stage2.s3_film">3. Film Type</label>
-                <div class="option-grid option-grid-3" id="setup-film-grid" role="radiogroup" aria-label="Film type">
-                  <button type="button" class="opt-tile" data-setup-film="ColorNeg" aria-checked="true">
-                    <strong data-i18n="film.c41">C-41 Negative</strong>
-                    <small data-i18n="film.c41_sub">Colour negative film</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-film="ColorPos" aria-checked="false">
-                    <strong data-i18n="film.slide">Colour Slide</strong>
-                    <small data-i18n="film.slide_sub">E-6 positive reversal</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-film="BwNeg" aria-checked="false">
-                    <strong data-i18n="film.bw">B&amp;W Negative</strong>
-                    <small data-i18n="film.bw_sub">Monochrome negative</small>
-                  </button>
-                </div>
-              </div>
-
-              <div class="setup-grid-2">
+              <div class="setup-grid-4">
                 <div class="field">
                   <label for="inp-setup-order-id" data-i18n="lbl.order_id">Order ID (0000–9999)</label>
                   <input type="text" id="inp-setup-order-id" class="mono" value="0001" maxlength="4" inputmode="numeric" placeholder="0001" spellcheck="false" />
-                  <div class="field-hint" data-i18n="lbl.order_id_hint">Auto-counts 0001 → 9999 → 0000 and syncs file prefix</div>
                 </div>
                 <div class="field">
                   <label for="inp-setup-request-user" data-i18n="lbl.request_user">Requested User</label>
                   <input type="text" id="inp-setup-request-user" value="" placeholder="e.g. Alice / Lab Customer" spellcheck="false" />
-                  <div class="field-hint" data-i18n="lbl.request_user_hint">Stays persistent across rolls until changed</div>
                 </div>
-              </div>
-
-              <div class="setup-grid-2">
                 <div class="field">
                   <label for="inp-setup-roll" data-i18n="stage2.file_prefix">File Prefix (Roll Name)</label>
                   <input type="text" id="inp-setup-roll" class="mono" value="0001" placeholder="0001" spellcheck="false" />
@@ -785,7 +782,7 @@
                 </div>
               </div>
 
-              <div class="setup-grid-2">
+              <div class="setup-grid-4">
                 <div class="field">
                   <label for="inp-setup-camera" data-i18n="lbl.camera">Camera (EXIF &amp; Folder)</label>
                   <input type="text" id="inp-setup-camera" value="" placeholder="e.g. Contax G2" spellcheck="false" />
@@ -794,9 +791,6 @@
                   <label for="inp-setup-lens" data-i18n="lbl.lens">Lens (EXIF &amp; Folder)</label>
                   <input type="text" id="inp-setup-lens" value="" placeholder="e.g. Planar 45mm f/2" spellcheck="false" />
                 </div>
-              </div>
-
-              <div class="setup-grid-2">
                 <div class="field">
                   <label for="inp-setup-film-stock" data-i18n="lbl.film_stock">Film Stock (Optional)</label>
                   <input type="text" id="inp-setup-film-stock" value="" placeholder="e.g. Portra 400" spellcheck="false" />
@@ -812,64 +806,59 @@
                 </div>
               </div>
 
-              <div class="field folder-template-box">
-                <div class="field-head">
-                  <label for="inp-setup-folder-template" data-i18n="lbl.folder_template">Folder Name Template</label>
-                  <button type="button" id="btn-setup-reset-folder-template" class="link-btn" data-i18n="btn.default_tpl" title="Reset to {ID}_{RequestUser}_{FilmType}_{Date}">Default</button>
-                </div>
-                <input type="text" id="inp-setup-folder-template" class="mono" value="{ID}_{RequestUser}_{FilmType}_{Date}" placeholder="{ID}_{RequestUser}_{FilmType}_{Date}" spellcheck="false" />
-                <div class="field-hint folder-template-hint" data-i18n="lbl.folder_template_hint">
-                  Combine any collected fields with {Tag} placeholders (empty fields are skipped automatically). Click a tag to insert:
-                </div>
-                <div class="token-chips" data-token-target="setup">
-                  <button type="button" class="token-chip mono" data-tpl-token="{ID}" title="4-digit Order ID (0000–9999)">{ID}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{RequestUser}" title="Requested User / Customer">{RequestUser}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{FilmType}" title="Film Type (C41 / Slide / BW)">{FilmType}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{FilmStock}" title="Film Stock">{FilmStock}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{Camera}" title="Camera">{Camera}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{Lens}" title="Lens">{Lens}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{Date}" title="Scan Date (YYYYMMDD)">{Date}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{Mask}" title="Scanning Mask (135F / 135H)">{Mask}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{Author}" title="Operator / Author">{Author}</button>
-                  <button type="button" class="token-chip mono" data-tpl-token="{Roll}" title="File Prefix / Roll Name">{Roll}</button>
-                </div>
-              </div>
-
               <div class="setup-grid-2">
-                <div class="field">
-                  <label class="toggle-row compact">
-                    <span class="toggle-copy">
-                      <strong data-i18n="lbl.auto_exp_short">Auto LED Exposure</strong>
-                      <small>FineKoryo + PreFine LUT</small>
-                    </span>
-                    <input type="checkbox" id="chk-setup-auto-exp" class="switch" checked />
-                  </label>
-                  <label class="toggle-row compact" style="margin-top:6px;">
-                    <span class="toggle-copy">
-                      <strong data-i18n="lbl.eject_done">Eject film when done</strong>
-                      <small data-i18n="lbl.eject_done_sub">Sends FILMEJECT after F01</small>
-                    </span>
-                    <input type="checkbox" id="chk-setup-eject" class="switch" checked />
-                  </label>
+                <div class="field folder-template-box">
+                  <div class="field-head">
+                    <label for="inp-setup-folder-template" data-i18n="lbl.folder_template">Folder Name Template</label>
+                    <button type="button" id="btn-setup-reset-folder-template" class="link-btn" data-i18n="btn.default_tpl" title="Reset to {ID}_{RequestUser}_{FilmType}_{Date}">Default</button>
+                  </div>
+                  <input type="text" id="inp-setup-folder-template" class="mono" value="{ID}_{RequestUser}_{FilmType}_{Date}" placeholder="{ID}_{RequestUser}_{FilmType}_{Date}" spellcheck="false" />
+                  <div class="token-chips" data-token-target="setup">
+                    <button type="button" class="token-chip mono" data-tpl-token="{ID}" title="4-digit Order ID (0000–9999)">{ID}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{RequestUser}" title="Requested User / Customer">{RequestUser}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{FilmType}" title="Film Type (C41 / Slide / BW)">{FilmType}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{FilmStock}" title="Film Stock">{FilmStock}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{Camera}" title="Camera">{Camera}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{Lens}" title="Lens">{Lens}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{Date}" title="Scan Date (YYYYMMDD)">{Date}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{Mask}" title="Scanning Mask (135F / 135H)">{Mask}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{Author}" title="Operator / Author">{Author}</button>
+                    <button type="button" class="token-chip mono" data-tpl-token="{Roll}" title="File Prefix / Roll Name">{Roll}</button>
+                  </div>
                 </div>
+
                 <div class="field">
-                  <label class="toggle-row compact">
-                    <span class="toggle-copy">
-                      <strong data-i18n="lbl.manual_align">Manual 1st-frame align</strong>
-                      <small data-i18n="lbl.manual_align_short_sub">Live gate + arrow keys (auto on F01 miss)</small>
-                    </span>
-                    <input type="checkbox" id="chk-setup-manual-align" class="switch" />
-                  </label>
+                  <label for="inp-setup-outdir" data-i18n="lbl.save_dir">Save Destination Folder</label>
+                  <div class="path-row">
+                    <input type="text" id="inp-setup-outdir" class="mono" spellcheck="false" />
+                    <button type="button" id="btn-setup-browse" class="btn btn-subtle btn-sm" data-i18n="btn.browse_dots">Browse…</button>
+                  </div>
+                  <div id="lbl-setup-preview" class="field-hint mono"></div>
                 </div>
               </div>
 
-              <div class="field">
-                <label for="inp-setup-outdir" data-i18n="lbl.save_dir">Save Destination Folder</label>
-                <div class="path-row">
-                  <input type="text" id="inp-setup-outdir" class="mono" spellcheck="false" />
-                  <button type="button" id="btn-setup-browse" class="btn btn-subtle btn-sm" data-i18n="btn.browse_dots">Browse…</button>
-                </div>
-                <div id="lbl-setup-preview" class="field-hint mono"></div>
+              <div class="setup-grid-3">
+                <label class="toggle-row compact">
+                  <span class="toggle-copy">
+                    <strong data-i18n="lbl.auto_exp_short">Auto LED Exposure</strong>
+                    <small>FineKoryo + PreFine LUT</small>
+                  </span>
+                  <input type="checkbox" id="chk-setup-auto-exp" class="switch" checked />
+                </label>
+                <label class="toggle-row compact">
+                  <span class="toggle-copy">
+                    <strong data-i18n="lbl.eject_done">Eject film when done</strong>
+                    <small data-i18n="lbl.eject_done_sub">Sends FILMEJECT after F01</small>
+                  </span>
+                  <input type="checkbox" id="chk-setup-eject" class="switch" checked />
+                </label>
+                <label class="toggle-row compact">
+                  <span class="toggle-copy">
+                    <strong data-i18n="lbl.manual_align">Manual 1st-frame align</strong>
+                    <small data-i18n="lbl.manual_align_short_sub">Live gate + arrow keys</small>
+                  </span>
+                  <input type="checkbox" id="chk-setup-manual-align" class="switch" />
+                </label>
               </div>
 
               <div id="setup-film-bar" class="setup-film-bar">
