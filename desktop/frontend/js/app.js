@@ -2564,24 +2564,20 @@ function bindBipolarSliders() {
     });
     track.addEventListener("pointerup", () => {
       dragging = false;
+      track.blur();
     });
-    track.addEventListener("dblclick", () => resetChannel(chan));
+    track.addEventListener("pointercancel", () => {
+      dragging = false;
+      track.blur();
+    });
+    track.addEventListener("dblclick", () => {
+      resetChannel(chan);
+      track.blur();
+    });
     track.addEventListener("wheel", (e) => {
       e.preventDefault();
       bumpChannel(chan, e.deltaY < 0 ? 1 : -1);
     }, { passive: false });
-    track.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-        e.preventDefault();
-        bumpChannel(chan, 1);
-      } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
-        e.preventDefault();
-        bumpChannel(chan, -1);
-      } else if (e.key === "0" || e.key === "Home") {
-        e.preventDefault();
-        resetChannel(chan);
-      }
-    });
   });
 
   // Stepper buttons & Keypad buttons
@@ -3392,12 +3388,48 @@ async function openExitDialog() {
   if (!ui.exitDialog.open) ui.exitDialog.showModal();
 }
 
+function isTextEntryElement(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  if (tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const t = (el.type || "text").toLowerCase();
+    return !["range", "checkbox", "radio", "button", "submit", "reset", "color", "file"].includes(t);
+  }
+  return false;
+}
+
+function blurSidePanelControl(el) {
+  if (!el || el === document.body || isTextEntryElement(el)) return;
+  if (typeof el.blur === "function") el.blur();
+}
+
 function bindKeyboardShortcuts() {
   let backslashHeld = false;
 
+  // Release focus from side-panel sliders, selects, checkboxes, and buttons right after interaction
+  // so arrow keys (and Space/Enter) always stay bound to the preview panel instead of re-adjusting
+  // the last touched inspector/sidebar control.
+  document.addEventListener("change", (e) => {
+    const el = e.target;
+    if (!el || isTextEntryElement(el)) return;
+    if (el.tagName === "SELECT" || el.tagName === "INPUT") {
+      blurSidePanelControl(el);
+    }
+  }, true);
+  document.addEventListener("pointerup", (e) => {
+    const el = e.target?.closest?.('input[type="range"], input[type="checkbox"], input[type="radio"], button, .bipolar-track');
+    if (el && el.closest("#inspector, #sidebar, .stage-toolbar")) {
+      window.setTimeout(() => blurSidePanelControl(el), 0);
+    }
+  }, true);
+
+  // Capture phase ensures preview-panel arrow keys (and Space/Enter) intercept BEFORE any focused
+  // range slider, dropdown, checkbox, or button can consume them.
   window.addEventListener("keydown", (e) => {
-    const tag = document.activeElement?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    const active = document.activeElement;
+    if (isTextEntryElement(active)) return;
 
     if (e.key === "?") {
       e.preventDefault();
@@ -3405,7 +3437,14 @@ function bindKeyboardShortcuts() {
       else ui.shortcutsDialog.showModal();
       return;
     }
-    if (ui.shortcutsDialog.open || ui.exitDialog?.open) return;
+    if (ui.shortcutsDialog.open || ui.exitDialog?.open || ui.authorDialog?.open) return;
+
+    const isArrowKey =
+      e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown";
+    if (isArrowKey && active && active !== document.body) {
+      // Never allow arrow keys to modify a previously focused side-panel control
+      blurSidePanelControl(active);
+    }
 
     // 1. Dedicated SP500 transport controls during Manual First-Frame Positioning (`0xb440` + live RTSCAN)
     //    Authentic SP500 ANSI bindings from ShOpKeyEvent.dll: Z/X/C/V = Frame-/Micro-/Micro+/Frame+
@@ -3413,42 +3452,49 @@ function bindKeyboardShortcuts() {
       const kAlign = e.key.toLowerCase();
       if (kAlign === "z" || e.key === "PageUp" || (e.key === "ArrowLeft" && e.shiftKey)) {
         e.preventDefault();
+        e.stopPropagation();
         pauseAlignAutoConfirm();
         api.shiftFilm("frame_back");
         return;
       }
       if (kAlign === "x" || e.key === "ArrowLeft") {
         e.preventDefault();
+        e.stopPropagation();
         pauseAlignAutoConfirm();
         api.shiftFilm("micro_back");
         return;
       }
       if (kAlign === "c" || e.key === "ArrowRight") {
         e.preventDefault();
+        e.stopPropagation();
         pauseAlignAutoConfirm();
         api.shiftFilm("micro_fwd");
         return;
       }
       if (kAlign === "v" || e.key === "PageDown" || (e.key === "ArrowRight" && e.shiftKey)) {
         e.preventDefault();
+        e.stopPropagation();
         pauseAlignAutoConfirm();
         api.shiftFilm("frame_fwd");
         return;
       }
       if (e.code === "Space" || kAlign === "s") {
         e.preventDefault();
+        e.stopPropagation();
         pauseAlignAutoConfirm();
         api.shiftFilm("stop");
         return;
       }
       if (e.key === "Enter" || e.code === "NumpadEnter") {
         e.preventDefault();
+        e.stopPropagation();
         stopAlignAutoConfirm();
         api.confirmFirstFrame();
         return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         stopAlignAutoConfirm();
         api.cancelFirstFrame();
         return;
@@ -3535,7 +3581,9 @@ function bindKeyboardShortcuts() {
     // 5. Frontier SP500 PASS (`Space` = PASS current frame, `Shift+Space` = ALL PASS) [ShOpKeyEvent.dll 0x20 -> 0x051B]
     if (e.code === "Space") {
       if (appState.snap?.phase === "adjusting") {
+        blurSidePanelControl(active);
         e.preventDefault();
+        e.stopPropagation();
         if (e.shiftKey) {
           api.passAllRemaining();
         } else if (appState.selectedFrame !== null) {
@@ -3579,25 +3627,30 @@ function bindKeyboardShortcuts() {
     // Confirm / START (`Enter` / `NumpadEnter` per ShOpKeyEvent.dll 0x0D -> 0x04FA)
     if (e.key === "Enter" || e.code === "NumpadEnter") {
       if (appState.snap?.phase === "adjusting" && appState.selectedFrame !== null) {
+        blurSidePanelControl(active);
         e.preventDefault();
+        e.stopPropagation();
         confirmFrameByNum(appState.selectedFrame);
       }
       return;
     }
 
-    // Frame navigation (`←`/`→`/`↑`/`↓`/`Tab`)
+    // Frame navigation (`←`/`→`/`↑`/`↓`/`Tab`) — always bound to preview panel
     if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
       e.preventDefault();
+      e.stopPropagation();
       stepSelection("left");
       return;
     }
     if (e.key === "ArrowRight" || e.key === "ArrowDown") {
       e.preventDefault();
+      e.stopPropagation();
       stepSelection("right");
       return;
     }
     if (e.key === "Tab" && appState.snap?.frames?.length > 0) {
       e.preventDefault();
+      e.stopPropagation();
       stepSelection(e.shiftKey ? "left" : "right");
       return;
     }
@@ -3620,7 +3673,7 @@ function bindKeyboardShortcuts() {
       ui.btnBeforeAfter.classList.add("active");
       refreshSelectedFrameDisplay(false);
     }
-  });
+  }, { capture: true });
 
   window.addEventListener("keyup", (e) => {
     if (e.key === "\\" && backslashHeld) {
