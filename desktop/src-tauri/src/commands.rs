@@ -497,10 +497,11 @@ pub fn simulate_mock_carrier_event(state: State<'_, AppState>, action: String) -
 }
 
 #[tauri::command]
-pub fn shift_film(state: State<'_, AppState>, key: String) -> Result<bool, String> {
+pub fn shift_film(state: State<'_, AppState>, key: String) -> Result<(), String> {
     let parsed = scanflow::FilmAdjustKey::parse(&key)
         .ok_or_else(|| format!("Unknown film adjust key '{key}'"))?;
-    Ok(scanflow::align_try_send_key(&state.frame_align, parsed))
+    scanflow::align_send_key(&state.frame_align, parsed);
+    Ok(())
 }
 
 #[tauri::command]

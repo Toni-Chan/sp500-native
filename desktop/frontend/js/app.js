@@ -344,8 +344,6 @@ const appState = {
   alignAutoSec: null,
   alignAutoPaused: false,
   alignAutoTimer: null,
-  alignShiftBusy: false,
-  alignShiftWatchdog: null,
   prevAlignStage: false,
   frameShiftBusy: false,
   frameShiftTargetFrame: null,
@@ -587,65 +585,6 @@ function startNextRollCountdown(seconds = NEXT_ROLL_AUTO_SECONDS) {
       updateAutoStartUi(snap);
     }
   }, 1000);
-}
-
-function setAlignShiftBusy(busy) {
-  appState.alignShiftBusy = Boolean(busy);
-  if (appState.alignShiftWatchdog !== null) {
-    clearTimeout(appState.alignShiftWatchdog);
-    appState.alignShiftWatchdog = null;
-  }
-  const btns = [
-    ui.btnShiftFrameBack,
-    ui.btnShiftMicroBack,
-    ui.btnShiftMicroFwd,
-    ui.btnShiftFrameFwd,
-  ];
-  for (const b of btns) {
-    if (b) b.disabled = appState.alignShiftBusy;
-  }
-  if (ui.alignStatusPill && appState.snap?.roll_stage === "aligning_frame") {
-    if (appState.alignShiftBusy) {
-      ui.alignStatusPill.textContent = "Moving film…";
-      ui.alignStatusPill.className = "pill pill-info";
-    } else {
-      updateStage2Cards(appState.snap);
-    }
-  }
-  if (appState.alignShiftBusy) {
-    // Safety watchdog so UI can never stay locked if a USB strip is dropped
-    appState.alignShiftWatchdog = window.setTimeout(() => {
-      appState.alignShiftWatchdog = null;
-      if (appState.alignShiftBusy) {
-        setAlignShiftBusy(false);
-      }
-    }, 2500);
-  }
-}
-
-async function sendPacedAlignShift(key) {
-  if (appState.snap?.roll_stage !== "aligning_frame") return;
-  pauseAlignAutoConfirm();
-  if (key === "stop" || key === "release") {
-    try {
-      await api.shiftFilm(key);
-    } finally {
-      setAlignShiftBusy(false);
-    }
-    return;
-  }
-  if (appState.alignShiftBusy) return;
-  setAlignShiftBusy(true);
-  try {
-    const accepted = await api.shiftFilm(key);
-    if (accepted === false) {
-      // Backend still finishing previous step; remain locked until next updated RTSCAN frame arrives
-      return;
-    }
-  } catch (err) {
-    console.error("shift_film failed:", err);
-    setAlignShiftBusy(false);
-  }
 }
 
 function formatShiftMm(shift001) {
@@ -2101,10 +2040,7 @@ function updateRollSetupStage(snap) {
       snap.align_prompt ||
       "Inspect Frame 1 in the live horizontal gate. Adjust with SP500 keys Z / X / C / V (or arrow keys), or press Enter to start prescan.";
     if (ui.alignStatusPill) {
-      if (appState.alignShiftBusy) {
-        ui.alignStatusPill.textContent = "Moving film…";
-        ui.alignStatusPill.className = "pill pill-info";
-      } else if (snap.align_auto_failed) {
+      if (snap.align_auto_failed) {
         ui.alignStatusPill.textContent = "Auto-Find Missed";
         ui.alignStatusPill.className = "pill pill-warn";
       } else if (appState.alignAutoSec !== null && !appState.alignAutoPaused) {
@@ -2692,7 +2628,6 @@ function applySnapshot(snap) {
     refreshRtScanCanvas();
   } else {
     stopAlignAutoConfirm();
-    if (appState.alignShiftBusy) setAlignShiftBusy(false);
   }
   appState.prevAlignStage = isAlignNow;
 
@@ -3262,19 +3197,61 @@ function bindEvents() {
     ui.btnMockInsertFilm.addEventListener("click", () => api.simulateMockFilmInsert());
   }
   ui.btnInsertCancel.addEventListener("click", () => api.cancelRoll());
-  const bindAlignStepButton = (btn, key) => {
+  const bindAlignJogButton = (btn, key) => {
     if (!btn) return;
+    let holdTimer = null;
+    let holding = false;
+    let pointerDownActive = false;
+    let suppressNextClick = false;
+    const endPress = (sendStepIfShort) => {
+      if (holdTimer !== null) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+      if (!pointerDownActive) return;
+      pointerDownActive = false;
+      if (holding) {
+        holding = false;
+        api.shiftFilm("release");
+      } else if (sendStepIfShort) {
+        api.shiftFilm(key);
+      }
+    };
+    btn.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      pauseAlignAutoConfirm();
+      pointerDownActive = true;
+      holding = false;
+      suppressNextClick = true;
+      holdTimer = window.setTimeout(() => {
+        holdTimer = null;
+        if (!pointerDownActive) return;
+        holding = true;
+        api.shiftFilm(`${key}_hold`);
+      }, 220);
+    });
+    btn.addEventListener("pointerup", () => endPress(true));
+    btn.addEventListener("pointercancel", () => endPress(false));
+    btn.addEventListener("pointerleave", () => {
+      if (holding) endPress(false);
+    });
     btn.addEventListener("click", () => {
-      sendPacedAlignShift(key);
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
+      pauseAlignAutoConfirm();
+      api.shiftFilm(key);
     });
   };
-  bindAlignStepButton(ui.btnShiftFrameBack, "frame_back");
-  bindAlignStepButton(ui.btnShiftMicroBack, "micro_back");
-  bindAlignStepButton(ui.btnShiftMicroFwd, "micro_fwd");
-  bindAlignStepButton(ui.btnShiftFrameFwd, "frame_fwd");
+  bindAlignJogButton(ui.btnShiftFrameBack, "frame_back");
+  bindAlignJogButton(ui.btnShiftMicroBack, "micro_back");
+  bindAlignJogButton(ui.btnShiftMicroFwd, "micro_fwd");
+  bindAlignJogButton(ui.btnShiftFrameFwd, "frame_fwd");
   if (ui.btnShiftStop) {
     ui.btnShiftStop.addEventListener("click", () => {
-      sendPacedAlignShift("stop");
+      pauseAlignAutoConfirm();
+      api.shiftFilm("stop");
     });
   }
   if (ui.btnAlignPauseAuto) {
@@ -3283,7 +3260,7 @@ function bindEvents() {
       appState.alignAutoPaused = !appState.alignAutoPaused;
       if (appState.snap) {
         updateAlignAutoUi(appState.snap);
-        updateStage2Cards(appState.snap);
+        updateRollSetupStage(appState.snap);
       }
     });
   }
@@ -3848,37 +3825,41 @@ function bindKeyboardShortcuts() {
 
     // 1. Dedicated SP500 transport controls during Manual First-Frame Positioning (`0xb440` + live RTSCAN)
     //    Authentic SP500 ANSI bindings from ShOpKeyEvent.dll: Z/X/C/V = Frame-/Micro-/Micro+/Frame+
-    //    Ignore OS key auto-repeat and wait for scanner response + updated preview between steps to prevent overshoot.
     if (appState.snap?.roll_stage === "aligning_frame") {
       const kAlign = e.key.toLowerCase();
       if (kAlign === "z" || e.key === "PageUp" || (e.key === "ArrowLeft" && e.shiftKey)) {
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) sendPacedAlignShift("frame_back");
+        pauseAlignAutoConfirm();
+        api.shiftFilm("frame_back");
         return;
       }
       if (kAlign === "x" || e.key === "ArrowLeft") {
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) sendPacedAlignShift("micro_back");
+        pauseAlignAutoConfirm();
+        api.shiftFilm("micro_back");
         return;
       }
       if (kAlign === "c" || e.key === "ArrowRight") {
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) sendPacedAlignShift("micro_fwd");
+        pauseAlignAutoConfirm();
+        api.shiftFilm("micro_fwd");
         return;
       }
       if (kAlign === "v" || e.key === "PageDown" || (e.key === "ArrowRight" && e.shiftKey)) {
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) sendPacedAlignShift("frame_fwd");
+        pauseAlignAutoConfirm();
+        api.shiftFilm("frame_fwd");
         return;
       }
       if (e.code === "Space" || kAlign === "s") {
         e.preventDefault();
         e.stopPropagation();
-        sendPacedAlignShift("stop");
+        pauseAlignAutoConfirm();
+        api.shiftFilm("stop");
         return;
       }
       if (e.key === "Enter" || e.code === "NumpadEnter") {
@@ -4124,12 +4105,8 @@ async function init() {
     const snap = await api.getSnapshot();
     applySnapshot(snap);
   });
-  await listen("sp500:rtscan-frame", async (payload) => {
+  await listen("sp500:rtscan-frame", async () => {
     await refreshRtScanCanvas();
-    const shiftBusy = Boolean(payload && typeof payload === "object" && payload.shift_busy);
-    if (appState.alignShiftBusy && !shiftBusy) {
-      setAlignShiftBusy(false);
-    }
   });
   await listen("sp500:prescan-frame", async (frameNum) => {
     if (appState.snap?.phase === "prescanning") {
