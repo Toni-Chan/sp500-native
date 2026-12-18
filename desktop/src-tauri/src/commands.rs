@@ -550,6 +550,8 @@ pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot
         g.discovered_frames = None;
         g.waiting_for = None;
         g.scanning = None;
+        g.represcan_busy = false;
+        g.represcan_frame = None;
         g.frames.clear();
         g.saved_files.clear();
         g.status = if g.initialized {
@@ -736,6 +738,68 @@ pub fn apply_look_to_after(
     }
     state.emit_snapshot(&app);
     Ok(editable.len() as u32)
+}
+
+#[tauri::command]
+pub fn nudge_frame_position(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    frame: u32,
+    action: String,
+) -> Result<bool, String> {
+    use sp500_core::payload::represcan;
+    let (sh, target_shift) = {
+        let g = state.inner.lock().unwrap();
+        if g.phase != crate::bridge::Phase::Adjusting {
+            return Ok(false);
+        }
+        if g.represcan_busy {
+            return Ok(false);
+        }
+        let Some(sh) = g.shared.clone() else {
+            return Ok(false);
+        };
+        let Some(slot) = g.frames.iter().find(|s| s.frame == frame) else {
+            return Ok(false);
+        };
+        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+            return Ok(false);
+        }
+        let max_s = represcan::max_shift_for_mask(g.cfg.mask);
+        let cur = slot.frame_shift;
+        let next = match action.trim().to_ascii_lowercase().as_str() {
+            "frame_back" | "frame-back" | "z" => (cur - represcan::COARSE_STEP_001MM).clamp(-max_s, max_s),
+            "micro_back" | "micro-back" | "x" => (cur - represcan::MICRO_STEP_001MM).clamp(-max_s, max_s),
+            "micro_fwd" | "micro-fwd" | "c" => (cur + represcan::MICRO_STEP_001MM).clamp(-max_s, max_s),
+            "frame_fwd" | "frame-fwd" | "v" => (cur + represcan::COARSE_STEP_001MM).clamp(-max_s, max_s),
+            "reset" | "center" | "0" => 0,
+            other => return Err(format!("Unknown frame position action: {other}")),
+        };
+        if next == cur {
+            return Ok(false);
+        }
+        (sh, next)
+    };
+    let accepted = scanflow::request_represcan(&sh, frame, target_shift);
+    if accepted {
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.represcan_busy = true;
+            g.represcan_frame = Some(frame);
+            if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                    slot.state = FrameState::Adjusting;
+                }
+            }
+            g.status = format!(
+                "Shifting Frame F{frame:02} to {:+.2} mm…",
+                target_shift as f32 * 0.01
+            );
+            g.status_kind = crate::bridge::StatusKind::Info;
+        }
+        state.emit_snapshot(&app);
+    }
+    Ok(accepted)
 }
 
 #[tauri::command]

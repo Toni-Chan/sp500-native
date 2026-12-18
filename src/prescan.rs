@@ -59,12 +59,20 @@ impl Completion {
         let offs: &[(&'static str, usize)] = match ec_ {
             ec::IND_PRESCAN_COMPLETION => &[("A", 0x10), ("B", 0x2c)],
             ec::IND_FIRST_PRESCAN_COMPLETION => &[("A", 0x10), ("B", 0x2c), ("C", 0x174), ("D", 0x190)],
+            // REPRESCAN_EXECUTION_RES (0x710f, 0x16c bytes): identical TagArea A (+0x10) & B (+0x2c) layout
+            // [CODE ScanMain CScnEvsPINm::Event_S942_R313 0x42af18..0x42b108].
+            e if e == (ec::REPRESCAN_EXECUTION | 0x4000) => &[("A", 0x10), ("B", 0x2c)],
             _ => return None,
         };
         let mut areas = vec![];
         for (n, o) in offs { areas.push((*n, TagArea::decode(p, *o).unwrap_or_default())); }
+        let film_end = match ec_ {
+            ec::IND_PRESCAN_COMPLETION => be32(p, 0x180),
+            ec::IND_FIRST_PRESCAN_COMPLETION => be32(p, 0x1ac),
+            _ => None,
+        };
         Some(Self { ec: ec_, status: be32(p, 4)?, w08: be32(p, 8)?, frame: be32(p, 0xc)? as i32, areas, mode_170: be32(p, 0x170).unwrap_or(0),
-            film_end: be32(p, if ec_ == ec::IND_PRESCAN_COMPLETION { 0x180 } else { 0x1ac }) })
+            film_end })
     }
     /// This frame is the last one on the film (film-end flag 1) [CODE].
     pub fn is_film_end(&self) -> bool { self.film_end == Some(1) }

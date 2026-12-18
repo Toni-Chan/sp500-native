@@ -151,6 +151,10 @@ pub struct MockScanner {
     /// Test/demo hook: when true, `FRAME_EXECUTION 0x311b` returns status 1 (first frame not auto-detected)
     /// while leaving the scanner in manual frame-search state so the host falls back to manual positioning.
     pub fail_auto_frame_search: bool,
+    /// Recorded `REPRESCAN_EXECUTION 0x310f` requests `(frame, shift_001mm)` (logical un-negated shift).
+    pub represcan_requests: Vec<(u32, i32)>,
+    /// Recorded signed shifts `(frame, shift_001mm)` received in `FINESCAN_EXECUTION 0x3110 +0x10`.
+    pub finescan_shifts: Vec<(u32, i32)>,
 }
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
@@ -176,7 +180,7 @@ impl MockScanner {
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
-               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, film_on_init: true,
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, represcan_requests: vec![], finescan_shifts: vec![], film_on_init: true,
                carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
@@ -397,12 +401,32 @@ impl MockScanner {
     pub fn with_fine_delay(mut self, ms: u64) -> Self { self.fine_delay_ms = ms; self }
 
     pub fn synthetic_negative(w: usize, h: usize, frame: u32) -> Frame10 {
+        Self::synthetic_negative_shifted(w, h, frame, 0)
+    }
+
+    /// Synthetic negative with optional film-advance shift (`shift_001mm` in `0.01 mm` units).
+    /// Shifting moves the frame along the film advance axis (`y` on the vertical sensor, which renders
+    /// horizontally left/right under the default 90° CW orientation), revealing clear film base borders
+    /// at the shifted edge so per-frame framing adjustments are immediately visible in Mock mode. [MOCK]
+    pub fn synthetic_negative_shifted(w: usize, h: usize, frame: u32, shift_001mm: i32) -> Frame10 {
         let mut rgb = Vec::with_capacity(w * h * 3);
         let mut ir = Vec::with_capacity(w * h);
         let base = [0.30f32, 0.65, 0.95]; // R,G,B base+fog density (orange mask) [MOCK]
         let ph = frame as f32 * 0.7;
+        // Map shift_001mm (100 = 1.00 mm on a 36 mm frame) to sensor-Y pixel offset.
+        // Under 90° CW display rotation (`dx = h - 1 - sy`), subtracting dy shifts the visible scene right for +shift.
+        let dy_px = ((shift_001mm as f32 / 3600.0) * h as f32).round() as i32;
         for y in 0..h { for x in 0..w {
-            let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+            let sy = y as i32 + dy_px;
+            if sy < 0 || sy >= h as i32 {
+                // Unexposed inter-frame film-base border (clear orange mask)
+                for c in 0..3 {
+                    rgb.push((base[c] * 256.0).round().clamp(0.0, 1023.0) as u16);
+                }
+                ir.push(120);
+                continue;
+            }
+            let (u, v) = (x as f32 / w as f32, sy as f32 / h as f32);
             // sky gradient, ground, a sun disc and a few coloured patches
             let mut s = if v < 0.55 { [0.35 + 0.3 * v, 0.55 + 0.2 * v, 0.95 - 0.3 * v] } else { [0.35 + 0.2 * u, 0.45 + 0.1 * (u * 9.0 + ph).sin().abs(), 0.18] };
             let (dx, dy) = (u - 0.7 + 0.05 * ph.sin(), v - 0.28);
@@ -415,7 +439,7 @@ impl MockScanner {
                 let d = base[c] + 0.65 * (s[c].max(0.005) * 100.0).log10(); // gamma 0.65 negative
                 rgb.push((d * 256.0).round().clamp(0.0, 1023.0) as u16);
             }
-            ir.push(if (x / 37 + y / 23) % 17 == 0 { 300 } else { 120 }); // IR: a few "dust" specks [MOCK]
+            ir.push(if (x / 37 + (sy as usize) / 23) % 17 == 0 { 300 } else { 120 }); // IR: a few "dust" specks [MOCK]
         }}
         Frame10 { w, h, rgb, ir: Some(ir) }
     }
@@ -461,7 +485,11 @@ impl MockScanner {
     }
 
     fn stage_block(&mut self, pi: PackInfo, frame: u32) -> u32 {
-        let f = Self::synthetic_negative(pi.width(), pi.ysize, frame);
+        self.stage_block_shifted(pi, frame, 0)
+    }
+
+    fn stage_block_shifted(&mut self, pi: PackInfo, frame: u32, shift_001mm: i32) -> u32 {
+        let f = Self::synthetic_negative_shifted(pi.width(), pi.ysize, frame, shift_001mm);
         let tag = self.next_tag; self.next_tag += 1;
         self.blocks.insert(tag, packed::pack(&f, &pi, true));
         // DTM type 1 "data ready" {1, id, 0, 4, ch} [CODE format: fw GDTM_DataWriteReqFunc]
@@ -472,7 +500,11 @@ impl MockScanner {
     /// Stage a real-wire prescan block: raw interleaved u16 LE 10-bit RGB (`w * h * 6` bytes, no file header,
     /// no pre-read DTM type-1 packet) matching `docs/VMWARE_LOG_TRACE_DECODED.md` Cycle 11 [DATA].
     fn stage_real_rgb16(&mut self, w: usize, h: usize, frame: u32) -> u32 {
-        let f = Self::synthetic_negative(w, h, frame);
+        self.stage_real_rgb16_shifted(w, h, frame, 0)
+    }
+
+    fn stage_real_rgb16_shifted(&mut self, w: usize, h: usize, frame: u32, shift_001mm: i32) -> u32 {
+        let f = Self::synthetic_negative_shifted(w, h, frame, shift_001mm);
         let tag = self.next_tag; self.next_tag += 1;
         self.blocks.insert(tag, packed::pack_u16le_rgb(&f));
         tag
@@ -813,10 +845,41 @@ impl MockScanner {
             ec::SK_STOP_IND => {
                 self.sk_stops += 1;
             }
+            ec::REPRESCAN_EXECUTION => {
+                let rd = |o: usize| u32::from_be_bytes(e.payload.get(o..o + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
+                let job_id = rd(crate::payload::represcan::JOB_ID);
+                let frame = rd(crate::payload::represcan::FRAME);
+                let shift_001mm = crate::payload::represcan::shift_from_payload(&e.payload).unwrap_or(0);
+                self.represcan_requests.push((frame, shift_001mm));
+                if self.real_wire_prescan {
+                    let (w, h) = crate::payload::represcan::dims_from_payload(&e.payload)
+                        .unwrap_or((crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT));
+                    let tag = self.stage_real_rgb16_shifted(w, h, frame, shift_001mm);
+                    let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
+                    self.reply(&e, resp(e.ec), 0x16c, |p| {
+                        p[0x08..0x0c].copy_from_slice(&job_id.to_be_bytes());
+                        p[0x0c..0x10].copy_from_slice(&frame.to_be_bytes());
+                        p[0x10..0x14].copy_from_slice(&tag.to_be_bytes());
+                        p[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+                        p[0x18..0x1c].copy_from_slice(&size.to_be_bytes());
+                        p[0x1c..0x20].copy_from_slice(&size.to_be_bytes());
+                    });
+                } else {
+                    let pi = self.prescan;
+                    let tag = self.stage_block_shifted(pi, frame, shift_001mm);
+                    let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
+                    self.reply(&e, resp(e.ec), 0x16c, |p| {
+                        p[0x08..0x0c].copy_from_slice(&job_id.to_be_bytes());
+                        Self::put_prescan_area(p, pi, tag, size, frame);
+                    });
+                }
+            }
             ec::FINESCAN_EXECUTION => {
                 self.finescan_payloads.push(e.payload.clone());
                 let rd = |o: usize| u32::from_be_bytes(e.payload.get(o..o + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
                 let frame = rd(crate::payload::finescan::FRAME);
+                let shift_001mm = crate::payload::finescan::shift_from_payload(&e.payload).unwrap_or(0);
+                self.finescan_shifts.push((frame, shift_001mm));
                 if frame > self.carrier_pos { self.order_violations += 1; self.log.push(format!("MOCK order violation: fine {frame} > carrier {}", self.carrier_pos)); }
                 self.carrier_pos = frame;
                 self.fine_order.push(frame);
@@ -830,12 +893,12 @@ impl MockScanner {
                         .unwrap_or((crate::payload::finescan::DEFAULT_CCD_W as usize, crate::payload::finescan::DEFAULT_CCD_H as usize));
                     let shots = crate::payload::finescan::shots_for_mode(mode) as u32;
                     let pi = PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 };
-                    let shot_bytes = packed::pack(&Self::synthetic_negative(cw, ch, frame), &pi, true);
+                    let shot_bytes = packed::pack(&Self::synthetic_negative_shifted(cw, ch, frame, shift_001mm), &pi, true);
                     let per_block_sz = shot_bytes.len() as u32;
                     let rect_tag = self.next_tag; self.next_tag += 1;
                     let img_tag = self.next_tag; self.next_tag += 1;
                     let (rw, rh) = ((cw / 8).max(1), (ch / 4).max(1));
-                    let rect_bytes = packed::pack_u16le_rgb(&Self::synthetic_negative(rw, rh, frame));
+                    let rect_bytes = packed::pack_u16le_rgb(&Self::synthetic_negative_shifted(rw, rh, frame, shift_001mm));
                     let rect_sz = rect_bytes.len() as u32;
                     self.blocks.insert(rect_tag, rect_bytes);
                     for b in 1..=shots {
@@ -856,7 +919,7 @@ impl MockScanner {
                     });
                 } else {
                     let pi = fine_geom(mode);
-                    let tag = self.stage_block(pi, frame);
+                    let tag = self.stage_block_shifted(pi, frame, shift_001mm);
                     self.reply(&e, resp(e.ec), 0x4c, |p| Self::put_geom(p, pi, tag, frame));
                 }
             }

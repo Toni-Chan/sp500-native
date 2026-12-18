@@ -1235,6 +1235,17 @@
                 <button type="button" id="btn-fr-rot-all" class="btn btn-subtle btn-xs" title="Rotate ALL remaining unconfirmed frames 90° CW (F8)">All F8</button>
               </div>
             </div>
+
+            <div class="fr-rot-row" id="fr-pos-row">
+              <span class="fr-rot-label"><span data-i18n="insp.frame_pos">Frame Pos</span> <span id="lbl-fr-pos" class="mono muted">0.00 mm</span></span>
+              <div class="fr-rot-btns">
+                <button type="button" id="btn-fr-pos-z" class="btn btn-subtle btn-xs" title="Shift Frame Back −2.00 mm (Z)">◀◀ Z</button>
+                <button type="button" id="btn-fr-pos-x" class="btn btn-subtle btn-xs" title="Micro Shift Back −0.50 mm (X)">◀ X</button>
+                <button type="button" id="btn-fr-pos-0" class="btn btn-subtle btn-xs" title="Reset Frame Shift to 0.00 mm">0</button>
+                <button type="button" id="btn-fr-pos-c" class="btn btn-subtle btn-xs" title="Micro Shift Forward +0.50 mm (C)">C ▶</button>
+                <button type="button" id="btn-fr-pos-v" class="btn btn-subtle btn-xs" title="Shift Frame Forward +2.00 mm (V)">V ▶▶</button>
+              </div>
+            </div>
           </section>
 
           <!-- Interactive Tactile Frontier Keypad (keyctrltbl.csv) -->
@@ -1372,7 +1383,7 @@
         <div class="sc-row"><span>Confirm Frame (START)</span><span><kbd>Enter</kbd></span></div>
         <div class="sc-row"><span>PASS (Skip Frame)</span><span><kbd>Space</kbd></span></div>
         <div class="sc-row"><span>PASS All Remaining</span><span><kbd>F9</kbd> / <kbd>Shift+Space</kbd></span></div>
-        <div class="sc-row"><span>1st-Frame Film Shift</span><span><kbd>Z</kbd> <kbd>X</kbd> <kbd>C</kbd> <kbd>V</kbd></span></div>
+        <div class="sc-row"><span>Film &amp; Per-Frame Position Shift</span><span><kbd>Z</kbd> <kbd>X</kbd> <kbd>C</kbd> <kbd>V</kbd></span></div>
       </div>
       <div class="shortcut-group">
         <h4>SP500 Function Keys &amp; Darkroom</h4>

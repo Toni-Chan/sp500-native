@@ -522,6 +522,106 @@ fn protocol_0x3201_never_sticks_as_active_error_and_stale_710c_does_not_abort_ne
     assert_eq!(prescanned, 3);
 }
 
+#[test]
+fn per_frame_represcan_shifts_preview_and_finescan_concurrently() {
+    use sp500_core::{capture, safety, scanflow, session};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("sp500_represcan_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut m = MockScanner::app().with_frames_on_strip(3);
+    m.real_wire_prescan = true;
+    m.real_wire_finescan = true;
+    m.real_wire_finescan_ccd = Some((72, 48));
+
+    let cfg = scanflow::QuickScanConfig {
+        out_dir: dir.clone(),
+        frames: 3,
+        settle_ms: 40,
+        film_wait_ms: 150,
+        ..Default::default()
+    };
+    let sh = scanflow::new_pipeline(3);
+    let represcan_events: Arc<Mutex<Vec<(u32, i32, Vec<u16>)>>> = Arc::new(Mutex::new(vec![]));
+    let orig_prescans: Arc<Mutex<Vec<(u32, Vec<u16>)>>> = Arc::new(Mutex::new(vec![]));
+    let rp_ev_w = represcan_events.clone();
+    let orig_w = orig_prescans.clone();
+    let sh_w = sh.clone();
+    let cfg_w = cfg.clone();
+
+    let handle = std::thread::spawn(move || {
+        let mut s = scanflow::Scanner::new(session::EdbClient::with(
+            m,
+            safety::Policy { allow_hw: true, ..safety::Policy::read_only() },
+            capture::CaptureLog::memory(),
+        ));
+        let mut emit = |e: scanflow::Event| match e {
+            scanflow::Event::Prescan { frame, img } => {
+                orig_w.lock().unwrap().push((frame, img.rgb));
+            }
+            scanflow::Event::RePrescan { frame, img, shift_001mm } => {
+                rp_ev_w.lock().unwrap().push((frame, shift_001mm, img.rgb));
+            }
+            _ => {}
+        };
+        scanflow::prescan_roll(&mut s, &cfg_w, &sh_w, &mut emit).unwrap();
+        let saved = scanflow::fine_worker(&mut s, &cfg_w, &sh_w, &mut emit).unwrap();
+        (saved, s.c.link.t)
+    });
+
+    // Wait for prescan_done
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sh.0.lock().unwrap().prescan_done {
+        assert!(Instant::now() < deadline, "timed out waiting for prescan_done");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Request paced per-frame shift on frame 3 (+0.50 mm = +50) while fine_worker is waiting
+    assert!(scanflow::request_represcan(&sh, 3, 50));
+    // Wait until frame 3 re-prescan finishes
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while scanflow::is_represcan_busy(&sh) {
+        assert!(Instant::now() < deadline, "timed out waiting for frame 3 represcan");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Request per-frame shift on frame 1 (-2.00 mm = -200) — e.g. selected in 6-pic view!
+    assert!(scanflow::request_represcan(&sh, 1, -200));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while scanflow::is_represcan_busy(&sh) {
+        assert!(Instant::now() < deadline, "timed out waiting for frame 1 represcan");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Confirm all frames so fine_worker completes in reverse order (3, 2, 1)
+    assert_eq!(scanflow::confirm_all(&sh), 3);
+    // Locked frames must refuse further re-prescan requests
+    assert!(!scanflow::request_represcan(&sh, 3, 100));
+
+    let (saved, mock_after) = handle.join().expect("worker panicked");
+    assert_eq!(saved, 3);
+    assert_eq!(mock_after.represcan_requests, vec![(3, 50), (1, -200)]);
+    assert_eq!(mock_after.finescan_shifts, vec![(3, 50), (2, 0), (1, -200)]);
+    assert_eq!(mock_after.pending_blocks(), 0, "all CMM blocks from prescan, represcan, and finescan must be released");
+
+    // Verify shifted preview pixels actually changed compared to original prescan
+    let orig = orig_prescans.lock().unwrap();
+    let rps = represcan_events.lock().unwrap();
+    assert_eq!(rps.len(), 2);
+    assert_eq!(rps[0].0, 3);
+    assert_eq!(rps[0].1, 50);
+    let orig_f3 = &orig.iter().find(|(f, _)| *f == 3).unwrap().1;
+    assert_ne!(&rps[0].2, orig_f3, "shifted frame 3 prescan image must differ from unshifted original");
+    assert_eq!(rps[1].0, 1);
+    assert_eq!(rps[1].1, -200);
+    let orig_f1 = &orig.iter().find(|(f, _)| *f == 1).unwrap().1;
+    assert_ne!(&rps[1].2, orig_f1, "shifted frame 1 prescan image must differ from unshifted original");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
 

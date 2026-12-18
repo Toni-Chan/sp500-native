@@ -742,6 +742,11 @@ pub enum Event {
     RtScan { frame: RtScanFrame },
     /// Forward prescan finished for this frame (arrives in order 1..N).
     Prescan { frame: u32, img: Frame10 },
+    /// Per-frame position re-prescan (`REPRESCAN_EXECUTION 0x310f`) finished with updated preview and
+    /// accumulated signed shift offset (`0.01 mm` units).
+    RePrescan { frame: u32, img: Frame10, shift_001mm: i32 },
+    /// Non-fatal failure during per-frame `REPRESCAN_EXECUTION 0x310f` (previous preview & shift kept).
+    RePrescanFailed { frame: u32, error: String },
     PrescanDone { frames: u32 },
     /// The worker needs this frame (next in reverse order) but it is not confirmed yet.
     Waiting { frame: u32 },
@@ -790,6 +795,9 @@ pub struct FrameSlot {
     pub error: Option<String>,
     /// Per-frame prescan exposure & histogram anchor signature (`FineKoryo` -> `0x3110` + `PreFineLut`).
     pub prescan_sig: Option<crate::expcorr::PrescanSignature>,
+    /// Signed per-frame film-advance shift offset in `0.01 mm` units (`100` = `1.00 mm`), sent
+    /// negated in both `REPRESCAN_EXECUTION 0x310f +0x30` and `FINESCAN_EXECUTION 0x3110 +0x10`.
+    pub frame_shift: i32,
 }
 
 /// Shared roll state between the operator side (GUI/CLI) and the fine-scan worker.
@@ -805,12 +813,16 @@ pub struct Pipeline {
     pub finished: bool,
     /// Roll-level clear film-base density & channel slope ratios computed across all prescanned frames.
     pub roll_base: Option<crate::render::RollBaseDensity>,
+    /// Queued per-frame re-prescan request `(frame, target_shift_001mm)` awaiting execution by `fine_worker`.
+    pub pending_represcan: Option<(u32, i32)>,
+    /// True while a single-step `REPRESCAN_EXECUTION 0x310f` is queued or executing on the scanner.
+    pub represcan_in_flight: bool,
 }
 pub type Shared = Arc<(Mutex<Pipeline>, Condvar)>;
 
 pub fn new_pipeline(n: u32) -> Shared {
-    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None }).collect();
-    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false, roll_base: None }), Condvar::new()))
+    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None, frame_shift: 0 }).collect();
+    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false, roll_base: None, pending_represcan: None, represcan_in_flight: false }), Condvar::new()))
 }
 
 /// Operator confirms a frame (Enter): it joins the fine-scan queue. Only possible once the whole
@@ -900,6 +912,34 @@ pub fn pass_all(sh: &Shared) -> u32 {
     n
 }
 pub fn request_cancel(sh: &Shared) { let (m, cv) = &**sh; m.lock().unwrap().cancel = true; cv.notify_all(); }
+
+/// Paced single-step per-frame re-prescan request (`REPRESCAN_EXECUTION 0x310f`): queues a physical
+/// film-advance shift for `frame` to `target_shift_001mm` (in `0.01 mm` units). Returns `false` if
+/// another re-prescan is already in flight, prescan isn't done, or the frame is already locked
+/// (`Queued` / `Scanning` / `Done` / `Passed` / `Failed`).
+pub fn request_represcan(sh: &Shared, frame: u32, target_shift_001mm: i32) -> bool {
+    let (m, cv) = &**sh;
+    let mut g = m.lock().unwrap();
+    if !g.prescan_done || g.cancel || g.finished || g.represcan_in_flight || g.pending_represcan.is_some() {
+        return false;
+    }
+    let Some(slot) = g.frames.get_mut(frame.checked_sub(1).unwrap_or(usize::MAX as u32) as usize) else {
+        return false;
+    };
+    if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+        return false;
+    }
+    slot.state = FrameState::Adjusting;
+    g.represcan_in_flight = true;
+    g.pending_represcan = Some((frame, target_shift_001mm));
+    cv.notify_all();
+    true
+}
+
+/// True while a per-frame `REPRESCAN_EXECUTION 0x310f` is queued or executing on the scanner.
+pub fn is_represcan_busy(sh: &Shared) -> bool {
+    sh.0.lock().unwrap().represcan_in_flight
+}
 
 /// A fetched image block.
 #[derive(Debug, Clone)]
@@ -2176,16 +2216,29 @@ impl<T: Transport> Scanner<T> {
     /// 0.2.22: send `FINESCAN_EXECUTION 0x3110` with per-frame `FineKoryo` LED exposure (`LightexpR/G/B`
     /// at `+0x28/+0x2c/+0x30`) and Digital ICE flag (`+0x44/+0x48`) [DATA vmware_recovery.log + CODE ScanMain].
     pub fn finescan_with_exp(&mut self, cfg: &QuickScanConfig, frame: u32, lightexp: crate::expcorr::FineExposure) -> Result<Edb> {
+        self.finescan_with_exp_and_shift(cfg, frame, lightexp, 0)
+    }
+
+    /// Send `FINESCAN_EXECUTION 0x3110` with per-frame `FineKoryo` LED exposure, Digital ICE flag,
+    /// and signed per-frame film-advance shift offset (`shift_001mm` in `0.01 mm` units, sent negated
+    /// at `+0x10`, matching `REPRESCAN_EXECUTION 0x310f +0x30`) [CODE ScanMain 0x434c57].
+    pub fn finescan_with_exp_and_shift(
+        &mut self,
+        cfg: &QuickScanConfig,
+        frame: u32,
+        lightexp: crate::expcorr::FineExposure,
+        shift_001mm: i32,
+    ) -> Result<Edb> {
         let p = if !cfg.payloads.contains_key(&ec::FINESCAN_EXECUTION) && cfg.s2_mode_init {
             let ice_flag = if cfg.film != FilmType::BwNeg && cfg.ir_scratch != packed::IrScratchStrength::Off { 1 } else { 0 };
-            let p = finescan::s2_with_mask_and_exp(cfg.mask, frame, cfg.resolution as u32, lightexp.as_array(), ice_flag);
+            let p = finescan::s2_with_mask_exp_and_shift(cfg.mask, frame, cfg.resolution as u32, lightexp.as_array(), ice_flag, shift_001mm);
             let (x0, y0, def_w, def_h) = cfg.mask.finescan_ccd_rect();
             let (cw, ch) = finescan::ccd_dims_from_payload(&p).unwrap_or((def_w as usize, def_h as usize));
             let (ow, oh) = finescan::output_dims(cfg.resolution as u32, cw as u32, ch as u32);
             self.c.log.note(format!(
-                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} mode {} (shots {}, flags {:#06x}, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
                 cfg.mask.code(), cfg.resolution as u32, finescan::shots_for_mode(cfg.resolution as u32),
-                cfg.resolution.bit() | 0x0f, lightexp.r, lightexp.g, lightexp.b, ice_flag,
+                cfg.resolution.bit() | 0x0f, shift_001mm as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, ice_flag,
                 cw, ch, x0, y0, ow, oh, finescan::DEFAULT_MAGNI
             ));
             p
@@ -2195,6 +2248,7 @@ impl<T: Transport> Scanner<T> {
             p[finescan::FRAME..finescan::FRAME + 4].copy_from_slice(&(frame as i32).to_be_bytes()); // [CODE]
             let f = u32::from_be_bytes(p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].try_into().unwrap()) & !0x3c00;
             p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].copy_from_slice(&(f | cfg.resolution.bit()).to_be_bytes()); // [CODE]
+            p[finescan::F10..finescan::F10 + 4].copy_from_slice(&shift_001mm.saturating_neg().to_be_bytes()); // [CODE]
             p
         };
         let r = self.req(ec::FINESCAN_EXECUTION, p, 300_000)?;
@@ -2203,6 +2257,24 @@ impl<T: Transport> Scanner<T> {
             return Err(Error::Device(st));
         }
         Ok(r)
+    }
+
+    /// Re-prescan a single frame at a shifted film-advance position (`REPRESCAN_EXECUTION 0x310f`,
+    /// 56 B -> `0x710f`, 364 B + DTM TagArea A/B) [CODE ScanMain `CScnEvsPINm::RequestRePreScan` 0x42ddc5].
+    pub fn represcan_frame(&mut self, cfg: &QuickScanConfig, frame: u32, shift_001mm: i32) -> Result<Block> {
+        let p = crate::payload::represcan::s2_for_mask(cfg.mask, frame, shift_001mm);
+        let wire_shift = shift_001mm.saturating_neg();
+        self.c.log.note(format!(
+            "REPRESCAN_EXECUTION 0x310f frame {frame} mask={} shift={:+.2}mm (wire={wire_shift}) [CODE ScanMain 0x42ddc5]",
+            cfg.mask.code(), shift_001mm as f32 * 0.01
+        ));
+        let r = self.req(ec::REPRESCAN_EXECUTION, p, 120_000)?;
+        let st = rd32(&r.payload, 4);
+        if st != 0 {
+            self.c.log.note(format!("REPRESCAN_EXECUTION reply 0x710f frame {frame} status {st}"));
+            return Err(Error::Device(st));
+        }
+        self.fetch_with_dims(&r, cfg, Some(cfg.mask.prescan_dims()), 60_000)
     }
 
     pub fn eject(&mut self) -> Result<Edb> {
@@ -2478,6 +2550,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 outputs: vec![],
                 error: None,
                 prescan_sig: None,
+                frame_shift: 0,
             });
         }
         let slot = &mut g.frames[idx - 1];
@@ -2575,27 +2648,73 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             cfg.s2_mode_init.then_some((cw as usize, ch as usize))
         });
     for frame in (1..=n_frames).rev() {
-        // wait until this frame is confirmed or passed (skipped)
+        // wait until this frame is confirmed or passed (skipped), servicing any queued per-frame
+        // `REPRESCAN_EXECUTION 0x310f` positioning requests immediately between scans!
         let mut announced = false;
-        let step = {
-            let mut g = m.lock().unwrap();
-            loop {
-                if g.cancel { g.finished = true; emit(Event::Warn("Cancelled".into())); return Ok(saved); }
-                let st = g.frames[frame as usize - 1].state;
-                if st == FrameState::Queued || st == FrameState::Passed { break; }
-                if !announced { g.waiting_for = Some(frame); announced = true; emit(Event::Waiting { frame }); }
-                g = cv.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap().0;
-            }
-            g.waiting_for = None;
-            if g.frames[frame as usize - 1].state == FrameState::Passed {
-                None
-            } else {
-                g.scanning = Some(frame);
-                g.frames[frame as usize - 1].state = FrameState::Scanning;
-                Some((g.frames[frame as usize - 1].adjust, g.frames[frame as usize - 1].frontier, g.frames[frame as usize - 1].prescan_sig.clone()))
+        let step = loop {
+            let maybe_represcan = {
+                let mut g = m.lock().unwrap();
+                if let Some(req) = g.pending_represcan.take() {
+                    Some(req)
+                } else {
+                    if g.cancel { g.finished = true; emit(Event::Warn("Cancelled".into())); return Ok(saved); }
+                    let st = g.frames[frame as usize - 1].state;
+                    if st == FrameState::Queued || st == FrameState::Passed {
+                        g.waiting_for = None;
+                        if st == FrameState::Passed {
+                            break None;
+                        } else {
+                            g.scanning = Some(frame);
+                            g.frames[frame as usize - 1].state = FrameState::Scanning;
+                            let slot = &g.frames[frame as usize - 1];
+                            break Some((slot.adjust, slot.frontier, slot.prescan_sig.clone(), slot.frame_shift));
+                        }
+                    }
+                    if !announced { g.waiting_for = Some(frame); announced = true; emit(Event::Waiting { frame }); }
+                    let _ = cv.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap();
+                    None
+                }
+            };
+            if let Some((rp_frame, rp_shift)) = maybe_represcan {
+                emit(Event::Step(format!(
+                    "Re-prescan frame {rp_frame} at {:+.2} mm (0x310f)",
+                    rp_shift as f32 * 0.01
+                )));
+                match s.represcan_frame(cfg, rp_frame, rp_shift) {
+                    Ok(blk) => match blk.decode_frame() {
+                        Some(img) => {
+                            let sig = crate::expcorr::compute_fine_exposure(&img);
+                            s.c.log.note(format!(
+                                "Frame {rp_frame} Re-Prescan FineKoryo (shift {:+.2}mm): Lightexp R={} G={} B={}",
+                                rp_shift as f32 * 0.01, sig.lightexp.r, sig.lightexp.g, sig.lightexp.b
+                            ));
+                            {
+                                let mut g = m.lock().unwrap();
+                                if let Some(slot) = g.frames.get_mut(rp_frame as usize - 1) {
+                                    slot.prescan_sig = Some(sig);
+                                    slot.frame_shift = rp_shift;
+                                }
+                                g.represcan_in_flight = false;
+                            }
+                            emit(Event::RePrescan { frame: rp_frame, img, shift_001mm: rp_shift });
+                        }
+                        None => {
+                            m.lock().unwrap().represcan_in_flight = false;
+                            let msg = format!("Frame {rp_frame}: re-prescan geometry unknown ({} bytes)", blk.bytes.len());
+                            emit(Event::Warn(msg.clone()));
+                            emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
+                        }
+                    },
+                    Err(e) => {
+                        m.lock().unwrap().represcan_in_flight = false;
+                        let msg = format!("Re-prescan frame {rp_frame} failed: {e:?}");
+                        emit(Event::Warn(msg.clone()));
+                        emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
+                    }
+                }
             }
         };
-        let Some((adjust, slot_frontier, prescan_sig)) = step else {
+        let Some((adjust, slot_frontier, prescan_sig, frame_shift)) = step else {
             emit(Event::Step(format!("Frame {frame}: PASS (skipped)")));
             emit(Event::FramePassed { frame });
             continue;
@@ -2608,11 +2727,11 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         let eff_ir = if cfg.film == FilmType::BwNeg { packed::IrScratchStrength::Off } else { cfg.ir_scratch };
         emit(Event::FineStart { frame });
         emit(Event::Step(format!(
-            "Fine scan frame {frame} ({}), reverse order (Lightexp R={} G={} B={}, IR {})",
-            cfg.resolution.label(), lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
+            "Fine scan frame {frame} ({}), reverse order (shift {:+.2}mm, Lightexp R={} G={} B={}, IR {})",
+            cfg.resolution.label(), frame_shift as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
         )));
         let res = (|| -> Result<(Vec<PathBuf>, Option<export::FinePreview>)> {
-            let r = s.finescan_with_exp(cfg, frame, lightexp)?;
+            let r = s.finescan_with_exp_and_shift(cfg, frame, lightexp, frame_shift)?;
             let blk = s.fetch_finescan(&r, cfg, ccd_dims, 300_000)?;
             let stem = output_stem(&goal_dir, &cfg.roll, &date, frame, cfg.format.ext());
             match blk.decode_frame_with_ir(eff_ir) {

@@ -114,6 +114,7 @@ export const api = {
   applyAdjustToRemaining: (adjust) => invoke("apply_adjust_to_remaining", { adjust }),
   applyGradeToRemaining: (adjust, frontier) => invoke("apply_grade_to_remaining", { adjust, frontier }),
   applyLookToAfter: (fromFrame, frontier) => invoke("apply_look_to_after", { fromFrame, frontier }),
+  nudgeFramePosition: (frame, action) => invoke("nudge_frame_position", { frame, action }),
   confirmFrame: (frame) => invoke("confirm_frame", { frame }),
   confirmAllRemaining: () => invoke("confirm_all_remaining"),
   passFrame: (frame) => invoke("pass_frame", { frame }),

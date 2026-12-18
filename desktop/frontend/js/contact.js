@@ -71,10 +71,13 @@ export function renderContactSheet({
     }
 
     const adjStr = formatAdjShort(f.adjust);
-    if (adjStr) {
+    const shiftVal = Number(f.frame_shift || 0);
+    const shiftStr = shiftVal !== 0 ? `${shiftVal > 0 ? "+" : ""}${(shiftVal * 0.01).toFixed(2)}mm` : "";
+    const badgeText = [adjStr, shiftStr].filter(Boolean).join(" · ");
+    if (badgeText) {
       const tag = document.createElement("span");
       tag.className = "thumb-adj-tag";
-      tag.textContent = adjStr;
+      tag.textContent = badgeText;
       media.appendChild(tag);
     }
     if (waitingFor === f.frame) {

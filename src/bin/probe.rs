@@ -691,6 +691,8 @@ fn main() {
                             }
                         }
                     }
+                    Event::RePrescan { frame, shift_001mm, .. } => println!("  frame {frame}: re-prescan shifted to {:+.2} mm", shift_001mm as f32 * 0.01),
+                    Event::RePrescanFailed { frame, error } => println!("  WARNING: frame {frame} re-prescan failed: {error}"),
                     Event::PrescanDone { frames } => println!("  intake prescan of {frames} frame(s) done{}", if prescan_only { " (--prescan-only: stopping before fine scans)" } else { "; frames are taken in reverse order" }),
                     Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                     Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
@@ -837,6 +839,8 @@ fn main() {
                 Event::FrameAlignRequired { reason, .. } => println!("  [ALIGN] {reason}"),
                 Event::RtScan { .. } => {}
                 Event::Prescan { frame, img } => println!("  frame {frame}: prescan {}x{}", img.w, img.h),
+                Event::RePrescan { frame, shift_001mm, .. } => println!("  frame {frame}: re-prescan shifted to {:+.2} mm", shift_001mm as f32 * 0.01),
+                Event::RePrescanFailed { frame, error } => println!("  WARNING: frame {frame} re-prescan failed: {error}"),
                 Event::PrescanDone { frames } => println!("  prescan of {frames} frame(s) done; all accepted as-is; fine scan now runs N..1"),
                 Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                 Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),

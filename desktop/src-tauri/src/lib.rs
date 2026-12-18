@@ -67,6 +67,7 @@ pub fn run() {
             commands::apply_adjust_to_remaining,
             commands::apply_grade_to_remaining,
             commands::apply_look_to_after,
+            commands::nudge_frame_position,
             commands::confirm_frame,
             commands::confirm_all_remaining,
             commands::pass_frame,

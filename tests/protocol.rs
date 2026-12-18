@@ -670,3 +670,56 @@ fn pass_frame_skips_finescan_and_finishes_roll() {
     assert!(st.frames[1].outputs.is_empty(), "passed frame must export zero files");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn represcan_payload_and_finescan_shift_match_scanmain() {
+    use sp500_core::payload::{finescan, represcan, Reader, ScanMask};
+
+    // Full-frame 135F REPRESCAN_EXECUTION (0x310f, 56 bytes) with +1.50 mm shift (+150 -> wire -150)
+    let p_full = represcan::s2_for_mask(ScanMask::Full135, 7, 150);
+    assert_eq!(p_full.len(), represcan::LEN);
+    let r = Reader { b: &p_full };
+    assert_eq!(r.u16(0x00), Some(0x3101));
+    assert_eq!(r.u16(0x02), Some(0x3201));
+    assert_eq!(r.u32(represcan::JOB_ID), Some(1));
+    assert_eq!(r.u32(represcan::FRAME), Some(7));
+    assert_eq!(r.u32(represcan::COND_0), Some(0x0207));
+    assert_eq!(r.u32(represcan::COND_X0), Some(8));
+    assert_eq!(r.u32(represcan::COND_Y0), Some(0));
+    assert_eq!(r.u32(represcan::WIDTH), Some(241));
+    assert_eq!(r.u32(represcan::HEIGHT), Some(384));
+    assert_eq!(r.u32(represcan::RECT_X0), Some(148));
+    assert_eq!(r.u32(represcan::RECT_Y0), Some(30));
+    assert_eq!(r.u32(represcan::RECT_W), Some(1752));
+    assert_eq!(r.u32(represcan::RECT_H), Some(325));
+    assert_eq!(r.i32(represcan::SHIFT), Some(-150)); // negated per ScanMain 0x42de46
+    assert_eq!(r.u32(represcan::MAGNI), Some(58));
+    assert_eq!(represcan::dims_from_payload(&p_full), Some((241, 384)));
+    assert_eq!(represcan::shift_from_payload(&p_full), Some(150));
+
+    // Half-frame 135H clamps at ±9.00 mm (±900)
+    let p_half = represcan::s2_for_mask(ScanMask::Half135, 12, -2500);
+    assert_eq!(represcan::dims_from_payload(&p_half), Some((241, 212)));
+    assert_eq!(represcan::shift_from_payload(&p_half), Some(-900));
+
+    // FINESCAN_EXECUTION (0x3110 +0x10) carries the exact same negated shift [ScanMain 0x434c57]
+    let fs = finescan::s2_with_mask_exp_and_shift(ScanMask::Full135, 7, 1, [100, 200, 300], 1, 150);
+    assert_eq!(fs.len(), finescan::LEN);
+    let rf = Reader { b: &fs };
+    assert_eq!(rf.i32(finescan::F10), Some(-150));
+    assert_eq!(finescan::shift_from_payload(&fs), Some(150));
+
+    // REPRESCAN_EXECUTION_RES (0x710f, 364 bytes) decodes TagArea A (+0x10) & B (+0x2c)
+    let mut rep = vec![0u8; 0x16c];
+    rep[0..4].copy_from_slice(&[0x32, 0x01, 0x31, 0x01]);
+    rep[0x0c..0x10].copy_from_slice(&7u32.to_be_bytes());
+    rep[0x10..0x14].copy_from_slice(&0x0200_0042u32.to_be_bytes());
+    rep[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+    rep[0x18..0x1c].copy_from_slice(&555_264u32.to_be_bytes());
+    let dec = sp500_core::prescan::Completion::decode(sp500_core::ec::REPRESCAN_EXECUTION | 0x4000, &rep)
+        .expect("0x710f must decode as prescan completion");
+    assert_eq!(dec.frame, 7);
+    assert_eq!(dec.film_end, None);
+    assert_eq!(dec.image_area().unwrap().tag, 0x0200_0042);
+    assert_eq!(dec.image_area().unwrap().size, 555_264);
+}

@@ -274,6 +274,20 @@ pub mod finescan {
         lightexp_rgb: [u32; 3],
         ice_mode: u32,
     ) -> Vec<u8> {
+        s2_with_mask_exp_and_shift(mask, frame, mode, lightexp_rgb, ice_mode, 0)
+    }
+
+    /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload with per-frame `FineKoryo` LED
+    /// exposure, Digital ICE mode, and signed per-frame film-advance shift offset in `0.01 mm`
+    /// units (`+0x10` = `-shift_001mm`, matching `ScanMain 0x434c57: neg ecx` and `0x310f +0x30`) [CODE ScanMain].
+    pub fn s2_with_mask_exp_and_shift(
+        mask: super::ScanMask,
+        frame: u32,
+        mode: u32,
+        lightexp_rgb: [u32; 3],
+        ice_mode: u32,
+        shift_001mm: i32,
+    ) -> Vec<u8> {
         let mode_bit: u32 = match mode { 0 => 0x0400, 1 => 0x0800, 2 => 0x1000, _ => 0x2000 };
         let mode_flags = mode_bit | 0x000f; // [CODE ScanMain 0x458f6b..0x459223]
         let (x0, y0, w, h) = mask.finescan_ccd_rect();
@@ -287,7 +301,7 @@ pub mod finescan {
         b.u32(1)             // +0x04 job_id
          .u32(frame)         // +0x08 frame (1..N)
          .u32(mode_flags)    // +0x0c 0x040f / 0x080f / 0x100f / 0x200f
-         .i32(0)             // +0x10 shift/rotation (0)
+         .i32(shift_001mm.saturating_neg()) // +0x10 negated shift in 0.01 mm [CODE ScanMain 0x434c57]
          .u32(x0)            // +0x14 ccd_x0
          .u32(y0)            // +0x18 ccd_y0
          .u32(w)             // +0x1c ccd_w
@@ -311,6 +325,13 @@ pub mod finescan {
         let out = b.finish();
         debug_assert_eq!(out.len(), LEN);
         out
+    }
+
+    /// Read logical signed shift offset (`0.01 mm` units, un-negated) from a 0x3110 payload (`+0x10`).
+    pub fn shift_from_payload(p: &[u8]) -> Option<i32> {
+        if p.len() < F10 + 4 { return None; }
+        let wire = i32::from_be_bytes([p[F10], p[F10 + 1], p[F10 + 2], p[F10 + 3]]);
+        Some(wire.saturating_neg())
     }
 
     /// Read requested CCD `(w, h)` from a 0x3110 payload if non-zero and plausible.
@@ -411,6 +432,90 @@ pub mod prescan {
         let w = u32::from_be_bytes([p[WIDTH], p[WIDTH + 1], p[WIDTH + 2], p[WIDTH + 3]]) as usize;
         let h = u32::from_be_bytes([p[HEIGHT], p[HEIGHT + 1], p[HEIGHT + 2], p[HEIGHT + 3]]) as usize;
         if w > 0 && h > 0 && w <= 16_384 && h <= 16_384 { Some((w, h)) } else { None }
+    }
+}
+
+/// REPRESCAN_EXECUTION (0x310f, 0x38 = 56 bytes): re-prescan a single frame at a shifted film-advance
+/// position during preview adjustment (1-pic Loupe or 6-pic Light Table)
+/// [CODE ScanMain `CScnEvsPINm::RequestRePreScan` 0x42ddc5..0x42de68 + `0x458210` / `0x45b9c0`].
+///
+/// The signed shift offset at `+0x30` is negated (`-shift_001mm`) in `0.01 mm` units (`100 = 1.00 mm`),
+/// using the exact same sign and unit as `FINESCAN_EXECUTION 0x3110 +0x10`.
+pub mod represcan {
+    use super::{finescan, Builder, ScanMask};
+    use crate::ids;
+
+    pub const SRC: usize = 0x00;     // 0x3101
+    pub const DST: usize = 0x02;     // 0x3201
+    pub const JOB_ID: usize = 0x04;  // 1
+    pub const FRAME: usize = 0x08;   // 1..=N koma number
+    pub const COND_0: usize = 0x0c;  // 0x0000_0207
+    pub const COND_X0: usize = 0x10; // 8
+    pub const COND_Y0: usize = 0x14; // 0 (135F) / 86 (135H)
+    pub const WIDTH: usize = 0x18;   // 241
+    pub const HEIGHT: usize = 0x1c;  // 384 (135F) / 212 (135H)
+    pub const RECT_X0: usize = 0x20; // 148 (135F) / 169 (135H)
+    pub const RECT_Y0: usize = 0x24; // 30 (135F) / 116 (135H)
+    pub const RECT_W: usize = 0x28;  // 1752 (135F) / 1711 (135H)
+    pub const RECT_H: usize = 0x2c;  // 325 (135F) / 153 (135H)
+    /// Negated signed film-advance shift offset in `0.01 mm` units (`-shift_001mm`) [CODE ScanMain 0x42de46 + 0x45b9c0].
+    pub const SHIFT: usize = 0x30;
+    /// Optical magnification x 100 (`58 = 0x3a` for `m = 0.584`) [CODE ScanMain 0x458a39].
+    pub const MAGNI: usize = 0x34;
+    pub const LEN: usize = 0x38;
+
+    /// Micro-step (`X` / `C`) in `0.01 mm` units (`0.50 mm`).
+    pub const MICRO_STEP_001MM: i32 = 50;
+    /// Coarse-step (`Z` / `V`) in `0.01 mm` units (`2.00 mm`).
+    pub const COARSE_STEP_001MM: i32 = 200;
+
+    /// Safe physical clamp `±max_001mm` for per-frame film shift (`±18.00 mm` for 135F, `±9.00 mm` for 135H).
+    pub fn max_shift_for_mask(mask: ScanMask) -> i32 {
+        match mask {
+            ScanMask::Full135 => 1800,
+            ScanMask::Half135 => 900,
+        }
+    }
+
+    /// Build the 56-byte `REPRESCAN_EXECUTION` (0x310f) payload matching `ScanMain 0x42ddc5` [CODE].
+    pub fn s2_for_mask(mask: ScanMask, frame: u32, shift_001mm: i32) -> Vec<u8> {
+        let (cx, cy) = mask.prescan_cond_origin();
+        let (pw, ph) = mask.prescan_dims();
+        let ra = mask.prescan_rect_a();
+        let max_s = max_shift_for_mask(mask);
+        let clamped = shift_001mm.clamp(-max_s, max_s);
+        let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
+        b.u32(1)                        // +0x04 job_id
+         .u32(frame)                    // +0x08 frame (1..=N)
+         .u32(0x0000_0207)              // +0x0c cond[0]
+         .u32(cx)                       // +0x10 cond_x0
+         .u32(cy)                       // +0x14 cond_y0
+         .u32(pw as u32)                // +0x18 width
+         .u32(ph as u32)                // +0x1c height
+         .u32(ra[0])                    // +0x20 rect_a.x0
+         .u32(ra[1])                    // +0x24 rect_a.y0
+         .u32(ra[2])                    // +0x28 rect_a.w
+         .u32(ra[3])                    // +0x2c rect_a.h
+         .i32(clamped.saturating_neg()) // +0x30 negated shift in 0.01 mm [CODE ScanMain 0x42de46]
+         .u32(finescan::DEFAULT_MAGNI); // +0x34 magni = 58 [CODE ScanMain 0x458a39]
+        let out = b.finish();
+        debug_assert_eq!(out.len(), LEN);
+        out
+    }
+
+    /// Read requested `(width, height)` from a `0x310f` payload if non-zero and plausible.
+    pub fn dims_from_payload(p: &[u8]) -> Option<(usize, usize)> {
+        if p.len() < HEIGHT + 4 { return None; }
+        let w = u32::from_be_bytes([p[WIDTH], p[WIDTH + 1], p[WIDTH + 2], p[WIDTH + 3]]) as usize;
+        let h = u32::from_be_bytes([p[HEIGHT], p[HEIGHT + 1], p[HEIGHT + 2], p[HEIGHT + 3]]) as usize;
+        if w > 0 && h > 0 && w <= 16_384 && h <= 16_384 { Some((w, h)) } else { None }
+    }
+
+    /// Read logical signed shift offset (`0.01 mm` units, un-negated) from a `0x310f` payload (`+0x30`).
+    pub fn shift_from_payload(p: &[u8]) -> Option<i32> {
+        if p.len() < SHIFT + 4 { return None; }
+        let wire = i32::from_be_bytes([p[SHIFT], p[SHIFT + 1], p[SHIFT + 2], p[SHIFT + 3]]);
+        Some(wire.saturating_neg())
     }
 }
 

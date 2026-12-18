@@ -311,6 +311,8 @@ pub struct FrameDto {
     pub adjust: AdjustDto,
     pub frontier: FrontierParamsDto,
     pub metrics: AdjustMetricsDto,
+    /// Signed per-frame film-advance shift offset in `0.01 mm` units (`100` = `1.00 mm`).
+    pub frame_shift: i32,
     pub outputs: Vec<String>,
     pub error: Option<String>,
 }
@@ -367,6 +369,8 @@ pub struct SnapshotDto {
     pub passed_count: usize,
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
+    pub represcan_busy: bool,
+    pub represcan_frame: Option<u32>,
     pub frames: Vec<FrameDto>,
     pub saved_files: Vec<SavedFileDto>,
     pub log_path: Option<String>,
@@ -382,6 +386,7 @@ pub struct FrameSlotData {
     pub fine_full_dims: Option<(usize, usize)>,
     pub adjust: Adjust,
     pub frontier: FrontierParams,
+    pub frame_shift: i32,
     pub state: FrameState,
     pub outputs: Vec<String>,
     pub error: Option<String>,
@@ -430,6 +435,8 @@ pub struct BridgeInner {
     pub discovered_frames: Option<usize>,
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
+    pub represcan_busy: bool,
+    pub represcan_frame: Option<u32>,
     pub frames: Vec<FrameSlotData>,
     pub saved_files: Vec<SavedFileDto>,
     pub contact_sheet_enabled: bool,
@@ -925,6 +932,8 @@ impl AppState {
             discovered_frames: None,
             waiting_for: None,
             scanning: None,
+            represcan_busy: false,
+            represcan_frame: None,
             frames: vec![],
             saved_files: vec![],
             contact_sheet_enabled: saved.contact_sheet_enabled,
@@ -1112,6 +1121,7 @@ impl AppState {
                 adjust: slot.adjust.into(),
                 frontier: slot.frontier.into(),
                 metrics: slot.adjust.into(),
+                frame_shift: slot.frame_shift,
                 outputs: slot.outputs.clone(),
                 error: slot.error.clone(),
             });
@@ -1165,6 +1175,8 @@ impl AppState {
             passed_count,
             waiting_for,
             scanning,
+            represcan_busy: g.represcan_busy,
+            represcan_frame: g.represcan_frame,
             frames,
             saved_files: g.saved_files.clone(),
             log_path: self.log.path().map(|p| p.display().to_string()),
@@ -1693,6 +1705,8 @@ impl AppState {
             g.discovered_frames = None;
             g.waiting_for = None;
             g.scanning = None;
+            g.represcan_busy = false;
+            g.represcan_frame = None;
             // Start empty: frames are discovered dynamically during intake prescan (any frame number).
             g.frames.clear();
             g.saved_files.clear();
@@ -1801,6 +1815,7 @@ impl AppState {
                                             fine_full_dims: None,
                                             adjust: Adjust::default(),
                                             frontier: default_fp,
+                                            frame_shift: 0,
                                             state: FrameState::Prescanned,
                                             outputs: vec![],
                                             error: None,
@@ -1812,6 +1827,33 @@ impl AppState {
                                         g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, 1.08);
                                     }
                                     frame_ready = Some(frame);
+                                }
+                                Event::RePrescan { frame, img, shift_001mm } => {
+                                    g.represcan_busy = false;
+                                    g.represcan_frame = None;
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                        slot.img = Some(img);
+                                        slot.frame_shift = shift_001mm;
+                                        if matches!(slot.state, FrameState::Pending | FrameState::Prescanned) {
+                                            slot.state = FrameState::Adjusting;
+                                        }
+                                    }
+                                    if g.cfg.film == FilmType::ColorNeg {
+                                        let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, 1.08);
+                                    }
+                                    g.status = format!(
+                                        "Frame F{frame:02} positioned to {:+.2} mm",
+                                        shift_001mm as f32 * 0.01
+                                    );
+                                    g.status_kind = StatusKind::Ok;
+                                    frame_ready = Some(frame);
+                                }
+                                Event::RePrescanFailed { frame, error } => {
+                                    g.represcan_busy = false;
+                                    g.represcan_frame = None;
+                                    g.status = format!("Frame F{frame:02} position shift failed: {error}");
+                                    g.status_kind = StatusKind::Warn;
                                 }
                                 Event::PrescanDone { frames } => {
                                     g.insert_prompt = None;
@@ -1917,6 +1959,8 @@ impl AppState {
                                 Event::Done { saved } => {
                                     g.waiting_for = None;
                                     g.scanning = None;
+                                    g.represcan_busy = false;
+                                    g.represcan_frame = None;
                                     g.insert_prompt = None;
                                     g.phase = Phase::Finished;
                                     g.roll_stage = RollStageDto::Complete;
@@ -2049,6 +2093,8 @@ impl AppState {
                                 Event::Failed(msg) => {
                                     log.err(&msg);
                                     g.waiting_for = None;
+                                    g.represcan_busy = false;
+                                    g.represcan_frame = None;
                                     g.insert_prompt = None;
                                     if let Some(f) = g.scanning.take() {
                                         if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == f) {
@@ -2833,6 +2879,7 @@ mod tests {
                                     fine_full_dims: None,
                                     adjust: Adjust::default(),
                                     frontier: FrontierParams::default(),
+                                    frame_shift: 0,
                                     state: FrameState::Prescanned,
                                     outputs: vec![],
                                     error: None,
@@ -2931,6 +2978,7 @@ mod tests {
                     fine_full_dims: None,
                     adjust: Adjust::default(),
                     frontier: FrontierParams::default(),
+                    frame_shift: 0,
                     state: FrameState::Prescanned,
                     outputs: vec![],
                     error: None,
