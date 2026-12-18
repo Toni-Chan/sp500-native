@@ -32,6 +32,93 @@ pub fn get_snapshot(state: State<'_, AppState>) -> SnapshotDto {
 }
 
 #[tauri::command]
+pub async fn refresh_windows_driver_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SnapshotDto, String> {
+    let probed = tauri::async_runtime::spawn_blocking(crate::win_driver::probe_status)
+        .await
+        .map_err(|e| format!("Driver status probe task failed: {e}"))?;
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.driver_status = probed;
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn install_windows_driver(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<SnapshotDto, String> {
+    let do_force = force.unwrap_or(false);
+    {
+        let mut g = state.inner.lock().unwrap();
+        if g.busy {
+            return Err("Cannot install USB driver while the scanner is busy.".into());
+        }
+        g.busy = true;
+        g.status = "Installing Fujifilm Frontier SP500 Windows USB driver (WinUSB)…".into();
+        g.status_kind = StatusKind::Info;
+        if let Some(ref mut d) = g.driver_status {
+            d.state = "installing".into();
+            d.message = "Running Windows WinUSB driver setup (confirm the Administrator prompt if shown)…".into();
+        }
+    }
+    state.emit_snapshot(&app);
+    state.log.note(format!("DESKTOP install_windows_driver: starting (force={do_force})"));
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        crate::win_driver::run_elevated_install(do_force)
+    })
+    .await
+    .map_err(|e| format!("Driver install worker failed: {e}"))?;
+
+    match res {
+        Ok(drv) => {
+            state.log.note(format!(
+                "DESKTOP install_windows_driver: completed (state={}, bound={:?})",
+                drv.state, drv.bound_service
+            ));
+            let mut g = state.inner.lock().unwrap();
+            g.busy = false;
+            g.status = drv.message.clone();
+            g.status_kind = if drv.state == "ready" {
+                StatusKind::Ok
+            } else {
+                StatusKind::Warn
+            };
+            g.driver_status = Some(drv);
+            drop(g);
+            let snap = state.snapshot();
+            state.emit_snapshot(&app);
+            Ok(snap)
+        }
+        Err(err) => {
+            state.log.err(format!("DESKTOP install_windows_driver: {err}"));
+            let refreshed = crate::win_driver::probe_status();
+            {
+                let mut g = state.inner.lock().unwrap();
+                g.busy = false;
+                g.status = err.clone();
+                g.status_kind = StatusKind::Error;
+                g.driver_status = refreshed.map(|mut d| {
+                    if d.state != "ready" {
+                        d.detail = Some(err.clone());
+                    }
+                    d
+                });
+            }
+            state.emit_snapshot(&app);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
 pub fn set_debug_mode(
     app: AppHandle,
     state: State<'_, AppState>,

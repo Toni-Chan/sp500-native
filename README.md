@@ -43,24 +43,23 @@ Because the SP500 exposes a vendor-specific USB interface (`04CB:6121`, class `0
 
 ## Quick Start (Windows 10/11 x64)
 
-### 1. Install the WinUSB Driver (One-Time Setup)
-The SP500 must be bound to Microsoft's built-in **WinUSB** driver so `sp500-native` can talk to it directly:
-1. Power on your **Fujifilm Frontier SP500** and connect it via USB 2.0.
-2. Download and open **[Zadig](https://zadig.akeo.ie/)**.
-3. Enable **Options → List All Devices**.
-4. Select the Fujifilm SP500 device (**USB ID `04CB 6121`**).
-   > **Note:** If the SP500 boots from Loader into Application firmware and enumerates under a second interface/instance, make sure `04CB 6121` is bound to **WinUSB**.
-5. Choose **WinUSB** as the target driver and click **Install Driver** (or **Replace Driver**).
+### 1. Run the Windows Setup Wizard (Automatic USB Driver Setup)
+No manual Zadig or Device Manager steps are required:
+1. Download and run **`SP500 Native_1.1.0_x64-setup.exe`** from the Releases page (accept the single Windows Administrator prompt).
+2. The Setup Wizard installs **SP500 Native** **and automatically pre-installs Microsoft's inbox WinUSB driver** for the Fujifilm Frontier SP500 (`USB\VID_04CB&PID_6121`) — this works whether the scanner is already plugged in or connected later.
+3. Connect your **Fujifilm Frontier SP500** directly to a USB 2.0/3.x port (avoid unpowered hubs) and power it on with **no film** inside the carrier.
+4. Launch **SP500 Native**, click **Connect & Start SP500**, configure your roll, insert a film strip, and scan.
+5. When finished scanning, use the top-right **Exit** button (or close the window) to cleanly switch off the SP500 sensor and LED lamp.
 
-### 2. Run SP500 Native
-1. Download **`SP500-Native-v1.0.0-win64-portable.zip`** (or the Windows installer) from the Releases page.
-2. Extract the entire folder (keep `sp500-desktop.exe` and `WebView2Loader.dll` together in the same folder).
-3. Launch **`sp500-desktop.exe`** (ensure **no film** is inside the carrier on cold boot).
-4. Click **Connect & Start SP500** (white calibration runs automatically on cold boot with an empty carrier).
-5. Configure your roll (Resolution, Film Type, Camera, Lens, Film Stock, Output Folder), insert a film strip, and click **Start Scan Now** (or let the 10-second auto-start countdown launch automatically).
-6. When finished scanning, use the top-right **Exit** button to cleanly switch off the SP500 sensor and LED lamp.
+> **Using the Portable ZIP (or repairing a driver conflict)?** Extract the full ZIP (keeping `sp500-desktop.exe`, `WebView2Loader.dll`, and the `driver\` folder together), then either click the built-in **Install SP500 USB Driver** button on Stage 1 inside the app or double-click `driver\Install-SP500-Driver.cmd`.
+>
+> **How automatic driver binding works:** The bundled clean-room `sp500_winusb.inf` references only Microsoft's signed inbox `winusb.sys` (zero third-party kernel `.sys` files) and uses a per-machine ephemeral local certificate (whose private key is immediately destroyed after signing the catalog — the same security model as Zadig/`libwdi`). You can cleanly revert anytime by running `driver\Uninstall-SP500Driver.ps1`. If a locked-down corporate PC blocks local certificates, you can still fall back to **[Zadig](https://zadig.akeo.ie/)** (select `04CB 6121` → **WinUSB**).
 
-> **No scanner attached?** Switch the backend selector to **Mock** to explore the full darkroom workflow with the built-in SP500 simulator.
+- **Logs:** `%LOCALAPPDATA%\SP500Native\logs\` (installed) or `sp500-logs\` beside the `.exe` (Portable ZIP)
+- **Saved preferences:** `%LOCALAPPDATA%\SP500Native\settings.json`
+- **Default scan output:** `%USERPROFILE%\Pictures\SP500\`
+
+> **No scanner attached?** Toggle **Debug Mode** (bottom-right) and switch the backend selector to **Mock** to explore the full darkroom workflow with the built-in SP500 simulator.
 
 ---
 
@@ -127,15 +126,19 @@ cargo test --features "usb export" --lib --test controller --test protocol
 cd desktop\src-tauri
 cargo test
 
-# Build release binaries
+# Build release binaries + Windows Setup Wizard (with automatic WinUSB driver setup)
 cd ..\..
+.\scripts\build-winusb-cat.ps1
 cargo build --release --features "usb export" --bin sp500-probe
 cd desktop\src-tauri
 cargo build --release
+# Optional: build the NSIS Setup Wizard (auto-installs SP500 WinUSB driver)
+cargo tauri build
 ```
 
 Release outputs:
-- Desktop app: `desktop\src-tauri\target\release\sp500-desktop.exe` (+ `WebView2Loader.dll`)
+- Windows Setup Wizard (recommended): `desktop\src-tauri\target\release\bundle\nsis\SP500 Native_1.1.0_x64-setup.exe`
+- Desktop binary: `desktop\src-tauri\target\release\sp500-desktop.exe` (+ `WebView2Loader.dll` + `driver\`)
 - CLI tool: `target\release\sp500-probe.exe`
 
 ---

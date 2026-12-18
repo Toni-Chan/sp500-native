@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod commands;
 pub mod imaging;
+pub mod win_driver;
 
 use bridge::AppState;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
@@ -35,6 +36,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
+            commands::refresh_windows_driver_status,
+            commands::install_windows_driver,
             commands::set_debug_mode,
             commands::set_author_info,
             commands::update_config,

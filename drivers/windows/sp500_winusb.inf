@@ -1,0 +1,53 @@
+; =============================================================================
+; SP500 Native — Clean-Room Universal WinUSB INF for Fujifilm Frontier SP500
+; USB VID 04CB / PID 6121 (Vendor-Specific Class 0xFF, Bulk EP 01/82/03/84)
+;
+; Binds Microsoft's inbox winusb.sys directly (zero third-party kernel binaries).
+; License: MIT
+; =============================================================================
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBDevice
+ClassGUID   = {88BAE032-5A81-49f0-BC3D-A4FF138216D6}
+Provider    = %ManufacturerName%
+CatalogFile = sp500_winusb.cat
+DriverVer   = 01/01/2025,1.1.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64,NTx86,NTARM64
+
+[Standard.NTamd64]
+%DeviceName% = USB_Install, USB\VID_04CB&PID_6121
+
+[Standard.NTx86]
+%DeviceName% = USB_Install, USB\VID_04CB&PID_6121
+
+[Standard.NTARM64]
+%DeviceName% = USB_Install, USB\VID_04CB&PID_6121
+
+; =============================================================================
+; Inbox WinUSB installation sections (Windows 10 / Windows 11)
+; =============================================================================
+
+[USB_Install]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[USB_Install.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[USB_Install.HW]
+Include = winusb.inf
+Needs   = WINUSB.NT.HW
+AddReg  = Dev_AddReg
+
+[Dev_AddReg]
+; DeviceInterfaceGUIDs (REG_MULTI_SZ) required by nusb / WinUSB userspace discovery
+HKR,,DeviceInterfaceGUIDs,0x00010000,"{EB40A4CF-0404-44CE-AD40-C749C227E3F9}"
+
+[Strings]
+ManufacturerName = "SP500 Native"
+DeviceName       = "Fujifilm Frontier SP500 Film Scanner (WinUSB)"

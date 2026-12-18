@@ -14,7 +14,15 @@ Package contents: `sp500-probe.exe` (command line), `sp500-gui.exe` (Quick scan 
 - Power the SP500 on and wait until it has finished its own start-up (fans and lamp self-test).
 - Do not load film for steps 1–3.
 
-## 1. Bind WinUSB to the scanner (Zadig)
+## 1. Install WinUSB for the scanner (Windows 10/11)
+
+### Automatic (Recommended — No Zadig Needed)
+- If you installed **SP500 Native** using the Windows Setup Wizard (`SP500 Native_..._x64-setup.exe`), the WinUSB driver for `USB\VID_04CB&PID_6121` was **already installed automatically** during setup.
+- If you are using the Portable ZIP or testing from a source checkout, either click **Install SP500 USB Driver** inside SP500 Native or double-click `driver\Install-SP500-Driver.cmd` (or run `drivers\windows\Install-SP500Driver.ps1` in an elevated PowerShell).
+- To revert cleanly, run `driver\Uninstall-SP500Driver.ps1`.
+
+### Manual Fallback: Bind WinUSB via Zadig
+If a corporate policy prevents local certificate trust, you can still bind WinUSB manually:
 
 1. Download Zadig from https://zadig.akeo.ie (a single exe, no installation).
 2. Run it. Menu **Options → List All Devices**.

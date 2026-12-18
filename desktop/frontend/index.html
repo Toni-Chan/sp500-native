@@ -128,6 +128,11 @@
         </span>
         <input type="checkbox" id="chk-prescan-force" class="switch switch-danger" />
       </label>
+      <div id="safety-win-driver-row" class="popover-footer-action hidden">
+        <button type="button" id="btn-safety-repair-driver" class="btn btn-subtle btn-sm" style="width:100%;" data-i18n="stage1.btn_repair_driver">
+          Install / Repair SP500 USB Driver (WinUSB)
+        </button>
+      </div>
     </div>
 
     <!-- Native Popover: Mock Simulator Options (Debug Mode only) -->
@@ -541,6 +546,25 @@
               </div>
 
               <div id="init-fault-callout" class="callout-error hidden"></div>
+
+              <!-- Windows-only one-click WinUSB driver setup card (hidden on macOS/Linux and when driver is already ready) -->
+              <div id="win-driver-card" class="win-driver-card hidden">
+                <div class="win-driver-head">
+                  <span class="led led-warn" id="win-driver-led"></span>
+                  <strong data-i18n="stage1.win_driver_title">Windows USB Driver Setup (One-Time)</strong>
+                  <span id="win-driver-pill" class="pill pill-amber">Action Needed</span>
+                </div>
+                <p id="win-driver-msg" class="win-driver-msg"></p>
+                <p id="win-driver-detail" class="win-driver-detail hidden"></p>
+                <div class="win-driver-actions">
+                  <button type="button" id="btn-install-win-driver" class="btn btn-primary btn-sm" data-i18n="stage1.btn_install_driver">
+                    Install SP500 USB Driver
+                  </button>
+                  <button type="button" id="btn-refresh-win-driver" class="btn btn-subtle btn-sm" data-i18n="stage1.btn_recheck_driver">
+                    Recheck
+                  </button>
+                </div>
+              </div>
 
               <div class="init-checklist">
                 <div class="init-check-row" id="init-row-link">

@@ -5,6 +5,7 @@
 //! `sp500-core` without modifying any backend source files.
 
 use crate::imaging::{AdjustDto, AdjustMetricsDto, FrontierParamsDto};
+use crate::win_driver::WindowsDriverStatusDto;
 use serde::{Deserialize, Serialize};
 use sp500_core::capture::{CaptureLog, Logged};
 use sp500_core::controller::{Arming, ScannerController, StartupOptions};
@@ -300,6 +301,7 @@ pub struct SnapshotDto {
     pub version: String,
     pub platform: String,
     pub usb_label: String,
+    pub driver_status: Option<WindowsDriverStatusDto>,
     pub config: ConfigDto,
     pub connected: bool,
     pub initialized: bool,
@@ -385,6 +387,7 @@ pub struct BridgeInner {
     pub status: String,
     pub status_kind: StatusKind,
     pub usb_speed: Option<String>,
+    pub driver_status: Option<WindowsDriverStatusDto>,
     pub stage: Stage,
     pub handshake_steps: Vec<StepResultDto>,
     pub carrier: Option<CarrierDto>,
@@ -441,12 +444,56 @@ pub fn usb_backend_label() -> String {
     format!("SP500 via {}", usb::transport_label())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_log_dir(
+    exe_dir: Option<&std::path::Path>,
+    local_app_data: Option<&std::path::Path>,
+    exe_dir_writable: bool,
+) -> PathBuf {
+    if exe_dir_writable {
+        if let Some(d) = exe_dir {
+            return d.join("sp500-logs");
+        }
+    }
+    if let Some(local) = local_app_data {
+        return local.join("SP500Native").join("logs");
+    }
+    exe_dir
+        .map(|d| d.join("sp500-logs"))
+        .unwrap_or_else(|| PathBuf::from("sp500-logs"))
+}
+
+#[cfg(target_os = "windows")]
+fn is_dir_writable(dir: &std::path::Path) -> bool {
+    let target = dir.join("sp500-logs");
+    if std::fs::create_dir_all(&target).is_err() {
+        return false;
+    }
+    let probe = target.join(format!(".write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new().create(true).write(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn log_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home).join("Library").join("Logs").join("SP500Native");
         }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let writable = exe_dir.as_deref().map(is_dir_writable).unwrap_or(false);
+        return resolve_windows_log_dir(exe_dir.as_deref(), local.as_deref(), writable);
     }
     std::env::current_exe()
         .ok()
@@ -729,6 +776,11 @@ impl AppState {
             status: "Ready to connect".into(),
             status_kind: StatusKind::Info,
             usb_speed: None,
+            driver_status: if cfg!(test) {
+                None
+            } else {
+                crate::win_driver::probe_status()
+            },
             stage: Stage::Unknown,
             handshake_steps: vec![],
             carrier: None,
@@ -901,6 +953,7 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION").into(),
             platform: platform_id().into(),
             usb_label: usb_short_label().into(),
+            driver_status: g.driver_status.clone(),
             config,
             connected: g.connected,
             initialized: g.initialized,
@@ -1406,7 +1459,15 @@ impl AppState {
                     *dev.lock().unwrap() = Some(s);
                 }
                 Err(e) => {
+                    let refreshed_drv = if backend == BackendKind::Usb {
+                        crate::win_driver::probe_status()
+                    } else {
+                        None
+                    };
                     let mut g = inner.lock().unwrap();
+                    if let Some(drv) = refreshed_drv {
+                        g.driver_status = Some(drv);
+                    }
                     g.busy = false;
                     g.connected = false;
                     g.roll_stage = RollStageDto::Idle;
@@ -2719,5 +2780,22 @@ mod tests {
             g.initialized = true;
         }
         assert!(state.is_powered_session());
+
+        // Windows log dir: portable writable dir stays beside exe; read-only Program Files falls back to %LOCALAPPDATA%
+        let portable = resolve_windows_log_dir(
+            Some(std::path::Path::new("/portable/SP500")),
+            Some(std::path::Path::new("/users/me/AppData/Local")),
+            true,
+        );
+        assert_eq!(portable, PathBuf::from("/portable/SP500/sp500-logs"));
+        let installed = resolve_windows_log_dir(
+            Some(std::path::Path::new("/Program Files/SP500 Native")),
+            Some(std::path::Path::new("/users/me/AppData/Local")),
+            false,
+        );
+        assert_eq!(
+            installed,
+            PathBuf::from("/users/me/AppData/Local/SP500Native/logs")
+        );
     }
 }

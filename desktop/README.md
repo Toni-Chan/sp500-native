@@ -56,6 +56,25 @@ macOS runtime paths:
 - **USB transport:** Native macOS IOKit via `nusb` (no Zadig or driver install required).
 - **Safe Quit:** `Cmd+Q` and window close prompt to power off the SP500 sensor/LED lamp (`0xb389 → 0x3103`) whenever a scanner session is active.
 
+### Packaging for Windows (Setup Wizard with Automatic WinUSB Driver)
+
+On Windows 10/11 x64 (`tauri.windows.conf.json` is automatically merged on Windows):
+
+```powershell
+# Generate drivers\windows\sp500_winusb.cat (uses WDK Inf2Cat or Windows SDK makecat)
+.\scripts\build-winusb-cat.ps1
+
+# Build the NSIS Setup Wizard (runs per-machine and automatically installs SP500 WinUSB driver)
+cd desktop\src-tauri
+cargo tauri build
+```
+
+Windows runtime paths & driver UX:
+- **Automatic Setup:** The NSIS Setup Wizard runs `driver\Install-SP500Driver.ps1` automatically during install (works whether the SP500 is plugged in now or later).
+- **In-App One-Click Setup:** If the driver is missing or overridden (e.g., Portable ZIP), Stage 1 shows a one-click **Install SP500 USB Driver** card (also available anytime in the Safety popover).
+- **Logs:** `%LOCALAPPDATA%\SP500Native\logs\` when installed under `Program Files`, or `sp500-logs\` beside the `.exe` when running portable.
+- **Settings:** `%LOCALAPPDATA%\SP500Native\settings.json`
+
 ## Backend Integration Contract (Ready for Real USB Probing)
 
 All interaction with `sp500-core` is isolated inside [src-tauri/src/bridge.rs](src-tauri/src/bridge.rs) and [src-tauri/src/commands.rs](src-tauri/src/commands.rs):

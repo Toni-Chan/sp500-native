@@ -6,6 +6,11 @@ All notable changes to **SP500 Native** are documented in this file.
 
 Adds full **macOS 13+ (Apple Silicon & Intel)** native support, **135 Half-Frame (`135H`)** scanning mask & calibration support, plus full **carrier removal / film jam detection and re-identification** using the decoded Frontier `ErrorScn.tbl` and `ScanMain` mask-change protocols.
 
+### Automatic Windows WinUSB Driver Setup (Zero Zadig)
+- **Clean-Room Inbox WinUSB Package (`drivers/windows/`)**: Added `sp500_winusb.inf` (universal Windows 10/11 INF binding Microsoft's inbox `winusb.sys` to `USB\VID_04CB&PID_6121` with `DeviceInterfaceGUIDs={EB40A4CF-0404-44CE-AD40-C749C227E3F9}` and `PnpLockdown=1`), `sp500_winusb.cdf` + `scripts/build-winusb-cat.ps1` (`Inf2Cat` / Windows SDK `makecat`), idempotent elevated `Install-SP500Driver.ps1` (ephemeral per-machine signing key destroyed immediately after catalog signing, `pnputil /add-driver /install` for pre-staging + live plug-in, and `UpdateDriverForPlugAndPlayDevicesW` force-switch if another driver was bound), `Uninstall-SP500Driver.ps1`, and double-clickable `Install-SP500-Driver.cmd`.
+- **Integrated Windows Setup Wizard (`tauri.windows.conf.json` + NSIS hook)**: Configures `perMachine` NSIS setup wizard with `NSIS_HOOK_POSTINSTALL` running native 64-bit `Install-SP500Driver.ps1` automatically so users can connect immediately after clicking Finish; `log_dir()` automatically falls back to `%LOCALAPPDATA%\SP500Native\logs` when installed under read-only `Program Files`.
+- **In-App One-Click Driver Status & Setup (`win_driver.rs` + Stage 1 UI)**: Detects Windows `04CB:6121` WinUSB readiness without UAC and surfaces a one-click **Install SP500 USB Driver** card on Stage 1 (and **Install / Repair** in Safety popover) for Portable ZIP users or driver overrides, localized across `en`, `zh-CN`, `ja`, and `es`.
+
 ### macOS Support (Apple Silicon & Intel)
 - **Native IOKit USB Backend (`sp500-core`)**: Hardened `nusb` USB open path for macOS IOKit — automatically selects USB configuration 1 when vendor-specific `04CB:6121` enumerates unconfigured, retries briefly while IOKit registers interface 0 after configuration/re-enumeration, exits reader threads cleanly on USB disconnect, and surfaces macOS-specific troubleshooting hints (no Zadig or driver install needed).
 - **Native macOS Desktop Integration (`sp500-desktop`)**:

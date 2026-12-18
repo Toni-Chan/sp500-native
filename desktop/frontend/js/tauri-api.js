@@ -81,6 +81,8 @@ export function parseRtScanBinary(raw) {
 
 export const api = {
   getSnapshot: () => invoke("get_snapshot"),
+  refreshWindowsDriverStatus: () => invoke("refresh_windows_driver_status"),
+  installWindowsDriver: (force = false) => invoke("install_windows_driver", { force }),
   setDebugMode: (enabled) => invoke("set_debug_mode", { enabled }),
   setAuthorInfo: (author, copyright) => invoke("set_author_info", { author, copyright }),
   updateConfig: (cfg) => invoke("update_config", { cfg }),

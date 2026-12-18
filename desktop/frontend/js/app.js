@@ -122,6 +122,15 @@ const ui = {
   initScreen: $("init-screen"),
   initStatusPill: $("init-status-pill"),
   initFaultCallout: $("init-fault-callout"),
+  winDriverCard: $("win-driver-card"),
+  winDriverLed: $("win-driver-led"),
+  winDriverPill: $("win-driver-pill"),
+  winDriverMsg: $("win-driver-msg"),
+  winDriverDetail: $("win-driver-detail"),
+  btnInstallWinDriver: $("btn-install-win-driver"),
+  btnRefreshWinDriver: $("btn-refresh-win-driver"),
+  safetyWinDriverRow: $("safety-win-driver-row"),
+  btnSafetyRepairDriver: $("btn-safety-repair-driver"),
   initLedLink: $("init-led-link"),
   initDescLink: $("init-desc-link"),
   initBadgeLink: $("init-badge-link"),
@@ -1351,6 +1360,59 @@ function updateInitScreen(snap) {
     ui.initFaultCallout.classList.remove("hidden");
   } else {
     ui.initFaultCallout.classList.add("hidden");
+  }
+
+  // Windows-only one-click WinUSB driver card
+  if (ui.safetyWinDriverRow) {
+    ui.safetyWinDriverRow.classList.toggle("hidden", snap.platform !== "windows");
+  }
+  if (ui.btnSafetyRepairDriver) {
+    ui.btnSafetyRepairDriver.disabled = snap.busy;
+  }
+  if (ui.winDriverCard) {
+    const drv = snap.platform === "windows" && isUsb ? snap.driver_status : null;
+    const isConnectErr = !snap.connected && !snap.busy && snap.status_kind === "error";
+    const showCard = Boolean(
+      drv && !snap.connected && (drv.state !== "ready" || isConnectErr)
+    );
+    ui.winDriverCard.classList.toggle("hidden", !showCard);
+    if (showCard && drv) {
+      const ready = drv.state === "ready";
+      const installing = drv.state === "installing";
+      ui.winDriverCard.classList.toggle("ready", ready);
+      ui.winDriverLed.className = installing
+        ? "led led-info led-pulse"
+        : ready
+          ? "led led-ok"
+          : "led led-warn";
+      ui.winDriverPill.className = installing
+        ? "pill pill-sky"
+        : ready
+          ? "pill pill-emerald"
+          : "pill pill-amber";
+      ui.winDriverPill.textContent = installing
+        ? "Installing…"
+        : ready
+          ? "WinUSB Ready"
+          : drv.state === "wrong_driver"
+            ? "Driver Override"
+            : "Setup Needed";
+      ui.winDriverMsg.textContent = drv.message || "";
+      if (drv.detail) {
+        ui.winDriverDetail.textContent = drv.detail;
+        ui.winDriverDetail.classList.remove("hidden");
+      } else {
+        ui.winDriverDetail.textContent = "";
+        ui.winDriverDetail.classList.add("hidden");
+      }
+      ui.btnInstallWinDriver.disabled = snap.busy || installing || !drv.installer_available;
+      ui.btnInstallWinDriver.textContent = installing
+        ? t("stage1.btn_installing_driver")
+        : ready
+          ? t("stage1.btn_repair_driver")
+          : t("stage1.btn_install_driver");
+      ui.btnRefreshWinDriver.disabled = snap.busy || installing;
+    }
   }
 
   // Row 1: Link & State Check
@@ -2954,6 +3016,34 @@ function bindEvents() {
   // Shortcuts Modal
   ui.btnShortcuts.addEventListener("click", () => ui.shortcutsDialog.showModal());
   ui.btnCloseShortcuts.addEventListener("click", () => ui.shortcutsDialog.close());
+
+  // Windows one-click WinUSB driver setup / repair
+  const triggerWinDriverInstall = async (force = false) => {
+    try {
+      const snap = await api.installWindowsDriver(force);
+      if (snap) applySnapshot(snap);
+    } catch (err) {
+      console.error("install_windows_driver failed:", err);
+      const snap = await api.getSnapshot().catch(() => null);
+      if (snap) applySnapshot(snap);
+    }
+  };
+  ui.btnInstallWinDriver?.addEventListener("click", () => {
+    const force = appState.snap?.driver_status?.state === "ready" || appState.snap?.driver_status?.state === "wrong_driver";
+    triggerWinDriverInstall(force);
+  });
+  ui.btnSafetyRepairDriver?.addEventListener("click", () => {
+    try { ui.safetyPopover?.hidePopover?.(); } catch (_) {}
+    triggerWinDriverInstall(true);
+  });
+  ui.btnRefreshWinDriver?.addEventListener("click", async () => {
+    try {
+      const snap = await api.refreshWindowsDriverStatus();
+      if (snap) applySnapshot(snap);
+    } catch (err) {
+      console.error("refresh_windows_driver_status failed:", err);
+    }
+  });
 
   // Fallback light-dismiss for `<dialog closedby="any">` on WebKit / Safari builds without `closedBy`
   if (!("closedBy" in HTMLDialogElement.prototype)) {

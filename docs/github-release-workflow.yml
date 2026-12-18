@@ -36,7 +36,11 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
-      - name: Build Tauri Windows installers (NSIS & MSI)
+      - name: Generate Windows WinUSB driver catalog (sp500_winusb.cat)
+        shell: pwsh
+        run: .\scripts\build-winusb-cat.ps1
+
+      - name: Build Tauri Windows Setup Wizard (NSIS with bundled WinUSB driver)
         working-directory: desktop/src-tauri
         run: cargo tauri build
 
@@ -46,11 +50,13 @@ jobs:
           $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v1.1.0" }
           $stage = "dist/SP500-Native-$tag-win64-portable"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/driver" | Out-Null
           Copy-Item "desktop/src-tauri/target/release/sp500-desktop.exe" $stage
           if (Test-Path "desktop/src-tauri/target/release/WebView2Loader.dll") {
             Copy-Item "desktop/src-tauri/target/release/WebView2Loader.dll" $stage
           }
           Copy-Item "target/release/sp500-probe.exe" $stage
+          Copy-Item "drivers/windows/*" "$stage/driver/"
           Copy-Item "README.md" $stage
           Copy-Item "CHANGELOG.md" $stage
           Copy-Item "LICENSE" $stage
@@ -58,7 +64,7 @@ jobs:
           $zipPath = "dist/SP500-Native-$tag-win64-portable.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
 
-          # Collect NSIS / MSI installers alongside the portable ZIP
+          # Collect NSIS Setup Wizard alongside the portable ZIP
           Get-ChildItem "desktop/src-tauri/target/release/bundle" -Recurse -Include *.exe,*.msi -ErrorAction SilentlyContinue |
             ForEach-Object { Copy-Item $_.FullName "dist/" }
 

@@ -718,6 +718,53 @@ input[type="range"] {
   line-height: 1.45;
 }
 
+.win-driver-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+.win-driver-card.ready {
+  background: rgba(16, 201, 126, 0.08);
+  border-color: rgba(16, 201, 126, 0.35);
+}
+.win-driver-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.win-driver-head strong {
+  flex: 1;
+  color: var(--text-primary);
+}
+.win-driver-msg {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+.win-driver-detail {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.win-driver-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.popover-footer-action {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .init-checklist {
   display: flex;
   flex-direction: column;

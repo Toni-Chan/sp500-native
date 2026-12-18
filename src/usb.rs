@@ -81,7 +81,7 @@ pub fn transport_label() -> &'static str {
 
 fn not_found_hint() -> &'static str {
     #[cfg(target_os = "windows")]
-    { "Is it powered and connected, and is WinUSB bound to it (Zadig)?" }
+    { "Is it powered and connected, and is the SP500 WinUSB driver installed? (Use the in-app Install SP500 USB Driver button or the Windows Setup installer.)" }
     #[cfg(target_os = "macos")]
     { "Is it powered and connected via a direct USB 2.0/3.x cable (no unpowered hub), and are USB accessories allowed in macOS System Settings?" }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -90,7 +90,7 @@ fn not_found_hint() -> &'static str {
 
 fn open_error_hint() -> &'static str {
     #[cfg(target_os = "windows")]
-    { "On Windows this usually means the device is not bound to WinUSB (see README_HARDWARE_TEST.md)" }
+    { "On Windows this usually means the SP500 WinUSB driver is not bound yet — click “Install SP500 USB Driver” in SP500 Native or re-run the Setup installer" }
     #[cfg(target_os = "macos")]
     { "On macOS, ensure no other app or VM has claimed the SP500 USB interface and allow USB accessories if macOS prompted" }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]

@@ -24,6 +24,8 @@
 *.BIN
 *.inf
 *.INF
+!drivers/windows/sp500_winusb.inf
+drivers/windows/sp500_winusb.cat
 *.reg
 *.REG
 *.ini
