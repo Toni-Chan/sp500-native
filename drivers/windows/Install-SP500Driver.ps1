@@ -110,7 +110,90 @@ function Ensure-CatalogFile {
             if ($LASTEXITCODE -eq 0 -and (Test-Path $cat)) { return $cat }
         }
     }
-    throw "Missing sp500_winusb.cat and no Windows SDK makecat.exe/Inf2Cat.exe found on this PC. Re-download the official SP500 Native installer or run scripts\build-winusb-cat.ps1 on a machine with the Windows SDK."
+    # Zero-SDK fallback: use built-in Windows wintrust.dll CryptCATCDF* API (same API makecat.exe uses)
+    $cdfFile = Join-Path $StageDir "sp500_winusb.cdf"
+    if (Test-Path $cdfFile) {
+        $wtCode = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class Sp500WinTrustCatInstall {
+    [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Unicode)]
+    public delegate void PfnCdfParseError(uint dwErrorArea, uint dwLocalError, string pwszLine);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CRYPTCATCDF {
+        public uint cbStruct;
+        public IntPtr hFile;
+        public uint dwCurFilePos;
+        public uint dwLastMemberOffset;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fEOF;
+        public IntPtr pwszResultDir;
+        public IntPtr hCATStore;
+    }
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CryptCATCDFOpen(string pwszFilePath, PfnCdfParseError pfnParseError);
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CryptCATCDFEnumCatAttributes(IntPtr pCDF, IntPtr pPrevAttr, PfnCdfParseError pfnParseError);
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CryptCATCDFEnumMembersByCDFTagEx(
+        IntPtr pCDF, IntPtr pwszPrevCDFTag, PfnCdfParseError pfnParseError,
+        ref IntPtr ppMember, [MarshalAs(UnmanagedType.Bool)] bool fContinueOnError, IntPtr pvReserved
+    );
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CryptCATCDFEnumAttributesWithCDFTag(
+        IntPtr pCDF, IntPtr pwszMemberTag, IntPtr pMember, IntPtr pPrevAttr, PfnCdfParseError pfnParseError
+    );
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CryptCATPersistStore(IntPtr hCatalog);
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CryptCATCDFClose(IntPtr pCDF);
+
+    public static void BuildFromCdf(string cdfPath, string workDir) {
+        string prevDir = Environment.CurrentDirectory;
+        Environment.CurrentDirectory = workDir;
+        try {
+            IntPtr cdfPtr = CryptCATCDFOpen(cdfPath, null);
+            if (cdfPtr == IntPtr.Zero) throw new InvalidOperationException("CryptCATCDFOpen failed: " + Marshal.GetLastWin32Error());
+            try {
+                IntPtr catAttr = IntPtr.Zero;
+                while ((catAttr = CryptCATCDFEnumCatAttributes(cdfPtr, catAttr, null)) != IntPtr.Zero) {}
+                IntPtr prevTag = IntPtr.Zero;
+                IntPtr member = IntPtr.Zero;
+                while (true) {
+                    prevTag = CryptCATCDFEnumMembersByCDFTagEx(cdfPtr, prevTag, null, ref member, false, IntPtr.Zero);
+                    if (prevTag == IntPtr.Zero) break;
+                    IntPtr memAttr = IntPtr.Zero;
+                    while ((memAttr = CryptCATCDFEnumAttributesWithCDFTag(cdfPtr, prevTag, member, memAttr, null)) != IntPtr.Zero) {}
+                }
+                CRYPTCATCDF cdf = Marshal.PtrToStructure<CRYPTCATCDF>(cdfPtr);
+                if (!CryptCATPersistStore(cdf.hCATStore)) throw new InvalidOperationException("CryptCATPersistStore failed: " + Marshal.GetLastWin32Error());
+            } finally {
+                CryptCATCDFClose(cdfPtr);
+            }
+        } finally {
+            Environment.CurrentDirectory = prevDir;
+        }
+    }
+}
+'@
+        if (-not ("Sp500WinTrustCatInstall" -as [type])) {
+            Add-Type -TypeDefinition $wtCode -Language CSharp
+        }
+        Write-Log "Generating sp500_winusb.cat via built-in Windows wintrust.dll..."
+        [Sp500WinTrustCatInstall]::BuildFromCdf($cdfFile, $StageDir)
+        if ((Test-Path $cat) -and (Get-Item $cat).Length -gt 256) { return $cat }
+    }
+    throw "Missing sp500_winusb.cat and failed to generate catalog from sp500_winusb.cdf."
 }
 
 function Invoke-ForceBindWinUsb {

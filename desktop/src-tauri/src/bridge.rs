@@ -495,10 +495,13 @@ pub fn log_dir() -> PathBuf {
         let writable = exe_dir.as_deref().map(is_dir_writable).unwrap_or(false);
         return resolve_windows_log_dir(exe_dir.as_deref(), local.as_deref(), writable);
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("sp500-logs")))
-        .unwrap_or_else(|| PathBuf::from("sp500-logs"))
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("sp500-logs")))
+            .unwrap_or_else(|| PathBuf::from("sp500-logs"))
+    }
 }
 
 /// Persistent operator preferences saved across restarts:
