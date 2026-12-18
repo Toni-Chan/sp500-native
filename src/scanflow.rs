@@ -76,6 +76,74 @@ impl Resolution {
     }
 }
 
+/// Frontier-style anti-aliased output definition presets, pairing oversampled SP500 piezo
+/// scan modes with clean-room separable Lanczos-3 downsampling (equivalent to Frontier S2's
+/// `PARAM-NC100AY-135-{F,Half}.ini` `KM1`/`KM2` oversampling + `CreateFilmResize` 9-tap LPF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputDefinition {
+    /// Raw 1:1 sensor output with no downsampling; uses the explicitly chosen `Resolution` (`Mode0`/`Mode1`/`Mode2`).
+    #[default]
+    Native,
+    /// Classic Frontier 4-Base (1818×1225 on 135F, 1224×880 on 135H): auto-scans Mode 1 (2-shot) and AA downsamples (~0.70×).
+    Base4,
+    /// Classic Frontier 8-Base (2496×1681 on 135F, 1703×1223 on 135H): auto-scans Mode 2 (4-shot) and AA downsamples (~0.48×).
+    Base8,
+    /// Classic Frontier 16-Base (3637×2450 on 135F, 2446×1757 on 135H): auto-scans Mode 2 (4-shot) and AA downsamples (~0.70×).
+    Base16,
+}
+
+impl OutputDefinition {
+    pub const ALL: [OutputDefinition; 4] = [Self::Base4, Self::Base8, Self::Base16, Self::Native];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Base4 => "4base",
+            Self::Base8 => "8base",
+            Self::Base16 => "16base",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native 1:1 (no resize)",
+            Self::Base4 => "4-Base (Frontier Normal, Mode 1 AA)",
+            Self::Base8 => "8-Base (Frontier Medium, Mode 2 AA)",
+            Self::Base16 => "16-Base (Frontier High, Mode 2 AA)",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "1:1" | "raw" => Some(Self::Native),
+            "4base" | "4-base" | "base4" | "low" => Some(Self::Base4),
+            "8base" | "8-base" | "base8" | "med" | "medium" => Some(Self::Base8),
+            "16base" | "16-base" | "base16" | "high" => Some(Self::Base16),
+            _ => None,
+        }
+    }
+
+    /// Oversampled SP500 fine-scan mode paired with this definition (`None` = use explicit `cfg.resolution`).
+    pub fn auto_resolution(self) -> Option<Resolution> {
+        match self {
+            Self::Base4 => Some(Resolution::Mode1),
+            Self::Base8 | Self::Base16 => Some(Resolution::Mode2),
+            Self::Native => None,
+        }
+    }
+
+    /// Target long-edge output dimension in pixels before orientation rotation (`None` = native 1:1).
+    pub fn target_long_edge(self, mask: crate::payload::ScanMask) -> Option<usize> {
+        use crate::payload::ScanMask;
+        match self {
+            Self::Native => None,
+            Self::Base4 => Some(match mask { ScanMask::Full135 => 1818, ScanMask::Half135 => 1224 }),
+            Self::Base8 => Some(match mask { ScanMask::Full135 => 2496, ScanMask::Half135 => 1703 }),
+            Self::Base16 => Some(match mask { ScanMask::Full135 => 3637, ScanMask::Half135 => 2446 }),
+        }
+    }
+}
+
 /// Which prescan request to use. ScanMain has two prescan sequences: `HSearchPI` sends
 /// FIRST_PRESCAN_EXECUTION 0x3112 ("fast prescan", FUN_004169c0) and `NSearchPI` sends
 /// PRESCAN_EXECUTION 0x310c (FUN_0041d430) [CODE]. Which one a normal 135 roll uses is UNKNOWN.
@@ -357,6 +425,40 @@ mod roll_meta_tests {
     }
 
     #[test]
+    fn output_definition_parse_mode_and_targets() {
+        assert_eq!(OutputDefinition::parse("4base"), Some(OutputDefinition::Base4));
+        assert_eq!(OutputDefinition::parse("4-base"), Some(OutputDefinition::Base4));
+        assert_eq!(OutputDefinition::parse("8base"), Some(OutputDefinition::Base8));
+        assert_eq!(OutputDefinition::parse("med"), Some(OutputDefinition::Base8));
+        assert_eq!(OutputDefinition::parse("16base"), Some(OutputDefinition::Base16));
+        assert_eq!(OutputDefinition::parse("high"), Some(OutputDefinition::Base16));
+        assert_eq!(OutputDefinition::parse("native"), Some(OutputDefinition::Native));
+        assert_eq!(OutputDefinition::parse("1:1"), Some(OutputDefinition::Native));
+        assert_eq!(OutputDefinition::parse("bogus"), None);
+
+        let full = crate::payload::ScanMask::Full135;
+        let half = crate::payload::ScanMask::Half135;
+        assert_eq!(OutputDefinition::Base4.target_long_edge(full), Some(1818));
+        assert_eq!(OutputDefinition::Base4.target_long_edge(half), Some(1224));
+        assert_eq!(OutputDefinition::Base8.target_long_edge(full), Some(2496));
+        assert_eq!(OutputDefinition::Base8.target_long_edge(half), Some(1703));
+        assert_eq!(OutputDefinition::Base16.target_long_edge(full), Some(3637));
+        assert_eq!(OutputDefinition::Base16.target_long_edge(half), Some(2446));
+        assert_eq!(OutputDefinition::Native.target_long_edge(full), None);
+
+        let mut cfg = QuickScanConfig::default();
+        assert_eq!(cfg.output_def, OutputDefinition::Native);
+        cfg.resolution = Resolution::Mode0;
+        assert_eq!(cfg.effective_resolution(), Resolution::Mode0);
+        cfg.output_def = OutputDefinition::Base4;
+        assert_eq!(cfg.effective_resolution(), Resolution::Mode1);
+        cfg.output_def = OutputDefinition::Base8;
+        assert_eq!(cfg.effective_resolution(), Resolution::Mode2);
+        cfg.output_def = OutputDefinition::Base16;
+        assert_eq!(cfg.effective_resolution(), Resolution::Mode2);
+    }
+
+    #[test]
     fn order_id_formats_4_digits_wraps_9999_to_0000_and_expands_folder_template() {
         assert_eq!(format_order_id(0), "0000");
         assert_eq!(format_order_id(7), "0007");
@@ -406,6 +508,7 @@ pub struct QuickScanConfig {
     pub mask: crate::payload::ScanMask,
     pub film: FilmType,
     pub resolution: Resolution,
+    pub output_def: OutputDefinition,
     pub format: Format,
     pub jpeg_quality: u8,
     pub also_raw: bool,
@@ -477,6 +580,11 @@ impl QuickScanConfig {
         self.meta.resolved_folder_name_full(date, &self.roll, self.film, self.mask)
     }
 
+    /// Resolved fine-scan resolution accounting for Frontier oversampled output definitions.
+    pub fn effective_resolution(&self) -> Resolution {
+        self.output_def.auto_resolution().unwrap_or(self.resolution)
+    }
+
     /// Target output directory for this roll: `out_dir/<roll_folder>` when `meta.use_roll_subfolder`
     /// is enabled, otherwise `out_dir` directly.
     pub fn effective_out_dir(&self, date: &str) -> PathBuf {
@@ -489,7 +597,7 @@ impl QuickScanConfig {
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
-        Self { carrier: Carrier::Strip135, mask: crate::payload::ScanMask::Full135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, format: Format::Jpeg,
+        Self { carrier: Carrier::Strip135, mask: crate::payload::ScanMask::Full135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, output_def: OutputDefinition::Native, format: Format::Jpeg,
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
                eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
@@ -2152,16 +2260,17 @@ impl<T: Transport> Scanner<T> {
         lightexp: crate::expcorr::FineExposure,
         shift_001mm: i32,
     ) -> Result<Edb> {
+        let eff_res = cfg.effective_resolution();
         let p = if !cfg.payloads.contains_key(&ec::FINESCAN_EXECUTION) && cfg.s2_mode_init {
             let ice_flag = if cfg.film != FilmType::BwNeg && cfg.ir_scratch != packed::IrScratchStrength::Off { 1 } else { 0 };
-            let p = finescan::s2_with_mask_exp_and_shift(cfg.mask, frame, cfg.resolution as u32, lightexp.as_array(), ice_flag, shift_001mm);
+            let p = finescan::s2_with_mask_exp_and_shift(cfg.mask, frame, eff_res as u32, lightexp.as_array(), ice_flag, shift_001mm);
             let (x0, y0, def_w, def_h) = cfg.mask.finescan_ccd_rect();
             let (cw, ch) = finescan::ccd_dims_from_payload(&p).unwrap_or((def_w as usize, def_h as usize));
-            let (ow, oh) = finescan::output_dims(cfg.resolution as u32, cw as u32, ch as u32);
+            let (ow, oh) = finescan::output_dims(eff_res as u32, cw as u32, ch as u32);
             self.c.log.note(format!(
-                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
-                cfg.mask.code(), cfg.resolution as u32, finescan::shots_for_mode(cfg.resolution as u32),
-                cfg.resolution.bit() | 0x0f, shift_001mm as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, ice_flag,
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} def={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                cfg.mask.code(), cfg.output_def.code(), eff_res as u32, finescan::shots_for_mode(eff_res as u32),
+                eff_res.bit() | 0x0f, shift_001mm as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, ice_flag,
                 cw, ch, x0, y0, ow, oh, finescan::DEFAULT_MAGNI
             ));
             p
@@ -2170,7 +2279,7 @@ impl<T: Transport> Scanner<T> {
             p.resize(p.len().max(finescan::LEN), 0);
             p[finescan::FRAME..finescan::FRAME + 4].copy_from_slice(&(frame as i32).to_be_bytes()); // [CODE]
             let f = u32::from_be_bytes(p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].try_into().unwrap()) & !0x3c00;
-            p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].copy_from_slice(&(f | cfg.resolution.bit()).to_be_bytes()); // [CODE]
+            p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].copy_from_slice(&(f | eff_res.bit()).to_be_bytes()); // [CODE]
             p[finescan::F10..finescan::F10 + 4].copy_from_slice(&shift_001mm.saturating_neg().to_be_bytes()); // [CODE]
             p
         };
@@ -2363,7 +2472,7 @@ impl<T: Transport> Scanner<T> {
                     tag: fs.image.tag,
                     raw_rgb16: None,
                     finescan_ccd,
-                    finescan_mode: Some(cfg.resolution as u32),
+                    finescan_mode: Some(cfg.effective_resolution() as u32),
                     rectify_bytes,
                 });
             }
@@ -2649,9 +2758,10 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         };
         let eff_ir = if cfg.film == FilmType::BwNeg { packed::IrScratchStrength::Off } else { cfg.ir_scratch };
         emit(Event::FineStart { frame });
+        let eff_res = cfg.effective_resolution();
         emit(Event::Step(format!(
-            "Fine scan frame {frame} ({}), reverse order (shift {:+.2}mm, Lightexp R={} G={} B={}, IR {})",
-            cfg.resolution.label(), frame_shift as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
+            "Fine scan frame {frame} ({} / {}), reverse order (shift {:+.2}mm, Lightexp R={} G={} B={}, IR {})",
+            cfg.output_def.label(), eff_res.label(), frame_shift as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
         )));
         let res = (|| -> Result<(Vec<PathBuf>, Option<export::FinePreview>)> {
             let r = s.finescan_with_exp_and_shift(cfg, frame, lightexp, frame_shift)?;

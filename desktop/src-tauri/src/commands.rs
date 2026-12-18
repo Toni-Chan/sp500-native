@@ -1,8 +1,9 @@
 //! Tauri IPC command handlers for the SP500 Native darkroom UI.
 
 use crate::bridge::{
-    parse_carrier, parse_film, parse_format, parse_prescan_kind, parse_resolution, AppState,
-    BackendKind, ConfigDto, MockScenario, Phase, RollStageDto, SnapshotDto, StatusKind,
+    parse_carrier, parse_film, parse_format, parse_output_def, parse_prescan_kind,
+    parse_resolution, AppState, BackendKind, ConfigDto, MockScenario, Phase, RollStageDto,
+    SnapshotDto, StatusKind,
 };
 use crate::imaging::{self, AdjustDto, AdjustMetricsDto, FrontierParamsDto};
 use serde::Serialize;
@@ -246,6 +247,7 @@ pub fn update_config(
                 || sp500_core::payload::ScanMask::parse(&cfg.mask).unwrap_or(g.cfg.mask) != g.cfg.mask
                 || parse_film(&cfg.film) != g.cfg.film
                 || parse_resolution(&cfg.resolution) != g.cfg.resolution
+                || parse_output_def(&cfg.output_def) != g.cfg.output_def
                 || parse_format(&cfg.format) != g.cfg.format
                 || cfg.also_raw != g.cfg.also_raw
                 || cfg.roll != g.cfg.roll
@@ -268,7 +270,16 @@ pub fn update_config(
                 g.cfg.mask = m;
             }
             g.cfg.film = parse_film(&cfg.film);
-            g.cfg.resolution = parse_resolution(&cfg.resolution);
+            let next_res = parse_resolution(&cfg.resolution);
+            if next_res != g.cfg.resolution {
+                g.cfg.resolution = next_res;
+                persist_changed = true;
+            }
+            let next_def = parse_output_def(&cfg.output_def);
+            if next_def != g.cfg.output_def {
+                g.cfg.output_def = next_def;
+                persist_changed = true;
+            }
             g.cfg.format = parse_format(&cfg.format);
             g.cfg.prescan_kind = parse_prescan_kind(&cfg.prescan_kind);
             g.cfg.jpeg_quality = cfg.jpeg_quality.clamp(50, 100);
@@ -1208,11 +1219,16 @@ pub fn get_backend_options() -> serde_json::Value {
             { "id": "ColorPos", "label": "Colour Positive (Slide)", "short": "Slide" },
             { "id": "BwNeg", "label": "B&W Negative", "short": "B&W Neg" }
         ],
+        "output_definitions": [
+            { "id": "4base", "label": "4-Base (Frontier Normal, Mode 1 AA)", "mode": "Mode1" },
+            { "id": "8base", "label": "8-Base (Frontier Medium, Mode 2 AA)", "mode": "Mode2" },
+            { "id": "16base", "label": "16-Base (Frontier High, Mode 2 AA)", "mode": "Mode2" },
+            { "id": "native", "label": "Native 1:1 (Raw Sensor, No Resize)", "mode": null }
+        ],
         "resolutions": [
-            { "id": "Mode0", "label": "Mode 0 (Base / Smallest)", "bit": "0x0400" },
-            { "id": "Mode1", "label": "Mode 1 (Standard)", "bit": "0x0800" },
-            { "id": "Mode2", "label": "Mode 2 (High)", "bit": "0x1000" },
-            { "id": "Mode3", "label": "Mode 3 (Maximum)", "bit": "0x2000" }
+            { "id": "Mode0", "label": "Mode 0 (1-shot, ~1751×2599)", "bit": "0x0400" },
+            { "id": "Mode1", "label": "Mode 1 (2-shot, ~1751×2600)", "bit": "0x0800" },
+            { "id": "Mode2", "label": "Mode 2 (4-shot, ~3502×5198)", "bit": "0x1000" }
         ],
         "formats": [
             { "id": "Jpeg", "label": "JPEG 8-bit", "ext": "jpg" },

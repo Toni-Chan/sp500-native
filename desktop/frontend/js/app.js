@@ -87,6 +87,7 @@ const ui = {
   lblRollFolderHint: $("lbl-roll-folder-hint"),
   lblFilenamePreview: $("lbl-filename-preview"),
   selCarrier: $("sel-carrier"),
+  selOutputDef: $("sel-output-def"),
   selResolution: $("sel-resolution"),
   chkAutoExp: $("chk-auto-exp"),
   chkManualAlign: $("chk-manual-align"),
@@ -187,10 +188,11 @@ const ui = {
   btnApplyMask: $("btn-apply-mask"),
   btnSidebarApplyMask: $("btn-sidebar-apply-mask"),
   lblMaskHint: $("lbl-mask-hint"),
-  lblResMode0: $("lbl-res-mode0"),
-  lblResMode1: $("lbl-res-mode1"),
-  lblResMode2: $("lbl-res-mode2"),
-  lblResMode3: $("lbl-res-mode3"),
+  lblDef4Base: $("lbl-def-4base"),
+  lblDef8Base: $("lbl-def-8base"),
+  lblDef16Base: $("lbl-def-16base"),
+  lblDefNative: $("lbl-def-native"),
+  setupNativeModeRow: $("setup-native-mode-row"),
   inpSetupOrderId: $("inp-setup-order-id"),
   inpSetupRequestUser: $("inp-setup-request-user"),
   inpSetupRoll: $("inp-setup-roll"),
@@ -457,6 +459,13 @@ function resolutionLabel(res) {
     Mode3: "Mode 3 — Maximum",
   };
   return map[res] || res;
+}
+
+function outputDefLabel(def, res, isHalf) {
+  if (def === "4base") return isHalf ? "4-Base (1224×880 AA)" : "4-Base (1818×1225 AA)";
+  if (def === "8base") return isHalf ? "8-Base (1703×1223 AA)" : "8-Base (2496×1681 AA)";
+  if (def === "16base") return isHalf ? "16-Base (2446×1757 AA)" : "16-Base (3637×2450 AA)";
+  return `Native 1:1 (${resolutionLabel(res)})`;
 }
 
 function filmLabel(film) {
@@ -865,6 +874,7 @@ function readConfigFromDom() {
     carrier: ui.selCarrier.value,
     mask: document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || cur.mask || "135f",
     film: document.querySelector('[data-film][aria-checked="true"]')?.dataset.film || cur.film,
+    output_def: ui.selOutputDef ? ui.selOutputDef.value : (cur.output_def || "16base"),
     resolution: ui.selResolution.value,
     format: document.querySelector('[data-format][aria-checked="true"]')?.dataset.format || cur.format,
     prescan_kind: ui.selPrescanKind.value,
@@ -1955,14 +1965,26 @@ function updateRollSetupStage(snap) {
       ? `Apply ${isHalf ? "135 Half" : "135 Full"} & Calibrate`
       : "Calibrate Active Mask";
   }
-  if (ui.lblResMode0) ui.lblResMode0.textContent = isHalf ? "~1703×1223 (1-shot)" : "~1751×2599 (1-shot)";
-  if (ui.lblResMode1) ui.lblResMode1.textContent = isHalf ? "~1703×1224 (2-shot)" : "~1751×2600 (2-shot)";
-  if (ui.lblResMode2) ui.lblResMode2.textContent = isHalf ? "~3406×2446 (4-shot)" : "~3502×5198 (4-shot)";
-  if (ui.lblResMode3) ui.lblResMode3.textContent = isHalf ? "~3406×2447 (8-shot)" : "~3502×5199 (8-shot)";
+  const selDef = cfg.output_def || "16base";
+  const nativeRes = cfg.resolution || "Mode1";
+  const nativeDimsText = isHalf
+    ? (nativeRes === "Mode0" ? "1703×1223 · Mode 0" : nativeRes === "Mode2" ? "3406×2446 · Mode 2" : "1703×1224 · Mode 1")
+    : (nativeRes === "Mode0" ? "2599×1751 · Mode 0" : nativeRes === "Mode2" ? "5198×3502 · Mode 2" : "2600×1751 · Mode 1");
+  if (ui.lblDef4Base) ui.lblDef4Base.textContent = isHalf ? "1224×880 · Mode 1 AA" : "1818×1225 · Mode 1 AA";
+  if (ui.lblDef8Base) ui.lblDef8Base.textContent = isHalf ? "1703×1223 · Mode 2 AA" : "2496×1681 · Mode 2 AA";
+  if (ui.lblDef16Base) ui.lblDef16Base.textContent = isHalf ? "2446×1757 · Mode 2 AA" : "3637×2450 · Mode 2 AA";
+  if (ui.lblDefNative) ui.lblDefNative.textContent = nativeDimsText;
 
-  // Sync setup resolution & film tiles + inputs
+  // Sync setup output definition, native scan mode & film tiles + inputs
+  document.querySelectorAll("[data-setup-def]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupDef === selDef));
+    b.disabled = locked;
+  });
+  if (ui.setupNativeModeRow) {
+    ui.setupNativeModeRow.classList.toggle("hidden", selDef !== "native");
+  }
   document.querySelectorAll("[data-setup-res]").forEach((b) => {
-    b.setAttribute("aria-checked", String(b.dataset.setupRes === cfg.resolution));
+    b.setAttribute("aria-checked", String(b.dataset.setupRes === nativeRes));
     b.disabled = locked;
   });
   document.querySelectorAll("[data-setup-film]").forEach((b) => {
@@ -2039,8 +2061,9 @@ function updateRollSetupStage(snap) {
     : "Film detected in carrier. Pulling low-resolution prescan frames as they are detected…";
 
   ui.insertSummaryPills.innerHTML = "";
+  const isHalfInsert = cfg.mask === "135h";
   const pills = [
-    resolutionLabel(cfg.resolution),
+    outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, isHalfInsert),
     filmLabel(cfg.film),
     cfg.format,
     cfg.roll || "roll",
@@ -2532,8 +2555,13 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
       ? `Scanner: ${active} · 241×212 pre · 1703×1224 / 3406×2446`
       : `Scanner: ${active} · 241×384 pre · 1751×2600 / 3502×5198`;
   }
-  ui.selResolution.value = cfg.resolution;
-  ui.selResolution.disabled = lockedJob;
+  const sideDef = cfg.output_def || "16base";
+  if (ui.selOutputDef) {
+    ui.selOutputDef.value = sideDef;
+    ui.selOutputDef.disabled = lockedJob;
+  }
+  ui.selResolution.value = sideDef === "native" ? cfg.resolution : (cfg.effective_resolution || cfg.resolution);
+  ui.selResolution.disabled = lockedJob || sideDef !== "native";
   document.querySelectorAll("[data-ir]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.ir === (cfg.ir_scratch || "normal")));
     b.disabled = lockedJob || cfg.film === "BwNeg";
@@ -3101,12 +3129,13 @@ function bindEvents() {
     ui.chkPrescanForce,
     ui.selMockScenario,
     ui.selCarrier,
+    ui.selOutputDef,
     ui.selResolution,
     ui.chkAlsoRaw,
     ui.chkEject,
     ui.selPrescanKind,
     ui.chkCarrierInit,
-  ].forEach((el) => el.addEventListener("change", () => pushConfigUpdate(true)));
+  ].filter(Boolean).forEach((el) => el.addEventListener("change", () => pushConfigUpdate(true)));
 
   [ui.inpRoll, ui.inpRequestUser, ui.inpCamera, ui.inpLens, ui.inpFilmStock, ui.inpFolderTemplate, ui.inpMockFrames, ui.inpOutDir, ui.inpAfcFull, ui.inpAfcHalf]
     .filter(Boolean)
@@ -3211,6 +3240,12 @@ function bindEvents() {
   ui.btnInitDiagnostics.addEventListener("click", () => setDrawerOpen(true, "hardware"));
 
   // Stage 2: Roll Setup controls (synced 1:1 with sidebar)
+  document.querySelectorAll("[data-setup-def]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (ui.selOutputDef) ui.selOutputDef.value = btn.dataset.setupDef;
+      pushConfigUpdate(true);
+    });
+  });
   document.querySelectorAll("[data-setup-res]").forEach((btn) => {
     btn.addEventListener("click", () => {
       ui.selResolution.value = btn.dataset.setupRes;

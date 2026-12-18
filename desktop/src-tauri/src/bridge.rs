@@ -16,8 +16,8 @@ use sp500_core::packed::Frame10;
 use sp500_core::render::{Adjust, FrontierParams, RollBaseDensity};
 use sp500_core::safety::Policy;
 use sp500_core::scanflow::{
-    self, Carrier, Event, FilmType, Format, FrameState, PrescanKind, QuickScanConfig, Readiness,
-    Resolution, Scanner, Shared,
+    self, Carrier, Event, FilmType, Format, FrameState, OutputDefinition, PrescanKind,
+    QuickScanConfig, Readiness, Resolution, Scanner, Shared,
 };
 use sp500_core::session::EdbClient;
 use sp500_core::status::{CarrierStatus, ErrorInfo, MsgDisplay};
@@ -106,6 +106,10 @@ pub struct ConfigDto {
     pub mask: String,
     pub film: String,
     pub resolution: String,
+    #[serde(default = "default_output_def")]
+    pub output_def: String,
+    #[serde(default)]
+    pub effective_resolution: String,
     pub format: String,
     pub prescan_kind: String,
     pub jpeg_quality: u8,
@@ -171,6 +175,7 @@ pub struct ConfigDto {
 fn default_true() -> bool { true }
 fn default_ir() -> String { "normal".into() }
 fn default_mask() -> String { "135f".into() }
+fn default_output_def() -> String { "16base".into() }
 fn default_folder_template() -> String { scanflow::DEFAULT_FOLDER_TEMPLATE.into() }
 fn default_cs_style() -> String { "fuji".into() }
 fn default_cs_subtitle() -> String { "FRONTIER SP500 - INDEX PRINT".into() }
@@ -585,6 +590,10 @@ pub struct PersistentSettings {
     #[serde(default)]
     pub roll_prefix: Option<String>,
     #[serde(default)]
+    pub output_def: Option<String>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
     pub order_id: Option<u32>,
     #[serde(default)]
     pub request_user: String,
@@ -617,6 +626,8 @@ impl Default for PersistentSettings {
         Self {
             out_dir: None,
             roll_prefix: None,
+            output_def: None,
+            resolution: None,
             order_id: None,
             request_user: String::new(),
             folder_template: None,
@@ -748,6 +759,13 @@ pub fn parse_resolution(s: &str) -> Resolution {
     }
 }
 
+pub fn output_def_code(d: OutputDefinition) -> &'static str {
+    d.code()
+}
+pub fn parse_output_def(s: &str) -> OutputDefinition {
+    OutputDefinition::parse(s).unwrap_or(OutputDefinition::Base16)
+}
+
 pub fn format_code(f: Format) -> &'static str {
     match f {
         Format::Jpeg => "Jpeg",
@@ -851,6 +869,16 @@ impl AppState {
         };
         if let Some(o) = std::env::var_os("SP500_GUI_OUT") {
             cfg.out_dir = PathBuf::from(o);
+        }
+        if !cfg!(test) {
+            cfg.output_def = saved
+                .output_def
+                .as_deref()
+                .map(parse_output_def)
+                .unwrap_or(OutputDefinition::Base16);
+            if let Some(res) = saved.resolution.as_deref() {
+                cfg.resolution = parse_resolution(res);
+            }
         }
         let order_id = saved.order_id.map(|v| v % 10_000).unwrap_or(1);
         cfg.meta.roll_id = order_id;
@@ -983,6 +1011,8 @@ impl AppState {
         let s = PersistentSettings {
             out_dir: Some(g.cfg.out_dir.display().to_string()),
             roll_prefix: Some(g.cfg.roll.clone()),
+            output_def: Some(output_def_code(g.cfg.output_def).into()),
+            resolution: Some(resolution_code(g.cfg.resolution).into()),
             order_id: Some(g.cfg.meta.roll_id % 10_000),
             request_user: g.cfg.meta.request_user.clone(),
             folder_template: g.cfg.meta.folder_template.clone(),
@@ -1036,6 +1066,8 @@ impl AppState {
             mask: g.cfg.mask.code().into(),
             film: film_code(g.cfg.film).into(),
             resolution: resolution_code(g.cfg.resolution).into(),
+            output_def: output_def_code(g.cfg.output_def).into(),
+            effective_resolution: resolution_code(g.cfg.effective_resolution()).into(),
             format: format_code(g.cfg.format).into(),
             prescan_kind: prescan_kind_code(g.cfg.prescan_kind).into(),
             jpeg_quality: g.cfg.jpeg_quality,
@@ -3079,6 +3111,8 @@ mod tests {
         let s = PersistentSettings {
             out_dir: Some("D:\\Scans\\Film".into()),
             roll_prefix: Some("9999".into()),
+            output_def: Some("8base".into()),
+            resolution: Some("Mode2".into()),
             order_id: Some(9999),
             request_user: "Alice Chen".into(),
             folder_template: Some("{ID}_{RequestUser}_{FilmType}_{Date}".into()),
@@ -3097,6 +3131,8 @@ mod tests {
         let loaded = PersistentSettings::load_from(&p);
         assert_eq!(loaded.out_dir.as_deref(), Some("D:\\Scans\\Film"));
         assert_eq!(loaded.roll_prefix.as_deref(), Some("9999"));
+        assert_eq!(loaded.output_def.as_deref(), Some("8base"));
+        assert_eq!(loaded.resolution.as_deref(), Some("Mode2"));
         assert_eq!(loaded.order_id, Some(9999));
         assert_eq!(loaded.request_user, "Alice Chen");
         assert_eq!(loaded.folder_template.as_deref(), Some("{ID}_{RequestUser}_{FilmType}_{Date}"));
@@ -3112,6 +3148,36 @@ mod tests {
         assert_eq!(scanflow::next_order_id_wrapped(loaded.order_id.unwrap()), 0);
         assert_eq!(scanflow::format_order_id(0), "0000");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn snapshot_tracks_output_def_and_effective_resolution() {
+        let state = AppState::new();
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.output_def = OutputDefinition::Base16;
+            g.cfg.resolution = Resolution::Mode0;
+        }
+        let s1 = state.snapshot();
+        assert_eq!(s1.config.output_def, "16base");
+        assert_eq!(s1.config.resolution, "Mode0");
+        assert_eq!(s1.config.effective_resolution, "Mode2");
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.output_def = OutputDefinition::Base4;
+        }
+        let s2 = state.snapshot();
+        assert_eq!(s2.config.output_def, "4base");
+        assert_eq!(s2.config.effective_resolution, "Mode1");
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.output_def = OutputDefinition::Native;
+        }
+        let s3 = state.snapshot();
+        assert_eq!(s3.config.output_def, "native");
+        assert_eq!(s3.config.effective_resolution, "Mode0");
     }
 
     #[test]

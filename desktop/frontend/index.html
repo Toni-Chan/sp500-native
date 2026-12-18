@@ -269,12 +269,21 @@
             </div>
 
             <div class="field">
+              <label for="sel-output-def" data-i18n="lbl.output_def">Output Definition (AA)</label>
+              <select id="sel-output-def">
+                <option value="4base">4-Base — Frontier Normal (Mode 1 AA)</option>
+                <option value="8base">8-Base — Frontier Medium (Mode 2 AA)</option>
+                <option value="16base" selected>16-Base — Frontier High (Mode 2 AA)</option>
+                <option value="native">Native 1:1 — Raw Sensor (No Resize)</option>
+              </select>
+            </div>
+
+            <div class="field">
               <label for="sel-resolution" data-i18n="lbl.finescan_mode">Fine-Scan Mode</label>
               <select id="sel-resolution">
                 <option value="Mode0">Mode 0 — Base (~1751×2599, 1-shot)</option>
                 <option value="Mode1" selected>Mode 1 — Standard (~1751×2600, 2-shot)</option>
                 <option value="Mode2">Mode 2 — High (~3502×5198, 4-shot)</option>
-                <option value="Mode3">Mode 3 — Maximum (8-shot)</option>
               </select>
             </div>
 
@@ -738,24 +747,32 @@
               </div>
 
               <div class="setup-section">
-                <label class="setup-label" data-i18n="stage2.s2_res">2. Output Resolution (Fine-Scan Mode)</label>
-                <div class="option-grid option-grid-4" id="setup-res-grid" role="radiogroup" aria-label="Output resolution">
-                  <button type="button" class="opt-tile" data-setup-res="Mode0" aria-checked="false">
-                    <strong>Mode 0</strong>
-                    <small id="lbl-res-mode0">~1751×2599 (1-shot)</small>
+                <label class="setup-label" data-i18n="stage2.s2_res">2. Output Definition (Frontier Anti-Aliasing)</label>
+                <div class="option-grid option-grid-4" id="setup-def-grid" role="radiogroup" aria-label="Output definition">
+                  <button type="button" class="opt-tile" data-setup-def="4base" aria-checked="false">
+                    <strong>4-Base</strong>
+                    <small id="lbl-def-4base">1818×1225 · Mode 1 AA</small>
                   </button>
-                  <button type="button" class="opt-tile" data-setup-res="Mode1" aria-checked="true">
-                    <strong>Mode 1</strong>
-                    <small id="lbl-res-mode1">~1751×2600 (2-shot)</small>
+                  <button type="button" class="opt-tile" data-setup-def="8base" aria-checked="false">
+                    <strong>8-Base</strong>
+                    <small id="lbl-def-8base">2496×1681 · Mode 2 AA</small>
                   </button>
-                  <button type="button" class="opt-tile" data-setup-res="Mode2" aria-checked="false">
-                    <strong>Mode 2</strong>
-                    <small id="lbl-res-mode2">~3502×5198 (4-shot)</small>
+                  <button type="button" class="opt-tile" data-setup-def="16base" aria-checked="true">
+                    <strong>16-Base</strong>
+                    <small id="lbl-def-16base">3637×2450 · Mode 2 AA</small>
                   </button>
-                  <button type="button" class="opt-tile" data-setup-res="Mode3" aria-checked="false">
-                    <strong>Mode 3</strong>
-                    <small id="lbl-res-mode3">~3502×5199 (8-shot)</small>
+                  <button type="button" class="opt-tile" data-setup-def="native" aria-checked="false">
+                    <strong>Native 1:1</strong>
+                    <small id="lbl-def-native">2600×1751 · Mode 1</small>
                   </button>
+                </div>
+                <div id="setup-native-mode-row" class="field hidden" style="margin-top:8px">
+                  <label data-i18n="lbl.native_scan_mode">Sensor Scan Mode (Native 1:1)</label>
+                  <div class="segmented segmented-full" id="setup-res-grid" role="radiogroup" aria-label="Native sensor scan mode">
+                    <button type="button" class="seg-btn" data-setup-res="Mode0" aria-checked="false">Mode 0 · 1-shot</button>
+                    <button type="button" class="seg-btn" data-setup-res="Mode1" aria-checked="true">Mode 1 · 2-shot</button>
+                    <button type="button" class="seg-btn" data-setup-res="Mode2" aria-checked="false">Mode 2 · 4-shot</button>
+                  </div>
                 </div>
               </div>
 

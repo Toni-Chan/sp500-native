@@ -227,50 +227,76 @@ pub struct IrCleanStats {
     pub fraction_pct: f64,
 }
 
+/// 4-tap cubic interpolation filter `(-1, +9, +9, -1) / 16` clamped to 10-bit `[0, 1023]`,
+/// matching `SCcore.dll` (`0x100037f5..0x1000381f`, `0x1000405a..0x10004085`).
+#[inline]
+fn cubic4_10bit(p0: u16, p1: u16, p2: u16, p3: u16) -> u16 {
+    let v = (9 * (p1 as i32 + p2 as i32) - (p0 as i32 + p3 as i32)) >> 4;
+    v.clamp(0, 0x03ff) as u16
+}
+
 /// Clean-room 1-plane honeycomb ("Chidori") reconstruction from raw CCD grid `(w, h)` to
 /// square-pixel `(w - 1, 2*h - 1)` [CODE SCcore.dll `doChidori_1plane` 0x10003d30 / 0x100030f0].
 ///
-/// The SP500 CCD sensor has 2:1 X:Y photosite pitch (`131.55 px/mm` in X vs `65.77 px/mm` in Y);
-/// `doChidori_1plane` doubles the vertical axis so pixels become square (`(w-1) x (2*h-1)`),
-/// preserving and interpolating the aligned IR plane when present.
+/// The SP500 CCD sensor uses a 45° staggered honeycomb grid where even raw columns sit at
+/// `(X = 2k, Y = 2r)` and odd raw columns sit half a raw row higher at `(X = 2k+1, Y = 2r-1)`.
+/// Output pixel `(x, y)` sits at `(x + 0.5, y - 0.5)`. The 1-pixel outer border uses a 2-tap
+/// average; the interior uses the 4-tap cubic kernel `(-1, +9, +9, -1) / 16` along the ±45°
+/// honeycomb diagonals, preserving and interpolating the aligned IR plane when present.
 pub fn chidori_1plane(f: &Frame10) -> Frame10 {
     if f.w < 2 || f.h < 2 { return f.clone(); }
-    let ow = f.w - 1;
-    let oh = f.h * 2 - 1;
+    let w = f.w;
+    let h = f.h;
+    let ow = w - 1;
+    let oh = h * 2 - 1;
     let mut rgb = vec![0u16; ow * oh * 3];
     let mut ir_out = f.ir.as_ref().map(|_| vec![0u16; ow * oh]);
-    for r in 0..f.h {
-        let even_y = r * 2;
+    let can_cubic = w >= 4 && h >= 3;
+
+    for y in 0..oh {
+        let row_border = y == 0 || y == oh - 1 || !can_cubic;
+        let r_e = y >> 1;
+        let r_o = (y + 1) >> 1;
         for x in 0..ow {
-            let a = (r * f.w + x) * 3;
-            let b = (r * f.w + x + 1) * 3;
-            let o = (even_y * ow + x) * 3;
-            for c in 0..3 {
-                rgb[o + c] = ((f.rgb[a + c] as u32 + f.rgb[b + c] as u32) / 2).min(0x03ff) as u16;
-            }
-            if let (Some(ir_in), Some(ir_o)) = (f.ir.as_ref(), ir_out.as_mut()) {
-                let ia = r * f.w + x;
-                ir_o[even_y * ow + x] = ((ir_in[ia] as u32 + ir_in[ia + 1] as u32) / 2).min(0x03ff) as u16;
-            }
-        }
-        if r + 1 < f.h {
-            let odd_y = r * 2 + 1;
-            for x in 0..ow {
-                let a = (r * f.w + x) * 3;
-                let b = (r * f.w + x + 1) * 3;
-                let c0 = ((r + 1) * f.w + x) * 3;
-                let d0 = ((r + 1) * f.w + x + 1) * 3;
-                let o = (odd_y * ow + x) * 3;
-                for ch in 0..3 {
-                    let s = f.rgb[a + ch] as u32 + f.rgb[b + ch] as u32
-                          + f.rgb[c0 + ch] as u32 + f.rgb[d0 + ch] as u32;
-                    rgb[o + ch] = ((s + 2) / 4).min(0x03ff) as u16;
+            let oi = y * ow + x;
+            let o = oi * 3;
+            if row_border || x == 0 || x == ow - 1 {
+                let r0 = if (x & 1) == 0 { r_e } else { r_o };
+                let r1 = if ((x + 1) & 1) == 0 { r_e } else { r_o };
+                let p0 = r0 * w + x;
+                let p1 = r1 * w + x + 1;
+                for c in 0..3 {
+                    rgb[o + c] = ((f.rgb[p0 * 3 + c] as u32 + f.rgb[p1 * 3 + c] as u32) >> 1).min(0x03ff) as u16;
                 }
                 if let (Some(ir_in), Some(ir_o)) = (f.ir.as_ref(), ir_out.as_mut()) {
-                    let ia = r * f.w + x;
-                    let ic = (r + 1) * f.w + x;
-                    let s = ir_in[ia] as u32 + ir_in[ia + 1] as u32 + ir_in[ic] as u32 + ir_in[ic + 1] as u32;
-                    ir_o[odd_y * ow + x] = ((s + 2) / 4).min(0x03ff) as u16;
+                    ir_o[oi] = ((ir_in[p0] as u32 + ir_in[p1] as u32) >> 1).min(0x03ff) as u16;
+                }
+            } else {
+                let (i0, i1, i2, i3) = if (y & 1) == 1 {
+                    let r = y >> 1;
+                    if (x & 1) == 1 {
+                        ((r + 1) * w + (x - 1), (r + 1) * w + x, r * w + (x + 1), r * w + (x + 2))
+                    } else {
+                        (r * w + (x - 1), r * w + x, (r + 1) * w + (x + 1), (r + 1) * w + (x + 2))
+                    }
+                } else {
+                    let r = (y >> 1) - 1;
+                    if (x & 1) == 1 {
+                        (r * w + (x - 1), (r + 1) * w + x, (r + 1) * w + (x + 1), (r + 2) * w + (x + 2))
+                    } else {
+                        ((r + 2) * w + (x - 1), (r + 1) * w + x, (r + 1) * w + (x + 1), r * w + (x + 2))
+                    }
+                };
+                for c in 0..3 {
+                    rgb[o + c] = cubic4_10bit(
+                        f.rgb[i0 * 3 + c],
+                        f.rgb[i1 * 3 + c],
+                        f.rgb[i2 * 3 + c],
+                        f.rgb[i3 * 3 + c],
+                    );
+                }
+                if let (Some(ir_in), Some(ir_o)) = (f.ir.as_ref(), ir_out.as_mut()) {
+                    ir_o[oi] = cubic4_10bit(ir_in[i0], ir_in[i1], ir_in[i2], ir_in[i3]);
                 }
             }
         }
@@ -280,14 +306,16 @@ pub fn chidori_1plane(f: &Frame10) -> Frame10 {
 
 /// Clean-room 2-shot honeycomb ("Chidori") reconstruction from 2 piezo-shifted CCD shots `(w, h)` to
 /// square-pixel `(w - 1, 2 * h)` with zero spatial interpolation (every checkerboard site is directly
-/// sampled by shot 0 or shot 1) [CODE SCcore.dll `doChidori_2plane_to_1plane` 0x10002090].
+/// sampled by shot 0 or shot 1) [CODE SCcore.dll `doChidori_2plane_to_1plane` 0x100013f2 / 0x10002090].
 pub fn chidori_2plane_to_1plane(s0: &Frame10, s1: &Frame10) -> Frame10 {
     let (w, h) = (s0.w.min(s1.w), s0.h.min(s1.h));
     if w < 2 || h < 1 { return chidori_1plane(s0); }
     let ow = w - 1;
     let oh = h * 2;
-    let shots = [s0, s1];
-    // [CODE SCcore.dll 0x100020e3..0x1000211b]: indexed by (y&1)*2 + (x&1)
+    // [CODE SCcore.dll 0x100013f2..0x10001425 RGB, 0x10001507..0x10001565 IR]:
+    // `doChidori_2plane_to_1plane` passes (arg0 = Shot 1, arg1 = Shot 0) because Shot 1 is
+    // piezo-shifted left by 1 output column; `shot_lut = [0, 1, 1, 0]` therefore selects [s1, s0].
+    let shots = [s1, s0];
     let shot_lut: [usize; 4] = [0, 1, 1, 0];
     let dx_lut: [usize; 4] = [1, 0, 0, 1];
     let has_ir = s0.ir.is_some() && s1.ir.is_some();
@@ -315,10 +343,10 @@ pub fn chidori_2plane_to_1plane(s0: &Frame10, s1: &Frame10) -> Frame10 {
 
 /// Clean-room 4-shot honeycomb ("Chidori") reconstruction from 4 piezo-shifted CCD shots `(w, h)` into
 /// the two staggered half-pixel grids:
-/// - **Plane A**: `(w - 1) x (2 * h)` from shots `{0, 2}`
-/// - **Plane B**: `w x (2 * h - 1)` from shots `{1, 3}`
+/// - **Plane A**: `(w - 1) x (2 * h)` from shots `{1, 3}`
+/// - **Plane B**: `w x (2 * h - 1)` from shots `{0, 2}`
 /// Both planes retain their pixel-locked IR channel so [`remove_dust_ir`] can run on each plane before
-/// [`compose_2plane`] [CODE SCcore.dll `doChidori_4plane_to_2plane` 0x1000240c + ScanMain 0x45fe62..0x460800].
+/// [`compose_2plane`] [CODE SCcore.dll `doChidori_4plane_to_2plane` 0x10001778 / 0x1000240c + ScanMain 0x45fe62..0x460800].
 pub fn chidori_4plane_to_2plane(shots: &[&Frame10; 4]) -> (Frame10, Frame10) {
     let w = shots.iter().map(|s| s.w).min().unwrap_or(0);
     let h = shots.iter().map(|s| s.h).min().unwrap_or(0);
@@ -328,11 +356,13 @@ pub fn chidori_4plane_to_2plane(shots: &[&Frame10; 4]) -> (Frame10, Frame10) {
     }
     let has_ir = shots.iter().all(|s| s.ir.is_some());
 
-    // Plane A: (w - 1) x (2 * h) from shots [0, 2, 2, 0], dx=[1, 0, 0, 1], dy=[0, 0, 0, 0]
+    // [CODE SCcore.dll 0x10001778..0x100017de RGB, 0x10001917..0x100019af IR]:
+    // `SCcore.dll` passes ptr = [Shot 1, Shot 0, Shot 3, Shot 2].
+    // Plane A: (w - 1) x (2 * h) from ptr [0, 2, 2, 0] = shots [1, 3, 3, 1], dx=[1, 0, 0, 1], dy=[0, 0, 0, 0]
     let (wa, ha) = (w - 1, h * 2);
     let mut rgb_a = vec![0u16; wa * ha * 3];
     let mut ir_a = if has_ir { Some(vec![0u16; wa * ha]) } else { None };
-    let shot_a: [usize; 4] = [0, 2, 2, 0];
+    let shot_a: [usize; 4] = [1, 3, 3, 1];
     let dx_a: [usize; 4] = [1, 0, 0, 1];
     for y in 0..ha {
         let sy = y >> 1;
@@ -352,11 +382,11 @@ pub fn chidori_4plane_to_2plane(shots: &[&Frame10; 4]) -> (Frame10, Frame10) {
         }
     }
 
-    // Plane B: w x (2 * h - 1) from shots [1, 3, 3, 1], dx=[0, 0, 0, 0], dy=[0, 0, 0, 1]
+    // Plane B: w x (2 * h - 1) from ptr [1, 3, 3, 1] = shots [0, 2, 2, 0], dx=[0, 0, 0, 0], dy=[0, 0, 0, 1]
     let (wb, hb) = (w, h * 2 - 1);
     let mut rgb_b = vec![0u16; wb * hb * 3];
     let mut ir_b = if has_ir { Some(vec![0u16; wb * hb]) } else { None };
-    let shot_b: [usize; 4] = [1, 3, 3, 1];
+    let shot_b: [usize; 4] = [0, 2, 2, 0];
     let dy_b: [usize; 4] = [0, 0, 0, 1];
     for y in 0..hb {
         let sy0 = y >> 1;
@@ -384,27 +414,96 @@ pub fn chidori_4plane_to_2plane(shots: &[&Frame10; 4]) -> (Frame10, Frame10) {
 
 /// Clean-room 2-plane super-resolution composition (`doCompose`) combining Plane A `(w - 1) x (2 * h)`
 /// and Plane B `w x (2 * h - 1)` onto the `(2*w - 2) x (4*h - 2)` rectilinear Mode 2 output grid
-/// [CODE SCcore.dll `doCompose` 0x10001ce8..0x10002088].
+/// [CODE SCcore.dll `doCompose` 0x10003e4c + border `0x10001ce8` + interior `0x10003f40`].
+///
+/// The 1-pixel outer border uses the 2-tap average `(A + B) >> 1`; the entire interior applies the
+/// 4-tap cubic filter `(-1, +9, +9, -1) / 16` along the ±45° diagonals through Plane A
+/// `(2*ax + 1, 2*ay)` and Plane B `(2*bx, 2*by + 1)`.
 pub fn compose_2plane(plane_a: &Frame10, plane_b: &Frame10) -> Frame10 {
     let ow = plane_a.w * 2;
     let oh = plane_b.h * 2;
     if ow == 0 || oh == 0 || plane_b.w < plane_a.w + 1 || plane_a.h < plane_b.h + 1 {
         return plane_a.clone();
     }
+    let wa = plane_a.w;
+    let wb = plane_b.w;
+    let can_cubic = wa >= 2 && plane_b.h >= 2;
     let mut rgb = vec![0u16; ow * oh * 3];
     for y in 0..oh {
-        let hy = y >> 1;
-        let ay = hy + (y & 1);
-        let by = hy;
+        let row_border = y == 0 || y == oh - 1 || !can_cubic;
+        let k = y >> 1;
         for x in 0..ow {
-            let hx = x >> 1;
-            let ax = hx;
-            let bx = hx + (x & 1);
-            let ia = (ay * plane_a.w + ax) * 3;
-            let ib = (by * plane_b.w + bx) * 3;
+            let j = x >> 1;
             let io = (y * ow + x) * 3;
-            for c in 0..3 {
-                rgb[io + c] = ((plane_a.rgb[ia + c] as u32 + plane_b.rgb[ib + c] as u32) >> 1) as u16;
+            if row_border || x == 0 || x == ow - 1 {
+                let ay = k + (y & 1);
+                let by = k;
+                let ax = j;
+                let bx = j + (x & 1);
+                let ia = (ay * wa + ax) * 3;
+                let ib = (by * wb + bx) * 3;
+                for c in 0..3 {
+                    rgb[io + c] = ((plane_a.rgb[ia + c] as u32 + plane_b.rgb[ib + c] as u32) >> 1) as u16;
+                }
+            } else {
+                match (y & 1, x & 1) {
+                    (1, 1) => {
+                        let i0 = (k * wa + (j + 1)) * 3;
+                        let i1 = (k * wb + (j + 1)) * 3;
+                        let i2 = ((k + 1) * wa + j) * 3;
+                        let i3 = ((k + 1) * wb + j) * 3;
+                        for c in 0..3 {
+                            rgb[io + c] = cubic4_10bit(
+                                plane_a.rgb[i0 + c],
+                                plane_b.rgb[i1 + c],
+                                plane_a.rgb[i2 + c],
+                                plane_b.rgb[i3 + c],
+                            );
+                        }
+                    }
+                    (1, 0) => {
+                        let i0 = (k * wa + (j - 1)) * 3;
+                        let i1 = (k * wb + j) * 3;
+                        let i2 = ((k + 1) * wa + j) * 3;
+                        let i3 = ((k + 1) * wb + (j + 1)) * 3;
+                        for c in 0..3 {
+                            rgb[io + c] = cubic4_10bit(
+                                plane_a.rgb[i0 + c],
+                                plane_b.rgb[i1 + c],
+                                plane_a.rgb[i2 + c],
+                                plane_b.rgb[i3 + c],
+                            );
+                        }
+                    }
+                    (0, 1) => {
+                        let i0 = ((k - 1) * wb + j) * 3;
+                        let i1 = (k * wa + j) * 3;
+                        let i2 = (k * wb + (j + 1)) * 3;
+                        let i3 = ((k + 1) * wa + (j + 1)) * 3;
+                        for c in 0..3 {
+                            rgb[io + c] = cubic4_10bit(
+                                plane_b.rgb[i0 + c],
+                                plane_a.rgb[i1 + c],
+                                plane_b.rgb[i2 + c],
+                                plane_a.rgb[i3 + c],
+                            );
+                        }
+                    }
+                    _ => {
+                        let i0 = ((k - 1) * wb + (j + 1)) * 3;
+                        let i1 = (k * wa + j) * 3;
+                        let i2 = (k * wb + j) * 3;
+                        let i3 = ((k + 1) * wa + (j - 1)) * 3;
+                        for c in 0..3 {
+                            rgb[io + c] = cubic4_10bit(
+                                plane_b.rgb[i0 + c],
+                                plane_a.rgb[i1 + c],
+                                plane_b.rgb[i2 + c],
+                                plane_a.rgb[i3 + c],
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -695,6 +794,145 @@ mod tests {
         let comp = compose_2plane(&pa, &pb);
         assert_eq!((comp.w, comp.h), (cw * 2 - 2, ch * 4 - 2));
         assert_eq!(&comp.rgb[0..3], &[200, 300, 400]);
+    }
+
+    #[test]
+    fn mode0_honeycomb_cubic_reconstructs_linear_ramp_isotropically() {
+        let (w, h) = (12, 10);
+        let ramp = |x: i32, y: i32| -> u16 { (100 + 8 * x + 5 * y).clamp(0, 1023) as u16 };
+        let mut rgb = vec![0u16; w * h * 3];
+        let mut ir = vec![0u16; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                // Physical SP500 CCD honeycomb coords: even col -> (2k, 2r), odd col -> (2k+1, 2r-1)
+                let px = c as i32;
+                let py = 2 * r as i32 - (c as i32 & 1);
+                let v = ramp(px, py);
+                let i = (r * w + c) * 3;
+                rgb[i] = v; rgb[i + 1] = v; rgb[i + 2] = v;
+                ir[r * w + c] = v;
+            }
+        }
+        let f = Frame10 { w, h, rgb, ir: Some(ir) };
+        let out = chidori_1plane(&f);
+        assert_eq!((out.w, out.h), (w - 1, h * 2 - 1));
+        for y in 1..(out.h - 1) {
+            for x in 1..(out.w - 1) {
+                // Output (x, y) sits at (x + 0.5, y - 0.5)
+                let expect = ((200 + 8 * (2 * x as i32 + 1) + 5 * (2 * y as i32 - 1)) / 2) as i32;
+                let got = out.rgb[(y * out.w + x) * 3] as i32;
+                assert!((got - expect).abs() <= 1, "m0 ({x},{y}) got={got} expect={expect}");
+                let got_ir = out.ir.as_ref().unwrap()[y * out.w + x] as i32;
+                assert_eq!(got_ir, got);
+            }
+        }
+    }
+
+    #[test]
+    fn mode1_piezo_shot_order_is_monotonic_without_sawtooth() {
+        let (w, h) = (12, 8);
+        let ramp = |x: i32, y: i32| -> u16 { (100 + 8 * x + 5 * y).clamp(0, 1023) as u16 };
+        let make = |dx: i32| {
+            let mut rgb = vec![0u16; w * h * 3];
+            let mut ir = vec![0u16; w * h];
+            for sy in 0..h {
+                for sx in 0..w {
+                    // For Mode 1: s0 puts even col at (x, y_odd) and odd col at (x, y_even);
+                    // s1 is piezo-shifted left by 1 col.
+                    let px = sx as i32 + dx;
+                    let py = 2 * sy as i32 + (1 - (sx as i32 & 1));
+                    let v = ramp(px, py);
+                    let i = (sy * w + sx) * 3;
+                    rgb[i] = v; rgb[i + 1] = v; rgb[i + 2] = v;
+                    ir[sy * w + sx] = v;
+                }
+            }
+            Frame10 { w, h, rgb, ir: Some(ir) }
+        };
+        let s0 = make(0);
+        let s1 = make(-1);
+        let out = chidori_2plane_to_1plane(&s0, &s1);
+        assert_eq!((out.w, out.h), (w - 1, h * 2));
+        for y in 0..out.h {
+            for x in 0..out.w {
+                let expect = ramp(x as i32, y as i32);
+                let got = out.rgb[(y * out.w + x) * 3];
+                assert_eq!(got, expect, "m1 ({x},{y}) got={got} expect={expect}");
+                assert_eq!(out.ir.as_ref().unwrap()[y * out.w + x], expect);
+            }
+        }
+    }
+
+    #[test]
+    fn mode2_4shot_diamond_and_compose_reconstruct_linear_ramp() {
+        let (w, h) = (10, 8);
+        let ramp = |x: i32, y: i32| -> u16 { (120 + 6 * x + 4 * y).clamp(0, 1023) as u16 };
+        let sample_shot = |shot_id: usize| {
+            let mut rgb = vec![0u16; w * h * 3];
+            let mut ir = vec![0u16; w * h];
+            for sy in 0..h {
+                for sx in 0..w {
+                    let (px, py) = match shot_id {
+                        0 => (2 * sx as i32, 4 * sy as i32 + 1 - 2 * (sx as i32 & 1)),
+                        1 => (2 * sx as i32 - 1, 4 * sy as i32 + 2 - 2 * (sx as i32 & 1)),
+                        2 => (2 * sx as i32, 4 * sy as i32 + 3 - 2 * (sx as i32 & 1)),
+                        _ => (2 * sx as i32 + 1, 4 * sy as i32 + 2 - 2 * (sx as i32 & 1)),
+                    };
+                    let v = ramp(px, py);
+                    let i = (sy * w + sx) * 3;
+                    rgb[i] = v; rgb[i + 1] = v; rgb[i + 2] = v;
+                    ir[sy * w + sx] = v;
+                }
+            }
+            Frame10 { w, h, rgb, ir: Some(ir) }
+        };
+        let s0 = sample_shot(0);
+        let s1 = sample_shot(1);
+        let s2 = sample_shot(2);
+        let s3 = sample_shot(3);
+        let (pa, pb) = chidori_4plane_to_2plane(&[&s0, &s1, &s2, &s3]);
+        // Plane A (ay, ax) sits at (2*ax+1, 2*ay); Plane B (by, bx) sits at (2*bx, 2*by+1)
+        for ay in 0..pa.h {
+            for ax in 0..pa.w {
+                let expect = ramp(2 * ax as i32 + 1, 2 * ay as i32);
+                let got = pa.rgb[(ay * pa.w + ax) * 3];
+                assert_eq!(got, expect, "pa ({ax},{ay}) got={got} expect={expect}");
+            }
+        }
+        for by in 0..pb.h {
+            for bx in 0..pb.w {
+                let expect = ramp(2 * bx as i32, 2 * by as i32 + 1);
+                let got = pb.rgb[(by * pb.w + bx) * 3];
+                assert_eq!(got, expect, "pb ({bx},{by}) got={got} expect={expect}");
+            }
+        }
+        let comp = compose_2plane(&pa, &pb);
+        assert_eq!((comp.w, comp.h), (w * 2 - 2, h * 4 - 2));
+        for y in 1..(comp.h - 1) {
+            for x in 1..(comp.w - 1) {
+                // Output (x, y) sits at (x + 0.5, y + 0.5)
+                let expect = ((240 + 6 * (2 * x as i32 + 1) + 4 * (2 * y as i32 + 1)) / 2) as i32;
+                let got = comp.rgb[(y * comp.w + x) * 3] as i32;
+                assert!((got - expect).abs() <= 1, "comp ({x},{y}) got={got} expect={expect}");
+            }
+        }
+    }
+
+    #[test]
+    fn honeycomb_edge_case_small_sizes_do_not_panic() {
+        for (w, h) in [(2, 2), (3, 2), (4, 3), (5, 3)] {
+            let s0 = flat_shot(w, h, [123, 456, 789], 300);
+            let s1 = flat_shot(w, h, [123, 456, 789], 300);
+            let s2 = flat_shot(w, h, [123, 456, 789], 300);
+            let s3 = flat_shot(w, h, [123, 456, 789], 300);
+            let m0 = chidori_1plane(&s0);
+            assert_eq!((m0.w, m0.h), (w - 1, h * 2 - 1));
+            let m1 = chidori_2plane_to_1plane(&s0, &s1);
+            assert_eq!((m1.w, m1.h), (w - 1, h * 2));
+            let (pa, pb) = chidori_4plane_to_2plane(&[&s0, &s1, &s2, &s3]);
+            let comp = compose_2plane(&pa, &pb);
+            assert_eq!((comp.w, comp.h), (w * 2 - 2, h * 4 - 2));
+        }
     }
 
     #[test]

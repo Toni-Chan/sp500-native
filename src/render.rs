@@ -606,6 +606,8 @@ pub struct SimplePositive {
     pub roll_base: Option<RollBaseDensity>,
     /// Phase B Frontier color, scene light-weighting, tone, Hyper-Tone, sharpness & orientation recipe.
     pub frontier: FrontierParams,
+    /// Optional Frontier-style anti-aliased output long-edge target before rotation (`None` = native 1:1).
+    pub output_long_edge: Option<usize>,
 }
 
 /// Exact SP500 (`LUKE`) `NegaInput_RD3.prf` `INPUT_MTX` (3x3 dye-crosstalk matrix in density space)
@@ -635,6 +637,7 @@ impl SimplePositive {
             color_boost: 1.08,
             roll_base: None,
             frontier: FrontierParams::neutral(),
+            output_long_edge: None,
         }
     }
     /// Full Frontier S2 color/tone/Image Intelligence negative renderer.
@@ -659,6 +662,7 @@ impl SimplePositive {
             color_boost: 1.0,
             roll_base: None,
             frontier: fp,
+            output_long_edge: None,
         }
     }
     pub fn for_bw() -> Self {
@@ -673,6 +677,10 @@ impl SimplePositive {
     pub fn with_adjust(mut self, a: Adjust) -> Self { self.adjust = a; self }
     pub fn with_frontier(mut self, fp: FrontierParams) -> Self { self.frontier = fp.clamped(); self }
     pub fn with_roll_base(mut self, rb: Option<RollBaseDensity>) -> Self { self.roll_base = rb; self }
+    pub fn with_output_long_edge(mut self, long_edge: Option<usize>) -> Self {
+        self.output_long_edge = long_edge;
+        self
+    }
 }
 
 /// Authentic Frontier `STDTONE` (`ColorData.dat`) Richards asymmetric Hurter–Driffield S-curve:
@@ -1098,10 +1106,13 @@ fn apply_hyper_sharp(px: &mut [u16], w: usize, h: usize, sharpness: i8, grain_su
     let max_delta = 0.14f32;
     let inv65535 = 1.0f32 / 65535.0;
 
-    // Resolution-scaled kernel stride so 241px prescan, 1751px Mode 0/1, and 3502px Mode 2 match!
-    let stride: usize = if w.max(h) >= 3000 { 2 } else { 1 };
-    let taps: usize = if w.max(h) < 500 { 3 } else { 5 };
-    let rad = (taps / 2) * stride;
+    // Contiguous kernel selection:
+    // - < 500 px: 3-tap [1, 2, 1] / 4
+    // - 500..3000 px: 5-tap [1, 4, 6, 4, 1] / 16
+    // - >= 3000 px: contiguous 9-tap [1, 8, 28, 56, 70, 56, 28, 8, 1] / 256 (avoids the Nyquist
+    //   spectral hole of sparse stride=2 [1,0,4,0,6,0,4,0,1]/16).
+    let taps: usize = if w.max(h) >= 3000 { 9 } else if w.max(h) < 500 { 3 } else { 5 };
+    let rad = taps / 2;
     let ring_len = 2 * rad + 1;
 
     // Rolling horizontal-blurred luminance ring buffer (uses only ring_len * w * 4 bytes!)
@@ -1116,18 +1127,32 @@ fn apply_hyper_sharp(px: &mut [u16], w: usize, h: usize, sharpness: i8, grain_su
         }
         if taps == 3 {
             for x in 0..w {
-                let xm = x.saturating_sub(stride);
-                let xp = (x + stride).min(w - 1);
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
                 dst[x] = 0.25 * raw[xm] + 0.50 * raw[x] + 0.25 * raw[xp];
             }
-        } else {
-            let s2 = stride * 2;
+        } else if taps == 5 {
             for x in 0..w {
-                let xm2 = x.saturating_sub(s2);
-                let xm1 = x.saturating_sub(stride);
-                let xp1 = (x + stride).min(w - 1);
-                let xp2 = (x + s2).min(w - 1);
+                let xm2 = x.saturating_sub(2);
+                let xm1 = x.saturating_sub(1);
+                let xp1 = (x + 1).min(w - 1);
+                let xp2 = (x + 2).min(w - 1);
                 dst[x] = (raw[xm2] + 4.0 * raw[xm1] + 6.0 * raw[x] + 4.0 * raw[xp1] + raw[xp2]) * (1.0 / 16.0);
+            }
+        } else {
+            let max_x = w - 1;
+            for x in 0..w {
+                let xm4 = x.saturating_sub(4);
+                let xm3 = x.saturating_sub(3);
+                let xm2 = x.saturating_sub(2);
+                let xm1 = x.saturating_sub(1);
+                let xp1 = (x + 1).min(max_x);
+                let xp2 = (x + 2).min(max_x);
+                let xp3 = (x + 3).min(max_x);
+                let xp4 = (x + 4).min(max_x);
+                dst[x] = (raw[xm4] + 8.0 * raw[xm3] + 28.0 * raw[xm2] + 56.0 * raw[xm1]
+                    + 70.0 * raw[x]
+                    + 56.0 * raw[xp1] + 28.0 * raw[xp2] + 8.0 * raw[xp3] + raw[xp4]) * (1.0 / 256.0);
             }
         }
     };
@@ -1154,11 +1179,13 @@ fn apply_hyper_sharp(px: &mut [u16], w: usize, h: usize, sharpness: i8, grain_su
             let b = px[i + 2] as f32 * inv65535;
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
             let lp = if taps == 3 {
-                0.25 * lp_row(-(stride as isize))[x] + 0.50 * lp_row(0)[x] + 0.25 * lp_row(stride as isize)[x]
+                0.25 * lp_row(-1)[x] + 0.50 * lp_row(0)[x] + 0.25 * lp_row(1)[x]
+            } else if taps == 5 {
+                (lp_row(-2)[x] + 4.0 * lp_row(-1)[x] + 6.0 * lp_row(0)[x] + 4.0 * lp_row(1)[x] + lp_row(2)[x]) * (1.0 / 16.0)
             } else {
-                let s1 = stride as isize;
-                let s2 = s1 * 2;
-                (lp_row(-s2)[x] + 4.0 * lp_row(-s1)[x] + 6.0 * lp_row(0)[x] + 4.0 * lp_row(s1)[x] + lp_row(s2)[x]) * (1.0 / 16.0)
+                (lp_row(-4)[x] + 8.0 * lp_row(-3)[x] + 28.0 * lp_row(-2)[x] + 56.0 * lp_row(-1)[x]
+                    + 70.0 * lp_row(0)[x]
+                    + 56.0 * lp_row(1)[x] + 28.0 * lp_row(2)[x] + 8.0 * lp_row(3)[x] + lp_row(4)[x]) * (1.0 / 256.0)
             };
             let d = lum - lp;
             let ad = d.abs();
@@ -1177,6 +1204,126 @@ fn apply_hyper_sharp(px: &mut [u16], w: usize, h: usize, sharpness: i8, grain_su
             fill_hblur(next_src, px, &mut raw_y, &mut ring[evict_slot]);
         }
     }
+}
+
+/// Clean-room separable scaled-support Lanczos-3 windowed-sinc anti-aliasing resizer for RGB16.
+///
+/// Mirrors the DSP role of Frontier S2's `CZoomPage` -> `CreateFilmResize` (`Lpf9tapf.dat` 9-tap
+/// windowed-sinc FIR low-pass filter): when downscaling (`scale < 1`), the Lanczos-3 support is
+/// widened by `1 / scale` so the cutoff frequency tracks the output Nyquist (`0.5 * scale`),
+/// strongly attenuating high-frequency content that would otherwise alias or shimmer.
+pub fn resize_aa_rgb16(src: &[u16], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u16> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 3 {
+        return vec![];
+    }
+    if sw == dw && sh == dh {
+        return src[..sw * sh * 3].to_vec();
+    }
+
+    #[inline]
+    fn sinc(x: f64) -> f64 {
+        if x.abs() < 1e-12 {
+            1.0
+        } else {
+            let px = std::f64::consts::PI * x;
+            px.sin() / px
+        }
+    }
+
+    #[inline]
+    fn lanczos3(x: f64) -> f64 {
+        const A: f64 = 3.0;
+        let ax = x.abs();
+        if ax < 1e-12 {
+            1.0
+        } else if ax < A {
+            sinc(x) * sinc(x / A)
+        } else {
+            0.0
+        }
+    }
+
+    fn build_taps(in_len: usize, out_len: usize) -> Vec<(usize, Vec<f32>)> {
+        const A: f64 = 3.0;
+        let scale = out_len as f64 / in_len as f64;
+        let filter_scale = scale.min(1.0);
+        let radius = A / filter_scale;
+        let max_i = (in_len - 1) as f64;
+        let mut table = Vec::with_capacity(out_len);
+        for o in 0..out_len {
+            let center = (o as f64 + 0.5) / scale - 0.5;
+            let mut left = (center - radius).ceil().max(0.0) as isize;
+            let mut right = (center + radius).floor().min(max_i) as isize;
+            if right < left {
+                let nearest = center.round().clamp(0.0, max_i) as isize;
+                left = nearest;
+                right = nearest;
+            }
+            let count = (right - left + 1) as usize;
+            let mut weights = Vec::with_capacity(count);
+            let mut sum = 0.0f64;
+            for i in left..=right {
+                let w = lanczos3((i as f64 - center) * filter_scale);
+                weights.push(w);
+                sum += w;
+            }
+            let norm = if sum.abs() > 1e-12 {
+                weights.into_iter().map(|w| (w / sum) as f32).collect()
+            } else {
+                let mut fb = vec![0.0f32; count];
+                fb[count / 2] = 1.0;
+                fb
+            };
+            table.push((left as usize, norm));
+        }
+        table
+    }
+
+    let x_taps = build_taps(sw, dw);
+    let y_taps = build_taps(sh, dh);
+
+    // Pass 1: Horizontal filter in full f32 precision (no intermediate clamping).
+    let mut tmp = vec![0.0f32; dw * sh * 3];
+    for y in 0..sh {
+        let srow = y * sw * 3;
+        let drow = y * dw * 3;
+        for (ox, (left, weights)) in x_taps.iter().enumerate() {
+            let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
+            let mut si = srow + left * 3;
+            for &wt in weights {
+                ar += src[si] as f32 * wt;
+                ag += src[si + 1] as f32 * wt;
+                ab += src[si + 2] as f32 * wt;
+                si += 3;
+            }
+            let di = drow + ox * 3;
+            tmp[di] = ar;
+            tmp[di + 1] = ag;
+            tmp[di + 2] = ab;
+        }
+    }
+
+    // Pass 2: Vertical filter -> clamped rounded RGB16.
+    let mut dst = vec![0u16; dw * dh * 3];
+    let stride = dw * 3;
+    for (oy, (top, weights)) in y_taps.iter().enumerate() {
+        let drow = oy * stride;
+        for x in 0..dw {
+            let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
+            let mut si = top * stride + x * 3;
+            for &wt in weights {
+                ar += tmp[si] * wt;
+                ag += tmp[si + 1] * wt;
+                ab += tmp[si + 2] * wt;
+                si += stride;
+            }
+            let di = drow + x * 3;
+            dst[di] = ar.round().clamp(0.0, 65535.0) as u16;
+            dst[di + 1] = ag.round().clamp(0.0, 65535.0) as u16;
+            dst[di + 2] = ab.round().clamp(0.0, 65535.0) as u16;
+        }
+    }
+    dst
 }
 
 /// Stage 26 (`ROTATE`): exact lossless rotation of interleaved RGB16 image.
@@ -1679,6 +1826,24 @@ impl Renderer for SimplePositive {
             out[base + 2] = (rgb[2] * 65535.0).round() as u16;
         }
 
+        // Anti-aliased Frontier-style output resize (before Hyper-Tone & Hyper-Sharpness,
+        // matching Frontier S2 `CZoomPage` -> `CreateFilmResize` placement in `IceScript.ini`).
+        let (mut cur_w, mut cur_h) = (f.w, f.h);
+        if let Some(target_long) = self.output_long_edge {
+            let cur_long = cur_w.max(cur_h);
+            if target_long > 0 && cur_long > target_long {
+                let scale = target_long as f64 / cur_long as f64;
+                let (rw, rh) = if cur_w >= cur_h {
+                    (target_long, ((cur_h as f64 * scale).round() as usize).max(1))
+                } else {
+                    (((cur_w as f64 * scale).round() as usize).max(1), target_long)
+                };
+                out = resize_aa_rgb16(&out, cur_w, cur_h, rw, rh);
+                cur_w = rw;
+                cur_h = rh;
+            }
+        }
+
         // Stage 17 (`HYPER_TONE`): local luminance shadow lift & highlight recovery
         let df = if total_s2 > 0.0 { (dark_frac / total_s2) as f32 } else { 0.0 };
         let bf = if total_s2 > 0.0 { (bright_frac / total_s2) as f32 } else { 0.0 };
@@ -1701,14 +1866,14 @@ impl Renderer for SimplePositive {
             }
         };
         if ht_sh > 0.01 || ht_hi > 0.01 {
-            apply_hypertone(&mut out, f.w, f.h, ht_sh, ht_hi);
+            apply_hypertone(&mut out, cur_w, cur_h, ht_sh, ht_hi);
         }
 
         // Stage 18 (`YMIX_HYPER_SHARP`): luminance-only grain-protected sharpening
-        apply_hyper_sharp(&mut out, f.w, f.h, fp.sharpness, fp.grain_suppress);
+        apply_hyper_sharp(&mut out, cur_w, cur_h, fp.sharpness, fp.grain_suppress);
 
         // Stage 26 (`ROTATE`): exact 0/90/180/270 orientation
-        rotate_rgb16(out, f.w, f.h, fp.orientation)
+        rotate_rgb16(out, cur_w, cur_h, fp.orientation)
     }
 
     fn render(&self, f: &Frame10) -> Vec<u16> {
@@ -2015,5 +2180,74 @@ mod tests {
         let wht = apply_frontier_color(1.0, 1.0, 1.0, &fp_on, true, true);
         assert!(blk[0] < 1e-4 && blk[1] < 1e-4 && blk[2] < 1e-4);
         assert!((wht[0] - 1.0).abs() < 1e-4 && (wht[1] - 1.0).abs() < 1e-4 && (wht[2] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resize_aa_rgb16_preserves_dc_and_suppresses_nyquist_aliasing() {
+        let (sw, sh) = (64, 32);
+        let mut flat = vec![0u16; sw * sh * 3];
+        for p in flat.chunks_exact_mut(3) {
+            p[0] = 12345; p[1] = 34567; p[2] = 54321;
+        }
+        let out_flat = resize_aa_rgb16(&flat, sw, sh, 32, 16);
+        assert_eq!(out_flat.len(), 32 * 16 * 3);
+        for p in out_flat.chunks_exact(3) {
+            assert_eq!(p, &[12345, 34567, 54321]);
+        }
+
+        // High-frequency 1px alternating stripe (Nyquist) should be heavily attenuated at 2x downscale
+        let mut stripes = vec![0u16; sw * sh * 3];
+        for y in 0..sh {
+            for x in 0..sw {
+                let v = if x & 1 == 0 { 5000u16 } else { 60000u16 };
+                let i = (y * sw + x) * 3;
+                stripes[i] = v; stripes[i + 1] = v; stripes[i + 2] = v;
+            }
+        }
+        let out_st = resize_aa_rgb16(&stripes, sw, sh, 32, 16);
+        let mean = 32500.0f64;
+        let max_dev = (4..28)
+            .map(|x| (out_st[(8 * 32 + x) * 3] as f64 - mean).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_dev < 2750.0, "expected >90% Nyquist attenuation, max_dev={max_dev:.1}");
+    }
+
+    #[test]
+    fn output_long_edge_never_upscales_and_downscales_before_rotation() {
+        let small = synthetic_gradient_frame(80, 60);
+        let mut fp = FrontierParams::default();
+        fp.orientation = Orientation::Rot90Cw;
+        let (ow, oh, _) = SimplePositive::for_negative()
+            .with_frontier(fp)
+            .with_output_long_edge(Some(1818))
+            .render_with_dims(&small);
+        // Never upscales small prescans
+        assert_eq!((ow, oh), (60, 80));
+
+        let big = synthetic_gradient_frame(200, 300);
+        let (bw, bh, _) = SimplePositive::for_negative()
+            .with_frontier(fp)
+            .with_output_long_edge(Some(150))
+            .render_with_dims(&big);
+        // Downscaled from 200x300 -> 100x150, then rotated 90 CW -> 150x100
+        assert_eq!((bw, bh), (150, 100));
+    }
+
+    #[test]
+    fn hyper_sharp_contiguous_9tap_runs_cleanly_at_high_res() {
+        let (w, h) = (3008, 12);
+        let mut px = vec![30000u16; w * h * 3];
+        for y in 0..h {
+            for x in 1500..w {
+                let i = (y * w + x) * 3;
+                px[i] = 45000; px[i + 1] = 45000; px[i + 2] = 45000;
+            }
+        }
+        apply_hyper_sharp(&mut px, w, h, 2, 1);
+        // Smooth edge enhancement on step edge; flat interior remains steady
+        assert_eq!(px[(6 * w + 10) * 3], 30000);
+        assert_eq!(px[(6 * w + 2990) * 3], 45000);
+        assert!(px[(6 * w + 1500) * 3] > 45000);
+        assert!(px[(6 * w + 1499) * 3] < 30000);
     }
 }
