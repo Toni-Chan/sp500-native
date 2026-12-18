@@ -2,6 +2,26 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.2.0] — 2026-12-18
+
+Refines the Frontier SP500 darkroom workflow, per-frame framing safety, Hold grading behavior, first-frame alignment reliability, and lab production features.
+
+### Fixes & Improvements
+- **Non-Interrupting Per-Frame Positioning (`Z` / `X` / `C` / `V` & Inspector `Frame Pos`):**
+  - Per-frame framing shifts now update the **1-Up Loupe, 6-Up Light Table, and Filmstrip preview immediately at 60 fps** (graded first in sensor coordinates so AE/AWB never flicker, shifted along the film-advance axis at `9.60 px/mm` matching `ScanMain 0x458529`, and rotated cleanly with the frame's orientation).
+  - **Zero mid-roll scanner interruption:** Instead of sending `REPRESCAN_EXECUTION 0x310f` while the background worker is fine-scanning earlier confirmed frames, each frame's signed `0.01 mm` offset is stored on `FrameSlot` and applied directly on the scanner via **`FINESCAN_EXECUTION 0x3110 +0x10`** when that frame is actually fine-scanned.
+  - Added Inspector `Frame Pos` controls (`◀◀ Z`, `◀ X`, `0` reset, `C ▶`, `V ▶▶`) with live `±X.XX mm` readout and 6-Up tile shift badges, plus verified 56-byte `0x310f` / `0x710f` protocol support in `sp500-core`.
+- **Fixed Hold Grading Button & `Enter` Confirmation:**
+  - Clicking **Hold ON** now immediately applies the selected frame's current CMY + Density (`adjust`) to all subsequent editable frames (`frame < selectedFrame`) and keeps them live-coupled to further CMY/D edits while Hold stays active.
+  - Clicking **Hold OFF** immediately decouples future CMY/D changes from subsequent frames without resetting or overwriting them.
+  - Fixed i18n label stripping on Hold toggle (separated `<span data-i18n="insp.hold">` from the active dot indicator so `Hold` / `保持` / `ホールド` / `Mantener` always stays localized).
+  - Pressing **`Enter`** to confirm a frame no longer overwrites or supersedes singularly adjusted subsequent frames.
+- **Restored Reliable First-Frame Manual Alignment Controls:**
+  - Restored responsive tap-to-step + hold-to-jog `0xb440` manual alignment buttons (`bindAlignJogButton`) and original RTSCAN polling settle loop (`90 ms`), and fixed a `ReferenceError` (`updateStage2Cards` → `updateRollSetupStage`) in `btnAlignPauseAuto`.
+  - Kept sharpened 90° CW upright RTSCAN preview, 5 s auto-start countdown, immediate hide of the alignment card on prescan start, and default horizontal (`90° CW`) frame orientation.
+- **Live Prescan Streaming, Contact Sheets & Roll Setup UX:**
+  - Real-time prescan streaming into the reverse-order filmstrip as each frame arrives, widened scroll-free Init & Roll Setup panels, capture-phase keyboard binding keeping arrow keys & `Space`/`Enter` locked to the preview panel after side-panel adjustments, 30 s auto-next-roll countdown on roll complete, customizable 2:3 vertical (`1800×2700`) Contact Sheet / Index Print (up to 42 Full / 84 Half per sheet), and 4-digit wrapping Order ID (`0000`–`9999`) with persistent Requested User and customizable folder templates.
+
 ## [1.1.0] — 2026-12-17
 
 Adds full **macOS 13+ (Apple Silicon & Intel)** native support, **135 Half-Frame (`135H`)** scanning mask & calibration support, plus full **carrier removal / film jam detection and re-identification** using the decoded Frontier `ErrorScn.tbl` and `ScanMain` mask-change protocols.
