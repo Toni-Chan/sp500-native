@@ -263,6 +263,7 @@ const ui = {
   btnCopyAdj: $("btn-copy-adj"),
   btnPasteAdj: $("btn-paste-adj"),
   btnHoldGrade: $("btn-hold-grade"),
+  holdGradeDot: $("hold-grade-dot"),
   btnApplyRemaining: $("btn-apply-remaining"),
   clipboardHint: $("clipboard-hint"),
   btnPassFrame: $("btn-pass-frame"),
@@ -333,6 +334,8 @@ const appState = {
   contactPage: 0,
   clipboard: null,
   holdGrade: false,
+  holdSyncTimer: null,
+  holdSyncPending: null,
   stickyLook: null, // automatically held Look/Tone/Effects/Fuji Green carried onto next unedited frame
   autoStartSec: null,
   autoStartPaused: false,
@@ -473,6 +476,7 @@ function filmLabel(film) {
 async function startNextRoll() {
   stopAutoStartCountdown();
   stopNextRollCountdown();
+  setHoldGradeUi(false);
   appState.stickyLook = null;
   const prevName = appState.snap?.config?.roll || "roll";
   const snap = await api.resetRoll();
@@ -1127,6 +1131,61 @@ async function renderAllStaleThumbs() {
 
 /* ---------------- Grading & Adjustments ---------------- */
 
+function setHoldGradeUi(active) {
+  appState.holdGrade = Boolean(active);
+  if (ui.btnHoldGrade) {
+    ui.btnHoldGrade.classList.toggle("active", appState.holdGrade);
+    ui.btnHoldGrade.setAttribute("aria-pressed", String(appState.holdGrade));
+  }
+  if (ui.holdGradeDot) {
+    ui.holdGradeDot.classList.toggle("hidden", !appState.holdGrade);
+  }
+}
+
+async function flushHoldAdjustSync() {
+  if (appState.holdSyncTimer !== null) {
+    clearTimeout(appState.holdSyncTimer);
+    appState.holdSyncTimer = null;
+  }
+  const pending = appState.holdSyncPending;
+  appState.holdSyncPending = null;
+  if (!pending) return;
+  try {
+    const count = await api.applyAdjustToAfter(pending.fromFrame, pending.adjust);
+    if (count > 0) {
+      renderAllStaleThumbs();
+    }
+  } catch (err) {
+    console.error("apply_adjust_to_after failed:", err);
+  }
+}
+
+function scheduleHoldAdjustSync(fromFrame, clamped, immediate = false) {
+  // Optimistically mirror CMY/D onto subsequent editable frames so badges & light table stay instant
+  const snap = appState.snap;
+  if (snap) {
+    for (const slot of snap.frames) {
+      if (slot.frame < fromFrame && isFrameEditable(slot)) {
+        slot.adjust = { ...clamped };
+        slot.state = "adjusting";
+        slot.state_label = "adjusting";
+      }
+    }
+  }
+  appState.holdSyncPending = { fromFrame, adjust: { ...clamped } };
+  if (appState.holdSyncTimer !== null) {
+    clearTimeout(appState.holdSyncTimer);
+    appState.holdSyncTimer = null;
+  }
+  if (immediate) {
+    return flushHoldAdjustSync();
+  }
+  appState.holdSyncTimer = window.setTimeout(() => {
+    flushHoldAdjustSync();
+  }, 80);
+  return Promise.resolve();
+}
+
 async function applyAdjustToSelected(nextAdj) {
   const snap = appState.snap;
   const f = getSelectedFrameDto();
@@ -1148,6 +1207,11 @@ async function applyAdjustToSelected(nextAdj) {
   f.state = "adjusting";
   f.state_label = "adjusting";
   updateInspectorControls(f);
+
+  // When Hold is active, live-couple CMY/D edits onto all subsequent editable frames (`frame < frameNum`)
+  if (appState.holdGrade) {
+    scheduleHoldAdjustSync(frameNum, clamped, false);
+  }
 
   try {
     const [metrics, graded] = await Promise.all([
@@ -1258,24 +1322,12 @@ function resetChannel(chan) {
   applyAdjustToSelected(next);
 }
 
-async function carryLookToNextFrame(nextFrameNum, heldAdj = null, heldFp = null) {
+async function carryLookToNextFrame(nextFrameNum) {
   const nxt = appState.snap?.frames.find((x) => x.frame === nextFrameNum);
   if (!nxt || !isFrameEditable(nxt)) return;
 
-  if (heldAdj && heldFp) {
-    await Promise.all([
-      api.setFrameAdjust(nextFrameNum, heldAdj),
-      api.setFrameFrontier(nextFrameNum, heldFp),
-    ]);
-    nxt.adjust = heldAdj;
-    nxt.frontier = heldFp;
-    updateInspectorPanel();
-    refreshSelectedFrameDisplay(true);
-    return;
-  }
-
   // Carry sticky Look/Tone/Effects/Fuji Green onto the next untouched frame (`prescanned`),
-  // preserving its individual orientation and DCMY!
+  // preserving its individual orientation and CMY/D! Never overwrite singularly adjusted frames.
   if (appState.stickyLook && nxt.state === "prescanned") {
     const curFp = getFrameFrontier(nxt);
     const mergedFp = { ...curFp, ...appState.stickyLook, rotate: curFp.rotate };
@@ -1290,14 +1342,14 @@ async function carryLookToNextFrame(nextFrameNum, heldAdj = null, heldFp = null)
 
 async function confirmFrameByNum(frameNum) {
   try {
-    const prevFrame = appState.snap?.frames.find((x) => x.frame === frameNum);
-    const heldAdj = appState.holdGrade && prevFrame ? { ...prevFrame.adjust } : null;
-    const heldFp = appState.holdGrade && prevFrame ? getFrameFrontier(prevFrame) : null;
+    // Flush any pending debounced Hold propagation from prior CMY/D edits before confirming,
+    // but NEVER supersede the next frame's (or any singularly adjusted frame's) settings on Enter.
+    await flushHoldAdjustSync();
 
     const res = await api.confirmFrame(frameNum);
     if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
       selectFrame(res.next_frame);
-      await carryLookToNextFrame(res.next_frame, heldAdj, heldFp);
+      await carryLookToNextFrame(res.next_frame);
     }
   } catch (err) {
     console.error("confirm_frame failed:", err);
@@ -1309,7 +1361,7 @@ async function passFrameByNum(frameNum) {
     const res = await api.passFrame(frameNum);
     if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
       selectFrame(res.next_frame);
-      await carryLookToNextFrame(res.next_frame, null, null);
+      await carryLookToNextFrame(res.next_frame);
     }
   } catch (err) {
     console.error("pass_frame failed:", err);
@@ -2627,6 +2679,7 @@ function applySnapshot(snap) {
   }
   if (snap.frames.length === 0) {
     appState.stickyLook = null;
+    if (appState.holdGrade) setHoldGradeUi(false);
   }
   const isAlignNow = snap.roll_stage === "aligning_frame";
   if (isAlignNow) {
@@ -3594,10 +3647,19 @@ function bindEvents() {
   if (ui.btnFrPosV) ui.btnFrPosV.addEventListener("click", () => sendPacedFramePosition("frame_fwd"));
 
   if (ui.btnHoldGrade) {
-    ui.btnHoldGrade.addEventListener("click", () => {
-      appState.holdGrade = !appState.holdGrade;
-      ui.btnHoldGrade.classList.toggle("active", appState.holdGrade);
-      ui.btnHoldGrade.textContent = appState.holdGrade ? "Hold ●" : "Hold";
+    ui.btnHoldGrade.addEventListener("click", async () => {
+      const nextHold = !appState.holdGrade;
+      if (!nextHold) {
+        // Flush any in-flight linked change from before unclicking, then decouple subsequent frames
+        await flushHoldAdjustSync();
+        setHoldGradeUi(false);
+        return;
+      }
+      setHoldGradeUi(true);
+      const f = getSelectedFrameDto();
+      if (f && isFrameEditable(f)) {
+        await scheduleHoldAdjustSync(f.frame, f.adjust, true);
+      }
     });
   }
 

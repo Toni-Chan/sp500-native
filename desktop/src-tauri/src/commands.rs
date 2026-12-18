@@ -671,6 +671,40 @@ pub fn apply_adjust_to_remaining(
     Ok(editable.len() as u32)
 }
 
+/// Apply CMY + Density (`adjust`) ONLY to all editable subsequent frames AFTER `from_frame`
+/// in reverse scan order (`frame < from_frame`), preserving each frame's individual Frontier
+/// look/tone/orientation settings. Used by the Hold toggle to couple CMY/D to subsequent frames.
+#[tauri::command]
+pub fn apply_adjust_to_after(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from_frame: u32,
+    adjust: AdjustDto,
+) -> Result<u32, String> {
+    let adj: Adjust = adjust.into();
+    let (sh, editable) = {
+        let mut g = state.inner.lock().unwrap();
+        let mut editable = vec![];
+        for slot in g.frames.iter_mut() {
+            if slot.frame < from_frame
+                && matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting)
+            {
+                slot.adjust = adj;
+                slot.state = FrameState::Adjusting;
+                editable.push(slot.frame);
+            }
+        }
+        (g.shared.clone(), editable)
+    };
+    if let Some(sh) = sh {
+        for &f in &editable {
+            scanflow::mark_adjusting(&sh, f, adj);
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(editable.len() as u32)
+}
+
 #[tauri::command]
 pub fn apply_grade_to_remaining(
     app: AppHandle,

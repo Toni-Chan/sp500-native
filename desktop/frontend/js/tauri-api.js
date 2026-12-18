@@ -112,6 +112,7 @@ export const api = {
   setFrameAdjust: (frame, adjust) => invoke("set_frame_adjust", { frame, adjust }),
   setFrameFrontier: (frame, frontier) => invoke("set_frame_frontier", { frame, frontier }),
   applyAdjustToRemaining: (adjust) => invoke("apply_adjust_to_remaining", { adjust }),
+  applyAdjustToAfter: (fromFrame, adjust) => invoke("apply_adjust_to_after", { fromFrame, adjust }),
   applyGradeToRemaining: (adjust, frontier) => invoke("apply_grade_to_remaining", { adjust, frontier }),
   applyLookToAfter: (fromFrame, frontier) => invoke("apply_look_to_after", { fromFrame, frontier }),
   nudgeFramePosition: (frame, action) => invoke("nudge_frame_position", { frame, action }),

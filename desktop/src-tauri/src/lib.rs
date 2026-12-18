@@ -65,6 +65,7 @@ pub fn run() {
             commands::set_frame_adjust,
             commands::set_frame_frontier,
             commands::apply_adjust_to_remaining,
+            commands::apply_adjust_to_after,
             commands::apply_grade_to_remaining,
             commands::apply_look_to_after,
             commands::nudge_frame_position,
