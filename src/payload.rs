@@ -107,25 +107,50 @@ impl ScanMask {
     /// Fine-scan (`0x3110`) CCD ROI `(x0, y0, w, h)` centered on `1024 x 768` (`w` divisible by 24, `h` by 4)
     /// [CODE ScanMain 0x458fd4 + PARAM-NC100AY-135-{F,Half}.ini].
     pub fn finescan_ccd_rect(&self) -> (u32, u32, u32, u32) {
-        match self {
-            Self::Full135 => (
+        self.finescan_ccd_rect_for(false)
+    }
+
+    /// Fine-scan (`0x3110`) CCD ROI `(x0, y0, w, h)` for either standard borderless
+    /// (`STD_SCAN_RANGE`) or full mask opening (`MASK_OPENING_RANGE`, `full_gate = true`)
+    /// [CODE ScanMain 0x458fd4 + PPC25 sk0_f_range_check 0x99E4C + PARAM-NC100AY-135-{F,Half}.ini].
+    pub fn finescan_ccd_rect_for(&self, full_gate: bool) -> (u32, u32, u32, u32) {
+        match (self, full_gate) {
+            (Self::Full135, false) => (
                 finescan::DEFAULT_CCD_X0,
                 finescan::DEFAULT_CCD_Y0,
                 finescan::DEFAULT_CCD_W,
                 finescan::DEFAULT_CCD_H,
             ),
-            Self::Half135 => (
+            (Self::Full135, true) => (
+                finescan::FULL_GATE_CCD_X0,
+                finescan::FULL_GATE_CCD_Y0,
+                finescan::FULL_GATE_CCD_W,
+                finescan::FULL_GATE_CCD_H,
+            ),
+            (Self::Half135, false) => (
                 finescan::HALF_CCD_X0,
                 finescan::HALF_CCD_Y0,
                 finescan::HALF_CCD_W,
                 finescan::HALF_CCD_H,
+            ),
+            (Self::Half135, true) => (
+                finescan::HALF_FULL_GATE_CCD_X0,
+                finescan::HALF_FULL_GATE_CCD_Y0,
+                finescan::HALF_FULL_GATE_CCD_W,
+                finescan::HALF_FULL_GATE_CCD_H,
             ),
         }
     }
 
     /// Reconstructed square-pixel fine-scan output `(w, h)` for mode `0..=3` [CODE ScanMain 0x45bb60].
     pub fn finescan_output_dims(&self, mode: u32) -> (u32, u32) {
-        let (_, _, w, h) = self.finescan_ccd_rect();
+        self.finescan_output_dims_for(mode, false)
+    }
+
+    /// Reconstructed square-pixel fine-scan output `(w, h)` for mode `0..=3` and `full_gate`
+    /// (`MASK_OPENING_RANGE`) [CODE ScanMain 0x45bb60].
+    pub fn finescan_output_dims_for(&self, mode: u32, full_gate: bool) -> (u32, u32) {
+        let (_, _, w, h) = self.finescan_ccd_rect_for(full_gate);
         finescan::output_dims(mode, w, h)
     }
 }
@@ -229,12 +254,28 @@ pub mod finescan {
     pub const DEFAULT_CCD_Y0: u32 = 118;
     pub const DEFAULT_CCD_W: u32 = 1752;
     pub const DEFAULT_CCD_H: u32 = 1300;
+    /// Full mask opening (`MASK_OPENING_RANGE` 23.90×35.60 mm) 135 full-frame CCD ROI centered on
+    /// `1024 x 768` (`112 + 1824 = 1936 <= 2048`, `84 + 1368 = 1452 <= 1536`, `1824 % 24 == 0`,
+    /// `1368 % 4 == 0`) -> Mode 2 `3646 x 5470` for zero-upscale AA into `3600 x 5400`
+    /// [CODE PPC25 sk0_f_range_check 0x99E4C + PARAM-NC100AY-135-F.ini].
+    pub const FULL_GATE_CCD_X0: u32 = 112;
+    pub const FULL_GATE_CCD_Y0: u32 = 84;
+    pub const FULL_GATE_CCD_W: u32 = 1824;
+    pub const FULL_GATE_CCD_H: u32 = 1368;
     /// Verified 135 half-frame CCD ROI from `PARAM-NC100AY-135-Half.ini` (`STD_SCAN_RANGE` 22.50×16.10 mm
     /// at `m = 0.584`, centered on `1024 x 768`, `1704` divisible by 24, `612 = 153*4` divisible by 4) [CODE].
     pub const HALF_CCD_X0: u32 = 172;
     pub const HALF_CCD_Y0: u32 = 462;
     pub const HALF_CCD_W: u32 = 1704;
     pub const HALF_CCD_H: u32 = 612;
+    /// Full mask opening (`MASK_OPENING_RANGE` 23.40×16.80 mm) 135 half-frame CCD ROI centered on
+    /// `1024 x 768` (`136 + 1776 = 1912 <= 2048`, `446 + 644 = 1090 <= 1536`, `1776 % 24 == 0`,
+    /// `644 % 4 == 0`) -> Mode 2 `3550 x 2574`
+    /// [CODE PPC25 sk0_f_range_check 0x99E4C + PARAM-NC100AY-135-Half.ini].
+    pub const HALF_FULL_GATE_CCD_X0: u32 = 136;
+    pub const HALF_FULL_GATE_CCD_Y0: u32 = 446;
+    pub const HALF_FULL_GATE_CCD_W: u32 = 1776;
+    pub const HALF_FULL_GATE_CCD_H: u32 = 644;
     pub const DEFAULT_MAGNI: u32 = 58; // 0x3a = (0.584 * 100)
 
     /// Number of pixel-shift shots per fine-scan mode (`0 -> 1, 1 -> 2, 2 -> 4, 3 -> 8`) [CODE ScanMain 0x410e10].
@@ -288,9 +329,23 @@ pub mod finescan {
         ice_mode: u32,
         shift_001mm: i32,
     ) -> Vec<u8> {
+        s2_with_mask_exp_shift_and_gate(mask, frame, mode, lightexp_rgb, ice_mode, shift_001mm, false)
+    }
+
+    /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload with optional full mask-opening
+    /// capture (`full_gate = true` -> `MASK_OPENING_RANGE`, e.g. 135F `1824×1368` -> Mode 2 `3646×5470`).
+    pub fn s2_with_mask_exp_shift_and_gate(
+        mask: super::ScanMask,
+        frame: u32,
+        mode: u32,
+        lightexp_rgb: [u32; 3],
+        ice_mode: u32,
+        shift_001mm: i32,
+        full_gate: bool,
+    ) -> Vec<u8> {
         let mode_bit: u32 = match mode { 0 => 0x0400, 1 => 0x0800, 2 => 0x1000, _ => 0x2000 };
         let mode_flags = mode_bit | 0x000f; // [CODE ScanMain 0x458f6b..0x459223]
-        let (x0, y0, w, h) = mask.finescan_ccd_rect();
+        let (x0, y0, w, h) = mask.finescan_ccd_rect_for(full_gate);
         let round_f64 = |v: f64| -> i32 { if v > 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 } };
         let cx = round_f64(1023.5 - x0 as f64); // [CODE ScanMain 0x45bc38]
         let cy_base = if mode == 0 { 1535.5 } else { 1536.0 }; // [CODE ScanMain 0x45bc4e / 0x45bc87]
@@ -585,5 +640,41 @@ pub mod s2 {
             b.u32(w);
         }
         b.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{finescan, ScanMask};
+
+    #[test]
+    fn full_gate_and_standard_ccd_rects_respect_ppc25_bounds_and_alignment() {
+        for mask in [ScanMask::Full135, ScanMask::Half135] {
+            for full_gate in [false, true] {
+                let (x0, y0, w, h) = mask.finescan_ccd_rect_for(full_gate);
+                assert!(x0 + w <= 2048, "{mask:?} full_gate={full_gate}: x0+w={} > 2048", x0 + w);
+                assert!(y0 + h <= 1536, "{mask:?} full_gate={full_gate}: y0+h={} > 1536", y0 + h);
+                assert_eq!(w % 24, 0, "{mask:?} full_gate={full_gate}: w={w} not divisible by 24");
+                assert_eq!(h % 4, 0, "{mask:?} full_gate={full_gate}: h={h} not divisible by 4");
+            }
+        }
+        assert_eq!(ScanMask::Full135.finescan_output_dims_for(2, true), (3646, 5470));
+        assert_eq!(ScanMask::Half135.finescan_output_dims_for(2, true), (3550, 2574));
+        assert_eq!(ScanMask::Full135.finescan_output_dims(2), (3502, 5198));
+        assert_eq!(ScanMask::Half135.finescan_output_dims(2), (3406, 2446));
+
+        let p = finescan::s2_with_mask_exp_shift_and_gate(
+            ScanMask::Full135,
+            1,
+            2,
+            [1000, 1000, 1000],
+            0,
+            0,
+            true,
+        );
+        assert_eq!(finescan::ccd_dims_from_payload(&p), Some((1824, 1368)));
+        let r = super::Reader { b: &p };
+        assert_eq!(r.u32(finescan::F54), Some(3646));
+        assert_eq!(r.u32(finescan::F58), Some(5470));
     }
 }

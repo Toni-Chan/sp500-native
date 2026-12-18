@@ -172,7 +172,7 @@ pub fn write_frame_with_base_and_preview(
     preview_max_dim: Option<usize>,
 ) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
     let r = renderer_for_with_base(cfg.film, adjust, cfg.frontier, roll_base)
-        .with_output_long_edge(cfg.output_def.target_long_edge(cfg.mask));
+        .with_output_target(cfg.output_def.target_dims(cfg.mask));
     let (out_w, out_h, px) = r.render_with_dims(f);
     let preview = preview_max_dim.map(|md| {
         let (pw, ph, rgb8) = downsample_rgb16_to_rgb8(out_w, out_h, &px, md);
@@ -255,7 +255,7 @@ pub fn write_frame_with_base_and_preview(
             "  \"adjust\": {{\"c\": {}, \"m\": {}, \"y\": {}, \"d\": {}, \"range\": [-10, 10], \"key_units_rgb\": [{}, {}, {}], \"hub_offset_codes_rgb\": [{:.2}, {:.2}, {:.2}], \"density_D_rgb\": [{:.4}, {:.4}, {:.4}], \"sent_to_scanner\": false}},\n",
             "  \"frontier\": {{\"scene\": \"{}\", \"tone\": \"{}\", \"highlight\": {}, \"shadow\": {}, \"hypertone\": \"{}\", \"sharpness\": {}, \"grain_suppress\": {}, \"saturation\": {}, \"awb_high\": {}, \"skin_weight\": {}, \"green_shift\": {}, \"channel\": \"{}\", \"monotone\": \"{}\", \"rotate\": {}}},\n",
             "  \"renderer\": \"{}\",\n",
-            "  \"output_definition\": \"{}\",\n  \"effective_resolution\": \"{:?}\",\n",
+            "  \"output_definition\": \"{}\",\n  \"full_gate\": {},\n  \"effective_resolution\": \"{:?}\",\n",
             "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
             frame, main.file_name().unwrap().to_string_lossy(), raw_name, out_w, out_h, pi.xsize, pi.ysize, pi.dummy, pi.planes, f.ir.is_some(), pi.planes == 4,
             json_esc(&exif.make), json_esc(&exif.model),
@@ -265,7 +265,7 @@ pub fn write_frame_with_base_and_preview(
             cfg.meta.roll_id % 10_000, crate::scanflow::format_order_id(cfg.meta.roll_id), json_esc(cfg.meta.request_user.trim()), json_esc(&roll_folder), json_esc(&exif.datetime),
             adjust.c, adjust.m, adjust.y, adjust.d, ku[0], ku[1], ku[2], ho[0], ho[1], ho[2], dd[0], dd[1], dd[2],
             fp.scene.as_str(), fp.tone.as_str(), fp.highlight, fp.shadow, fp.hypertone.as_str(), fp.sharpness, fp.grain_suppress, fp.saturation, fp.awb_high, fp.skin_weight, fp.green_shift, fp.film_channel.as_str(), fp.monotone.as_str(), fp.orientation.degrees(),
-            r.name().replace('"', "'"), cfg.output_def.code(), cfg.effective_resolution(), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
+            r.name().replace('"', "'"), cfg.output_def.code(), cfg.full_gate, cfg.effective_resolution(), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
         std::fs::write(&json, j).map_err(|e| e.to_string())?;
         out.push(json);
     }

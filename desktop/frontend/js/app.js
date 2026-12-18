@@ -89,6 +89,8 @@ const ui = {
   selCarrier: $("sel-carrier"),
   selOutputDef: $("sel-output-def"),
   selResolution: $("sel-resolution"),
+  chkFullGate: $("chk-full-gate"),
+  chkSetupFullGate: $("chk-setup-full-gate"),
   chkAutoExp: $("chk-auto-exp"),
   chkManualAlign: $("chk-manual-align"),
   chkSetupAutoExp: $("chk-setup-auto-exp"),
@@ -188,9 +190,11 @@ const ui = {
   btnApplyMask: $("btn-apply-mask"),
   btnSidebarApplyMask: $("btn-sidebar-apply-mask"),
   lblMaskHint: $("lbl-mask-hint"),
+  lblDef1Base: $("lbl-def-1base"),
   lblDef4Base: $("lbl-def-4base"),
-  lblDef8Base: $("lbl-def-8base"),
   lblDef16Base: $("lbl-def-16base"),
+  lblDef10x15: $("lbl-def-10x15"),
+  lblDef12x18: $("lbl-def-12x18"),
   lblDefNative: $("lbl-def-native"),
   setupNativeModeRow: $("setup-native-mode-row"),
   inpSetupOrderId: $("inp-setup-order-id"),
@@ -461,11 +465,16 @@ function resolutionLabel(res) {
   return map[res] || res;
 }
 
-function outputDefLabel(def, res, isHalf) {
-  if (def === "4base") return isHalf ? "4-Base (1224×880 AA)" : "4-Base (1818×1225 AA)";
-  if (def === "8base") return isHalf ? "8-Base (1703×1223 AA)" : "8-Base (2496×1681 AA)";
-  if (def === "16base") return isHalf ? "16-Base (2446×1757 AA)" : "16-Base (3637×2450 AA)";
-  return `Native 1:1 (${resolutionLabel(res)})`;
+function outputDefLabel(def, res, isHalf, fullGate) {
+  if (def === "1base") return isHalf ? "1-Base (600 px AA)" : "1-Base (600×400 AA)";
+  if (def === "4base") return isHalf ? "4-Base (1840 px)" : "4-Base (1840×1232 AA)";
+  if (def === "16base" || def === "8base") return isHalf ? "16-Base (3360 px AA)" : "16-Base (3360×2240 AA)";
+  if (def === "10x15") return isHalf ? "10×15\" (native 135H)" : "10×15\" (4500×3000 AA)";
+  if (def === "12x18") {
+    if (isHalf) return "12×18\" (native 135H)";
+    return fullGate ? "Max 12×18\" (5400×3600 AA)" : "Max 12×18\" (5400×3600)";
+  }
+  return `Native 1:1 (${resolutionLabel(res)}${fullGate ? " · Full Gate" : ""})`;
 }
 
 function filmLabel(film) {
@@ -876,6 +885,7 @@ function readConfigFromDom() {
     film: document.querySelector('[data-film][aria-checked="true"]')?.dataset.film || cur.film,
     output_def: ui.selOutputDef ? ui.selOutputDef.value : (cur.output_def || "16base"),
     resolution: ui.selResolution.value,
+    full_gate: ui.chkFullGate ? ui.chkFullGate.checked : Boolean(cur.full_gate),
     format: document.querySelector('[data-format][aria-checked="true"]')?.dataset.format || cur.format,
     prescan_kind: ui.selPrescanKind.value,
     jpeg_quality: Number(ui.rngJpegQuality.value),
@@ -1967,13 +1977,28 @@ function updateRollSetupStage(snap) {
   }
   const selDef = cfg.output_def || "16base";
   const nativeRes = cfg.resolution || "Mode1";
+  const fullGate = Boolean(cfg.full_gate);
   const nativeDimsText = isHalf
-    ? (nativeRes === "Mode0" ? "1703×1223 · Mode 0" : nativeRes === "Mode2" ? "3406×2446 · Mode 2" : "1703×1224 · Mode 1")
-    : (nativeRes === "Mode0" ? "2599×1751 · Mode 0" : nativeRes === "Mode2" ? "5198×3502 · Mode 2" : "2600×1751 · Mode 1");
-  if (ui.lblDef4Base) ui.lblDef4Base.textContent = isHalf ? "1224×880 · Mode 1 AA" : "1818×1225 · Mode 1 AA";
-  if (ui.lblDef8Base) ui.lblDef8Base.textContent = isHalf ? "1703×1223 · Mode 2 AA" : "2496×1681 · Mode 2 AA";
-  if (ui.lblDef16Base) ui.lblDef16Base.textContent = isHalf ? "2446×1757 · Mode 2 AA" : "3637×2450 · Mode 2 AA";
+    ? (fullGate
+      ? (nativeRes === "Mode0" ? "1775×1287 · Mode 0" : nativeRes === "Mode2" ? "3550×2574 · Mode 2" : "1775×1288 · Mode 1")
+      : (nativeRes === "Mode0" ? "1703×1223 · Mode 0" : nativeRes === "Mode2" ? "3406×2446 · Mode 2" : "1703×1224 · Mode 1"))
+    : (fullGate
+      ? (nativeRes === "Mode0" ? "2735×1823 · Mode 0" : nativeRes === "Mode2" ? "5470×3646 · Mode 2" : "2736×1823 · Mode 1")
+      : (nativeRes === "Mode0" ? "2599×1751 · Mode 0" : nativeRes === "Mode2" ? "5198×3502 · Mode 2" : "2600×1751 · Mode 1"));
+  if (ui.lblDef1Base) ui.lblDef1Base.textContent = isHalf ? "600 px · Mode 0 AA" : "600×400 · Mode 0 AA";
+  if (ui.lblDef4Base) ui.lblDef4Base.textContent = isHalf ? "1840 px · Mode 1" : "1840×1232 · Mode 1 AA";
+  if (ui.lblDef16Base) ui.lblDef16Base.textContent = isHalf ? "3360 px · Mode 2 AA" : "3360×2240 · Mode 2 AA";
+  if (ui.lblDef10x15) ui.lblDef10x15.textContent = isHalf ? "native · Mode 2" : "4500×3000 · Mode 2 AA";
+  if (ui.lblDef12x18) {
+    ui.lblDef12x18.textContent = isHalf
+      ? "native · Mode 2"
+      : (fullGate ? "5400×3600 · Full Gate AA" : "5400×3600 · Mode 2 (+3.9%)");
+  }
   if (ui.lblDefNative) ui.lblDefNative.textContent = nativeDimsText;
+  if (ui.chkSetupFullGate) {
+    ui.chkSetupFullGate.checked = fullGate;
+    ui.chkSetupFullGate.disabled = locked;
+  }
 
   // Sync setup output definition, native scan mode & film tiles + inputs
   document.querySelectorAll("[data-setup-def]").forEach((b) => {
@@ -2063,7 +2088,7 @@ function updateRollSetupStage(snap) {
   ui.insertSummaryPills.innerHTML = "";
   const isHalfInsert = cfg.mask === "135h";
   const pills = [
-    outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, isHalfInsert),
+    outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, isHalfInsert, Boolean(cfg.full_gate)),
     filmLabel(cfg.film),
     cfg.format,
     cfg.roll || "roll",
@@ -2551,9 +2576,10 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   }
   if (ui.lblMaskHint) {
     const active = appState.snap?.active_mask === "135h" ? "135 Half" : "135 Full";
+    const fg = Boolean(cfg.full_gate);
     ui.lblMaskHint.textContent = selMask === "135h"
-      ? `Scanner: ${active} · 241×212 pre · 1703×1224 / 3406×2446`
-      : `Scanner: ${active} · 241×384 pre · 1751×2600 / 3502×5198`;
+      ? `Scanner: ${active} · 241×212 pre · ${fg ? "1775×1288 / 3550×2574 (Full Gate)" : "1703×1224 / 3406×2446"}`
+      : `Scanner: ${active} · 241×384 pre · ${fg ? "1823×2736 / 3646×5470 (Full Gate)" : "1751×2600 / 3502×5198"}`;
   }
   const sideDef = cfg.output_def || "16base";
   if (ui.selOutputDef) {
@@ -2562,6 +2588,22 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   }
   ui.selResolution.value = sideDef === "native" ? cfg.resolution : (cfg.effective_resolution || cfg.resolution);
   ui.selResolution.disabled = lockedJob || sideDef !== "native";
+  if (ui.selResolution.options?.length >= 3) {
+    const fg = Boolean(cfg.full_gate);
+    if (selMask === "135h") {
+      ui.selResolution.options[0].textContent = fg ? "Mode 0 — Base (~1775×1287, 1-shot)" : "Mode 0 — Base (~1703×1223, 1-shot)";
+      ui.selResolution.options[1].textContent = fg ? "Mode 1 — Standard (~1775×1288, 2-shot)" : "Mode 1 — Standard (~1703×1224, 2-shot)";
+      ui.selResolution.options[2].textContent = fg ? "Mode 2 — High (~3550×2574, 4-shot)" : "Mode 2 — High (~3406×2446, 4-shot)";
+    } else {
+      ui.selResolution.options[0].textContent = fg ? "Mode 0 — Base (~1823×2735, 1-shot)" : "Mode 0 — Base (~1751×2599, 1-shot)";
+      ui.selResolution.options[1].textContent = fg ? "Mode 1 — Standard (~1823×2736, 2-shot)" : "Mode 1 — Standard (~1751×2600, 2-shot)";
+      ui.selResolution.options[2].textContent = fg ? "Mode 2 — High (~3646×5470, 4-shot)" : "Mode 2 — High (~3502×5198, 4-shot)";
+    }
+  }
+  if (ui.chkFullGate) {
+    ui.chkFullGate.checked = Boolean(cfg.full_gate);
+    ui.chkFullGate.disabled = lockedJob;
+  }
   document.querySelectorAll("[data-ir]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.ir === (cfg.ir_scratch || "normal")));
     b.disabled = lockedJob || cfg.film === "BwNeg";
@@ -3096,6 +3138,13 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   });
+  if (ui.chkFullGate) ui.chkFullGate.addEventListener("change", () => pushConfigUpdate(true));
+  if (ui.chkSetupFullGate) {
+    ui.chkSetupFullGate.addEventListener("change", () => {
+      if (ui.chkFullGate) ui.chkFullGate.checked = ui.chkSetupFullGate.checked;
+      pushConfigUpdate(true);
+    });
+  }
   if (ui.chkAutoExp) ui.chkAutoExp.addEventListener("change", () => pushConfigUpdate(true));
   if (ui.chkSetupAutoExp) {
     ui.chkSetupAutoExp.addEventListener("change", () => {

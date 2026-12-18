@@ -104,6 +104,8 @@ pub struct ConfigDto {
     pub carrier: String,
     #[serde(default = "default_mask")]
     pub mask: String,
+    #[serde(default)]
+    pub full_gate: bool,
     pub film: String,
     pub resolution: String,
     #[serde(default = "default_output_def")]
@@ -594,6 +596,8 @@ pub struct PersistentSettings {
     #[serde(default)]
     pub resolution: Option<String>,
     #[serde(default)]
+    pub full_gate: bool,
+    #[serde(default)]
     pub order_id: Option<u32>,
     #[serde(default)]
     pub request_user: String,
@@ -628,6 +632,7 @@ impl Default for PersistentSettings {
             roll_prefix: None,
             output_def: None,
             resolution: None,
+            full_gate: false,
             order_id: None,
             request_user: String::new(),
             folder_template: None,
@@ -879,6 +884,7 @@ impl AppState {
             if let Some(res) = saved.resolution.as_deref() {
                 cfg.resolution = parse_resolution(res);
             }
+            cfg.full_gate = saved.full_gate;
         }
         let order_id = saved.order_id.map(|v| v % 10_000).unwrap_or(1);
         cfg.meta.roll_id = order_id;
@@ -1013,6 +1019,7 @@ impl AppState {
             roll_prefix: Some(g.cfg.roll.clone()),
             output_def: Some(output_def_code(g.cfg.output_def).into()),
             resolution: Some(resolution_code(g.cfg.resolution).into()),
+            full_gate: g.cfg.full_gate,
             order_id: Some(g.cfg.meta.roll_id % 10_000),
             request_user: g.cfg.meta.request_user.clone(),
             folder_template: g.cfg.meta.folder_template.clone(),
@@ -1064,6 +1071,7 @@ impl AppState {
             carrier_init: g.cfg.carrier_init,
             carrier: carrier_code(g.cfg.carrier).into(),
             mask: g.cfg.mask.code().into(),
+            full_gate: g.cfg.full_gate,
             film: film_code(g.cfg.film).into(),
             resolution: resolution_code(g.cfg.resolution).into(),
             output_def: output_def_code(g.cfg.output_def).into(),
@@ -3113,6 +3121,7 @@ mod tests {
             roll_prefix: Some("9999".into()),
             output_def: Some("8base".into()),
             resolution: Some("Mode2".into()),
+            full_gate: true,
             order_id: Some(9999),
             request_user: "Alice Chen".into(),
             folder_template: Some("{ID}_{RequestUser}_{FilmType}_{Date}".into()),
@@ -3133,6 +3142,7 @@ mod tests {
         assert_eq!(loaded.roll_prefix.as_deref(), Some("9999"));
         assert_eq!(loaded.output_def.as_deref(), Some("8base"));
         assert_eq!(loaded.resolution.as_deref(), Some("Mode2"));
+        assert!(loaded.full_gate);
         assert_eq!(loaded.order_id, Some(9999));
         assert_eq!(loaded.request_user, "Alice Chen");
         assert_eq!(loaded.folder_template.as_deref(), Some("{ID}_{RequestUser}_{FilmType}_{Date}"));
@@ -3178,6 +3188,15 @@ mod tests {
         let s3 = state.snapshot();
         assert_eq!(s3.config.output_def, "native");
         assert_eq!(s3.config.effective_resolution, "Mode0");
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.output_def = OutputDefinition::Max12x18;
+            g.cfg.full_gate = true;
+        }
+        let s4 = state.snapshot();
+        assert_eq!(s4.config.output_def, "12x18");
+        assert!(s4.config.full_gate);
+        assert_eq!(s4.config.effective_resolution, "Mode2");
     }
 
     #[test]

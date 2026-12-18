@@ -248,6 +248,7 @@ pub fn update_config(
                 || parse_film(&cfg.film) != g.cfg.film
                 || parse_resolution(&cfg.resolution) != g.cfg.resolution
                 || parse_output_def(&cfg.output_def) != g.cfg.output_def
+                || cfg.full_gate != g.cfg.full_gate
                 || parse_format(&cfg.format) != g.cfg.format
                 || cfg.also_raw != g.cfg.also_raw
                 || cfg.roll != g.cfg.roll
@@ -278,6 +279,10 @@ pub fn update_config(
             let next_def = parse_output_def(&cfg.output_def);
             if next_def != g.cfg.output_def {
                 g.cfg.output_def = next_def;
+                persist_changed = true;
+            }
+            if cfg.full_gate != g.cfg.full_gate {
+                g.cfg.full_gate = cfg.full_gate;
                 persist_changed = true;
             }
             g.cfg.format = parse_format(&cfg.format);
@@ -1220,9 +1225,11 @@ pub fn get_backend_options() -> serde_json::Value {
             { "id": "BwNeg", "label": "B&W Negative", "short": "B&W Neg" }
         ],
         "output_definitions": [
-            { "id": "4base", "label": "4-Base (Frontier Normal, Mode 1 AA)", "mode": "Mode1" },
-            { "id": "8base", "label": "8-Base (Frontier Medium, Mode 2 AA)", "mode": "Mode2" },
-            { "id": "16base", "label": "16-Base (Frontier High, Mode 2 AA)", "mode": "Mode2" },
+            { "id": "1base", "label": "1-Base (600×400, Mode 0 AA)", "mode": "Mode0" },
+            { "id": "4base", "label": "4-Base (1840×1232, Mode 1 AA)", "mode": "Mode1" },
+            { "id": "16base", "label": "16-Base (3360×2240, Mode 2 AA)", "mode": "Mode2" },
+            { "id": "10x15", "label": "10×15\" (4500×3000, Mode 2 AA)", "mode": "Mode2" },
+            { "id": "12x18", "label": "Max 12×18\" (5400×3600, Mode 2)", "mode": "Mode2" },
             { "id": "native", "label": "Native 1:1 (Raw Sensor, No Resize)", "mode": null }
         ],
         "resolutions": [

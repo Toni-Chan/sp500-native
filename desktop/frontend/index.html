@@ -271,9 +271,11 @@
             <div class="field">
               <label for="sel-output-def" data-i18n="lbl.output_def">Output Definition (AA)</label>
               <select id="sel-output-def">
-                <option value="4base">4-Base — Frontier Normal (Mode 1 AA)</option>
-                <option value="8base">8-Base — Frontier Medium (Mode 2 AA)</option>
-                <option value="16base" selected>16-Base — Frontier High (Mode 2 AA)</option>
+                <option value="1base">1-Base — 600×400 (Mode 0 AA)</option>
+                <option value="4base">4-Base — 1840×1232 (Mode 1 AA)</option>
+                <option value="16base" selected>16-Base — 3360×2240 (Mode 2 AA)</option>
+                <option value="10x15">10×15" — 4500×3000 (Mode 2 AA)</option>
+                <option value="12x18">Max 12×18" — 5400×3600 (Mode 2)</option>
                 <option value="native">Native 1:1 — Raw Sensor (No Resize)</option>
               </select>
             </div>
@@ -286,6 +288,14 @@
                 <option value="Mode2">Mode 2 — High (~3502×5198, 4-shot)</option>
               </select>
             </div>
+
+            <label class="toggle-row compact">
+              <span class="toggle-copy">
+                <strong data-i18n="lbl.full_gate">Full Gate Capture (MASK_OPENING)</strong>
+                <small data-i18n="lbl.full_gate_sub">Oversample 3646×5470 for zero-upscale AA into 3600×5400</small>
+              </span>
+              <input type="checkbox" id="chk-full-gate" class="switch" />
+            </label>
 
             <div class="field">
               <label data-i18n="lbl.ir">IR Dust &amp; Scratch Removal</label>
@@ -748,18 +758,26 @@
 
               <div class="setup-section">
                 <label class="setup-label" data-i18n="stage2.s2_res">2. Output Definition (Frontier Anti-Aliasing)</label>
-                <div class="option-grid option-grid-4" id="setup-def-grid" role="radiogroup" aria-label="Output definition">
+                <div class="option-grid option-grid-3" id="setup-def-grid" role="radiogroup" aria-label="Output definition">
+                  <button type="button" class="opt-tile" data-setup-def="1base" aria-checked="false">
+                    <strong>1-Base</strong>
+                    <small id="lbl-def-1base">600×400 · Mode 0 AA</small>
+                  </button>
                   <button type="button" class="opt-tile" data-setup-def="4base" aria-checked="false">
                     <strong>4-Base</strong>
-                    <small id="lbl-def-4base">1818×1225 · Mode 1 AA</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-def="8base" aria-checked="false">
-                    <strong>8-Base</strong>
-                    <small id="lbl-def-8base">2496×1681 · Mode 2 AA</small>
+                    <small id="lbl-def-4base">1840×1232 · Mode 1 AA</small>
                   </button>
                   <button type="button" class="opt-tile" data-setup-def="16base" aria-checked="true">
                     <strong>16-Base</strong>
-                    <small id="lbl-def-16base">3637×2450 · Mode 2 AA</small>
+                    <small id="lbl-def-16base">3360×2240 · Mode 2 AA</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-def="10x15" aria-checked="false">
+                    <strong>10×15"</strong>
+                    <small id="lbl-def-10x15">4500×3000 · Mode 2 AA</small>
+                  </button>
+                  <button type="button" class="opt-tile" data-setup-def="12x18" aria-checked="false">
+                    <strong>Max 12×18"</strong>
+                    <small id="lbl-def-12x18">5400×3600 · Mode 2</small>
                   </button>
                   <button type="button" class="opt-tile" data-setup-def="native" aria-checked="false">
                     <strong>Native 1:1</strong>
@@ -774,6 +792,13 @@
                     <button type="button" class="seg-btn" data-setup-res="Mode2" aria-checked="false">Mode 2 · 4-shot</button>
                   </div>
                 </div>
+                <label class="toggle-row compact" style="margin-top:8px">
+                  <span class="toggle-copy">
+                    <strong data-i18n="lbl.full_gate">Full Gate Capture (MASK_OPENING)</strong>
+                    <small data-i18n="lbl.full_gate_sub">Oversample 3646×5470 for zero-upscale AA into 3600×5400</small>
+                  </span>
+                  <input type="checkbox" id="chk-setup-full-gate" class="switch" />
+                </label>
               </div>
 
               <div class="setup-grid-4">

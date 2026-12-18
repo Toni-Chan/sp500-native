@@ -606,8 +606,19 @@ pub struct SimplePositive {
     pub roll_base: Option<RollBaseDensity>,
     /// Phase B Frontier color, scene light-weighting, tone, Hyper-Tone, sharpness & orientation recipe.
     pub frontier: FrontierParams,
-    /// Optional Frontier-style anti-aliased output long-edge target before rotation (`None` = native 1:1).
-    pub output_long_edge: Option<usize>,
+    /// Optional Frontier-style anti-aliased output sizing target before rotation (`None` = native 1:1).
+    pub output_target: Option<OutputTarget>,
+}
+
+/// Desired output sizing constraint applied after color rendering and before Hyper-Tone,
+/// Hyper-Sharpness, and orientation rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputTarget {
+    /// Fit long edge to `n` pixels preserving source aspect ratio (never upscaling past 1.20×).
+    LongEdge(usize),
+    /// Cover and symmetrically center-crop to exact `(short, long)` pixel dimensions
+    /// oriented to match the source frame (never upscaling past 1.20×).
+    Exact { short: usize, long: usize },
 }
 
 /// Exact SP500 (`LUKE`) `NegaInput_RD3.prf` `INPUT_MTX` (3x3 dye-crosstalk matrix in density space)
@@ -637,7 +648,7 @@ impl SimplePositive {
             color_boost: 1.08,
             roll_base: None,
             frontier: FrontierParams::neutral(),
-            output_long_edge: None,
+            output_target: None,
         }
     }
     /// Full Frontier S2 color/tone/Image Intelligence negative renderer.
@@ -662,7 +673,7 @@ impl SimplePositive {
             color_boost: 1.0,
             roll_base: None,
             frontier: fp,
-            output_long_edge: None,
+            output_target: None,
         }
     }
     pub fn for_bw() -> Self {
@@ -677,8 +688,12 @@ impl SimplePositive {
     pub fn with_adjust(mut self, a: Adjust) -> Self { self.adjust = a; self }
     pub fn with_frontier(mut self, fp: FrontierParams) -> Self { self.frontier = fp.clamped(); self }
     pub fn with_roll_base(mut self, rb: Option<RollBaseDensity>) -> Self { self.roll_base = rb; self }
+    pub fn with_output_target(mut self, target: Option<OutputTarget>) -> Self {
+        self.output_target = target;
+        self
+    }
     pub fn with_output_long_edge(mut self, long_edge: Option<usize>) -> Self {
-        self.output_long_edge = long_edge;
+        self.output_target = long_edge.map(OutputTarget::LongEdge);
         self
     }
 }
@@ -1206,12 +1221,15 @@ fn apply_hyper_sharp(px: &mut [u16], w: usize, h: usize, sharpness: i8, grain_su
     }
 }
 
-/// Clean-room separable scaled-support Lanczos-3 windowed-sinc anti-aliasing resizer for RGB16.
+/// Clean-room 2-stage separable anti-aliasing resizer for RGB16, matching the DSP
+/// architecture of Frontier S2's `FdiaBase.dll!FdiaFilmResize`:
+/// 1. Per-axis Hamming-windowed sinc low-pass filter whose cutoff tracks output Nyquist
+///    (`fc = 0.92 * scale`) when downscaling (`scale < 1.0`), and bypassed (identity) when
+///    upscaling (`scale >= 1.0`).
+/// 2. Per-axis 4-tap Catmull-Rom bicubic interpolation (`a = -0.5`).
 ///
-/// Mirrors the DSP role of Frontier S2's `CZoomPage` -> `CreateFilmResize` (`Lpf9tapf.dat` 9-tap
-/// windowed-sinc FIR low-pass filter): when downscaling (`scale < 1`), the Lanczos-3 support is
-/// widened by `1 / scale` so the cutoff frequency tracks the output Nyquist (`0.5 * scale`),
-/// strongly attenuating high-frequency content that would otherwise alias or shimmer.
+/// The vertical stage processes 64-column strips (`TILE_W = 64`) so peak scratch RAM stays
+/// bounded even on full-gate `3646 x 5470` scans (~4 MB vertical LPF strip instead of ~236 MB).
 pub fn resize_aa_rgb16(src: &[u16], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u16> {
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 3 {
         return vec![];
@@ -1230,98 +1248,179 @@ pub fn resize_aa_rgb16(src: &[u16], sw: usize, sh: usize, dw: usize, dh: usize) 
         }
     }
 
-    #[inline]
-    fn lanczos3(x: f64) -> f64 {
-        const A: f64 = 3.0;
-        let ax = x.abs();
-        if ax < 1e-12 {
-            1.0
-        } else if ax < A {
-            sinc(x) * sinc(x / A)
-        } else {
-            0.0
+    /// Build symmetric Hamming-windowed sinc AA LPF kernel (`radius` taps each side, sum = 1.0).
+    /// Returns `None` when `scale >= 0.9999` (identity bypass).
+    fn build_lpf_kernel(scale: f64) -> Option<Vec<f32>> {
+        if scale >= 0.9999 {
+            return None;
         }
+        let radius = 4usize.max((2.0 / scale).ceil() as usize);
+        let fc = 0.92 * scale;
+        let win_denom = (radius + 1) as f64;
+        let mut k = Vec::with_capacity(radius * 2 + 1);
+        let mut sum = 0.0f64;
+        for d in -(radius as isize)..=(radius as isize) {
+            let df = d as f64;
+            let w = sinc(fc * df) * (0.54 + 0.46 * (std::f64::consts::PI * df / win_denom).cos());
+            k.push(w);
+            sum += w;
+        }
+        let inv = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
+        Some(k.into_iter().map(|v| (v * inv) as f32).collect())
     }
 
-    fn build_taps(in_len: usize, out_len: usize) -> Vec<(usize, Vec<f32>)> {
-        const A: f64 = 3.0;
+    /// Precompute 4-tap Catmull-Rom (`a = -0.5`) interpolation indices & weights.
+    fn build_bicubic_taps(in_len: usize, out_len: usize) -> Vec<([usize; 4], [f32; 4])> {
         let scale = out_len as f64 / in_len as f64;
-        let filter_scale = scale.min(1.0);
-        let radius = A / filter_scale;
-        let max_i = (in_len - 1) as f64;
+        let max_i = (in_len - 1) as isize;
         let mut table = Vec::with_capacity(out_len);
         for o in 0..out_len {
-            let center = (o as f64 + 0.5) / scale - 0.5;
-            let mut left = (center - radius).ceil().max(0.0) as isize;
-            let mut right = (center + radius).floor().min(max_i) as isize;
-            if right < left {
-                let nearest = center.round().clamp(0.0, max_i) as isize;
-                left = nearest;
-                right = nearest;
-            }
-            let count = (right - left + 1) as usize;
-            let mut weights = Vec::with_capacity(count);
-            let mut sum = 0.0f64;
-            for i in left..=right {
-                let w = lanczos3((i as f64 - center) * filter_scale);
-                weights.push(w);
-                sum += w;
-            }
-            let norm = if sum.abs() > 1e-12 {
-                weights.into_iter().map(|w| (w / sum) as f32).collect()
-            } else {
-                let mut fb = vec![0.0f32; count];
-                fb[count / 2] = 1.0;
-                fb
-            };
-            table.push((left as usize, norm));
+            let pos = (o as f64 + 0.5) / scale - 0.5;
+            let base = pos.floor() as isize;
+            let t = (pos - base as f64) as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let w = [
+                -0.5 * t + t2 - 0.5 * t3,
+                1.0 - 2.5 * t2 + 1.5 * t3,
+                0.5 * t + 2.0 * t2 - 1.5 * t3,
+                -0.5 * t2 + 0.5 * t3,
+            ];
+            let idx = [
+                (base - 1).clamp(0, max_i) as usize,
+                base.clamp(0, max_i) as usize,
+                (base + 1).clamp(0, max_i) as usize,
+                (base + 2).clamp(0, max_i) as usize,
+            ];
+            table.push((idx, w));
         }
         table
     }
 
-    let x_taps = build_taps(sw, dw);
-    let y_taps = build_taps(sh, dh);
+    let x_lpf = build_lpf_kernel(dw as f64 / sw as f64);
+    let y_lpf = build_lpf_kernel(dh as f64 / sh as f64);
+    let x_taps = build_bicubic_taps(sw, dw);
+    let y_taps = build_bicubic_taps(sh, dh);
 
-    // Pass 1: Horizontal filter in full f32 precision (no intermediate clamping).
-    let mut tmp = vec![0.0f32; dw * sh * 3];
+    // Stage H: optional row LPF (reusing one row buffer) + 4-tap Catmull-Rom -> `htmp` (dw x sh x 3 f32).
+    let mut htmp = vec![0.0f32; dw * sh * 3];
+    let mut hrow = if x_lpf.is_some() { vec![0.0f32; sw * 3] } else { Vec::new() };
+    let sw_max = (sw - 1) as isize;
     for y in 0..sh {
         let srow = y * sw * 3;
         let drow = y * dw * 3;
-        for (ox, (left, weights)) in x_taps.iter().enumerate() {
-            let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
-            let mut si = srow + left * 3;
-            for &wt in weights {
-                ar += src[si] as f32 * wt;
-                ag += src[si + 1] as f32 * wt;
-                ab += src[si + 2] as f32 * wt;
-                si += 3;
+        if let Some(ref k) = x_lpf {
+            let radius = (k.len() / 2) as isize;
+            for x in 0..sw {
+                let xi = x as isize;
+                let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
+                for (ki, &wt) in k.iter().enumerate() {
+                    let sx = (xi + ki as isize - radius).clamp(0, sw_max) as usize;
+                    let si = srow + sx * 3;
+                    ar += src[si] as f32 * wt;
+                    ag += src[si + 1] as f32 * wt;
+                    ab += src[si + 2] as f32 * wt;
+                }
+                let hi = x * 3;
+                hrow[hi] = ar;
+                hrow[hi + 1] = ag;
+                hrow[hi + 2] = ab;
             }
-            let di = drow + ox * 3;
-            tmp[di] = ar;
-            tmp[di + 1] = ag;
-            tmp[di + 2] = ab;
+            for (ox, (idx, w)) in x_taps.iter().enumerate() {
+                let (i0, i1, i2, i3) = (idx[0] * 3, idx[1] * 3, idx[2] * 3, idx[3] * 3);
+                let di = drow + ox * 3;
+                for c in 0..3 {
+                    htmp[di + c] = hrow[i0 + c] * w[0]
+                        + hrow[i1 + c] * w[1]
+                        + hrow[i2 + c] * w[2]
+                        + hrow[i3 + c] * w[3];
+                }
+            }
+        } else {
+            for (ox, (idx, w)) in x_taps.iter().enumerate() {
+                let (i0, i1, i2, i3) = (srow + idx[0] * 3, srow + idx[1] * 3, srow + idx[2] * 3, srow + idx[3] * 3);
+                let di = drow + ox * 3;
+                for c in 0..3 {
+                    htmp[di + c] = src[i0 + c] as f32 * w[0]
+                        + src[i1 + c] as f32 * w[1]
+                        + src[i2 + c] as f32 * w[2]
+                        + src[i3 + c] as f32 * w[3];
+                }
+            }
         }
     }
+    drop(hrow);
 
-    // Pass 2: Vertical filter -> clamped rounded RGB16.
+    // Stage V: tiled 64-column strips for optional vertical LPF + 4-tap Catmull-Rom -> RGB16.
+    const TILE_W: usize = 64;
     let mut dst = vec![0u16; dw * dh * 3];
-    let stride = dw * 3;
-    for (oy, (top, weights)) in y_taps.iter().enumerate() {
-        let drow = oy * stride;
-        for x in 0..dw {
-            let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
-            let mut si = top * stride + x * 3;
-            for &wt in weights {
-                ar += tmp[si] * wt;
-                ag += tmp[si + 1] * wt;
-                ab += tmp[si + 2] * wt;
-                si += stride;
+    let hstride = dw * 3;
+    let sh_max = (sh - 1) as isize;
+    let mut vtmp = if y_lpf.is_some() { vec![0.0f32; TILE_W * sh * 3] } else { Vec::new() };
+
+    let mut x0 = 0;
+    while x0 < dw {
+        let tw = (dw - x0).min(TILE_W);
+        let tstride = tw * 3;
+        if let Some(ref k) = y_lpf {
+            let radius = (k.len() / 2) as isize;
+            for y in 0..sh {
+                let yi = y as isize;
+                let vrow = y * tstride;
+                for dx in 0..tw {
+                    let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
+                    let col = (x0 + dx) * 3;
+                    for (ki, &wt) in k.iter().enumerate() {
+                        let sy = (yi + ki as isize - radius).clamp(0, sh_max) as usize;
+                        let si = sy * hstride + col;
+                        ar += htmp[si] * wt;
+                        ag += htmp[si + 1] * wt;
+                        ab += htmp[si + 2] * wt;
+                    }
+                    let vi = vrow + dx * 3;
+                    vtmp[vi] = ar;
+                    vtmp[vi + 1] = ag;
+                    vtmp[vi + 2] = ab;
+                }
             }
-            let di = drow + x * 3;
-            dst[di] = ar.round().clamp(0.0, 65535.0) as u16;
-            dst[di + 1] = ag.round().clamp(0.0, 65535.0) as u16;
-            dst[di + 2] = ab.round().clamp(0.0, 65535.0) as u16;
+            for (oy, (idx, w)) in y_taps.iter().enumerate() {
+                let (r0, r1, r2, r3) = (idx[0] * tstride, idx[1] * tstride, idx[2] * tstride, idx[3] * tstride);
+                let drow = oy * hstride + x0 * 3;
+                for dx in 0..tw {
+                    let o = dx * 3;
+                    let di = drow + o;
+                    for c in 0..3 {
+                        let val = vtmp[r0 + o + c] * w[0]
+                            + vtmp[r1 + o + c] * w[1]
+                            + vtmp[r2 + o + c] * w[2]
+                            + vtmp[r3 + o + c] * w[3];
+                        dst[di + c] = val.round().clamp(0.0, 65535.0) as u16;
+                    }
+                }
+            }
+        } else {
+            for (oy, (idx, w)) in y_taps.iter().enumerate() {
+                let (r0, r1, r2, r3) = (
+                    idx[0] * hstride + x0 * 3,
+                    idx[1] * hstride + x0 * 3,
+                    idx[2] * hstride + x0 * 3,
+                    idx[3] * hstride + x0 * 3,
+                );
+                let drow = oy * hstride + x0 * 3;
+                for dx in 0..tw {
+                    let o = dx * 3;
+                    let di = drow + o;
+                    for c in 0..3 {
+                        let val = htmp[r0 + o + c] * w[0]
+                            + htmp[r1 + o + c] * w[1]
+                            + htmp[r2 + o + c] * w[2]
+                            + htmp[r3 + o + c] * w[3];
+                        dst[di + c] = val.round().clamp(0.0, 65535.0) as u16;
+                    }
+                }
+            }
         }
+        x0 += tw;
     }
     dst
 }
@@ -1827,20 +1926,52 @@ impl Renderer for SimplePositive {
         }
 
         // Anti-aliased Frontier-style output resize (before Hyper-Tone & Hyper-Sharpness,
-        // matching Frontier S2 `CZoomPage` -> `CreateFilmResize` placement in `IceScript.ini`).
+        // matching Frontier S2 `CZoomPage` -> `FdiaFilmResize` placement in `IceScript.ini`).
+        const MAX_UPSCALE_RATIO: f64 = 1.20;
         let (mut cur_w, mut cur_h) = (f.w, f.h);
-        if let Some(target_long) = self.output_long_edge {
-            let cur_long = cur_w.max(cur_h);
-            if target_long > 0 && cur_long > target_long {
-                let scale = target_long as f64 / cur_long as f64;
-                let (rw, rh) = if cur_w >= cur_h {
-                    (target_long, ((cur_h as f64 * scale).round() as usize).max(1))
-                } else {
-                    (((cur_w as f64 * scale).round() as usize).max(1), target_long)
-                };
-                out = resize_aa_rgb16(&out, cur_w, cur_h, rw, rh);
-                cur_w = rw;
-                cur_h = rh;
+        if let Some(target) = self.output_target {
+            match target {
+                OutputTarget::LongEdge(target_long) => {
+                    let cur_long = cur_w.max(cur_h);
+                    if target_long > 0 && cur_long != target_long {
+                        let scale = target_long as f64 / cur_long as f64;
+                        if scale <= MAX_UPSCALE_RATIO {
+                            let (rw, rh) = if cur_w >= cur_h {
+                                (target_long, ((cur_h as f64 * scale).round() as usize).max(1))
+                            } else {
+                                (((cur_w as f64 * scale).round() as usize).max(1), target_long)
+                            };
+                            out = resize_aa_rgb16(&out, cur_w, cur_h, rw, rh);
+                            cur_w = rw;
+                            cur_h = rh;
+                        }
+                    }
+                }
+                OutputTarget::Exact { short, long } => {
+                    if short > 0 && long > 0 {
+                        let (dw, dh) = if cur_w >= cur_h { (long, short) } else { (short, long) };
+                        let scale = (dw as f64 / cur_w as f64).max(dh as f64 / cur_h as f64);
+                        if scale <= MAX_UPSCALE_RATIO && (cur_w != dw || cur_h != dh) {
+                            let crop_w = ((dw as f64 / scale).round() as usize).clamp(1, cur_w);
+                            let crop_h = ((dh as f64 / scale).round() as usize).clamp(1, cur_h);
+                            let cx0 = (cur_w - crop_w) / 2;
+                            let cy0 = (cur_h - crop_h) / 2;
+                            if crop_w != cur_w || crop_h != cur_h {
+                                let mut cropped = Vec::with_capacity(crop_w * crop_h * 3);
+                                for y in cy0..cy0 + crop_h {
+                                    let s0 = (y * cur_w + cx0) * 3;
+                                    cropped.extend_from_slice(&out[s0..s0 + crop_w * 3]);
+                                }
+                                out = cropped;
+                                cur_w = crop_w;
+                                cur_h = crop_h;
+                            }
+                            out = resize_aa_rgb16(&out, cur_w, cur_h, dw, dh);
+                            cur_w = dw;
+                            cur_h = dh;
+                        }
+                    }
+                }
             }
         }
 
@@ -2209,7 +2340,47 @@ mod tests {
         let max_dev = (4..28)
             .map(|x| (out_st[(8 * 32 + x) * 3] as f64 - mean).abs())
             .fold(0.0f64, f64::max);
-        assert!(max_dev < 2750.0, "expected >90% Nyquist attenuation, max_dev={max_dev:.1}");
+        assert!(max_dev < 2750.0, "expected >90% Nyquist attenuation at 0.5x, max_dev={max_dev:.1}");
+
+        // Also check 0.23x downscale (~1-Base ratio from 1751px to 400px)
+        let (bw, bh) = (160, 48);
+        let mut stripes2 = vec![0u16; bw * bh * 3];
+        for y in 0..bh {
+            for x in 0..bw {
+                let v = if x & 1 == 0 { 5000u16 } else { 60000u16 };
+                let i = (y * bw + x) * 3;
+                stripes2[i] = v; stripes2[i + 1] = v; stripes2[i + 2] = v;
+            }
+        }
+        let out_st2 = resize_aa_rgb16(&stripes2, bw, bh, 37, 11);
+        let max_dev2 = (4..33)
+            .map(|x| (out_st2[(5 * 37 + x) * 3] as f64 - mean).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_dev2 < 2750.0, "expected >90% Nyquist attenuation at 0.23x, max_dev={max_dev2:.1}");
+
+        // +3.9% upscale (350x520 -> 360x540) preserves flat DC cleanly
+        let up_src = vec![24680u16; 350 * 520 * 3];
+        let up_out = resize_aa_rgb16(&up_src, 350, 520, 360, 540);
+        assert_eq!(up_out.len(), 360 * 540 * 3);
+        assert_eq!(&up_out[0..3], &[24680, 24680, 24680]);
+        assert_eq!(&up_out[(270 * 360 + 180) * 3..(270 * 360 + 180) * 3 + 3], &[24680, 24680, 24680]);
+
+        // Wide (>128 px, crosses TILE_W=64 boundaries) horizontal gradient must have no strip seams
+        let (ww, wh) = (256, 32);
+        let mut grad = vec![0u16; ww * wh * 3];
+        for y in 0..wh {
+            for x in 0..ww {
+                let v = (x * 256) as u16;
+                let i = (y * ww + x) * 3;
+                grad[i] = v; grad[i + 1] = v; grad[i + 2] = v;
+            }
+        }
+        let grad_out = resize_aa_rgb16(&grad, ww, wh, 192, 24);
+        for x in [47usize, 48, 63, 64, 127, 128] {
+            let a = grad_out[(12 * 192 + x) * 3] as i32;
+            let b = grad_out[(12 * 192 + x + 1) * 3] as i32;
+            assert!((b - a).abs() < 600 && b >= a, "strip seam detected at x={x}: {a} -> {b}");
+        }
     }
 
     #[test]
@@ -2231,6 +2402,29 @@ mod tests {
             .render_with_dims(&big);
         // Downscaled from 200x300 -> 100x150, then rotated 90 CW -> 150x100
         assert_eq!((bw, bh), (150, 100));
+
+        // OutputTarget::Exact never upscales tiny prescans
+        let (ew, eh, _) = SimplePositive::for_negative()
+            .with_frontier(fp)
+            .with_output_target(Some(OutputTarget::Exact { short: 3600, long: 5400 }))
+            .render_with_dims(&small);
+        assert_eq!((ew, eh), (60, 80));
+
+        // 350x520 (+3.9% mild resample) -> Exact 360x540 -> Rot90Cw -> 540x360
+        let std_ratio = synthetic_gradient_frame(350, 520);
+        let (sw, sh, _) = SimplePositive::for_negative()
+            .with_frontier(fp)
+            .with_output_target(Some(OutputTarget::Exact { short: 360, long: 540 }))
+            .render_with_dims(&std_ratio);
+        assert_eq!((sw, sh), (540, 360));
+
+        // 365x547 (full-gate zero-upscale AA) -> Exact 360x540 -> Rot90Cw -> 540x360
+        let fg_ratio = synthetic_gradient_frame(365, 547);
+        let (fw, fh, _) = SimplePositive::for_negative()
+            .with_frontier(fp)
+            .with_output_target(Some(OutputTarget::Exact { short: 360, long: 540 }))
+            .render_with_dims(&fg_ratio);
+        assert_eq!((fw, fh), (540, 360));
     }
 
     #[test]

@@ -76,49 +76,70 @@ impl Resolution {
     }
 }
 
-/// Frontier-style anti-aliased output definition presets, pairing oversampled SP500 piezo
-/// scan modes with clean-room separable Lanczos-3 downsampling (equivalent to Frontier S2's
-/// `PARAM-NC100AY-135-{F,Half}.ini` `KM1`/`KM2` oversampling + `CreateFilmResize` 9-tap LPF).
+/// Frontier S2 output definition presets (`FeoRegSize{1,4,16}.INI` and `Ac_FDiAConv output-3.ini`),
+/// pairing SP500 piezo scan modes with clean-room 2-stage separable Hamming-sinc LPF + Catmull-Rom
+/// bicubic resampling (`FdiaBase.dll!FdiaFilmResize` architecture).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputDefinition {
-    /// Raw 1:1 sensor output with no downsampling; uses the explicitly chosen `Resolution` (`Mode0`/`Mode1`/`Mode2`).
+    /// Raw 1:1 sensor output with no resize; uses the explicitly chosen `Resolution` (`Mode0`/`Mode1`/`Mode2`).
     #[default]
     Native,
-    /// Classic Frontier 4-Base (1818×1225 on 135F, 1224×880 on 135H): auto-scans Mode 1 (2-shot) and AA downsamples (~0.70×).
+    /// True Frontier 1-Base (`600×400`, `FeoRegSize1.INI`): auto-scans Mode 0 (1-shot) and AA downsamples.
+    Base1,
+    /// True Frontier 4-Base (`1840×1232`, `FeoRegSize4.INI`): auto-scans Mode 1 (2-shot) and AA downsamples.
     Base4,
-    /// Classic Frontier 8-Base (2496×1681 on 135F, 1703×1223 on 135H): auto-scans Mode 2 (4-shot) and AA downsamples (~0.48×).
-    Base8,
-    /// Classic Frontier 16-Base (3637×2450 on 135F, 2446×1757 on 135H): auto-scans Mode 2 (4-shot) and AA downsamples (~0.70×).
+    /// True Frontier 16-Base (`3360×2240`, `FeoRegSize16.INI`): auto-scans Mode 2 (4-shot) and AA downsamples.
     Base16,
+    /// Frontier 10×15" print size (`4500×3000`, `Ac_FDiAConv output-3.ini` 4PW): auto-scans Mode 2 (4-shot) and AA downsamples.
+    Print10x15,
+    /// Maximum Frontier 12×18" output (`5400×3600`): auto-scans Mode 2 (4-shot); mild +3.9% resample on standard
+    /// `3502×5198` or zero-upscale AA (`0.987×`) when `full_gate` (`3646×5470`) is enabled.
+    Max12x18,
 }
 
 impl OutputDefinition {
-    pub const ALL: [OutputDefinition; 4] = [Self::Base4, Self::Base8, Self::Base16, Self::Native];
+    pub const ALL: [OutputDefinition; 6] = [
+        Self::Base1,
+        Self::Base4,
+        Self::Base16,
+        Self::Print10x15,
+        Self::Max12x18,
+        Self::Native,
+    ];
 
     pub fn code(self) -> &'static str {
         match self {
             Self::Native => "native",
+            Self::Base1 => "1base",
             Self::Base4 => "4base",
-            Self::Base8 => "8base",
             Self::Base16 => "16base",
+            Self::Print10x15 => "10x15",
+            Self::Max12x18 => "12x18",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Native => "Native 1:1 (no resize)",
-            Self::Base4 => "4-Base (Frontier Normal, Mode 1 AA)",
-            Self::Base8 => "8-Base (Frontier Medium, Mode 2 AA)",
-            Self::Base16 => "16-Base (Frontier High, Mode 2 AA)",
+            Self::Base1 => "1-Base (600×400, Mode 0 AA)",
+            Self::Base4 => "4-Base (1840×1232, Mode 1 AA)",
+            Self::Base16 => "16-Base (3360×2240, Mode 2 AA)",
+            Self::Print10x15 => "10×15\" (4500×3000, Mode 2 AA)",
+            Self::Max12x18 => "Max 12×18\" (5400×3600, Mode 2)",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "native" | "1:1" | "raw" => Some(Self::Native),
+            "1base" | "1-base" | "base1" => Some(Self::Base1),
             "4base" | "4-base" | "base4" | "low" => Some(Self::Base4),
-            "8base" | "8-base" | "base8" | "med" | "medium" => Some(Self::Base8),
-            "16base" | "16-base" | "base16" | "high" => Some(Self::Base16),
+            // Keep legacy "8base" / "med" alias mapping to Base16 for saved settings.json compatibility
+            "8base" | "8-base" | "base8" | "med" | "medium" | "16base" | "16-base" | "base16" | "high" => {
+                Some(Self::Base16)
+            }
+            "10x15" | "4pw" | "4500x3000" => Some(Self::Print10x15),
+            "12x18" | "max" | "5400x3600" | "64base" | "64-base" => Some(Self::Max12x18),
             _ => None,
         }
     }
@@ -126,21 +147,38 @@ impl OutputDefinition {
     /// Oversampled SP500 fine-scan mode paired with this definition (`None` = use explicit `cfg.resolution`).
     pub fn auto_resolution(self) -> Option<Resolution> {
         match self {
+            Self::Base1 => Some(Resolution::Mode0),
             Self::Base4 => Some(Resolution::Mode1),
-            Self::Base8 | Self::Base16 => Some(Resolution::Mode2),
+            Self::Base16 | Self::Print10x15 | Self::Max12x18 => Some(Resolution::Mode2),
             Self::Native => None,
+        }
+    }
+
+    /// Target output sizing constraint before orientation rotation (`None` = native 1:1).
+    /// Full-frame 135 uses exact `3:2` Frontier dimensions; half-frame preserves its natural mask aspect.
+    pub fn target_dims(self, mask: crate::payload::ScanMask) -> Option<crate::render::OutputTarget> {
+        use crate::payload::ScanMask;
+        use crate::render::OutputTarget;
+        let (short, long) = match self {
+            Self::Native => return None,
+            Self::Base1 => (400, 600),
+            Self::Base4 => (1232, 1840),
+            Self::Base16 => (2240, 3360),
+            Self::Print10x15 => (3000, 4500),
+            Self::Max12x18 => (3600, 5400),
+        };
+        match mask {
+            ScanMask::Full135 => Some(OutputTarget::Exact { short, long }),
+            ScanMask::Half135 => Some(OutputTarget::LongEdge(long)),
         }
     }
 
     /// Target long-edge output dimension in pixels before orientation rotation (`None` = native 1:1).
     pub fn target_long_edge(self, mask: crate::payload::ScanMask) -> Option<usize> {
-        use crate::payload::ScanMask;
-        match self {
-            Self::Native => None,
-            Self::Base4 => Some(match mask { ScanMask::Full135 => 1818, ScanMask::Half135 => 1224 }),
-            Self::Base8 => Some(match mask { ScanMask::Full135 => 2496, ScanMask::Half135 => 1703 }),
-            Self::Base16 => Some(match mask { ScanMask::Full135 => 3637, ScanMask::Half135 => 2446 }),
-        }
+        self.target_dims(mask).map(|t| match t {
+            crate::render::OutputTarget::LongEdge(n) => n,
+            crate::render::OutputTarget::Exact { long, .. } => long,
+        })
     }
 }
 
@@ -426,35 +464,49 @@ mod roll_meta_tests {
 
     #[test]
     fn output_definition_parse_mode_and_targets() {
+        use crate::render::OutputTarget;
+        assert_eq!(OutputDefinition::parse("1base"), Some(OutputDefinition::Base1));
         assert_eq!(OutputDefinition::parse("4base"), Some(OutputDefinition::Base4));
         assert_eq!(OutputDefinition::parse("4-base"), Some(OutputDefinition::Base4));
-        assert_eq!(OutputDefinition::parse("8base"), Some(OutputDefinition::Base8));
-        assert_eq!(OutputDefinition::parse("med"), Some(OutputDefinition::Base8));
+        // Legacy alias compatibility
+        assert_eq!(OutputDefinition::parse("8base"), Some(OutputDefinition::Base16));
+        assert_eq!(OutputDefinition::parse("med"), Some(OutputDefinition::Base16));
         assert_eq!(OutputDefinition::parse("16base"), Some(OutputDefinition::Base16));
         assert_eq!(OutputDefinition::parse("high"), Some(OutputDefinition::Base16));
+        assert_eq!(OutputDefinition::parse("10x15"), Some(OutputDefinition::Print10x15));
+        assert_eq!(OutputDefinition::parse("4pw"), Some(OutputDefinition::Print10x15));
+        assert_eq!(OutputDefinition::parse("12x18"), Some(OutputDefinition::Max12x18));
+        assert_eq!(OutputDefinition::parse("64base"), Some(OutputDefinition::Max12x18));
         assert_eq!(OutputDefinition::parse("native"), Some(OutputDefinition::Native));
         assert_eq!(OutputDefinition::parse("1:1"), Some(OutputDefinition::Native));
         assert_eq!(OutputDefinition::parse("bogus"), None);
 
         let full = crate::payload::ScanMask::Full135;
         let half = crate::payload::ScanMask::Half135;
-        assert_eq!(OutputDefinition::Base4.target_long_edge(full), Some(1818));
-        assert_eq!(OutputDefinition::Base4.target_long_edge(half), Some(1224));
-        assert_eq!(OutputDefinition::Base8.target_long_edge(full), Some(2496));
-        assert_eq!(OutputDefinition::Base8.target_long_edge(half), Some(1703));
-        assert_eq!(OutputDefinition::Base16.target_long_edge(full), Some(3637));
-        assert_eq!(OutputDefinition::Base16.target_long_edge(half), Some(2446));
-        assert_eq!(OutputDefinition::Native.target_long_edge(full), None);
+        assert_eq!(OutputDefinition::Base1.target_dims(full), Some(OutputTarget::Exact { short: 400, long: 600 }));
+        assert_eq!(OutputDefinition::Base1.target_dims(half), Some(OutputTarget::LongEdge(600)));
+        assert_eq!(OutputDefinition::Base4.target_dims(full), Some(OutputTarget::Exact { short: 1232, long: 1840 }));
+        assert_eq!(OutputDefinition::Base4.target_dims(half), Some(OutputTarget::LongEdge(1840)));
+        assert_eq!(OutputDefinition::Base16.target_dims(full), Some(OutputTarget::Exact { short: 2240, long: 3360 }));
+        assert_eq!(OutputDefinition::Base16.target_dims(half), Some(OutputTarget::LongEdge(3360)));
+        assert_eq!(OutputDefinition::Print10x15.target_dims(full), Some(OutputTarget::Exact { short: 3000, long: 4500 }));
+        assert_eq!(OutputDefinition::Max12x18.target_dims(full), Some(OutputTarget::Exact { short: 3600, long: 5400 }));
+        assert_eq!(OutputDefinition::Native.target_dims(full), None);
 
         let mut cfg = QuickScanConfig::default();
         assert_eq!(cfg.output_def, OutputDefinition::Native);
+        assert!(!cfg.full_gate);
         cfg.resolution = Resolution::Mode0;
+        assert_eq!(cfg.effective_resolution(), Resolution::Mode0);
+        cfg.output_def = OutputDefinition::Base1;
         assert_eq!(cfg.effective_resolution(), Resolution::Mode0);
         cfg.output_def = OutputDefinition::Base4;
         assert_eq!(cfg.effective_resolution(), Resolution::Mode1);
-        cfg.output_def = OutputDefinition::Base8;
-        assert_eq!(cfg.effective_resolution(), Resolution::Mode2);
         cfg.output_def = OutputDefinition::Base16;
+        assert_eq!(cfg.effective_resolution(), Resolution::Mode2);
+        cfg.output_def = OutputDefinition::Print10x15;
+        assert_eq!(cfg.effective_resolution(), Resolution::Mode2);
+        cfg.output_def = OutputDefinition::Max12x18;
         assert_eq!(cfg.effective_resolution(), Resolution::Mode2);
     }
 
@@ -506,6 +558,9 @@ mod roll_meta_tests {
 pub struct QuickScanConfig {
     pub carrier: Carrier,
     pub mask: crate::payload::ScanMask,
+    /// Capture the full mask opening (`MASK_OPENING_RANGE`, e.g. 135F `1824×1368` -> Mode 2 `3646×5470`)
+    /// instead of standard borderless (`STD_SCAN_RANGE`), allowing zero-upscale AA into `3600×5400`.
+    pub full_gate: bool,
     pub film: FilmType,
     pub resolution: Resolution,
     pub output_def: OutputDefinition,
@@ -597,7 +652,7 @@ impl QuickScanConfig {
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
-        Self { carrier: Carrier::Strip135, mask: crate::payload::ScanMask::Full135, film: FilmType::ColorNeg, resolution: Resolution::Mode1, output_def: OutputDefinition::Native, format: Format::Jpeg,
+        Self { carrier: Carrier::Strip135, mask: crate::payload::ScanMask::Full135, full_gate: false, film: FilmType::ColorNeg, resolution: Resolution::Mode1, output_def: OutputDefinition::Native, format: Format::Jpeg,
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
                eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
@@ -2263,13 +2318,13 @@ impl<T: Transport> Scanner<T> {
         let eff_res = cfg.effective_resolution();
         let p = if !cfg.payloads.contains_key(&ec::FINESCAN_EXECUTION) && cfg.s2_mode_init {
             let ice_flag = if cfg.film != FilmType::BwNeg && cfg.ir_scratch != packed::IrScratchStrength::Off { 1 } else { 0 };
-            let p = finescan::s2_with_mask_exp_and_shift(cfg.mask, frame, eff_res as u32, lightexp.as_array(), ice_flag, shift_001mm);
-            let (x0, y0, def_w, def_h) = cfg.mask.finescan_ccd_rect();
+            let p = finescan::s2_with_mask_exp_shift_and_gate(cfg.mask, frame, eff_res as u32, lightexp.as_array(), ice_flag, shift_001mm, cfg.full_gate);
+            let (x0, y0, def_w, def_h) = cfg.mask.finescan_ccd_rect_for(cfg.full_gate);
             let (cw, ch) = finescan::ccd_dims_from_payload(&p).unwrap_or((def_w as usize, def_h as usize));
             let (ow, oh) = finescan::output_dims(eff_res as u32, cw as u32, ch as u32);
             self.c.log.note(format!(
-                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} def={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
-                cfg.mask.code(), cfg.output_def.code(), eff_res as u32, finescan::shots_for_mode(eff_res as u32),
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} full_gate={} def={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                cfg.mask.code(), cfg.full_gate, cfg.output_def.code(), eff_res as u32, finescan::shots_for_mode(eff_res as u32),
                 eff_res.bit() | 0x0f, shift_001mm as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, ice_flag,
                 cw, ch, x0, y0, ow, oh, finescan::DEFAULT_MAGNI
             ));
@@ -2676,7 +2731,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     let ccd_dims = cfg.payloads.get(&ec::FINESCAN_EXECUTION)
         .and_then(|p| finescan::ccd_dims_from_payload(p))
         .or_else(|| {
-            let (_, _, cw, ch) = cfg.mask.finescan_ccd_rect();
+            let (_, _, cw, ch) = cfg.mask.finescan_ccd_rect_for(cfg.full_gate);
             cfg.s2_mode_init.then_some((cw as usize, ch as usize))
         });
     for frame in (1..=n_frames).rev() {
