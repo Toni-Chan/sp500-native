@@ -121,8 +121,8 @@ export const api = {
   passFrame: (frame) => invoke("pass_frame", { frame }),
   passAllRemaining: () => invoke("pass_all_remaining"),
   rotateAllRemaining: (deltaDeg = 90) => invoke("rotate_all_remaining", { deltaDeg }),
-  renderFrame: async (frame, adjust = null, neutral = false, frontier = null) => {
-    const raw = await invoke("render_frame_buffer", { frame, adjust, frontier, neutral });
+  renderFrame: async (frame, adjust = null, neutral = false, frontier = null, frameShift = null) => {
+    const raw = await invoke("render_frame_buffer", { frame, adjust, frontier, neutral, frameShift });
     return parseFrameBinary(raw);
   },
   getLogs: (limit = 400) => invoke("get_logs", { limit }),

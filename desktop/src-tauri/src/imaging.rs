@@ -166,6 +166,22 @@ pub fn render_binary_with_base(
     roll_base: Option<RollBaseDensity>,
     neutral: bool,
 ) -> Vec<u8> {
+    render_binary_with_base_and_shift(frame, film, adjust, frontier, roll_base, neutral, 0)
+}
+
+/// Render a 10-bit prescan frame with optional roll-level `RollBaseDensity` and preview-only
+/// film-advance shift (`shift_001mm` in `0.01 mm` units, applied in sensor space AFTER color/AE
+/// grading and BEFORE orientation rotation so exposure/AWB never flicker and the shift matches
+/// `FINESCAN_EXECUTION 0x3110 +0x10` without interrupting the scanner during preview).
+pub fn render_binary_with_base_and_shift(
+    frame: &Frame10,
+    film: FilmType,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    neutral: bool,
+    shift_001mm: i32,
+) -> Vec<u8> {
     let active = frame.crop_135_prescan_active();
     let (eff_adj, eff_fp) = if neutral {
         let mut base = FrontierParams::default();
@@ -175,9 +191,47 @@ pub fn render_binary_with_base(
     } else {
         (adjust, frontier)
     };
-    let r = export::renderer_for_with_base(film, eff_adj, eff_fp, roll_base);
-    let (out_w, out_h, px16) = r.render_with_dims(&active);
-    let is_bw = film == FilmType::BwNeg || matches!(r.frontier.monotone, MonotoneMode::Bw);
+    let is_bw = film == FilmType::BwNeg || matches!(eff_fp.monotone, MonotoneMode::Bw);
+    let (out_w, out_h, px16) = if shift_001mm == 0 {
+        let r = export::renderer_for_with_base(film, eff_adj, eff_fp, roll_base);
+        r.render_with_dims(&active)
+    } else {
+        // Render in unrotated sensor coordinates first so AE/AWB/tone are unaffected by the matte margin.
+        let mut unrot_fp = eff_fp;
+        unrot_fp.orientation = Orientation::Rot0;
+        let r = export::renderer_for_with_base(film, eff_adj, unrot_fp, roll_base);
+        let (sw, sh, base_px) = r.render_with_dims(&active);
+        // Prescan sensor pitch along film-advance axis: m * 16.442 = 0.584 * 16.442 = 9.60 px/mm
+        // [CODE ScanMain 0x458529; matches 326 px / 34.1 mm (135F) and 154 px / 16.1 mm (135H)].
+        let px_per_mm = if frame.is_raw_135_prescan() {
+            9.60f32
+        } else {
+            sh as f32 / 36.0
+        };
+        let dy_px = (shift_001mm as f32 * 0.01 * px_per_mm).round() as i32;
+        let shifted = if dy_px == 0 {
+            base_px
+        } else {
+            let row_len = sw * 3;
+            let mut buf = vec![0u16; base_px.len()];
+            // Subtle dark film-gate matte (#14161a) on newly exposed unscanned margin
+            let matte = [0x1400u16, 0x1600u16, 0x1a00u16];
+            for y in 0..sh {
+                let sy = y as i32 + dy_px;
+                let dst_row = &mut buf[y * row_len..(y + 1) * row_len];
+                if sy >= 0 && (sy as usize) < sh {
+                    let s = sy as usize;
+                    dst_row.copy_from_slice(&base_px[s * row_len..(s + 1) * row_len]);
+                } else {
+                    for px in dst_row.chunks_exact_mut(3) {
+                        px.copy_from_slice(&matte);
+                    }
+                }
+            }
+            buf
+        };
+        sp500_core::render::rotate_rgb16(shifted, sw, sh, eff_fp.orientation)
+    };
 
     let n = out_w * out_h;
     let mut hist_r = [0u32; 256];
@@ -449,5 +503,28 @@ mod tests {
         assert_eq!(flags & 8, 8, "is_hires bit");
         assert_eq!(u32::from_le_bytes(buf[12..16].try_into().unwrap()), 1, "clip_shadow");
         assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 1, "clip_highlight");
+    }
+
+    #[test]
+    fn preview_shift_slides_image_horizontally_without_ae_distortion() {
+        let f = MockScanner::synthetic_negative(241, 384, 2);
+        let base = render_binary_with_base_and_shift(
+            &f, FilmType::ColorNeg, Adjust::default(), FrontierParams::default(), None, false, 0,
+        );
+        let shifted = render_binary_with_base_and_shift(
+            &f, FilmType::ColorNeg, Adjust::default(), FrontierParams::default(), None, false, 200,
+        );
+        // Same output dims (326x218 under default Rot90Cw)
+        assert_eq!(&base[0..8], &shifted[0..8]);
+        let px_off = HEADER_BYTES + HIST_BYTES;
+        let w = 326usize;
+        let dy = (200.0f32 * 0.01 * 9.60).round() as usize; // 19 px
+        // Under Rot90Cw, +2.00mm slides pixels RIGHT by 19 px -> left edge (x=0..19) is dark matte #14161a
+        let left_px = &shifted[px_off + (100 * w + 2) * 4..px_off + (100 * w + 2) * 4 + 4];
+        assert_eq!(left_px, &[0x14, 0x16, 0x1a, 255]);
+        // Interior pixel at (x=100+dy, y=100) must equal unshifted pixel at (x=100, y=100) bit-for-bit!
+        let base_mid = &base[px_off + (100 * w + 100) * 4..px_off + (100 * w + 100) * 4 + 4];
+        let shft_mid = &shifted[px_off + (100 * w + 100 + dy) * 4..px_off + (100 * w + 100 + dy) * 4 + 4];
+        assert_eq!(base_mid, shft_mid, "preview shift must not distort color/AE of shifted interior");
     }
 }

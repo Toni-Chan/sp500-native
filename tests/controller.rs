@@ -622,6 +622,52 @@ fn per_frame_represcan_shifts_preview_and_finescan_concurrently() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn deferred_frame_shift_sends_zero_represcans_and_applies_on_finescan() {
+    use sp500_core::{capture, safety, scanflow, session};
+
+    let dir = std::env::temp_dir().join(format!("sp500_deferred_shift_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut m = MockScanner::app().with_frames_on_strip(3);
+    m.real_wire_prescan = true;
+    m.real_wire_finescan = true;
+    m.real_wire_finescan_ccd = Some((72, 48));
+
+    let cfg = scanflow::QuickScanConfig {
+        out_dir: dir.clone(),
+        frames: 3,
+        settle_ms: 40,
+        film_wait_ms: 150,
+        ..Default::default()
+    };
+    let sh = scanflow::new_pipeline(3);
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(
+        m,
+        safety::Policy { allow_hw: true, ..safety::Policy::read_only() },
+        capture::CaptureLog::memory(),
+    ));
+    scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+
+    // Store deferred frame shifts on frames 2 & 1 (preview-only; zero scanner commands sent!)
+    assert!(scanflow::set_frame_shift(&sh, 2, -150));
+    assert!(scanflow::set_frame_shift(&sh, 1, 200));
+    assert_eq!(scanflow::confirm_all(&sh), 3);
+    // Locked frames must refuse further shift updates
+    assert!(!scanflow::set_frame_shift(&sh, 2, 0));
+
+    let saved = scanflow::fine_worker(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+    assert_eq!(saved, 3);
+    assert!(
+        s.c.link.t.represcan_requests.is_empty(),
+        "deferred preview shift must never interrupt fine scanning with 0x310f re-prescans"
+    );
+    assert_eq!(s.c.link.t.finescan_shifts, vec![(3, 0), (2, -150), (1, 200)]);
+    assert_eq!(s.c.link.t.pending_blocks(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
 

@@ -881,6 +881,23 @@ pub fn pass_all(sh: &Shared) -> u32 {
 }
 pub fn request_cancel(sh: &Shared) { let (m, cv) = &**sh; m.lock().unwrap().cancel = true; cv.notify_all(); }
 
+/// Store a signed per-frame film-advance shift (`0.01 mm` units) on an editable frame slot without
+/// interrupting the scanner during preview. The stored offset is applied directly on the scanner
+/// when `fine_worker` executes `FINESCAN_EXECUTION 0x3110 +0x10` for that frame.
+pub fn set_frame_shift(sh: &Shared, frame: u32, shift_001mm: i32) -> bool {
+    let (m, _) = &**sh;
+    let mut g = m.lock().unwrap();
+    let Some(slot) = g.frames.get_mut(frame.checked_sub(1).unwrap_or(usize::MAX as u32) as usize) else {
+        return false;
+    };
+    if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+        return false;
+    }
+    slot.frame_shift = shift_001mm;
+    slot.state = FrameState::Adjusting;
+    true
+}
+
 /// Paced single-step per-frame re-prescan request (`REPRESCAN_EXECUTION 0x310f`): queues a physical
 /// film-advance shift for `frame` to `target_shift_001mm` (in `0.01 mm` units). Returns `false` if
 /// another re-prescan is already in flight, prescan isn't done, or the frame is already locked

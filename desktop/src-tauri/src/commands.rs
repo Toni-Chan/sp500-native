@@ -781,26 +781,22 @@ pub fn nudge_frame_position(
     state: State<'_, AppState>,
     frame: u32,
     action: String,
-) -> Result<bool, String> {
+) -> Result<i32, String> {
     use sp500_core::payload::represcan;
-    let (sh, target_shift) = {
-        let g = state.inner.lock().unwrap();
+    let (sh, next_shift, changed) = {
+        let mut g = state.inner.lock().unwrap();
         if g.phase != crate::bridge::Phase::Adjusting {
-            return Ok(false);
-        }
-        if g.represcan_busy {
-            return Ok(false);
-        }
-        let Some(sh) = g.shared.clone() else {
-            return Ok(false);
-        };
-        let Some(slot) = g.frames.iter().find(|s| s.frame == frame) else {
-            return Ok(false);
-        };
-        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Ok(false);
+            return Err("Frame positioning is only available during adjustment.".into());
         }
         let max_s = represcan::max_shift_for_mask(g.cfg.mask);
+        let slot = g
+            .frames
+            .iter_mut()
+            .find(|s| s.frame == frame)
+            .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
+        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        }
         let cur = slot.frame_shift;
         let next = match action.trim().to_ascii_lowercase().as_str() {
             "frame_back" | "frame-back" | "z" => (cur - represcan::COARSE_STEP_001MM).clamp(-max_s, max_s),
@@ -810,31 +806,20 @@ pub fn nudge_frame_position(
             "reset" | "center" | "0" => 0,
             other => return Err(format!("Unknown frame position action: {other}")),
         };
-        if next == cur {
-            return Ok(false);
+        let changed = next != cur;
+        if changed {
+            slot.frame_shift = next;
+            slot.state = FrameState::Adjusting;
         }
-        (sh, next)
+        (g.shared.clone(), next, changed)
     };
-    let accepted = scanflow::request_represcan(&sh, frame, target_shift);
-    if accepted {
-        {
-            let mut g = state.inner.lock().unwrap();
-            g.represcan_busy = true;
-            g.represcan_frame = Some(frame);
-            if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
-                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-                    slot.state = FrameState::Adjusting;
-                }
-            }
-            g.status = format!(
-                "Shifting Frame F{frame:02} to {:+.2} mm…",
-                target_shift as f32 * 0.01
-            );
-            g.status_kind = crate::bridge::StatusKind::Info;
+    if changed {
+        if let Some(sh) = sh {
+            scanflow::set_frame_shift(&sh, frame, next_shift);
         }
         state.emit_snapshot(&app);
     }
-    Ok(accepted)
+    Ok(next_shift)
 }
 
 #[tauri::command]
@@ -1041,13 +1026,15 @@ pub fn render_frame_buffer(
     adjust: Option<AdjustDto>,
     frontier: Option<FrontierParamsDto>,
     neutral: Option<bool>,
+    frame_shift: Option<i32>,
 ) -> Result<Response, String> {
     let want_neutral = neutral.unwrap_or(false);
-    let (fine_opt, img_opt, film, eff_adj, eff_fp, roll_base, has_ir) = {
+    let (fine_opt, img_opt, film, eff_adj, eff_fp, eff_shift, roll_base, has_ir) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
         let eff_fp: FrontierParams = frontier.map(Into::into).unwrap_or(slot.frontier);
+        let eff_shift: i32 = frame_shift.unwrap_or(slot.frame_shift);
         let has_ir = slot.img.as_ref().map(|i| i.ir.is_some()).unwrap_or(false);
         let fine_opt = if !want_neutral && slot.fine_img.is_some() {
             slot.fine_img.clone()
@@ -1055,7 +1042,7 @@ pub fn render_frame_buffer(
             None
         };
         let img_opt = if fine_opt.is_none() { slot.img.clone() } else { None };
-        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, g.roll_base, has_ir)
+        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, eff_shift, g.roll_base, has_ir)
     };
     if let Some((fw, fh, rgb8)) = fine_opt {
         let is_bw = film == sp500_core::scanflow::FilmType::BwNeg
@@ -1064,7 +1051,15 @@ pub fn render_frame_buffer(
         return Ok(Response::new(bytes));
     }
     let img = img_opt.ok_or("Frame not prescanned yet")?;
-    let bytes = imaging::render_binary_with_base(&img, film, eff_adj, eff_fp, roll_base, want_neutral);
+    let bytes = imaging::render_binary_with_base_and_shift(
+        &img,
+        film,
+        eff_adj,
+        eff_fp,
+        roll_base,
+        want_neutral,
+        eff_shift,
+    );
     Ok(Response::new(bytes))
 }
 

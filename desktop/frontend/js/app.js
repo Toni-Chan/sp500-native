@@ -345,9 +345,6 @@ const appState = {
   alignAutoPaused: false,
   alignAutoTimer: null,
   prevAlignStage: false,
-  frameShiftBusy: false,
-  frameShiftTargetFrame: null,
-  frameShiftWatchdog: null,
   nextRollSec: null,
   nextRollPaused: false,
   nextRollTimer: null,
@@ -596,60 +593,81 @@ function formatShiftMm(shift001) {
 function updateFramePosControls(f = getSelectedFrameDto()) {
   const snap = appState.snap;
   const editable = Boolean(snap?.phase === "adjusting" && isFrameEditable(f));
-  const busy = Boolean(appState.frameShiftBusy || snap?.represcan_busy);
   const shiftVal = f ? (f.frame_shift || 0) : 0;
   if (ui.lblFrPos) {
-    if (busy) {
-      ui.lblFrPos.textContent = "Shifting…";
-    } else {
-      ui.lblFrPos.textContent = formatShiftMm(shiftVal);
-    }
+    ui.lblFrPos.textContent = formatShiftMm(shiftVal);
   }
   const btns = [ui.btnFrPosZ, ui.btnFrPosX, ui.btnFrPos0, ui.btnFrPosC, ui.btnFrPosV];
   for (const b of btns) {
     if (!b) continue;
     if (b === ui.btnFrPos0) {
-      b.disabled = !editable || busy || shiftVal === 0;
+      b.disabled = !editable || shiftVal === 0;
     } else {
-      b.disabled = !editable || busy;
+      b.disabled = !editable;
     }
   }
 }
 
-function setFrameShiftBusy(busy, frameNum = null) {
-  appState.frameShiftBusy = Boolean(busy);
-  appState.frameShiftTargetFrame = busy ? frameNum : null;
-  if (appState.frameShiftWatchdog !== null) {
-    clearTimeout(appState.frameShiftWatchdog);
-    appState.frameShiftWatchdog = null;
-  }
-  if (appState.frameShiftBusy) {
-    // Safety watchdog in case hardware times out or drops an event
-    appState.frameShiftWatchdog = window.setTimeout(() => {
-      appState.frameShiftWatchdog = null;
-      if (appState.frameShiftBusy) {
-        setFrameShiftBusy(false);
-      }
-    }, 15000);
-  }
-  updateFramePosControls();
-}
-
-async function sendPacedFramePosition(action) {
+async function nudgeSelectedFramePosition(action) {
   const snap = appState.snap;
   if (!snap || snap.phase !== "adjusting") return;
   const f = getSelectedFrameDto();
   if (!f || !isFrameEditable(f)) return;
-  if (appState.frameShiftBusy || snap.represcan_busy) return;
-  setFrameShiftBusy(true, f.frame);
+
+  const isHalf = (snap.config?.mask || "135f") === "135h";
+  const maxShift = isHalf ? 900 : 1800;
+  const cur = f.frame_shift || 0;
+  let nextShift = cur;
+  if (action === "frame_back") nextShift = Math.max(-maxShift, Math.min(maxShift, cur - 200));
+  else if (action === "micro_back") nextShift = Math.max(-maxShift, Math.min(maxShift, cur - 50));
+  else if (action === "micro_fwd") nextShift = Math.max(-maxShift, Math.min(maxShift, cur + 50));
+  else if (action === "frame_fwd") nextShift = Math.max(-maxShift, Math.min(maxShift, cur + 200));
+  else if (action === "reset") nextShift = 0;
+  if (nextShift === cur) return;
+
+  // Optimistic preview-only update: reflects shift immediately on the preview image at 60fps
+  // without sending USB commands mid-roll. The stored offset is applied on the scanner only when
+  // `fine_worker` actually fine-scans this frame (`FINESCAN_EXECUTION 0x3110 +0x10`).
+  const frameNum = f.frame;
+  const film = snap.config.film;
+  const adj = f.adjust;
+  const fp = getFrameFrontier(f);
+  const key = frameCacheKey(film, adj, fp, Boolean(f.has_fine_image), nextShift);
+  f.frame_shift = nextShift;
+  f.state = "adjusting";
+  f.state_label = "adjusting";
+  updateFramePosControls(f);
+
   try {
-    const accepted = await api.nudgeFramePosition(f.frame, action);
-    if (!accepted) {
-      setFrameShiftBusy(false);
+    const neutralKey = `${film}:${fp.rotate}:${nextShift}`;
+    const needNeutral =
+      (loupe.showBefore || loupe.splitMode) &&
+      appState.neutralCache.get(frameNum)?.film !== neutralKey;
+    const [savedShift, graded, neutral] = await Promise.all([
+      api.nudgeFramePosition(frameNum, action),
+      api.renderFrame(frameNum, adj, false, fp, nextShift),
+      needNeutral ? api.renderFrame(frameNum, null, true, fp, nextShift) : Promise.resolve(null),
+    ]);
+    const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
+    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest), Boolean(latest.has_fine_image), latest.frame_shift || 0) !== key) {
+      return;
     }
+    latest.frame_shift = savedShift;
+    storeRenderedFrame(frameNum, key, graded, frameNum === appState.selectedFrame);
+    if (neutral) appState.neutralCache.set(frameNum, { film: neutralKey, data: neutral });
+
+    if (appState.selectedFrame === frameNum) {
+      appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}|${loupe.splitMode}`;
+      const curNeutral = (loupe.showBefore || loupe.splitMode)
+        ? (appState.neutralCache.get(frameNum)?.data || graded)
+        : graded;
+      loupe.setFrameData({ graded, neutral: curNeutral, frameMeta: latest });
+      drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? curNeutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
+    }
+    renderFilmstripView();
+    if (appState.viewMode === "contact") renderContactView();
   } catch (err) {
     console.error("nudge_frame_position failed:", err);
-    setFrameShiftBusy(false);
   }
 }
 
@@ -2745,13 +2763,6 @@ function applySnapshot(snap) {
   renderFilmstripView();
   if (appState.viewMode === "contact") renderContactView();
 
-  // If a per-frame shift failed or roll left adjusting phase, clear the local busy lock cleanly
-  if (appState.frameShiftBusy && !snap.represcan_busy) {
-    if (snap.phase !== "adjusting" || snap.status_kind === "warn" || snap.status_kind === "error") {
-      setFrameShiftBusy(false);
-    }
-  }
-
   // Render any newly available or stale prescans
   const film = snap.config.film;
   const hasStale = snap.frames.some((f) => {
@@ -2760,12 +2771,7 @@ function applySnapshot(snap) {
     return !c || c.key !== frameCacheKey(film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image), f.frame_shift || 0);
   });
   if (hasStale) {
-    renderAllStaleThumbs().then(() => {
-      refreshSelectedFrameDisplay(false);
-      if (appState.frameShiftBusy && !appState.snap?.represcan_busy) {
-        setFrameShiftBusy(false);
-      }
-    });
+    renderAllStaleThumbs().then(() => refreshSelectedFrameDisplay(false));
   } else {
     refreshSelectedFrameDisplay(false);
   }
@@ -3617,11 +3623,11 @@ function bindEvents() {
   if (ui.btnFrRotCw) ui.btnFrRotCw.addEventListener("click", () => rotateSelectedFrame(90));
   if (ui.btnFrRot180) ui.btnFrRot180.addEventListener("click", () => rotateSelectedFrame(180));
   if (ui.btnFrRotAll) ui.btnFrRotAll.addEventListener("click", () => rotateAllRemainingFrames(90));
-  if (ui.btnFrPosZ) ui.btnFrPosZ.addEventListener("click", () => sendPacedFramePosition("frame_back"));
-  if (ui.btnFrPosX) ui.btnFrPosX.addEventListener("click", () => sendPacedFramePosition("micro_back"));
-  if (ui.btnFrPos0) ui.btnFrPos0.addEventListener("click", () => sendPacedFramePosition("reset"));
-  if (ui.btnFrPosC) ui.btnFrPosC.addEventListener("click", () => sendPacedFramePosition("micro_fwd"));
-  if (ui.btnFrPosV) ui.btnFrPosV.addEventListener("click", () => sendPacedFramePosition("frame_fwd"));
+  if (ui.btnFrPosZ) ui.btnFrPosZ.addEventListener("click", () => nudgeSelectedFramePosition("frame_back"));
+  if (ui.btnFrPosX) ui.btnFrPosX.addEventListener("click", () => nudgeSelectedFramePosition("micro_back"));
+  if (ui.btnFrPos0) ui.btnFrPos0.addEventListener("click", () => nudgeSelectedFramePosition("reset"));
+  if (ui.btnFrPosC) ui.btnFrPosC.addEventListener("click", () => nudgeSelectedFramePosition("micro_fwd"));
+  if (ui.btnFrPosV) ui.btnFrPosV.addEventListener("click", () => nudgeSelectedFramePosition("frame_fwd"));
 
   if (ui.btnHoldGrade) {
     ui.btnHoldGrade.addEventListener("click", async () => {
@@ -4036,18 +4042,16 @@ function bindKeyboardShortcuts() {
     // Darkroom & view hotkeys
     const k = e.key.toLowerCase();
 
-    // Per-frame fine-tune film positioning (`Z`, `X`, `C`, `V` -> REPRESCAN_EXECUTION 0x310f)
-    // Works anytime on the selected editable frame in BOTH 1-pic Loupe and 6-pic Light Table previews;
-    // paced one step at a time (ignores key repeat until scanner returns updated prescan preview).
+    // Per-frame fine-tune film positioning (`Z`, `X`, `C`, `V`):
+    // Stored on the frame and reflected immediately on the preview image (in BOTH 1-pic Loupe and
+    // 6-pic Light Table); the real offset is sent to the scanner only when fine-scanning that frame.
     if (appState.snap?.phase === "adjusting" && (k === "z" || k === "x" || k === "c" || k === "v")) {
       blurSidePanelControl(active);
       e.preventDefault();
       e.stopPropagation();
-      if (!e.repeat) {
-        const posAction =
-          k === "z" ? "frame_back" : k === "x" ? "micro_back" : k === "c" ? "micro_fwd" : "frame_fwd";
-        sendPacedFramePosition(posAction);
-      }
+      const posAction =
+        k === "z" ? "frame_back" : k === "x" ? "micro_back" : k === "c" ? "micro_fwd" : "frame_fwd";
+      nudgeSelectedFramePosition(posAction);
       return;
     }
 
@@ -4115,12 +4119,7 @@ async function init() {
     // Only fetch/render once if not already up-to-date (avoids double-fetching 5.5 MB hi-res frames!)
     const snap = appState.snap;
     const f = snap?.frames.find((x) => x.frame === frameNum);
-    if (!f || !f.has_image) {
-      if (appState.frameShiftBusy && appState.frameShiftTargetFrame === frameNum) {
-        setFrameShiftBusy(false);
-      }
-      return;
-    }
+    if (!f || !f.has_image) return;
     const key = frameCacheKey(snap.config.film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image), f.frame_shift || 0);
     if (appState.thumbCache.get(frameNum)?.key !== key || (appState.selectedFrame === frameNum && appState.loupeCache.get(frameNum)?.key !== key)) {
       await ensureFrameRendered(frameNum, true, appState.selectedFrame === frameNum);
@@ -4130,9 +4129,6 @@ async function init() {
       }
       if (appState.viewMode === "contact") renderContactView();
       if (appState.selectedFrame === frameNum) await refreshSelectedFrameDisplay(false);
-    }
-    if (appState.frameShiftBusy && !appState.snap?.represcan_busy && appState.frameShiftTargetFrame === frameNum) {
-      setFrameShiftBusy(false);
     }
   });
 
