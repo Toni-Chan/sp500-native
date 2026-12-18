@@ -343,6 +343,23 @@ pub mod finescan {
         shift_001mm: i32,
         full_gate: bool,
     ) -> Vec<u8> {
+        s2_with_mask_exp_shift_gate_and_af(mask, frame, mode, lightexp_rgb, ice_mode, shift_001mm, full_gate, false)
+    }
+
+    /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload with optional full mask-opening
+    /// capture and per-frame AF / post-clamp settle flag (`+0x3c = 1` when `per_frame_af` is true,
+    /// matching `ScanMain.asm 0x434cdc` and `vmware.log`) [CODE ScanMain].
+    #[allow(clippy::too_many_arguments)]
+    pub fn s2_with_mask_exp_shift_gate_and_af(
+        mask: super::ScanMask,
+        frame: u32,
+        mode: u32,
+        lightexp_rgb: [u32; 3],
+        ice_mode: u32,
+        shift_001mm: i32,
+        full_gate: bool,
+        per_frame_af: bool,
+    ) -> Vec<u8> {
         let mode_bit: u32 = match mode { 0 => 0x0400, 1 => 0x0800, 2 => 0x1000, _ => 0x2000 };
         let mode_flags = mode_bit | 0x000f; // [CODE ScanMain 0x458f6b..0x459223]
         let (x0, y0, w, h) = mask.finescan_ccd_rect_for(full_gate);
@@ -352,6 +369,7 @@ pub mod finescan {
         let cy = round_f64(cy_base - 2.0 * y0 as f64);
         let (out_w, out_h) = output_dims(mode, w, h);
         let ice = if ice_mode > 0 { 1u32 } else { 0u32 };
+        let af_flag = if per_frame_af { 1u32 } else { 0u32 };
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
         b.u32(1)             // +0x04 job_id
          .u32(frame)         // +0x08 frame (1..N)
@@ -367,7 +385,7 @@ pub mod finescan {
          .u32(lightexp_rgb[2].min(crate::expcorr::MAX_LIGHTEXP)) // +0x30 LightexpB
          .u32(0)             // +0x34 LightexpIR (0)
          .u32(0)             // +0x38 hardcoded 0
-         .u32(0)             // +0x3c per-frame AF flag (0 after 0x3106 AF)
+         .u32(af_flag)       // +0x3c per-frame AF / post-clamp settle flag [CODE ScanMain 0x434cdc]
          .u32(0)             // +0x40 offset table param (0)
          .u32(ice)           // +0x44 Digital ICE / scratch flag (0=off, 1=on)
          .u32(ice)           // +0x48 Digital ICE secondary flag (0=off, 1=on)
@@ -676,5 +694,20 @@ mod tests {
         let r = super::Reader { b: &p };
         assert_eq!(r.u32(finescan::F54), Some(3646));
         assert_eq!(r.u32(finescan::F58), Some(5470));
+        assert_eq!(r.u32(finescan::F3C), Some(0));
+
+        let p_af = finescan::s2_with_mask_exp_shift_gate_and_af(
+            ScanMask::Full135,
+            29,
+            2,
+            [1000, 1000, 1000],
+            0,
+            0,
+            false,
+            true,
+        );
+        let r_af = super::Reader { b: &p_af };
+        assert_eq!(r_af.u32(finescan::F3C), Some(1));
+        assert_eq!(r_af.u32(finescan::FRAME), Some(29));
     }
 }

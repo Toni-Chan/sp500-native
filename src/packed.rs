@@ -700,19 +700,548 @@ pub fn remove_dust_ir(frame: &mut Frame10, strength: IrScratchStrength) -> IrCle
     }
 }
 
+/// Telemetry reported by sub-pixel inter-shot registration in [`unpack_finescan_with_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShotAlignStats {
+    /// Number of shots resampled back onto the nominal piezo lattice (0 = untouched pass-through).
+    pub aligned_shots: usize,
+    /// Maximum relative residual shift across shots in reconstructed output pixels (`hypot(dx, dy)`).
+    pub max_shift_px: f32,
+    /// Per-shot residual `(dx, dy)` in output pixels relative to the reference medoid shot (up to 4 shots).
+    pub shot_shifts_px: [(f32, f32); 4],
+}
+
+/// Convert raw honeycomb CCD `(sx, sy)` to Cartesian diamond-lattice coordinates `(u, v)`.
+#[inline]
+fn raw_to_uv(sx: isize, sy: isize) -> (isize, isize) {
+    ((sx >> 1) + sy, ((sx + 1) >> 1) - sy)
+}
+
+/// Convert Cartesian diamond-lattice coordinates `(u, v)` back to raw honeycomb CCD `(sx, sy)`.
+/// Uses arithmetic right shift so negative coordinates round consistently.
+#[inline]
+fn uv_to_raw(u: isize, v: isize) -> (isize, isize) {
+    (u + v, (u - v + 1) >> 1)
+}
+
+#[inline]
+fn catmull_rom_weights(t: f64) -> [f64; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+#[inline]
+fn catmull_rom_derivs(t: f64) -> [f64; 4] {
+    let t2 = t * t;
+    [
+        -0.5 + 2.0 * t - 1.5 * t2,
+        -5.0 * t + 4.5 * t2,
+        0.5 + 4.0 * t - 4.5 * t2,
+        -t + 1.5 * t2,
+    ]
+}
+
+#[inline]
+fn pixel_luma_10bit(f: &Frame10, sx: isize, sy: isize) -> f64 {
+    let cx = sx.clamp(0, f.w as isize - 1) as usize;
+    let cy = sy.clamp(0, f.h as isize - 1) as usize;
+    let i = (cy * f.w + cx) * 3;
+    0.25 * f.rgb[i] as f64 + 0.50 * f.rgb[i + 1] as f64 + 0.25 * f.rgb[i + 2] as f64
+}
+
+#[inline]
+fn sample_uv_bilinear_luma(f: &Frame10, u: f64, v: f64) -> f64 {
+    let iu = u.floor() as isize;
+    let iv = v.floor() as isize;
+    let tu = u - iu as f64;
+    let tv = v - iv as f64;
+    let (sx00, sy00) = uv_to_raw(iu, iv);
+    let (sx10, sy10) = uv_to_raw(iu + 1, iv);
+    let (sx01, sy01) = uv_to_raw(iu, iv + 1);
+    let (sx11, sy11) = uv_to_raw(iu + 1, iv + 1);
+    let l00 = pixel_luma_10bit(f, sx00, sy00);
+    let l10 = pixel_luma_10bit(f, sx10, sy10);
+    let l01 = pixel_luma_10bit(f, sx01, sy01);
+    let l11 = pixel_luma_10bit(f, sx11, sy11);
+    (l00 * (1.0 - tu) + l10 * tu) * (1.0 - tv) + (l01 * (1.0 - tu) + l11 * tu) * tv
+}
+
+#[inline]
+fn sample_uv_catmull_rom_grad(f: &Frame10, u: f64, v: f64) -> (f64, f64, f64) {
+    let iu = u.floor() as isize;
+    let iv = v.floor() as isize;
+    let tu = u - iu as f64;
+    let tv = v - iv as f64;
+    let wu = catmull_rom_weights(tu);
+    let dwu = catmull_rom_derivs(tu);
+    let wv = catmull_rom_weights(tv);
+    let dwv = catmull_rom_derivs(tv);
+
+    let mut val = 0.0f64;
+    let mut gu = 0.0f64;
+    let mut gv = 0.0f64;
+    for b in 0..4usize {
+        let vv = iv + b as isize - 1;
+        let wvb = wv[b];
+        let dwvb = dwv[b];
+        let mut row_v = 0.0f64;
+        let mut row_du = 0.0f64;
+        for a in 0..4usize {
+            let uu = iu + a as isize - 1;
+            let (sx, sy) = uv_to_raw(uu, vv);
+            let p = pixel_luma_10bit(f, sx, sy);
+            row_v += p * wu[a];
+            row_du += p * dwu[a];
+        }
+        val += row_v * wvb;
+        gu += row_du * wvb;
+        gv += row_v * dwvb;
+    }
+    (val, gu, gv)
+}
+
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut piv = col;
+        let mut max_abs = a[col][col].abs();
+        for row in (col + 1)..3 {
+            let v = a[row][col].abs();
+            if v > max_abs {
+                max_abs = v;
+                piv = row;
+            }
+        }
+        if !max_abs.is_finite() || max_abs < 1e-12 {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..3 {
+            let factor = a[row][col] / diag;
+            a[row][col] = 0.0;
+            for k in (col + 1)..3 {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for i in (0..3).rev() {
+        let mut s = b[i];
+        for j in (i + 1)..3 {
+            s -= a[i][j] * x[j];
+        }
+        x[i] = s / a[i][i];
+        if !x[i].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+/// Estimate excess `(err_u, err_v)` drift of `mov_shot` relative to `ref_shot` in `(u, v)`
+/// Cartesian diamond-lattice units, around nominal piezo offset `(nom_du, nom_dv)`.
+/// Model: `mov(u, v) ≈ ref(u + nom_du + err_u, v + nom_dv + err_v) + bias`.
+fn estimate_uv_shift(
+    ref_shot: &Frame10,
+    mov_shot: &Frame10,
+    nom_du: f64,
+    nom_dv: f64,
+) -> Option<(f64, f64)> {
+    let w = ref_shot.w.min(mov_shot.w);
+    let h = ref_shot.h.min(mov_shot.h);
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let m = 10usize;
+    let inner_w = w - 2 * m;
+    let inner_h = h - 2 * m;
+    let stride = (((inner_w * inner_h) as f64) / 35_000.0).sqrt().ceil().max(1.0) as usize;
+
+    let mut sites: Vec<(f64, f64, f64)> = Vec::new(); // (u, v, mov_luma)
+    let mut sy = m;
+    while sy < h - m {
+        let mut sx = m;
+        while sx < w - m {
+            let l_mov = pixel_luma_10bit(mov_shot, sx as isize, sy as isize);
+            if (30.0..=990.0).contains(&l_mov) {
+                let (u, v) = raw_to_uv(sx as isize, sy as isize);
+                let (xp, yp) = uv_to_raw(u + 1, v);
+                let (xm, ym) = uv_to_raw(u - 1, v);
+                let (xvp, yvp) = uv_to_raw(u, v + 1);
+                let (xvm, yvm) = uv_to_raw(u, v - 1);
+                let g = (pixel_luma_10bit(mov_shot, xp, yp) - pixel_luma_10bit(mov_shot, xm, ym)).abs()
+                    + (pixel_luma_10bit(mov_shot, xvp, yvp) - pixel_luma_10bit(mov_shot, xvm, yvm)).abs();
+                if g >= 12.0 {
+                    sites.push((u as f64, v as f64, l_mov));
+                }
+            }
+            sx += stride;
+        }
+        sy += stride;
+    }
+    if sites.len() < 64 {
+        return None;
+    }
+
+    // Subsample uniformly for coarse grid search (<= 3,000 sites).
+    let coarse_step = (sites.len() / 3_000).max(1);
+    const COARSE: [f64; 7] = [-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5];
+    let mut best_score = f64::INFINITY;
+    let mut best_du = nom_du;
+    let mut best_dv = nom_dv;
+    let mut best_b = 0.0f64;
+
+    for &eu in &COARSE {
+        let du = nom_du + eu;
+        for &ev in &COARSE {
+            let dv = nom_dv + ev;
+            let mut sum_diff = 0.0f64;
+            let mut n = 0usize;
+            for &(u, v, ml) in sites.iter().step_by(coarse_step) {
+                let rl = sample_uv_bilinear_luma(ref_shot, u + du, v + dv);
+                sum_diff += ml - rl;
+                n += 1;
+            }
+            let b = sum_diff / n.max(1) as f64;
+            let mut err_sum = 0.0f64;
+            for &(u, v, ml) in sites.iter().step_by(coarse_step) {
+                let rl = sample_uv_bilinear_luma(ref_shot, u + du, v + dv);
+                err_sum += (rl + b - ml).abs().min(32.0);
+            }
+            let score = err_sum / n.max(1) as f64 + 1e-3 * (eu * eu + ev * ev);
+            if score < best_score {
+                best_score = score;
+                best_du = du;
+                best_dv = dv;
+                best_b = b;
+            }
+        }
+    }
+
+    // Fine Gauss-Newton / Lucas-Kanade refinement with Huber IRLS and Tikhonov damping.
+    let mut du = best_du;
+    let mut dv = best_dv;
+    let mut b = best_b;
+    for _iter in 0..8 {
+        let mut h = [[0.0f64; 3]; 3];
+        let mut g = [0.0f64; 3];
+        for &(u, v, ml) in &sites {
+            let (val, gu, gv) = sample_uv_catmull_rom_grad(ref_shot, u + du, v + dv);
+            let r = val + b - ml;
+            let ar = r.abs();
+            let wt = if ar <= 16.0 { 1.0 } else { 16.0 / ar };
+            let j = [gu, gv, 1.0];
+            for r_i in 0..3 {
+                let wj = wt * j[r_i];
+                g[r_i] -= wj * r;
+                for c_i in r_i..3 {
+                    h[r_i][c_i] += wj * j[c_i];
+                }
+            }
+        }
+        h[1][0] = h[0][1];
+        h[2][0] = h[0][2];
+        h[2][1] = h[1][2];
+
+        let lambda = (1e-4 * (h[0][0] + h[1][1])).max(1.0);
+        // Check 2x2 spatial Hessian conditioning: on pure 1D edges (e.g. a single straight edge
+        // across the whole frame), separable Catmull-Rom anisotropy can leak ~0.013 * lmax curvature
+        // into the unobserved tangent direction. Strongly damp only the weak eigenvector when
+        // lmin < 0.03 * lmax so the observed axis stays unbiased while the unobserved axis stays pinned.
+        let (h00, h01, h11) = (h[0][0], h[0][1], h[1][1]);
+        let tr = h00 + h11;
+        let diff = h00 - h11;
+        let disc = (diff * diff + 4.0 * h01 * h01).sqrt();
+        let lmax = 0.5 * (tr + disc);
+        let lmin = 0.5 * (tr - disc);
+        h[0][0] += lambda;
+        h[1][1] += lambda;
+        g[0] -= lambda * (du - nom_du);
+        g[1] -= lambda * (dv - nom_dv);
+        if lmax > 1.0 && lmin < 0.03 * lmax {
+            let (e1x, e1y) = if h01.abs() > 1e-12 {
+                let vx = lmax - h11;
+                let vy = h01;
+                let n = vx.hypot(vy);
+                (vx / n, vy / n)
+            } else if h00 >= h11 {
+                (1.0, 0.0)
+            } else {
+                (0.0, 1.0)
+            };
+            // Orthogonal weak eigenvector e2 = (-e1y, e1x)
+            let (e2x, e2y) = (-e1y, e1x);
+            let lam_weak = 0.5 * lmax;
+            h[0][0] += lam_weak * e2x * e2x;
+            h[0][1] += lam_weak * e2x * e2y;
+            h[1][0] += lam_weak * e2y * e2x;
+            h[1][1] += lam_weak * e2y * e2y;
+            let proj = e2x * (du - nom_du) + e2y * (dv - nom_dv);
+            g[0] -= lam_weak * proj * e2x;
+            g[1] -= lam_weak * proj * e2y;
+        }
+
+        let Some(step) = solve_3x3(h, g) else {
+            break;
+        };
+        let d_u = step[0].clamp(-0.75, 0.75);
+        let d_v = step[1].clamp(-0.75, 0.75);
+        du += d_u;
+        dv += d_v;
+        b += step[2];
+        if d_u.abs().max(d_v.abs()) < 1e-4 {
+            break;
+        }
+    }
+
+    let err_u = du - nom_du;
+    let err_v = dv - nom_dv;
+    let ex = 2.0 * (err_u + err_v);
+    let ey = 2.0 * (err_u - err_v);
+    if !ex.is_finite() || !ey.is_finite() || ex.abs() > 6.0 || ey.abs() > 6.0 {
+        return Some((0.0, 0.0));
+    }
+    if ex.hypot(ey) <= 0.15 {
+        return Some((0.0, 0.0));
+    }
+
+    // Confidence gate: compare Huber-capped residual at fitted (du, dv) vs nominal (nom_du, nom_dv).
+    let eval_mean_err = |tu: f64, tv: f64| -> f64 {
+        let mut sum_diff = 0.0f64;
+        for &(u, v, ml) in &sites {
+            let (rl, _, _) = sample_uv_catmull_rom_grad(ref_shot, u + tu, v + tv);
+            sum_diff += ml - rl;
+        }
+        let bias = sum_diff / sites.len() as f64;
+        let mut err_sum = 0.0f64;
+        for &(u, v, ml) in &sites {
+            let (rl, _, _) = sample_uv_catmull_rom_grad(ref_shot, u + tu, v + tv);
+            err_sum += (rl + bias - ml).abs().min(32.0);
+        }
+        err_sum / sites.len() as f64
+    };
+    let fit_err = eval_mean_err(du, dv);
+    let nom_err = eval_mean_err(nom_du, nom_dv);
+    if fit_err < nom_err * 0.97 {
+        Some((err_u, err_v))
+    } else {
+        Some((0.0, 0.0))
+    }
+}
+
+/// Resample an entire raw honeycomb shot `out(u, v) = shot(u + sample_du, v + sample_dv)`
+/// using 4×4 Catmull-Rom bicubic interpolation on the Cartesian `(u, v)` lattice for RGB and IR.
+/// Constant-shift weights and integer `(dsx, dsy)` offsets are precomputed once per parity.
+fn resample_shot_uv(shot: &Frame10, sample_du: f64, sample_dv: f64) -> Frame10 {
+    let (w, h) = (shot.w, shot.h);
+    if w == 0 || h == 0 {
+        return shot.clone();
+    }
+    let iu = sample_du.floor() as isize;
+    let iv = sample_dv.floor() as isize;
+    let tu = sample_du - iu as f64;
+    let tv = sample_dv - iv as f64;
+    let wu = catmull_rom_weights(tu);
+    let wv = catmull_rom_weights(tv);
+
+    let mut w16 = [0.0f32; 16];
+    let mut dsx16 = [0isize; 16];
+    let mut dsy_even = [0isize; 16];
+    let mut dsy_odd = [0isize; 16];
+    let mut idx_even = [0isize; 16];
+    let mut idx_odd = [0isize; 16];
+    let mut min_dsx = 0isize;
+    let mut max_dsx = 0isize;
+    let mut min_dsy = 0isize;
+    let mut max_dsy = 0isize;
+    let wi = w as isize;
+    let hi = h as isize;
+
+    for b in 0..4usize {
+        let dv_o = iv + b as isize - 1;
+        for a in 0..4usize {
+            let du_o = iu + a as isize - 1;
+            let k = b * 4 + a;
+            w16[k] = (wu[a] * wv[b]) as f32;
+            let dx = du_o + dv_o;
+            let dy_e = (du_o - dv_o + 1) >> 1;
+            let dy_o = (du_o - dv_o) >> 1;
+            dsx16[k] = dx;
+            dsy_even[k] = dy_e;
+            dsy_odd[k] = dy_o;
+            idx_even[k] = dy_e * wi + dx;
+            idx_odd[k] = dy_o * wi + dx;
+            min_dsx = min_dsx.min(dx);
+            max_dsx = max_dsx.max(dx);
+            min_dsy = min_dsy.min(dy_e).min(dy_o);
+            max_dsy = max_dsy.max(dy_e).max(dy_o);
+        }
+    }
+
+    let safe_x0 = (-min_dsx).max(0) as usize;
+    let safe_x1 = (wi - max_dsx).max(0) as usize;
+    let safe_y0 = (-min_dsy).max(0) as usize;
+    let safe_y1 = (hi - max_dsy).max(0) as usize;
+    let max_x = wi - 1;
+    let max_y = hi - 1;
+
+    let mut rgb = vec![0u16; w * h * 3];
+    let mut ir_out = shot.ir.as_ref().map(|_| vec![0u16; w * h]);
+    let src_rgb = &shot.rgb;
+    let src_ir = shot.ir.as_deref();
+
+    for sy in 0..h {
+        let row_in = sy >= safe_y0 && sy < safe_y1;
+        let row_base = sy * w;
+        for sx in 0..w {
+            let p = row_base + sx;
+            let o = p * 3;
+            let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+            let mut ir_acc = 0.0f32;
+            let is_odd = (sx & 1) == 1;
+            if row_in && sx >= safe_x0 && sx < safe_x1 {
+                let idxs = if is_odd { &idx_odd } else { &idx_even };
+                let pi = p as isize;
+                for k in 0..16 {
+                    let wt = w16[k];
+                    let sp = (pi + idxs[k]) as usize;
+                    let si = sp * 3;
+                    r += src_rgb[si] as f32 * wt;
+                    g += src_rgb[si + 1] as f32 * wt;
+                    b += src_rgb[si + 2] as f32 * wt;
+                    if let Some(ir_s) = src_ir {
+                        ir_acc += ir_s[sp] as f32 * wt;
+                    }
+                }
+            } else {
+                let dsys = if is_odd { &dsy_odd } else { &dsy_even };
+                let sxi = sx as isize;
+                let syi = sy as isize;
+                for k in 0..16 {
+                    let wt = w16[k];
+                    let nx = (sxi + dsx16[k]).clamp(0, max_x) as usize;
+                    let ny = (syi + dsys[k]).clamp(0, max_y) as usize;
+                    let sp = ny * w + nx;
+                    let si = sp * 3;
+                    r += src_rgb[si] as f32 * wt;
+                    g += src_rgb[si + 1] as f32 * wt;
+                    b += src_rgb[si + 2] as f32 * wt;
+                    if let Some(ir_s) = src_ir {
+                        ir_acc += ir_s[sp] as f32 * wt;
+                    }
+                }
+            }
+            rgb[o] = r.round().clamp(0.0, 1023.0) as u16;
+            rgb[o + 1] = g.round().clamp(0.0, 1023.0) as u16;
+            rgb[o + 2] = b.round().clamp(0.0, 1023.0) as u16;
+            if let Some(ir_o) = ir_out.as_mut() {
+                ir_o[p] = ir_acc.round().clamp(0.0, 1023.0) as u16;
+            }
+        }
+    }
+    Frame10 { w, h, rgb, ir: ir_out }
+}
+
+/// Measure and compensate residual inter-shot film/piezo drift across 4 Mode 2 shots before
+/// `chidori_4plane_to_2plane`. Selects the geometric medoid shot as reference so a single
+/// outlier shot never shifts the other three.
+fn align_mode2_shots(shots: [Frame10; 4]) -> ([Frame10; 4], ShotAlignStats) {
+    // Exact nominal offsets (du, dv) relative to s0 such that I_k(u, v) = I_0(u + nom_u, v + nom_v).
+    const NOM: [(f64, f64); 4] = [
+        (0.0, 0.0),   // s0: (0, 0)
+        (0.0, -0.5),  // s1: (-1, +1)
+        (0.5, -0.5),  // s2: (0, +2)
+        (0.5, 0.0),   // s3: (+1, +1)
+    ];
+    let mut errs = [(0.0f64, 0.0f64); 4];
+    for k in 1..4 {
+        if let Some(e) = estimate_uv_shift(&shots[0], &shots[k], NOM[k].0, NOM[k].1) {
+            errs[k] = e;
+        }
+    }
+    let to_xy = |e: (f64, f64)| -> (f64, f64) { (2.0 * (e.0 + e.1), 2.0 * (e.0 - e.1)) };
+    let xy: [(f64, f64); 4] = [to_xy(errs[0]), to_xy(errs[1]), to_xy(errs[2]), to_xy(errs[3])];
+
+    // Pick geometric medoid (lowest index breaks ties).
+    let mut ref_idx = 0usize;
+    let mut best_sum = f64::INFINITY;
+    for r in 0..4 {
+        let mut s = 0.0f64;
+        for j in 0..4 {
+            s += (xy[j].0 - xy[r].0).hypot(xy[j].1 - xy[r].1);
+        }
+        if s < best_sum - 1e-9 {
+            best_sum = s;
+            ref_idx = r;
+        }
+    }
+
+    let [s0, s1, s2, s3] = shots;
+    let mut slots = [s0, s1, s2, s3];
+    let mut stats = ShotAlignStats::default();
+    for k in 0..4 {
+        let rel_u = errs[k].0 - errs[ref_idx].0;
+        let rel_v = errs[k].1 - errs[ref_idx].1;
+        let (ex, ey) = to_xy((rel_u, rel_v));
+        let mag = ex.hypot(ey);
+        stats.shot_shifts_px[k] = (ex as f32, ey as f32);
+        if mag as f32 > stats.max_shift_px {
+            stats.max_shift_px = mag as f32;
+        }
+        if mag > 0.15 {
+            slots[k] = resample_shot_uv(&slots[k], -rel_u, -rel_v);
+            stats.aligned_shots += 1;
+        }
+    }
+    (slots, stats)
+}
+
+/// Measure and compensate residual inter-shot film/piezo drift across 2 Mode 1 shots before
+/// `chidori_2plane_to_1plane`. Reports `shot_shifts_px` and `max_shift_px` in Mode 1 output pixels.
+fn align_mode1_shots(s0: Frame10, mut s1: Frame10) -> (Frame10, Frame10, ShotAlignStats) {
+    // Nominal offset of s1 relative to s0 in (u, v): (-0.5, -0.5) => Mode 1 (-1, 0) px.
+    let mut stats = ShotAlignStats::default();
+    let Some((err_u, err_v)) = estimate_uv_shift(&s0, &s1, -0.5, -0.5) else {
+        return (s0, s1, stats);
+    };
+    let ex_m2 = 2.0 * (err_u + err_v);
+    let ey_m2 = 2.0 * (err_u - err_v);
+    let mag_m2 = ex_m2.hypot(ey_m2);
+    let ex_m1 = (ex_m2 * 0.5) as f32;
+    let ey_m1 = (ey_m2 * 0.5) as f32;
+    stats.shot_shifts_px[1] = (ex_m1, ey_m1);
+    stats.max_shift_px = ex_m1.hypot(ey_m1);
+    if mag_m2 > 0.15 {
+        s1 = resample_shot_uv(&s1, -err_u, -err_v);
+        stats.aligned_shots = 1;
+    }
+    (s0, s1, stats)
+}
+
 /// Unpack a real-hardware 4-plane 3x10-bit packed fine-scan Image block for any scan mode
-/// (`0` = 1-shot, `1` = 2-shot, `2` = 4-shot, `3` = 8-shot), run honeycomb reconstruction
+/// (`0` = 1-shot, `1` = 2-shot, `2` = 4-shot, `3` = 8-shot), run sub-pixel inter-shot
+/// alignment (`align_mode2_shots` / `align_mode1_shots`), honeycomb reconstruction
 /// (`chidori_1plane` / `chidori_2plane_to_1plane` / `chidori_4plane_to_2plane`), apply optional
 /// IR dust & scratch removal **before** `compose_2plane` (matching `ScanMain` + `SCcore.dll`),
-/// and return `(frame, ir_stats)`.
-pub fn unpack_finescan(
+/// and return `(frame, ir_stats, align_stats)`.
+pub fn unpack_finescan_with_stats(
     buf: &[u8],
     ccd_w: usize,
     ccd_h: usize,
     mode: u32,
     ir_strength: IrScratchStrength,
     le: bool,
-) -> Result<(Frame10, IrCleanStats)> {
+) -> Result<(Frame10, IrCleanStats, ShotAlignStats)> {
     let pi = PackInfo { xsize: ccd_w, ysize: ccd_h, dummy: 0, planes: 4 };
     let shot_bytes = pi.total_bytes();
     if shot_bytes == 0 || buf.len() < shot_bytes {
@@ -725,6 +1254,7 @@ pub fn unpack_finescan(
         let s1 = unpack(&buf[shot_bytes..2 * shot_bytes], &pi, le)?;
         let s2 = unpack(&buf[2 * shot_bytes..3 * shot_bytes], &pi, le)?;
         let s3 = unpack(&buf[3 * shot_bytes..4 * shot_bytes], &pi, le)?;
+        let ([s0, s1, s2, s3], align_stats) = align_mode2_shots([s0, s1, s2, s3]);
         let (mut pa, mut pb) = chidori_4plane_to_2plane(&[&s0, &s1, &s2, &s3]);
         // Exact ScanMain order (0x460757 + 0x4607fb): run IR scratch removal on Plane A & Plane B BEFORE doCompose!
         let st_a = remove_dust_ir(&mut pa, ir_strength);
@@ -736,19 +1266,36 @@ pub fn unpack_finescan(
             total_pixels: tot,
             fraction_pct: if tot > 0 { det as f64 / tot as f64 * 100.0 } else { 0.0 },
         };
-        Ok((compose_2plane(&pa, &pb), stats))
+        Ok((compose_2plane(&pa, &pb), stats, align_stats))
     } else if mode == 1 && avail_shots >= 2 {
         let s0 = unpack(&buf[0..shot_bytes], &pi, le)?;
         let s1 = unpack(&buf[shot_bytes..2 * shot_bytes], &pi, le)?;
+        let (s0, s1, align_stats) = align_mode1_shots(s0, s1);
         let mut f = chidori_2plane_to_1plane(&s0, &s1);
         let stats = remove_dust_ir(&mut f, ir_strength);
-        Ok((f, stats))
+        Ok((f, stats, align_stats))
     } else {
         let s0 = unpack(&buf[0..shot_bytes], &pi, le)?;
         let mut f = chidori_1plane(&s0);
         let stats = remove_dust_ir(&mut f, ir_strength);
-        Ok((f, stats))
+        Ok((f, stats, ShotAlignStats::default()))
     }
+}
+
+/// Unpack a real-hardware 4-plane 3x10-bit packed fine-scan Image block for any scan mode
+/// (`0` = 1-shot, `1` = 2-shot, `2` = 4-shot, `3` = 8-shot), run sub-pixel inter-shot alignment,
+/// honeycomb reconstruction (`chidori_1plane` / `chidori_2plane_to_1plane` / `chidori_4plane_to_2plane`),
+/// apply optional IR dust & scratch removal **before** `compose_2plane` (matching `ScanMain` + `SCcore.dll`),
+/// and return `(frame, ir_stats)`.
+pub fn unpack_finescan(
+    buf: &[u8],
+    ccd_w: usize,
+    ccd_h: usize,
+    mode: u32,
+    ir_strength: IrScratchStrength,
+    le: bool,
+) -> Result<(Frame10, IrCleanStats)> {
+    unpack_finescan_with_stats(buf, ccd_w, ccd_h, mode, ir_strength, le).map(|(f, ir, _)| (f, ir))
 }
 
 /// Unpack shot 0 of a real-hardware 4-plane 3x10-bit packed fine-scan Image block (`ceil(ccd_w/3) * ccd_h * 16`
@@ -975,5 +1522,218 @@ mod tests {
         assert_eq!((cropped.w, cropped.h), (218, 326));
         // Zero carrier-mask 1023 pixels remain anywhere inside the cropped active 35mm window
         assert!(cropped.rgb.iter().all(|&v| v < 1000));
+    }
+
+    fn synthetic_mode2_scene(px: f64, py: f64) -> u16 {
+        let e1 = 0.5 * (1.0 + ((py - 90.0) / 3.0).tanh());
+        let e2 = 0.5 * (1.0 + ((px - 60.0) / 3.0).tanh());
+        let d = ((px - 64.0).hypot(py - 96.0) - 26.0) / 2.8;
+        let disk = 0.5 * (1.0 - d.tanh());
+        let v = 180.0 + 300.0 * e1 + 160.0 * e2 + 180.0 * disk;
+        v.round().clamp(0.0, 1023.0) as u16
+    }
+
+    fn make_mode2_shot(w: usize, h: usize, shot_id: usize, dx: f64, dy: f64, f: impl Fn(f64, f64) -> u16) -> Frame10 {
+        let mut rgb = vec![0u16; w * h * 3];
+        let mut ir = vec![340u16; w * h];
+        for sy in 0..h {
+            for sx in 0..w {
+                let odd = (sx & 1) as f64;
+                let (px, py) = match shot_id {
+                    0 => (2.0 * sx as f64 + dx, 4.0 * sy as f64 + 1.0 - 2.0 * odd + dy),
+                    1 => (2.0 * sx as f64 - 1.0 + dx, 4.0 * sy as f64 + 2.0 - 2.0 * odd + dy),
+                    2 => (2.0 * sx as f64 + dx, 4.0 * sy as f64 + 3.0 - 2.0 * odd + dy),
+                    _ => (2.0 * sx as f64 + 1.0 + dx, 4.0 * sy as f64 + 2.0 - 2.0 * odd + dy),
+                };
+                let v = f(px, py);
+                let i = (sy * w + sx) * 3;
+                rgb[i] = v;
+                rgb[i + 1] = v;
+                rgb[i + 2] = v;
+                ir[sy * w + sx] = 340;
+            }
+        }
+        Frame10 { w, h, rgb, ir: Some(ir) }
+    }
+
+    fn pack_shots(shots: &[&Frame10], pi: &PackInfo) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(pi.total_bytes() * shots.len());
+        for s in shots {
+            buf.extend(pack(s, pi, true));
+        }
+        buf
+    }
+
+    fn max_vertical_edge_period4_zipper(f: &Frame10) -> i32 {
+        let mut max_err = 0i32;
+        for y in 16..(f.h - 16) {
+            for x in 16..(f.w - 16) {
+                let g = |xx: usize, yy: usize| -> i32 { f.rgb[(yy * f.w + xx) * 3 + 1] as i32 };
+                let gy = (g(x, y + 2) - g(x, y - 2)).abs();
+                let gx = (g(x + 2, y) - g(x - 2, y)).abs();
+                if gy > 100 && gx < 15 {
+                    let err = (2 * g(x, y) - (g(x - 2, y) + g(x + 2, y))).abs() / 2;
+                    if err > max_err {
+                        max_err = err;
+                    }
+                }
+            }
+        }
+        max_err
+    }
+
+    #[test]
+    fn mode2_shot_align_eliminates_f29_barber_pole_under_2px_film_drift() {
+        let (w, h) = (64, 48);
+        let pi = PackInfo { xsize: w, ysize: h, dummy: 0, planes: 4 };
+        let s0 = make_mode2_shot(w, h, 0, 0.0, 0.0, synthetic_mode2_scene);
+        let s1 = make_mode2_shot(w, h, 1, 0.0, 0.0, synthetic_mode2_scene);
+        let s2 = make_mode2_shot(w, h, 2, 0.0, -2.0, synthetic_mode2_scene);
+        let s3 = make_mode2_shot(w, h, 3, 0.0, -2.0, synthetic_mode2_scene);
+
+        let (pa_raw, pb_raw) = chidori_4plane_to_2plane(&[&s0, &s1, &s2, &s3]);
+        let unaligned = compose_2plane(&pa_raw, &pb_raw);
+        let raw_zipper = max_vertical_edge_period4_zipper(&unaligned);
+        assert!(raw_zipper > 80, "expected severe F29 zipper, got {raw_zipper}");
+
+        let buf = pack_shots(&[&s0, &s1, &s2, &s3], &pi);
+        let (fixed, ir_stats, align_stats) =
+            unpack_finescan_with_stats(&buf, w, h, 2, IrScratchStrength::Normal, true).unwrap();
+        let fixed_zipper = max_vertical_edge_period4_zipper(&fixed);
+
+        assert_eq!(align_stats.aligned_shots, 2, "stats={align_stats:?}");
+        assert!(
+            (1.85..=2.15).contains(&align_stats.max_shift_px),
+            "unexpected max_shift_px={}",
+            align_stats.max_shift_px
+        );
+        assert!(
+            fixed_zipper < 15 && fixed_zipper * 10 < raw_zipper,
+            "zipper not eliminated: raw={raw_zipper} fixed={fixed_zipper}"
+        );
+        assert_eq!(ir_stats.detected_pixels, 0, "false IR detections on clean frame: {ir_stats:?}");
+    }
+
+    #[test]
+    fn mode2_shot_align_is_noop_on_aligned_shots() {
+        let (w, h) = (64, 48);
+        let pi = PackInfo { xsize: w, ysize: h, dummy: 0, planes: 4 };
+        let s0 = make_mode2_shot(w, h, 0, 0.0, 0.0, synthetic_mode2_scene);
+        let s1 = make_mode2_shot(w, h, 1, 0.0, 0.0, synthetic_mode2_scene);
+        let s2 = make_mode2_shot(w, h, 2, 0.0, 0.0, synthetic_mode2_scene);
+        let s3 = make_mode2_shot(w, h, 3, 0.0, 0.0, synthetic_mode2_scene);
+
+        let (pa, pb) = chidori_4plane_to_2plane(&[&s0, &s1, &s2, &s3]);
+        let direct = compose_2plane(&pa, &pb);
+        let buf = pack_shots(&[&s0, &s1, &s2, &s3], &pi);
+        let (out, _ir, align_stats) =
+            unpack_finescan_with_stats(&buf, w, h, 2, IrScratchStrength::Off, true).unwrap();
+
+        assert_eq!(align_stats.aligned_shots, 0, "stats={align_stats:?}");
+        assert!(align_stats.max_shift_px < 0.05, "max_shift_px={}", align_stats.max_shift_px);
+        assert_eq!(out.rgb, direct.rgb, "aligned Mode 2 output must be bit-exact");
+    }
+
+    #[test]
+    fn mode2_shot_align_medoid_handles_single_outlier_and_2d_drift_with_ir() {
+        let (w, h) = (64, 48);
+        let pi = PackInfo { xsize: w, ysize: h, dummy: 0, planes: 4 };
+        let mut s0 = make_mode2_shot(w, h, 0, 1.2, -1.6, synthetic_mode2_scene);
+        let mut s1 = make_mode2_shot(w, h, 1, 0.0, 0.0, synthetic_mode2_scene);
+        let mut s2 = make_mode2_shot(w, h, 2, 0.0, 0.0, synthetic_mode2_scene);
+        let mut s3 = make_mode2_shot(w, h, 3, 0.0, 0.0, synthetic_mode2_scene);
+
+        // Inject a small dust speck at (32, 24) in all shots so IR cleaning still triggers cleanly
+        for s in [&mut s0, &mut s1, &mut s2, &mut s3] {
+            let p = 24 * w + 32;
+            s.ir.as_mut().unwrap()[p] = 520;
+            s.rgb[p * 3] = 850;
+            s.rgb[p * 3 + 1] = 850;
+            s.rgb[p * 3 + 2] = 850;
+        }
+
+        let buf = pack_shots(&[&s0, &s1, &s2, &s3], &pi);
+        let (_out, ir_stats, align_stats) =
+            unpack_finescan_with_stats(&buf, w, h, 2, IrScratchStrength::Normal, true).unwrap();
+
+        assert_eq!(align_stats.aligned_shots, 1, "expected only outlier s0 aligned: {align_stats:?}");
+        assert!(
+            (align_stats.max_shift_px - 2.0).abs() <= 0.15,
+            "expected ~2.0 px drift, got {}",
+            align_stats.max_shift_px
+        );
+        assert!(
+            ir_stats.detected_pixels >= 4 && ir_stats.fraction_pct < 1.0,
+            "unexpected IR stats: {ir_stats:?}"
+        );
+    }
+
+    #[test]
+    fn mode2_shot_align_handles_pure_1d_edge_without_singular_blowup() {
+        let (w, h) = (64, 48);
+        let pi = PackInfo { xsize: w, ysize: h, dummy: 0, planes: 4 };
+        let pure_1d = |_px: f64, py: f64| -> u16 {
+            let v = 180.0 + 500.0 * 0.5 * (1.0 + ((py - 96.0) / 3.0).tanh());
+            v.round().clamp(0.0, 1023.0) as u16
+        };
+        let s0 = make_mode2_shot(w, h, 0, 0.0, 0.0, pure_1d);
+        let s1 = make_mode2_shot(w, h, 1, 0.0, 0.0, pure_1d);
+        let s2 = make_mode2_shot(w, h, 2, 0.0, -1.8, pure_1d);
+        let s3 = make_mode2_shot(w, h, 3, 0.0, -1.8, pure_1d);
+
+        let buf = pack_shots(&[&s0, &s1, &s2, &s3], &pi);
+        let (_out, _ir, align_stats) =
+            unpack_finescan_with_stats(&buf, w, h, 2, IrScratchStrength::Off, true).unwrap();
+
+        assert_eq!(align_stats.aligned_shots, 2, "stats={align_stats:?}");
+        for k in [2usize, 3] {
+            let (dx, dy) = align_stats.shot_shifts_px[k];
+            assert!(dx.abs() < 0.08, "shot {k} unobserved dx drifted: {dx}");
+            assert!((dy - (-1.8)).abs() < 0.15, "shot {k} dy wrong: {dy}");
+        }
+    }
+
+    #[test]
+    fn mode1_shot_align_corrects_2shot_drift_and_preserves_clean() {
+        let (w, h) = (64, 48);
+        let pi = PackInfo { xsize: w, ysize: h, dummy: 0, planes: 4 };
+        let make_m1 = |dx_nom: f64, dx_drift: f64, dy_drift: f64| -> Frame10 {
+            let mut rgb = vec![0u16; w * h * 3];
+            let ir = vec![340u16; w * h];
+            for sy in 0..h {
+                for sx in 0..w {
+                    let px = sx as f64 + dx_nom + dx_drift;
+                    let py = 2.0 * sy as f64 + (1 - (sx as i32 & 1)) as f64 + dy_drift;
+                    let v = synthetic_mode2_scene(px * 2.0, py * 2.0);
+                    let i = (sy * w + sx) * 3;
+                    rgb[i] = v;
+                    rgb[i + 1] = v;
+                    rgb[i + 2] = v;
+                }
+            }
+            Frame10 { w, h, rgb, ir: Some(ir) }
+        };
+
+        let s0 = make_m1(0.0, 0.0, 0.0);
+        let s1_clean = make_m1(-1.0, 0.0, 0.0);
+        let direct = chidori_2plane_to_1plane(&s0, &s1_clean);
+        let buf_clean = pack_shots(&[&s0, &s1_clean], &pi);
+        let (out_clean, _ir, st_clean) =
+            unpack_finescan_with_stats(&buf_clean, w, h, 1, IrScratchStrength::Off, true).unwrap();
+        assert_eq!(st_clean.aligned_shots, 0, "clean stats={st_clean:?}");
+        assert!(st_clean.max_shift_px < 0.05);
+        assert_eq!(out_clean.rgb, direct.rgb);
+
+        let s1_drift = make_m1(-1.0, 0.0, -1.5);
+        let buf_drift = pack_shots(&[&s0, &s1_drift], &pi);
+        let (_out_drift, _ir, st_drift) =
+            unpack_finescan_with_stats(&buf_drift, w, h, 1, IrScratchStrength::Off, true).unwrap();
+        assert_eq!(st_drift.aligned_shots, 1, "drift stats={st_drift:?}");
+        assert!(st_drift.shot_shifts_px[1].0.abs() < 0.15, "dx={:?}", st_drift.shot_shifts_px[1]);
+        assert!(
+            (st_drift.shot_shifts_px[1].1 - (-1.5)).abs() < 0.15,
+            "dy={:?}",
+            st_drift.shot_shifts_px[1]
+        );
     }
 }

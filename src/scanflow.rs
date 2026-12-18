@@ -1117,34 +1117,43 @@ impl Block {
     /// Decode the block with optional IR dust & scratch removal (`SCcore!doScratch` equivalent run on
     /// aligned RGB+IR planes before Mode 2 `compose_2plane`).
     pub fn decode_frame_with_ir(&self, ir_strength: packed::IrScratchStrength) -> Option<(Frame10, packed::IrCleanStats)> {
+        self.decode_frame_full(ir_strength).map(|(f, ir, _)| (f, ir))
+    }
+
+    /// Decode the block with sub-pixel inter-shot alignment and optional IR dust & scratch removal,
+    /// returning `(frame, ir_stats, align_stats)`.
+    pub fn decode_frame_full(
+        &self,
+        ir_strength: packed::IrScratchStrength,
+    ) -> Option<(Frame10, packed::IrCleanStats, packed::ShotAlignStats)> {
         if let Some((w, h)) = self.finescan_ccd {
             let mode = self.finescan_mode.unwrap_or(0);
-            if let Ok(res) = packed::unpack_finescan(&self.bytes, w, h, mode, ir_strength, true) {
+            if let Ok(res) = packed::unpack_finescan_with_stats(&self.bytes, w, h, mode, ir_strength, true) {
                 return Some(res);
             }
         }
         if let Some(pi) = self.geom {
             if let Ok(mut f) = packed::unpack(&self.bytes, &pi, true) {
                 let st = packed::remove_dust_ir(&mut f, ir_strength);
-                return Some((f, st));
+                return Some((f, st, packed::ShotAlignStats::default()));
             }
         }
         if let Some((w, h)) = self.raw_rgb16 {
             if self.bytes.len() == w * h * 6 {
                 if let Ok(f) = packed::unpack_u16le_rgb(&self.bytes, w, h) {
-                    return Some((f, packed::IrCleanStats::default()));
+                    return Some((f, packed::IrCleanStats::default(), packed::ShotAlignStats::default()));
                 }
             }
         }
         if self.bytes.len() == crate::payload::prescan::DEFAULT_BYTES {
             return packed::unpack_u16le_rgb(&self.bytes, crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT)
                 .ok()
-                .map(|f| (f, packed::IrCleanStats::default()));
+                .map(|f| (f, packed::IrCleanStats::default(), packed::ShotAlignStats::default()));
         }
         if self.bytes.len() == crate::payload::prescan::HALF_BYTES {
             return packed::unpack_u16le_rgb(&self.bytes, crate::payload::prescan::HALF_WIDTH, crate::payload::prescan::HALF_HEIGHT)
                 .ok()
-                .map(|f| (f, packed::IrCleanStats::default()));
+                .map(|f| (f, packed::IrCleanStats::default(), packed::ShotAlignStats::default()));
         }
         None
     }
@@ -2315,17 +2324,41 @@ impl<T: Transport> Scanner<T> {
         lightexp: crate::expcorr::FineExposure,
         shift_001mm: i32,
     ) -> Result<Edb> {
+        self.finescan_with_options(cfg, frame, lightexp, shift_001mm, false)
+    }
+
+    /// Send `FINESCAN_EXECUTION 0x3110` with per-frame `FineKoryo` LED exposure, Digital ICE flag,
+    /// signed per-frame film-advance shift offset, and per-frame AF / post-clamp settle flag (`+0x3c`)
+    /// [CODE ScanMain 0x434c57 / 0x434cdc].
+    pub fn finescan_with_options(
+        &mut self,
+        cfg: &QuickScanConfig,
+        frame: u32,
+        lightexp: crate::expcorr::FineExposure,
+        shift_001mm: i32,
+        per_frame_af: bool,
+    ) -> Result<Edb> {
         let eff_res = cfg.effective_resolution();
         let p = if !cfg.payloads.contains_key(&ec::FINESCAN_EXECUTION) && cfg.s2_mode_init {
             let ice_flag = if cfg.film != FilmType::BwNeg && cfg.ir_scratch != packed::IrScratchStrength::Off { 1 } else { 0 };
-            let p = finescan::s2_with_mask_exp_shift_and_gate(cfg.mask, frame, eff_res as u32, lightexp.as_array(), ice_flag, shift_001mm, cfg.full_gate);
+            let p = finescan::s2_with_mask_exp_shift_gate_and_af(
+                cfg.mask,
+                frame,
+                eff_res as u32,
+                lightexp.as_array(),
+                ice_flag,
+                shift_001mm,
+                cfg.full_gate,
+                per_frame_af,
+            );
             let (x0, y0, def_w, def_h) = cfg.mask.finescan_ccd_rect_for(cfg.full_gate);
             let (cw, ch) = finescan::ccd_dims_from_payload(&p).unwrap_or((def_w as usize, def_h as usize));
             let (ow, oh) = finescan::output_dims(eff_res as u32, cw as u32, ch as u32);
             self.c.log.note(format!(
-                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} full_gate={} def={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} full_gate={} def={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, AF={}, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
                 cfg.mask.code(), cfg.full_gate, cfg.output_def.code(), eff_res as u32, finescan::shots_for_mode(eff_res as u32),
-                eff_res.bit() | 0x0f, shift_001mm as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, ice_flag,
+                eff_res.bit() | 0x0f, shift_001mm as f32 * 0.01, if per_frame_af { 1 } else { 0 },
+                lightexp.r, lightexp.g, lightexp.b, ice_flag,
                 cw, ch, x0, y0, ow, oh, finescan::DEFAULT_MAGNI
             ));
             p
@@ -2734,6 +2767,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             let (_, _, cw, ch) = cfg.mask.finescan_ccd_rect_for(cfg.full_gate);
             cfg.s2_mode_init.then_some((cw as usize, ch as usize))
         });
+    let mut last_scanned_frame: Option<u32> = None;
     for frame in (1..=n_frames).rev() {
         // wait until this frame is confirmed or passed (skipped), servicing any queued per-frame
         // `REPRESCAN_EXECUTION 0x310f` positioning requests immediately between scans!
@@ -2818,12 +2852,28 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             "Fine scan frame {frame} ({} / {}), reverse order (shift {:+.2}mm, Lightexp R={} G={} B={}, IR {})",
             cfg.output_def.label(), eff_res.label(), frame_shift as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
         )));
+        let per_frame_af = cfg.af_before_finescan && match last_scanned_frame {
+            None => true,
+            Some(prev) => prev.saturating_sub(frame) > 1,
+        };
         let res = (|| -> Result<(Vec<PathBuf>, Option<export::FinePreview>)> {
-            let r = s.finescan_with_exp_and_shift(cfg, frame, lightexp, frame_shift)?;
+            let r = s.finescan_with_options(cfg, frame, lightexp, frame_shift, per_frame_af)?;
+            last_scanned_frame = Some(frame);
             let blk = s.fetch_finescan(&r, cfg, ccd_dims, 300_000)?;
             let stem = output_stem(&goal_dir, &cfg.roll, &date, frame, cfg.format.ext());
-            match blk.decode_frame_with_ir(eff_ir) {
-                Some((mut f, ir_stats)) => {
+            match blk.decode_frame_full(eff_ir) {
+                Some((mut f, ir_stats, align_stats)) => {
+                    if align_stats.aligned_shots > 0 {
+                        s.c.log.note(format!(
+                            "Frame {frame} sub-pixel shot alignment: corrected {} shot(s), max shift {:.2}px (s0=({:+.2},{:+.2}) s1=({:+.2},{:+.2}) s2=({:+.2},{:+.2}) s3=({:+.2},{:+.2}))",
+                            align_stats.aligned_shots,
+                            align_stats.max_shift_px,
+                            align_stats.shot_shifts_px[0].0, align_stats.shot_shifts_px[0].1,
+                            align_stats.shot_shifts_px[1].0, align_stats.shot_shifts_px[1].1,
+                            align_stats.shot_shifts_px[2].0, align_stats.shot_shifts_px[2].1,
+                            align_stats.shot_shifts_px[3].0, align_stats.shot_shifts_px[3].1,
+                        ));
+                    }
                     if eff_ir != packed::IrScratchStrength::Off {
                         s.c.log.note(format!(
                             "Frame {frame} IR dust/scratch ({}): cleaned {} / {} px ({:.3}%)",
