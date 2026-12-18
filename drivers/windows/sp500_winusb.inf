@@ -12,7 +12,7 @@ Class       = USBDevice
 ClassGUID   = {88BAE032-5A81-49f0-BC3D-A4FF138216D6}
 Provider    = %ManufacturerName%
 CatalogFile = sp500_winusb.cat
-DriverVer   = 01/01/2025,1.2.0.0
+DriverVer   = 01/01/2025,1.3.0.0
 PnpLockdown = 1
 
 [Manufacturer]

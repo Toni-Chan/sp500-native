@@ -2,6 +2,22 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.3.0] — 2026-12-18
+
+Fixes the root causes of aliasing on scanned SP500 images by matching `SCcore.dll`'s exact honeycomb/piezo reconstruction and adding Frontier-style oversampled anti-aliased output definitions.
+
+### Fixes & Improvements
+- **Fixed Mode 1 & Mode 2 Piezo Shot Order (`sp500-core`):**
+  - Corrected `chidori_2plane_to_1plane` (Mode 1, 2-shot) to order shots `[s1, s0]` matching `SCcore.dll` (`0x100013f2` / `0x10002090` / `0x10002284`), eliminating the ±1.5 px zig-zag sawtooth scramble on every edge in Mode 1 scans.
+  - Corrected `chidori_4plane_to_2plane` (Mode 2, 4-shot) to assign Plane A = `{s1, s3}` and Plane B = `{s0, s2}` matching `SCcore.dll` (`0x10001778` / `0x1000240c` / `0x10002728`), fixing 2D pixel scrambling in Mode 2 scans.
+- **Exact Diagonal Cubic Honeycomb Reconstruction (`sp500-core`):**
+  - Updated `chidori_1plane` (Mode 0) and `compose_2plane` (Mode 2 interior) to use the clean-room 4-tap cubic filter `(-1, +9, +9, -1) / 16` along the ±45° Super CCD honeycomb diagonals (2-tap averaging only on the 1-pixel outer border), matching `SCcore.dll` (`0x100030f0`, `0x10003f40`).
+- **Frontier-Style Oversampled Output Definitions & Lanczos-3 AA Resizer:**
+  - Added `OutputDefinition` presets (`4-Base`, `8-Base`, `16-Base`, `Native 1:1`) that automatically pair oversampled SP500 scan modes with a clean-room separable scaled-support Lanczos-3 windowed-sinc anti-aliasing resizer (modeled on Frontier S2's `CreateFilmResize` / `Lpf9tapf.dat`), applied before Hyper-Tone, Hyper-Sharpness, and rotation for both `135F` and `135H` masks.
+  - Added `--def native|4base|8base|16base` to `sp500-probe` (CLI default `native`) and persistent Desktop Output Definition controls (default `16-Base`) across all 4 locales (`en`, `zh-CN`, `ja`, `es`). Removed unsupported `Mode 3` (`KM3 = 0`) from the Desktop UI selector.
+- **Contiguous 9-Tap Hyper-Sharpness Kernel on High-Res Scans:**
+  - Replaced the sparse `stride = 2` kernel on images ≥ 3000 px with a contiguous 9-tap binomial filter (`[1, 8, 28, 56, 70, 56, 28, 8, 1] / 256`), eliminating the Nyquist spectral-hole artifact on Mode 2 and 16-Base scans.
+
 ## [1.2.0] — 2026-12-18
 
 Refines the Frontier SP500 darkroom workflow, per-frame framing safety, Hold grading behavior, first-frame alignment reliability, and lab production features.
