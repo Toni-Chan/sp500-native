@@ -1721,6 +1721,7 @@ impl AppState {
         {
             let mut al = frame_align.0.lock().unwrap();
             al.active = false;
+            al.shift_in_flight = false;
             al.queue.clear();
             al.latest_frame = None;
         }
@@ -2087,7 +2088,8 @@ impl AppState {
                             }
                         }
                         if rtscan_ready {
-                            let _ = app.emit("sp500:rtscan-frame", true);
+                            let shift_busy = scanflow::align_is_shift_busy(&frame_align);
+                            let _ = app.emit("sp500:rtscan-frame", serde_json::json!({ "shift_busy": shift_busy }));
                             return;
                         }
                         state_ref.emit_snapshot(&app);

@@ -660,6 +660,7 @@ pub enum FrameAlignAction {
 #[derive(Debug, Default)]
 pub struct FrameAlignChannel {
     pub active: bool,
+    pub shift_in_flight: bool,
     pub queue: std::collections::VecDeque<FrameAlignAction>,
     pub latest_frame: Option<RtScanFrame>,
 }
@@ -674,6 +675,37 @@ pub fn align_send_key(al: &FrameAlignShared, key: FilmAdjustKey) {
     let (m, cv) = &**al;
     m.lock().unwrap().queue.push_back(FrameAlignAction::Shift(key));
     cv.notify_all();
+}
+
+/// Paced single-step key dispatch for interactive fine tuning: refuses a new motion step while
+/// the previous step is still executing / awaiting an updated RTSCAN preview (prevents queue
+/// buildup and overshooting). `Stop` and `Release` always take priority immediately.
+pub fn align_try_send_key(al: &FrameAlignShared, key: FilmAdjustKey) -> bool {
+    let (m, cv) = &**al;
+    let mut g = m.lock().unwrap();
+    if key.is_motion() {
+        let has_queued_motion = g
+            .queue
+            .iter()
+            .any(|a| matches!(a, FrameAlignAction::Shift(k) if k.is_motion()));
+        if g.shift_in_flight || has_queued_motion {
+            return false;
+        }
+        g.shift_in_flight = true;
+        g.queue.push_back(FrameAlignAction::Shift(key));
+        cv.notify_all();
+        true
+    } else {
+        // Stop / Release always interrupts immediately and drops any pending queued motion steps
+        g.queue.retain(|a| !matches!(a, FrameAlignAction::Shift(k) if k.is_motion()));
+        g.queue.push_back(FrameAlignAction::Shift(key));
+        cv.notify_all();
+        true
+    }
+}
+
+pub fn align_is_shift_busy(al: &FrameAlignShared) -> bool {
+    al.0.lock().unwrap().shift_in_flight
 }
 
 pub fn align_mask_press(al: &FrameAlignShared, press: bool) {
@@ -1611,7 +1643,7 @@ impl<T: Transport> Scanner<T> {
                             g.queue.pop_front()
                         };
                         let mut shifted = false;
-                        let mut was_motion = false;
+                        let mut motion_key: Option<FilmAdjustKey> = None;
                         let prev_luma = if matches!(next_act, Some(FrameAlignAction::Shift(k)) if k.is_motion()) {
                             al.0.lock().unwrap().latest_frame.as_ref().map(|f| f.luma.clone())
                         } else {
@@ -1622,9 +1654,14 @@ impl<T: Transport> Scanner<T> {
                                 if let Err(e) = self.film_adjust(key) {
                                     self.c.log.note(format!("CY_FILM_ADJUST 0xb440 error: {e}"));
                                     emit(Event::Warn(format!("Film adjust ({}) failed: {e}", key.label())));
+                                    al.0.lock().unwrap().shift_in_flight = false;
                                 } else {
                                     shifted = true;
-                                    was_motion = key.is_motion();
+                                    if key.is_motion() {
+                                        motion_key = Some(key);
+                                    } else {
+                                        al.0.lock().unwrap().shift_in_flight = false;
+                                    }
                                 }
                             }
                             Some(FrameAlignAction::MaskPress(press)) => {
@@ -1636,10 +1673,12 @@ impl<T: Transport> Scanner<T> {
                                 }
                             }
                             Some(FrameAlignAction::Confirm) => {
+                                al.0.lock().unwrap().shift_in_flight = false;
                                 confirmed = true;
                                 break;
                             }
                             Some(FrameAlignAction::Cancel) => {
+                                al.0.lock().unwrap().shift_in_flight = false;
                                 let _ = self.film_adjust(FilmAdjustKey::Stop);
                                 break;
                             }
@@ -1659,33 +1698,84 @@ impl<T: Transport> Scanner<T> {
                                 self.c.inbox.push_back(e);
                             }
                         }
-                        if shifted || last_poll.elapsed() >= std::time::Duration::from_millis(180) {
-                            if was_motion {
-                                std::thread::sleep(std::time::Duration::from_millis(90));
-                            }
-                            if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
-                                if let Some(frame) = RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask) {
-                                    if was_motion && carrier_auto_locked && !st10_warned {
+                        if let Some(mk) = motion_key {
+                            // Wait for the carrier motor to respond and pull an updated post-motion RTSCAN strip
+                            // before unlocking the next fine-tune step (prevents overshooting).
+                            let is_frame_step = matches!(
+                                mk,
+                                FilmAdjustKey::FrameBack | FilmAdjustKey::FrameFwd | FilmAdjustKey::FrameBackHold | FilmAdjustKey::FrameFwdHold
+                            );
+                            let max_wait = std::time::Duration::from_millis(if is_frame_step { 450 } else { 260 });
+                            let t0 = std::time::Instant::now();
+                            let mut latest_after: Option<RtScanFrame> = None;
+                            let mut saw_change = false;
+                            loop {
+                                std::thread::sleep(std::time::Duration::from_millis(45));
+                                while let Ok(e) = self.c.recv_timeout(5) {
+                                    if e.ec == ec::IND_STATE {
+                                        self.note_calibration(&e, emit);
+                                    } else if e.ec == ec::NN_SEND_ERROR {
+                                        self.c.log.note(format!("align: NN_SEND_ERROR 0x8020 payload={:02x?}", e.payload));
+                                        emit(Event::Warn("Scanner router rejected film adjust packet (NN_SEND_ERROR 0x8020).".into()));
+                                    } else {
+                                        self.c.inbox.push_back(e);
+                                    }
+                                }
+                                if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
+                                    if let Some(frame) = RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask) {
                                         if let Some(prev) = prev_luma.as_ref() {
                                             if prev.len() == frame.luma.len() && !prev.is_empty() {
                                                 let diff_sum: u64 = prev.iter().zip(frame.luma.iter())
                                                     .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs() as u64)
                                                     .sum();
                                                 let mean_diff = diff_sum as f64 / prev.len() as f64;
-                                                if mean_diff < 0.35 {
-                                                    motion_no_change_count += 1;
-                                                    if motion_no_change_count >= 2 {
-                                                        st10_warned = true;
-                                                        emit(Event::Warn(
-                                                            "Carrier auto-locked Frame 1 (CYA25 sm3 st 10, 0x711b w2=1): SP500 firmware ignores 0xb440 jog keys when Frame 1 is already auto-detected. Press Enter to start prescan (jog keys activate automatically whenever auto-detect misses).".into()
-                                                        ));
-                                                    }
-                                                } else {
-                                                    motion_no_change_count = 0;
+                                                if mean_diff >= 0.45 {
+                                                    saw_change = true;
                                                 }
                                             }
                                         }
+                                        latest_after = Some(frame);
+                                        if saw_change {
+                                            // One brief settle tick + crisp post-motion strip so preview isn't mid-travel
+                                            std::thread::sleep(std::time::Duration::from_millis(65));
+                                            if let Ok(Some(bytes2)) = self.get_rtscan_and_pull() {
+                                                if let Some(f2) = RtScanFrame::from_dtm_bytes_for_mask(&bytes2, cfg.mask) {
+                                                    latest_after = Some(f2);
+                                                }
+                                            }
+                                            break;
+                                        }
                                     }
+                                }
+                                if t0.elapsed() >= max_wait {
+                                    break;
+                                }
+                            }
+                            if !saw_change && carrier_auto_locked && !st10_warned {
+                                motion_no_change_count += 1;
+                                if motion_no_change_count >= 2 {
+                                    st10_warned = true;
+                                    emit(Event::Warn(
+                                        "Carrier auto-locked Frame 1 (CYA25 sm3 st 10, 0x711b w2=1): SP500 firmware ignores 0xb440 jog keys when Frame 1 is already auto-detected. Press Enter to start prescan (jog keys activate automatically whenever auto-detect misses).".into()
+                                    ));
+                                }
+                            } else if saw_change {
+                                motion_no_change_count = 0;
+                            }
+                            {
+                                let mut g = al.0.lock().unwrap();
+                                if let Some(ref f) = latest_after {
+                                    g.latest_frame = Some(f.clone());
+                                }
+                                g.shift_in_flight = false;
+                            }
+                            if let Some(frame) = latest_after {
+                                emit(Event::RtScan { frame });
+                            }
+                            last_poll = std::time::Instant::now();
+                        } else if shifted || last_poll.elapsed() >= std::time::Duration::from_millis(180) {
+                            if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
+                                if let Some(frame) = RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask) {
                                     al.0.lock().unwrap().latest_frame = Some(frame.clone());
                                     emit(Event::RtScan { frame });
                                 }
@@ -1693,7 +1783,11 @@ impl<T: Transport> Scanner<T> {
                             last_poll = std::time::Instant::now();
                         }
                     }
-                    al.0.lock().unwrap().active = false;
+                    {
+                        let mut g = al.0.lock().unwrap();
+                        g.active = false;
+                        g.shift_in_flight = false;
+                    }
                     if !confirmed {
                         return Err(Error::Refused("First-frame alignment cancelled by operator".into()));
                     }
