@@ -600,7 +600,10 @@ fn raw_tiff_scales_10bit_to_full_16bit_and_negative_curve_has_rich_blacks() {
     }
     let f = packed::Frame10 { w: 8, h: 8, rgb, ir: None };
     let pi = packed::PackInfo { xsize: 8, ysize: 8, dummy: 0, planes: 3 };
-    let out = render::Renderer::render(&render::SimplePositive::for_negative(), &f);
+    let mut fp = render::FrontierParams::default();
+    assert_eq!(fp.orientation, render::Orientation::Rot90Cw, "default orientation must be 90° CW horizontal");
+    fp.orientation = render::Orientation::Rot0;
+    let out = render::Renderer::render(&render::SimplePositive::for_negative().with_frontier(fp), &f);
     // Low density (~10% of span) must stay rich/dark (not washed out to >30% like naive t^(1/2.2) on log data)
     let low = out[6 * 3] as f32 / 65535.0;
     let mid = out[32 * 3] as f32 / 65535.0;

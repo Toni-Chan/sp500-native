@@ -200,13 +200,16 @@ const ui = {
   alignEyebrow: $("align-eyebrow"),
   alignStatusPill: $("align-status-pill"),
   alignPromptText: $("align-prompt-text"),
+  rtscanViewport: document.querySelector(".rtscan-viewport"),
   rtscanCanvas: $("rtscan-canvas"),
   btnShiftFrameBack: $("btn-shift-frame-back"),
   btnShiftMicroBack: $("btn-shift-micro-back"),
   btnShiftStop: $("btn-shift-stop"),
   btnShiftMicroFwd: $("btn-shift-micro-fwd"),
   btnShiftFrameFwd: $("btn-shift-frame-fwd"),
+  btnAlignPauseAuto: $("btn-align-pause-auto"),
   btnAlignConfirm: $("btn-align-confirm"),
+  btnAlignConfirmLabel: $("btn-align-confirm-label"),
   btnAlignCancel: $("btn-align-cancel"),
 
   loupeView: $("loupe-view"),
@@ -309,6 +312,10 @@ const appState = {
   autoStartPaused: false,
   autoStartTimer: null,
   prevFilmDetected: false,
+  alignAutoSec: null,
+  alignAutoPaused: false,
+  alignAutoTimer: null,
+  prevAlignStage: false,
   drawerOpen: false,
   drawerTab: "log",
   logFilter: "all",
@@ -351,7 +358,7 @@ function defaultFrontier() {
     green_shift: true,
     channel: "fuji",
     monotone: "off",
-    rotate: 0,
+    rotate: 90,
   };
 }
 
@@ -488,6 +495,66 @@ function resetAutoStartCountdownIfActive() {
   if (appState.autoStartTimer !== null && !appState.autoStartPaused) {
     appState.autoStartSec = 10;
     if (appState.snap) updateAutoStartUi(appState.snap);
+  }
+}
+
+const ALIGN_AUTO_START_SECONDS = 5;
+
+function stopAlignAutoConfirm() {
+  if (appState.alignAutoTimer !== null) {
+    clearInterval(appState.alignAutoTimer);
+    appState.alignAutoTimer = null;
+  }
+  appState.alignAutoSec = null;
+  appState.alignAutoPaused = false;
+}
+
+function pauseAlignAutoConfirm() {
+  if (appState.alignAutoTimer !== null || appState.alignAutoSec !== null) {
+    appState.alignAutoPaused = true;
+    if (appState.snap) updateAlignAutoUi(appState.snap);
+  }
+}
+
+function startAlignAutoConfirm(seconds = ALIGN_AUTO_START_SECONDS) {
+  stopAlignAutoConfirm();
+  appState.alignAutoSec = seconds;
+  appState.alignAutoPaused = false;
+  appState.alignAutoTimer = window.setInterval(() => {
+    const snap = appState.snap;
+    if (!snap || snap.roll_stage !== "aligning_frame" || snap.align_auto_failed) {
+      stopAlignAutoConfirm();
+      if (snap) updateAlignAutoUi(snap);
+      return;
+    }
+    if (appState.alignAutoPaused) return;
+    if (appState.alignAutoSec === null) return;
+    appState.alignAutoSec -= 1;
+    if (appState.alignAutoSec <= 0) {
+      stopAlignAutoConfirm();
+      updateAlignAutoUi(snap);
+      api.confirmFirstFrame();
+    } else {
+      updateAlignAutoUi(snap);
+    }
+  }, 1000);
+}
+
+function updateAlignAutoUi(snap) {
+  const isAlign = Boolean(snap && snap.roll_stage === "aligning_frame");
+  const canAuto = isAlign && !snap.align_auto_failed;
+  const countdownActive = canAuto && appState.alignAutoSec !== null && !appState.alignAutoPaused;
+  if (ui.btnAlignConfirmLabel) {
+    ui.btnAlignConfirmLabel.textContent = countdownActive
+      ? t("align.confirm_countdown", { sec: appState.alignAutoSec })
+      : t("align.confirm");
+  }
+  if (ui.btnAlignPauseAuto) {
+    const showPause = canAuto && appState.alignAutoSec !== null;
+    ui.btnAlignPauseAuto.classList.toggle("hidden", !showPause);
+    ui.btnAlignPauseAuto.textContent = appState.alignAutoPaused
+      ? t("align.resume_auto")
+      : t("align.pause_auto");
   }
 }
 
@@ -1765,11 +1832,23 @@ function updateRollSetupStage(snap) {
   if (snap.roll_stage === "aligning_frame" && ui.alignPromptText) {
     ui.alignPromptText.textContent =
       snap.align_prompt ||
-      "Center Frame 1 inside the gate guides using SP500 keys Z / X / C / V (or arrows), then press Enter to confirm.";
+      "Inspect Frame 1 in the live horizontal gate. Adjust with SP500 keys Z / X / C / V (or arrow keys), or press Enter to start prescan.";
     if (ui.alignStatusPill) {
-      ui.alignStatusPill.textContent = snap.align_auto_failed ? "Auto-Find Missed" : "Manual Align";
-      ui.alignStatusPill.className = snap.align_auto_failed ? "pill pill-warn" : "pill pill-info";
+      if (snap.align_auto_failed) {
+        ui.alignStatusPill.textContent = "Auto-Find Missed";
+        ui.alignStatusPill.className = "pill pill-warn";
+      } else if (appState.alignAutoSec !== null && !appState.alignAutoPaused) {
+        ui.alignStatusPill.textContent = `Auto-Start ${appState.alignAutoSec}s`;
+        ui.alignStatusPill.className = "pill pill-info";
+      } else if (appState.alignAutoPaused) {
+        ui.alignStatusPill.textContent = t("align.auto_paused");
+        ui.alignStatusPill.className = "pill pill-muted";
+      } else {
+        ui.alignStatusPill.textContent = "Manual Align";
+        ui.alignStatusPill.className = "pill pill-info";
+      }
     }
+    updateAlignAutoUi(snap);
   }
 }
 
@@ -1779,19 +1858,27 @@ async function refreshRtScanCanvas() {
   rtscanRenderBusy = true;
   try {
     const res = await api.getRtScanFrame();
-    // Raw RTSCAN strip is 121 (gate width) x 181 (film travel length); rotate 90° CCW to display horizontally (181x121)
+    // Raw RTSCAN strip is 121 (gate height) x 181 (135F) or 97 (135H) film length;
+    // rotate 90° CW to display upright & horizontal, matching default 90° CW color orientation.
     const tmp = document.createElement("canvas");
     tmp.width = res.width;
     tmp.height = res.height;
     tmp.getContext("2d").putImageData(res.imageData, 0, 0);
 
+    const scale = 2;
     const canvas = ui.rtscanCanvas;
-    canvas.width = res.height;
-    canvas.height = res.width;
+    canvas.width = res.height * scale;
+    canvas.height = res.width * scale;
+    if (ui.rtscanViewport) {
+      ui.rtscanViewport.style.aspectRatio = `${res.height} / ${res.width}`;
+    }
     const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     ctx.save();
-    ctx.translate(0, canvas.height);
-    ctx.rotate(-Math.PI / 2);
+    ctx.translate(canvas.width, 0);
+    ctx.rotate(Math.PI / 2);
+    ctx.scale(scale, scale);
     ctx.drawImage(tmp, 0, 0);
     ctx.restore();
   } catch (_) {
@@ -2292,9 +2379,19 @@ function applySnapshot(snap) {
   if (snap.frames.length === 0) {
     appState.stickyLook = null;
   }
-  if (snap.roll_stage === "aligning_frame") {
+  const isAlignNow = snap.roll_stage === "aligning_frame";
+  if (isAlignNow) {
+    if (!appState.prevAlignStage && !snap.align_auto_failed) {
+      startAlignAutoConfirm(ALIGN_AUTO_START_SECONDS);
+    } else if (snap.align_auto_failed) {
+      stopAlignAutoConfirm();
+    }
+    updateAlignAutoUi(snap);
     refreshRtScanCanvas();
+  } else {
+    stopAlignAutoConfirm();
   }
+  appState.prevAlignStage = isAlignNow;
 
   // Track film insert/removal on Stage 2 for 10-second auto-start countdown
   const onSetupIdle =
@@ -2838,13 +2935,85 @@ function bindEvents() {
     ui.btnMockInsertFilm.addEventListener("click", () => api.simulateMockFilmInsert());
   }
   ui.btnInsertCancel.addEventListener("click", () => api.cancelRoll());
-  if (ui.btnShiftFrameBack) ui.btnShiftFrameBack.addEventListener("click", () => api.shiftFilm("frame_back"));
-  if (ui.btnShiftMicroBack) ui.btnShiftMicroBack.addEventListener("click", () => api.shiftFilm("micro_back"));
-  if (ui.btnShiftStop) ui.btnShiftStop.addEventListener("click", () => api.shiftFilm("stop"));
-  if (ui.btnShiftMicroFwd) ui.btnShiftMicroFwd.addEventListener("click", () => api.shiftFilm("micro_fwd"));
-  if (ui.btnShiftFrameFwd) ui.btnShiftFrameFwd.addEventListener("click", () => api.shiftFilm("frame_fwd"));
-  if (ui.btnAlignConfirm) ui.btnAlignConfirm.addEventListener("click", () => api.confirmFirstFrame());
-  if (ui.btnAlignCancel) ui.btnAlignCancel.addEventListener("click", () => api.cancelFirstFrame());
+  const bindAlignJogButton = (btn, key) => {
+    if (!btn) return;
+    let holdTimer = null;
+    let holding = false;
+    let pointerDownActive = false;
+    let suppressNextClick = false;
+    const endPress = (sendStepIfShort) => {
+      if (holdTimer !== null) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+      if (!pointerDownActive) return;
+      pointerDownActive = false;
+      if (holding) {
+        holding = false;
+        api.shiftFilm("release");
+      } else if (sendStepIfShort) {
+        api.shiftFilm(key);
+      }
+    };
+    btn.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      pauseAlignAutoConfirm();
+      pointerDownActive = true;
+      holding = false;
+      suppressNextClick = true;
+      holdTimer = window.setTimeout(() => {
+        holdTimer = null;
+        if (!pointerDownActive) return;
+        holding = true;
+        api.shiftFilm(`${key}_hold`);
+      }, 220);
+    });
+    btn.addEventListener("pointerup", () => endPress(true));
+    btn.addEventListener("pointercancel", () => endPress(false));
+    btn.addEventListener("pointerleave", () => {
+      if (holding) endPress(false);
+    });
+    btn.addEventListener("click", () => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
+      pauseAlignAutoConfirm();
+      api.shiftFilm(key);
+    });
+  };
+  bindAlignJogButton(ui.btnShiftFrameBack, "frame_back");
+  bindAlignJogButton(ui.btnShiftMicroBack, "micro_back");
+  bindAlignJogButton(ui.btnShiftMicroFwd, "micro_fwd");
+  bindAlignJogButton(ui.btnShiftFrameFwd, "frame_fwd");
+  if (ui.btnShiftStop) {
+    ui.btnShiftStop.addEventListener("click", () => {
+      pauseAlignAutoConfirm();
+      api.shiftFilm("stop");
+    });
+  }
+  if (ui.btnAlignPauseAuto) {
+    ui.btnAlignPauseAuto.addEventListener("click", () => {
+      if (appState.alignAutoSec === null) return;
+      appState.alignAutoPaused = !appState.alignAutoPaused;
+      if (appState.snap) {
+        updateAlignAutoUi(appState.snap);
+        updateStage2Cards(appState.snap);
+      }
+    });
+  }
+  if (ui.btnAlignConfirm) {
+    ui.btnAlignConfirm.addEventListener("click", () => {
+      stopAlignAutoConfirm();
+      api.confirmFirstFrame();
+    });
+  }
+  if (ui.btnAlignCancel) {
+    ui.btnAlignCancel.addEventListener("click", () => {
+      stopAlignAutoConfirm();
+      api.cancelFirstFrame();
+    });
+  }
 
   // Roll Actions
   ui.btnStartRoll.addEventListener("click", () => {
@@ -3244,36 +3413,43 @@ function bindKeyboardShortcuts() {
       const kAlign = e.key.toLowerCase();
       if (kAlign === "z" || e.key === "PageUp" || (e.key === "ArrowLeft" && e.shiftKey)) {
         e.preventDefault();
+        pauseAlignAutoConfirm();
         api.shiftFilm("frame_back");
         return;
       }
       if (kAlign === "x" || e.key === "ArrowLeft") {
         e.preventDefault();
+        pauseAlignAutoConfirm();
         api.shiftFilm("micro_back");
         return;
       }
       if (kAlign === "c" || e.key === "ArrowRight") {
         e.preventDefault();
+        pauseAlignAutoConfirm();
         api.shiftFilm("micro_fwd");
         return;
       }
       if (kAlign === "v" || e.key === "PageDown" || (e.key === "ArrowRight" && e.shiftKey)) {
         e.preventDefault();
+        pauseAlignAutoConfirm();
         api.shiftFilm("frame_fwd");
         return;
       }
       if (e.code === "Space" || kAlign === "s") {
         e.preventDefault();
+        pauseAlignAutoConfirm();
         api.shiftFilm("stop");
         return;
       }
       if (e.key === "Enter" || e.code === "NumpadEnter") {
         e.preventDefault();
+        stopAlignAutoConfirm();
         api.confirmFirstFrame();
         return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        stopAlignAutoConfirm();
         api.cancelFirstFrame();
         return;
       }

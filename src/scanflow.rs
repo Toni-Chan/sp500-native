@@ -522,20 +522,28 @@ pub fn load_payload_file(text: &str) -> std::result::Result<HashMap<u16, Vec<u8>
 }
 
 /// Exact SP500 135AFC carrier manual film-positioning actions (`0xb440 CY_FILM_ADJUST`)
-/// [CODE LukeCtrl.dll 0x10001680..0x100018cb + ScanMain.exe 0x43d880 + CYA25.cbf 0xe2ce..0xe3ae].
+/// [CODE LukeCtrl.dll 0x10001680..0x100018cb + ScanMain.exe 0x43d880 + CYA25.cbf 0xe2ce..0xe3ae & 0x2b468..0x2b4de].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilmAdjustKey {
-    /// Key 0 (`[0x02, 0, 0, 0]` -> motor `0x44`): minute forward micro-shift (single inching step).
-    MicroFwd,
-    /// Key 1 (`[0, 0x02, 0, 0]` -> motor `0x41`): minute reverse micro-shift (single inching step).
+    /// Key 0 (`[0x02, 0, 0, 0]` -> motor `0x44` / `ev 11` `cur_pos - micro_step`): minute reverse micro-shift.
     MicroBack,
-    /// Key 2 (`[0, 0, 0x02, 0]` -> motor `0x48`): frame-level forward shift.
-    FrameFwd,
-    /// Key 3 (`[0, 0, 0, 0x02]` -> motor `0x42`): frame-level reverse shift.
+    /// Key 1 (`[0, 0x02, 0, 0]` -> motor `0x41` / `ev 9` `cur_pos + micro_step`): minute forward micro-shift.
+    MicroFwd,
+    /// Key 2 (`[0, 0, 0x02, 0]` -> motor `0x48` / `ev 12` `cur_pos - frame_pitch`): frame-level reverse shift.
     FrameBack,
-    /// `LukeCtrl::clearCarrierKey` (`[0, 0, 0, 0]`): release active key.
+    /// Key 3 (`[0, 0, 0, 0x02]` -> motor `0x42` / `ev 10` `cur_pos + frame_pitch`): frame-level forward shift.
+    FrameFwd,
+    /// Continuous hold-to-jog Key 0 (`[0x01, 0, 0, 0]`, cleared by [`Self::Release`]).
+    MicroBackHold,
+    /// Continuous hold-to-jog Key 1 (`[0, 0x01, 0, 0]`, cleared by [`Self::Release`]).
+    MicroFwdHold,
+    /// Continuous hold-to-jog Key 2 (`[0, 0, 0x01, 0]`, cleared by [`Self::Release`]).
+    FrameBackHold,
+    /// Continuous hold-to-jog Key 3 (`[0, 0, 0, 0x01]`, cleared by [`Self::Release`]).
+    FrameFwdHold,
+    /// `LukeCtrl::clearCarrierKey` (`[0, 0, 0, 0]`): release active held key.
     Release,
-    /// `LukeCtrl::filmStop` (`[1, 1, 1, 1]` -> motor `0x32`): immediate motor stop.
+    /// `LukeCtrl::filmStop` (`[1, 1, 1, 1]` -> motor `0x32`): immediate motor stop (also halts `LOD_FLM` `st 3 -> st 5`).
     Stop,
 }
 
@@ -543,23 +551,36 @@ impl FilmAdjustKey {
     /// 4-byte key state payload placed at bytes `+4..+8` of the 8-byte `0xb440` EDB
     /// (`[0x31, 0x01, 0x34, 0x01, k0, k1, k2, k3]`).
     /// Value `0x02` executes one discrete step and auto-clears in `CYA25.cbf @0xe3a2`.
+    /// Value `0x01` jogs continuously until `[0, 0, 0, 0]` (`Release`) is sent.
     pub fn key_bytes(self) -> [u8; 4] {
         match self {
-            Self::MicroFwd => [0x02, 0x00, 0x00, 0x00],
-            Self::MicroBack => [0x00, 0x02, 0x00, 0x00],
-            Self::FrameFwd => [0x00, 0x00, 0x02, 0x00],
-            Self::FrameBack => [0x00, 0x00, 0x00, 0x02],
+            Self::MicroBack => [0x02, 0x00, 0x00, 0x00],
+            Self::MicroFwd => [0x00, 0x02, 0x00, 0x00],
+            Self::FrameBack => [0x00, 0x00, 0x02, 0x00],
+            Self::FrameFwd => [0x00, 0x00, 0x00, 0x02],
+            Self::MicroBackHold => [0x01, 0x00, 0x00, 0x00],
+            Self::MicroFwdHold => [0x00, 0x01, 0x00, 0x00],
+            Self::FrameBackHold => [0x00, 0x00, 0x01, 0x00],
+            Self::FrameFwdHold => [0x00, 0x00, 0x00, 0x01],
             Self::Release => [0x00, 0x00, 0x00, 0x00],
             Self::Stop => [0x01, 0x01, 0x01, 0x01],
         }
     }
 
+    pub fn is_motion(self) -> bool {
+        !matches!(self, Self::Release | Self::Stop)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::MicroFwd => "Micro Forward",
             Self::MicroBack => "Micro Back",
-            Self::FrameFwd => "Frame Forward",
+            Self::MicroFwd => "Micro Forward",
             Self::FrameBack => "Frame Back",
+            Self::FrameFwd => "Frame Forward",
+            Self::MicroBackHold => "Micro Back (Hold)",
+            Self::MicroFwdHold => "Micro Forward (Hold)",
+            Self::FrameBackHold => "Frame Back (Hold)",
+            Self::FrameFwdHold => "Frame Forward (Hold)",
             Self::Release => "Release",
             Self::Stop => "Stop",
         }
@@ -571,6 +592,10 @@ impl FilmAdjustKey {
             "micro_back" | "micro-back" | "microback" | "left" | "back" => Some(Self::MicroBack),
             "frame_fwd" | "frame-fwd" | "framefwd" | "next" => Some(Self::FrameFwd),
             "frame_back" | "frame-back" | "frameback" | "prev" => Some(Self::FrameBack),
+            "micro_fwd_hold" | "micro-fwd-hold" => Some(Self::MicroFwdHold),
+            "micro_back_hold" | "micro-back-hold" => Some(Self::MicroBackHold),
+            "frame_fwd_hold" | "frame-fwd-hold" => Some(Self::FrameFwdHold),
+            "frame_back_hold" | "frame-back-hold" => Some(Self::FrameBackHold),
             "release" | "clear" => Some(Self::Release),
             "stop" => Some(Self::Stop),
             _ => None,
@@ -1502,6 +1527,22 @@ impl<T: Transport> Scanner<T> {
                 if let Some(i) = self.c.inbox.iter().position(|e| e.ec == 0x711b) {
                     break self.c.inbox.remove(i).unwrap();
                 }
+                if let Some(al) = align {
+                    let early_stop = {
+                        let mut g = al.0.lock().unwrap();
+                        if matches!(g.queue.front(), Some(FrameAlignAction::Shift(FilmAdjustKey::Stop) | FrameAlignAction::Cancel)) {
+                            g.queue.pop_front()
+                        } else {
+                            None
+                        }
+                    };
+                    if early_stop.is_some() {
+                        // Sending Stop [1,1,1,1] during LOD_FLM (CYA25 sm3 st 3) halts feed and transitions st 3 -> st 4 -> st 5.
+                        if let Err(e) = self.film_adjust(FilmAdjustKey::Stop) {
+                            emit(Event::Warn(format!("CY_FILM_ADJUST Stop during film load failed: {e}")));
+                        }
+                    }
+                }
                 if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
                     rt_pulled += 1;
                     if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask)) {
@@ -1511,14 +1552,27 @@ impl<T: Transport> Scanner<T> {
                 }
             };
             let st = rd32(&fe_reply.payload, 4);
+            let w1 = rd32(&fe_reply.payload, 8);
+            let w2 = rd32(&fe_reply.payload, 12);
+            let w3 = rd32(&fe_reply.payload, 16);
+            let w4 = rd32(&fe_reply.payload, 20);
+            let w5 = rd32(&fe_reply.payload, 24);
             let auto_failed = st != 0;
+            // CYA25.cbf @0x02a740..0x02a756: when LOD_FLM cleanly detects Frame 1 (frame[1]+0x20 == 1, reported as
+            // 0x711b status==0 && w2==1), CYA25 enters sm3 st 10 where 0xb440 is a no-op; otherwise it enters st 5.
+            let carrier_auto_locked = !auto_failed && w2 == 1;
             if auto_failed {
-                self.c.log.note(format!("FRAME_EXECUTION 0x711b status {st}: scanner could not auto-find first frame"));
+                self.c.log.note(format!(
+                    "FRAME_EXECUTION 0x711b status {st} (w1={w1} w2={w2} w3={w3} w4={w4} w5={w5}): scanner could not auto-find first frame"
+                ));
                 if align.is_none() {
                     return Err(Error::Device(st));
                 }
             } else {
-                self.c.log.note(format!("FRAME_EXECUTION reply 0x711b OK ({} bytes; drained {rt_pulled} RTSCAN strip chunk(s))", fe_reply.payload.len()));
+                self.c.log.note(format!(
+                    "FRAME_EXECUTION reply 0x711b OK ({} bytes; w1={w1} w2={w2} w3={w3} w4={w4} w5={w5}; drained {rt_pulled} RTSCAN strip chunk(s))",
+                    fe_reply.payload.len()
+                ));
             }
             // Pull one live strip right after 0x711b (matching S2 #140-#145)
             if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
@@ -1535,15 +1589,17 @@ impl<T: Transport> Scanner<T> {
             if let Some(al) = align {
                 if auto_failed || cfg.manual_first_frame {
                     let reason = if auto_failed {
-                        format!("Scanner could not auto-detect Frame 1 (0x711b status {st}). Use arrow keys to position the first frame, then press Enter to confirm.")
+                        format!("Scanner could not auto-detect Frame 1 (0x711b status {st}). Use Z / X / C / V (or arrow keys) to align Frame 1, then press Enter to confirm.")
                     } else {
-                        "Manual first-frame alignment active. Use arrow keys (←/→ micro, Shift+←/→ frame) to align Frame 1, then press Enter to confirm.".into()
+                        "Frame 1 loaded in live gate. Adjust with Z / X / C / V (or arrow keys), or press Enter to start prescan.".into()
                     };
                     al.0.lock().unwrap().active = true;
                     emit(Event::FrameAlignRequired { reason: reason.clone(), auto_failed });
                     emit(Event::Step(format!("Manual first-frame positioning: {reason}")));
                     let mut last_poll = std::time::Instant::now() - std::time::Duration::from_secs(1);
                     let mut confirmed = false;
+                    let mut motion_no_change_count = 0u32;
+                    let mut st10_warned = false;
                     loop {
                         let next_act = {
                             let (m, cv) = &**al;
@@ -1555,14 +1611,29 @@ impl<T: Transport> Scanner<T> {
                             g.queue.pop_front()
                         };
                         let mut shifted = false;
+                        let mut was_motion = false;
+                        let prev_luma = if matches!(next_act, Some(FrameAlignAction::Shift(k)) if k.is_motion()) {
+                            al.0.lock().unwrap().latest_frame.as_ref().map(|f| f.luma.clone())
+                        } else {
+                            None
+                        };
                         match next_act {
                             Some(FrameAlignAction::Shift(key)) => {
-                                let _ = self.film_adjust(key);
-                                shifted = true;
+                                if let Err(e) = self.film_adjust(key) {
+                                    self.c.log.note(format!("CY_FILM_ADJUST 0xb440 error: {e}"));
+                                    emit(Event::Warn(format!("Film adjust ({}) failed: {e}", key.label())));
+                                } else {
+                                    shifted = true;
+                                    was_motion = key.is_motion();
+                                }
                             }
                             Some(FrameAlignAction::MaskPress(press)) => {
-                                let _ = self.mask_press(press);
-                                shifted = true;
+                                if let Err(e) = self.mask_press(press) {
+                                    self.c.log.note(format!("CY_FLM_PRS 0x340b error: {e}"));
+                                    emit(Event::Warn(format!("Mask press/release failed: {e}")));
+                                } else {
+                                    shifted = true;
+                                }
                             }
                             Some(FrameAlignAction::Confirm) => {
                                 confirmed = true;
@@ -1574,17 +1645,47 @@ impl<T: Transport> Scanner<T> {
                             }
                             None => {}
                         }
-                        // Drain unsolicited state indications without blocking
+                        // Drain unsolicited state indications without blocking; surface routing/carrier errors
                         while let Ok(e) = self.c.recv_timeout(5) {
-                            if e.ec == ec::IND_STATE { self.note_calibration(&e, emit); }
-                            else { self.c.inbox.push_back(e); }
+                            if e.ec == ec::IND_STATE {
+                                self.note_calibration(&e, emit);
+                            } else if e.ec == ec::NN_SEND_ERROR {
+                                self.c.log.note(format!("align: NN_SEND_ERROR 0x8020 payload={:02x?}", e.payload));
+                                emit(Event::Warn("Scanner router rejected film adjust packet (NN_SEND_ERROR 0x8020).".into()));
+                            } else if e.ec == ec::IND_MSG_DISPLAY {
+                                self.c.log.note(format!("align: IND_MSG_DISPLAY 0xb129 payload={:02x?}", e.payload));
+                                self.c.inbox.push_back(e);
+                            } else {
+                                self.c.inbox.push_back(e);
+                            }
                         }
                         if shifted || last_poll.elapsed() >= std::time::Duration::from_millis(180) {
-                            if shifted {
-                                std::thread::sleep(std::time::Duration::from_millis(80));
+                            if was_motion {
+                                std::thread::sleep(std::time::Duration::from_millis(90));
                             }
                             if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
                                 if let Some(frame) = RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask) {
+                                    if was_motion && carrier_auto_locked && !st10_warned {
+                                        if let Some(prev) = prev_luma.as_ref() {
+                                            if prev.len() == frame.luma.len() && !prev.is_empty() {
+                                                let diff_sum: u64 = prev.iter().zip(frame.luma.iter())
+                                                    .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs() as u64)
+                                                    .sum();
+                                                let mean_diff = diff_sum as f64 / prev.len() as f64;
+                                                if mean_diff < 0.35 {
+                                                    motion_no_change_count += 1;
+                                                    if motion_no_change_count >= 2 {
+                                                        st10_warned = true;
+                                                        emit(Event::Warn(
+                                                            "Carrier auto-locked Frame 1 (CYA25 sm3 st 10, 0x711b w2=1): SP500 firmware ignores 0xb440 jog keys when Frame 1 is already auto-detected. Press Enter to start prescan (jog keys activate automatically whenever auto-detect misses).".into()
+                                                        ));
+                                                    }
+                                                } else {
+                                                    motion_no_change_count = 0;
+                                                }
+                                            }
+                                        }
+                                    }
                                     al.0.lock().unwrap().latest_frame = Some(frame.clone());
                                     emit(Event::RtScan { frame });
                                 }

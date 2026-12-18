@@ -278,7 +278,8 @@ fn manual_first_frame_positioning_activates_on_auto_search_failure_and_sends_b44
     assert_eq!(count(&v, ec::CY_FILM_ADJUST), 3, "must send 3 CY_FILM_ADJUST 0xb440 commands: {v:?}");
     assert_eq!(count(&v, ec::FRAME_DECISION), 1, "must lock with FRAME_DECISION 0x311d after confirm");
     assert_eq!(count(&v, ec::RTSCAN_COMPLETION), 1, "must stop RTSCAN 0x310a before prescan");
-    assert_eq!(c.scanner.c.link.t.film_adjust_keys, vec![[0, 0, 2, 0], [0, 2, 0, 0], [1, 1, 1, 1]]);
+    // CYA25.cbf 0xe2ce / 0x2b468..0x2b4de: FrameFwd = k3 [0,0,0,2], MicroBack = k0 [2,0,0,0], Stop = [1,1,1,1]
+    assert_eq!(c.scanner.c.link.t.film_adjust_keys, vec![[0, 0, 0, 2], [2, 0, 0, 0], [1, 1, 1, 1]]);
     assert!(sh.0.lock().unwrap().roll_base.is_some(), "whole-roll prescan must compute RollBaseDensity");
 }
 
@@ -396,7 +397,8 @@ fn half_frame_135h_mask_switch_calibration_and_full_roll_scan() {
     for p in &c.scanner.c.link.t.finescan_payloads {
         assert_eq!(finescan::ccd_dims_from_payload(p), Some((finescan::HALF_CCD_W as usize, finescan::HALF_CCD_H as usize)));
     }
-    assert_eq!(fine_dims, vec![(1703, 1224); 2], "Mode 1 135H fine output must be 1703x1224");
+    // Default orientation is 90° CW: native 1703x1224 rotates to 1224x1703
+    assert_eq!(fine_dims, vec![(1224, 1703); 2], "Mode 1 135H fine output (default 90° CW) must be 1224x1703");
     let _ = std::fs::remove_dir_all(&out_dir);
 }
 

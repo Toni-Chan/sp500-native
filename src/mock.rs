@@ -642,13 +642,14 @@ impl MockScanner {
                 if e.payload.len() >= 8 {
                     let k = [e.payload[4], e.payload[5], e.payload[6], e.payload[7]];
                     self.film_adjust_keys.push(k);
-                    // Exact CYA25.cbf 0xe2ce / 0xe336 key mapping:
-                    // k0 = MicroFwd (+6), k1 = MicroBack (-6), k2 = FrameFwd (+48), k3 = FrameBack (-48)
+                    // Exact CYA25.cbf 0xe2ce / 0xe336 / 0x2b468..0x2b4de key mapping:
+                    // k0 = MicroBack (-6, motor 0x44), k1 = MicroFwd (+6, motor 0x41),
+                    // k2 = FrameBack (-48, motor 0x48), k3 = FrameFwd (+48, motor 0x42)
                     if k != [1, 1, 1, 1] {
-                        if k[0] != 0 && k[1] == 0 && k[2] == 0 && k[3] == 0 { self.mock_film_offset += 6; }
-                        else if k[1] != 0 && k[0] == 0 && k[2] == 0 && k[3] == 0 { self.mock_film_offset -= 6; }
-                        else if k[2] != 0 && k[0] == 0 && k[1] == 0 && k[3] == 0 { self.mock_film_offset += 48; }
-                        else if k[3] != 0 && k[0] == 0 && k[1] == 0 && k[2] == 0 { self.mock_film_offset -= 48; }
+                        if k[0] != 0 && k[1] == 0 && k[2] == 0 && k[3] == 0 { self.mock_film_offset -= 6; }
+                        else if k[1] != 0 && k[0] == 0 && k[2] == 0 && k[3] == 0 { self.mock_film_offset += 6; }
+                        else if k[2] != 0 && k[0] == 0 && k[1] == 0 && k[3] == 0 { self.mock_film_offset -= 48; }
+                        else if k[3] != 0 && k[0] == 0 && k[1] == 0 && k[2] == 0 { self.mock_film_offset += 48; }
                     }
                 }
             }

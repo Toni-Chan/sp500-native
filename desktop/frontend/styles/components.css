@@ -1908,42 +1908,19 @@ kbd {
 .rtscan-viewport {
   position: relative;
   width: 100%;
+  max-width: 480px;
   aspect-ratio: 181 / 121;
   background: #090b0f;
   border: 1px solid var(--border-default);
   border-radius: 8px;
   overflow: hidden;
-  margin-bottom: 14px;
+  margin: 0 auto 14px;
 }
 #rtscan-canvas {
   width: 100%;
   height: 100%;
   display: block;
-  image-rendering: pixelated;
   object-fit: contain;
-}
-.rtscan-guides {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-.rtscan-gate-box {
-  position: absolute;
-  top: 10%;
-  bottom: 10%;
-  left: 11%;
-  right: 11%;
-  border: 1.5px solid rgba(34, 211, 238, 0.8);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
-  border-radius: 2px;
-}
-.rtscan-center-line {
-  position: absolute;
-  top: 4%;
-  bottom: 4%;
-  left: 50%;
-  width: 1px;
-  background: rgba(250, 204, 21, 0.65);
 }
 .rtscan-hud {
   position: absolute;

@@ -201,6 +201,10 @@ const DICT = {
     "align.title": "Find & Align Frame 1",
     "align.pill": "Manual Position",
     "align.confirm": "Confirm Frame 1 & Start Prescan",
+    "align.confirm_countdown": "Confirm Frame 1 & Start Prescan ({sec}s)",
+    "align.pause_auto": "Pause Auto-Start",
+    "align.resume_auto": "Resume Auto-Start",
+    "align.auto_paused": "Auto-Start Paused",
 
     // Loupe, 6-Up, Filmstrip
     "loupe.before": "BEFORE",
@@ -464,6 +468,10 @@ const DICT = {
     "align.title": "寻找并对齐第 1 张画面",
     "align.pill": "手动定位",
     "align.confirm": "确认第 1 张并开始预扫",
+    "align.confirm_countdown": "确认第 1 张并开始预扫 ({sec}s)",
+    "align.pause_auto": "暂停自动开始",
+    "align.resume_auto": "恢复自动开始",
+    "align.auto_paused": "已暂停自动开始",
 
     "loupe.before": "原图",
     "loupe.after": "调色后",
@@ -723,6 +731,10 @@ const DICT = {
     "align.title": "1コマ目の位置を合わせる",
     "align.pill": "手動位置合わせ",
     "align.confirm": "1コマ目を確定してプレスキャン開始",
+    "align.confirm_countdown": "1コマ目を確定してプレスキャン開始 ({sec}秒)",
+    "align.pause_auto": "自動開始を一時停止",
+    "align.resume_auto": "自動開始を再開",
+    "align.auto_paused": "自動開始停止中",
 
     "loupe.before": "補正前",
     "loupe.after": "補正後",
@@ -982,6 +994,10 @@ const DICT = {
     "align.title": "Buscar y alinear el fotograma 1",
     "align.pill": "Posición manual",
     "align.confirm": "Confirmar fotograma 1 e iniciar",
+    "align.confirm_countdown": "Confirmar fotograma 1 e iniciar ({sec}s)",
+    "align.pause_auto": "Pausar inicio auto",
+    "align.resume_auto": "Reanudar inicio auto",
+    "align.auto_paused": "Inicio auto en pausa",
 
     "loupe.before": "ANTES",
     "loupe.after": "DESPUÉS",

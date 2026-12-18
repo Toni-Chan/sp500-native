@@ -313,10 +313,11 @@ impl MonotoneMode {
 }
 
 /// Exact lossless output orientation (`IceScript` `ROTATE` stage) [CODE].
+/// Defaults to `Rot90Cw` (horizontal landscape, matching the horizontal SP500 film transport).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Orientation {
-    #[default]
     Rot0,
+    #[default]
     Rot90Cw,
     Rot180,
     Rot270Cw,
@@ -394,7 +395,7 @@ impl Default for FrontierParams {
             green_shift: true,
             film_channel: FilmChannel::Fuji,
             monotone: MonotoneMode::Off,
-            orientation: Orientation::Rot0,
+            orientation: Orientation::Rot90Cw,
         }
     }
 }
@@ -422,7 +423,7 @@ impl FrontierParams {
             green_shift: false,
             film_channel: FilmChannel::Standard,
             monotone: MonotoneMode::Off,
-            orientation: Orientation::Rot0,
+            orientation: Orientation::Rot90Cw,
         }
     }
 
@@ -1832,6 +1833,7 @@ mod tests {
         let mut base_fp = FrontierParams::default();
         base_fp.hypertone = HypertoneLevel::Off;
         base_fp.sharpness = -3;
+        base_fp.orientation = Orientation::Rot0;
         let base = SimplePositive::for_negative().with_frontier(base_fp).render(&f);
 
         let mut sh_lift = base_fp;
@@ -1914,7 +1916,9 @@ mod tests {
             assert!(rb.slope_ratio[c] >= 0.90 && rb.slope_ratio[c] <= 1.10);
         }
         let active = raw.crop_135_prescan_active();
-        let out = SimplePositive::for_frontier().with_roll_base(Some(rb)).render(&active);
+        let mut fp = FrontierParams::frontier();
+        fp.orientation = Orientation::Rot0;
+        let out = SimplePositive::for_frontier().with_frontier(fp).with_roll_base(Some(rb)).render(&active);
         // Bright interior pixels must reach clean luminous values (NOT crushed dark by carrier rails!)
         let bright_px = ((active.h / 2) * active.w + (active.w - 15)) * 3;
         assert!(out[bright_px + 1] > 45000, "carrier borders must not crush preview brightness: g={}", out[bright_px + 1]);
@@ -1971,6 +1975,7 @@ mod tests {
         let mut fp = FrontierParams::frontier();
         fp.hypertone = HypertoneLevel::Off;
         fp.sharpness = -3;
+        fp.orientation = Orientation::Rot0;
         let out = SimplePositive::for_frontier().with_frontier(fp).render(&f);
 
         // White patch at (x=40, y=72): must NOT turn predominantly blue (B - R bounded cleanly)

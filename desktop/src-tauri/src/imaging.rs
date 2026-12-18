@@ -116,7 +116,7 @@ impl From<FrontierParamsDto> for FrontierParams {
             green_shift: d.green_shift,
             film_channel: FilmChannel::parse(&d.channel).unwrap_or(FilmChannel::Fuji),
             monotone: MonotoneMode::parse(&d.monotone).unwrap_or(MonotoneMode::Off),
-            orientation: Orientation::from_degrees(d.rotate as i32).unwrap_or(Orientation::Rot0),
+            orientation: Orientation::from_degrees(d.rotate as i32).unwrap_or(Orientation::Rot90Cw),
         }
     }
 }
@@ -299,21 +299,30 @@ pub fn pack_rgb8_binary(
     out
 }
 
-/// Encode a live `121 x 181` `GET_RTSCAN 0x3109` greyscale film strip into a tiny binary RGBA8 buffer
-/// (`[w: u32 LE][h: u32 LE][RGBA8 pixels]`) for instant canvas drawing during manual first-frame positioning.
-/// Auto-stretches interior film contrast so inter-frame gaps and exposed image edges stand out clearly.
+/// Encode a live `121 x 181` (or `121 x 97` for 135H) `GET_RTSCAN 0x3109` greyscale film strip into a tiny
+/// binary RGBA8 buffer (`[w: u32 LE][h: u32 LE][RGBA8 pixels]`) for live first-frame positioning.
+/// Stretches contrast using the interior film region (excluding bright 255 carrier mask borders on all four edges)
+/// and applies a mild 3x3 unsharp mask to sharpen the pre-AF RTSCAN optics.
 pub fn render_rtscan_binary(frame: &RtScanFrame) -> Vec<u8> {
-    let n = frame.w * frame.h;
+    let w = frame.w;
+    let h = frame.h;
+    let n = w * h;
     let mut out = Vec::with_capacity(8 + n * 4);
-    out.extend_from_slice(&(frame.w as u32).to_le_bytes());
-    out.extend_from_slice(&(frame.h as u32).to_le_bytes());
-    // Compute 2nd..98th percentile inside the film track (excluding outer 12px metal mask) for crisp live view
+    out.extend_from_slice(&(w as u32).to_le_bytes());
+    out.extend_from_slice(&(h as u32).to_le_bytes());
+    if n == 0 {
+        return out;
+    }
+
+    // Compute 3rd..97th percentile strictly inside the film window (excluding bright metal mask edges)
     let mut hist = [0u32; 256];
     let mut total = 0u32;
-    let x0 = (frame.w / 10).min(12);
-    let x1 = frame.w.saturating_sub(x0);
-    for y in 0..frame.h {
-        let row = y * frame.w;
+    let x0 = (w * 14 / 100).min(w / 3);
+    let x1 = w.saturating_sub(x0).max(x0 + 1);
+    let y0 = (h * 8 / 100).min(h / 3);
+    let y1 = h.saturating_sub(y0).max(y0 + 1);
+    for y in y0..y1 {
+        let row = y * w;
         for x in x0..x1 {
             let v = frame.luma[row + x];
             hist[v as usize] += 1;
@@ -330,16 +339,37 @@ pub fn render_rtscan_binary(frame: &RtScanFrame) -> Vec<u8> {
         }
         255
     };
-    let lo = pct(0.02) as f32;
-    let hi = (pct(0.98) as f32).max(lo + 16.0);
-    let inv = 255.0 / (hi - lo);
-    for &v in &frame.luma[..n] {
-        // Higher negative density in RTSCAN = brighter positive scene tone
-        let g = ((v as f32 - lo) * inv).clamp(0.0, 255.0).round() as u8;
-        out.push(g);
-        out.push(g);
-        out.push(g);
-        out.push(255);
+    let lo = pct(0.03) as f32;
+    let hi = (pct(0.97) as f32).max(lo + 16.0);
+    let inv = 1.0 / (hi - lo);
+
+    // Step 1: interior-calibrated contrast stretch + gentle gamma lift
+    let mut norm = vec![0.0f32; n];
+    for i in 0..n {
+        let t = ((frame.luma[i] as f32 - lo) * inv).clamp(0.0, 1.0);
+        norm[i] = t.powf(0.92) * 255.0;
+    }
+
+    // Step 2: 3x3 unsharp mask (amount = 0.85) to restore crispness to pre-AF RTSCAN strips
+    const AMOUNT: f32 = 0.85;
+    for y in 0..h {
+        let ym1 = y.saturating_sub(1);
+        let yp1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            let xm1 = x.saturating_sub(1);
+            let xp1 = (x + 1).min(w - 1);
+            let blur = (
+                norm[ym1 * w + xm1] + norm[ym1 * w + x] + norm[ym1 * w + xp1] +
+                norm[y   * w + xm1] + norm[y   * w + x] + norm[y   * w + xp1] +
+                norm[yp1 * w + xm1] + norm[yp1 * w + x] + norm[yp1 * w + xp1]
+            ) * (1.0 / 9.0);
+            let c = norm[y * w + x];
+            let sharp = (c + AMOUNT * (c - blur)).clamp(0.0, 255.0).round() as u8;
+            out.push(sharp);
+            out.push(sharp);
+            out.push(sharp);
+            out.push(255);
+        }
     }
     out
 }
@@ -352,10 +382,11 @@ mod tests {
     #[test]
     fn binary_payload_has_expected_layout_and_histogram_counts() {
         let f = MockScanner::synthetic_negative(32, 20, 1);
+        // Default orientation is 90° CW (horizontal landscape): 32x20 -> 20x32
         let buf = render_binary(&f, FilmType::ColorNeg, Adjust::new(2, -1, 1, 0), false);
-        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 32 * 20 * 4);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 32);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 20);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 20 * 32 * 4);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 32);
         let mut r_sum = 0u32;
         for i in 0..256 {
             let off = HEADER_BYTES + i * 4;
@@ -379,29 +410,31 @@ mod tests {
     fn rotation_swaps_binary_header_dimensions() {
         let f = MockScanner::synthetic_negative(32, 20, 1);
         let mut fp = FrontierParams::default();
-        fp.orientation = Orientation::Rot90Cw;
+        fp.orientation = Orientation::Rot0;
         let buf = render_binary_with_frontier(&f, FilmType::ColorNeg, Adjust::default(), fp, false);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 20);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 32);
-        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 20 * 32 * 4);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 20);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 32 * 20 * 4);
     }
 
     #[test]
     fn prescan_241x384_is_cropped_to_active_35mm_frame_for_preview() {
         let f = MockScanner::synthetic_negative(241, 384, 1);
+        // Cropped 218x326 rotated 90° CW -> 326x218 horizontal landscape
         let buf = render_binary(&f, FilmType::ColorNeg, Adjust::default(), false);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 218);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 326);
-        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 218 * 326 * 4);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 326);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 218);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 326 * 218 * 4);
     }
 
     #[test]
     fn prescan_241x212_135h_is_cropped_to_active_half_frame_for_preview() {
         let f = MockScanner::synthetic_negative(241, 212, 1);
+        // Cropped 213x154 rotated 90° CW -> 154x213
         let buf = render_binary(&f, FilmType::ColorNeg, Adjust::default(), false);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 213);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 154);
-        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 213 * 154 * 4);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 154);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 213);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 154 * 213 * 4);
     }
 
     #[test]
