@@ -2,6 +2,19 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.3.1] — 2026-12-18
+
+Adds full-gate `3646×5470` capture with true Frontier S2 output presets, a clean-room 2-stage anti-aliasing resizer, and sub-pixel inter-shot registration + `0x3110 +0x3c` AF settle handling to eliminate intermittent 800% 45° diagonal artifacts.
+
+### Fixes & Improvements
+- **Full-Gate Capture (`3646×5470`) & True Frontier S2 Output Presets (`1-Base` / `4-Base` / `16-Base` / `10×15"` / `Max 12×18"` / `Native 1:1`):**
+  - Added `MASK_OPENING_RANGE` full-gate capture (`1824×1368` → Mode 2 `3646×5470` for 135F; `1776×644` → `3550×2574` for 135H) enabling zero-upscale AA (`0.987×`) into `Max 12×18"` (`5400×3600`).
+  - Replaced single-pass Lanczos with a clean-room 2-stage separable Hamming-windowed sinc LPF + 4-tap Catmull-Rom bicubic resizer (`resize_aa_rgb16`, matching `FdiaBase.dll!FdiaFilmResize`).
+  - Synced the left sidebar Output Settings panel with the Frontier S2 presets and `Full gate` toggle across all 4 locales (`en`, `zh-CN`, `ja`, `es`).
+- **Eliminated Intermittent 800% 45° Diagonal Barber-Pole via Sub-Pixel Shot Registration & `0x3110 +0x3c` AF Settle Flag:**
+  - Added clean-room Cartesian `(u, v)` diamond-lattice sub-pixel shot registration (`align_mode2_shots`, `align_mode1_shots`, `unpack_finescan_with_stats`) before honeycomb reconstruction and IR dust removal, using geometric medoid reference selection and 4×4 Catmull-Rom resampling (RGB + IR) only when inter-shot film-transport or piezo drift exceeds `0.15` output px (bit-exact no-op on aligned frames).
+  - Set Frontier S2's `0x3110 +0x3c = 1` per-frame AF / post-clamp settle flag on the first fine scan after prescan reversal and after multi-frame jumps past passed frames (`ScanMain.asm 0x42e4c0` / `0x434cdc`).
+
 ## [1.3.0] — 2026-12-18
 
 Fixes the root causes of aliasing on scanned SP500 images by matching `SCcore.dll`'s exact honeycomb/piezo reconstruction and adding Frontier-style oversampled anti-aliased output definitions.
