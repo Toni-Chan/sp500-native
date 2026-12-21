@@ -2330,3 +2330,114 @@ body[data-debug="false"] .debug-only {
   opacity: 0.42;
   cursor: not-allowed;
 }
+
+/* ---------------- v1.4.0: Hold highlight, 0241 Format Manager, Storage Summary, Pos Input ---------------- */
+.grading-card.is-held {
+  border-color: rgba(16, 201, 126, 0.55);
+  box-shadow: 0 0 0 1px rgba(16, 201, 126, 0.22);
+  background: rgba(16, 201, 126, 0.06);
+}
+#btn-hold-grade.active {
+  background: rgba(16, 201, 126, 0.16);
+  border-color: rgba(16, 201, 126, 0.6);
+  color: #6ee7b7;
+}
+.pos-mm-input {
+  width: 60px;
+  height: 22px;
+  padding: 0 4px;
+  font-size: 10.5px;
+  text-align: center;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+.pos-mm-input:disabled {
+  opacity: 0.45;
+}
+.setup-storage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.02);
+}
+.setup-storage-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.setup-storage-copy strong {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+.setup-storage-copy span {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fmt-manager-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  max-height: 230px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.fmt-row {
+  display: grid;
+  grid-template-columns: 22px minmax(110px, 1.4fr) 68px 66px 66px 66px 54px 28px;
+  gap: 5px;
+  align-items: center;
+  padding: 5px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.02);
+}
+.fmt-row input[type="text"],
+.fmt-row input[type="number"],
+.fmt-row select {
+  height: 24px;
+  padding: 0 4px;
+  font-size: 11px;
+  min-width: 0;
+}
+.fmt-row-head {
+  display: grid;
+  grid-template-columns: 22px minmax(110px, 1.4fr) 68px 66px 66px 66px 54px 28px;
+  gap: 5px;
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.contact-tile.staged-pass {
+  border-color: rgba(245, 158, 11, 0.55);
+  opacity: 0.78;
+}
+.contact-tile.skipped {
+  opacity: 0.5;
+}
+.contact-batch-btn {
+  margin-left: 8px;
+}
+.btn-pass.is-unpass {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+.worker-banner.af-active {
+  background: rgba(56, 189, 248, 0.12);
+  border-bottom-color: rgba(56, 189, 248, 0.35);
+}

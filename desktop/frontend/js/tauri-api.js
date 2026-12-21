@@ -115,12 +115,18 @@ export const api = {
   applyAdjustToAfter: (fromFrame, adjust) => invoke("apply_adjust_to_after", { fromFrame, adjust }),
   applyGradeToRemaining: (adjust, frontier) => invoke("apply_grade_to_remaining", { adjust, frontier }),
   applyLookToAfter: (fromFrame, frontier) => invoke("apply_look_to_after", { fromFrame, frontier }),
+  resetAdjustFrom: (fromFrame) => invoke("reset_adjust_from", { fromFrame }),
   nudgeFramePosition: (frame, action) => invoke("nudge_frame_position", { frame, action }),
+  setFrameShiftExact: (frame, shift001mm) => invoke("set_frame_shift_exact", { frame, shift001mm }),
   confirmFrame: (frame) => invoke("confirm_frame", { frame }),
   confirmAllRemaining: () => invoke("confirm_all_remaining"),
+  confirmBatchFrames: (items) => invoke("confirm_batch_frames", { items }),
   passFrame: (frame) => invoke("pass_frame", { frame }),
+  unpassFrame: (frame) => invoke("unpass_frame", { frame }),
   passAllRemaining: () => invoke("pass_all_remaining"),
   rotateAllRemaining: (deltaDeg = 90) => invoke("rotate_all_remaining", { deltaDeg }),
+  saveFormatPresets: (presets, activeId) => invoke("save_format_presets", { presets, activeId }),
+  selectFormatPreset: (id) => invoke("select_format_preset", { id }),
   renderFrame: async (frame, adjust = null, neutral = false, frontier = null, frameShift = null) => {
     const raw = await invoke("render_frame_buffer", { frame, adjust, frontier, neutral, frameShift });
     return parseFrameBinary(raw);

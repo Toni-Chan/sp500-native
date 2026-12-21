@@ -74,6 +74,7 @@ fn state_color(s: FrameState) -> Color32 {
         FrameState::Pending => Color32::GRAY, FrameState::Prescanned => Color32::from_rgb(120, 170, 255), FrameState::Adjusting => Color32::from_rgb(255, 220, 80),
         FrameState::Queued => Color32::from_rgb(255, 160, 60), FrameState::Scanning => Color32::from_rgb(90, 255, 140), FrameState::Done => Color32::from_rgb(60, 200, 80),
         FrameState::Passed => Color32::from_rgb(130, 130, 140),
+        FrameState::Skipped => Color32::from_rgb(100, 100, 110),
         FrameState::Failed => Color32::from_rgb(255, 80, 80),
     }
 }

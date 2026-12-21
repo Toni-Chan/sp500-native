@@ -346,6 +346,31 @@ pub mod finescan {
         s2_with_mask_exp_shift_gate_and_af(mask, frame, mode, lightexp_rgb, ice_mode, shift_001mm, full_gate, false)
     }
 
+    /// Compute a custom `0x3110` CCD ROI `(x0, y0, w, h)` for Menu `0241` print magnification
+    /// (`mag_rate_pct` in `50..=200`, e.g. `85` for Bobach/full-border framing) and optional mask
+    /// centering offset `(offset_x_ccd, offset_y_ccd)` relative to `(1024, 768)`.
+    /// Enforces `w % 24 == 0` (`240..=2016`), `h % 4 == 0` (`120..=1504`), even `y0`, and `16 px`
+    /// CCD border margins inside `2048 × 1536`. At `85%` on `135F` returns `(16, 16, 2016, 1504)`.
+    pub fn ccd_rect_for_mag(
+        mask: super::ScanMask,
+        mag_rate_pct: u16,
+        offset_x_ccd: i32,
+        offset_y_ccd: i32,
+    ) -> (u32, u32, u32, u32) {
+        let mag = if mag_rate_pct == 0 { 100 } else { mag_rate_pct.clamp(50, 200) };
+        let (_, _, bw, bh) = mask.finescan_ccd_rect();
+        let raw_w = (bw as f64 * 100.0 / mag as f64).round() as u32;
+        let w = ((raw_w + 12) / 24 * 24).clamp(240, 2016);
+        let raw_h = (bh as f64 * 100.0 / mag as f64).round() as u32;
+        let h = ((raw_h + 2) / 4 * 4).clamp(120, 1504);
+        let max_x0 = (2048i32 - 16 - w as i32).max(16);
+        let max_y0 = (1536i32 - 16 - h as i32).max(16);
+        let x0 = (1024i32 - (w as i32) / 2 + offset_x_ccd).clamp(16, max_x0) as u32;
+        let y0 = ((768i32 - (h as i32) / 2 + offset_y_ccd).clamp(16, max_y0) as u32) & !1;
+        let y0 = y0.max(16);
+        (x0, y0, w, h)
+    }
+
     /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload with optional full mask-opening
     /// capture and per-frame AF / post-clamp settle flag (`+0x3c = 1` when `per_frame_af` is true,
     /// matching `ScanMain.asm 0x434cdc` and `vmware.log`) [CODE ScanMain].
@@ -360,9 +385,36 @@ pub mod finescan {
         full_gate: bool,
         per_frame_af: bool,
     ) -> Vec<u8> {
+        let ccd_rect = mask.finescan_ccd_rect_for(full_gate);
+        s2_with_rect_exp_shift_af_focus(
+            frame,
+            mode,
+            ccd_rect,
+            lightexp_rgb,
+            ice_mode,
+            shift_001mm,
+            per_frame_af,
+            0,
+        )
+    }
+
+    /// Build the 100-byte `FINESCAN_EXECUTION` (0x3110) payload with an explicit CCD ROI
+    /// `(x0, y0, w, h)`, LED exposure, Digital ICE mode, signed film-advance shift (`+0x10`,
+    /// negated), per-frame AF flag (`+0x3c`), and Menu `0441` focus offset in `0.01 mm` (`+0x40`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn s2_with_rect_exp_shift_af_focus(
+        frame: u32,
+        mode: u32,
+        ccd_rect: (u32, u32, u32, u32),
+        lightexp_rgb: [u32; 3],
+        ice_mode: u32,
+        shift_001mm: i32,
+        per_frame_af: bool,
+        focus_offset_001mm: i32,
+    ) -> Vec<u8> {
         let mode_bit: u32 = match mode { 0 => 0x0400, 1 => 0x0800, 2 => 0x1000, _ => 0x2000 };
         let mode_flags = mode_bit | 0x000f; // [CODE ScanMain 0x458f6b..0x459223]
-        let (x0, y0, w, h) = mask.finescan_ccd_rect_for(full_gate);
+        let (x0, y0, w, h) = ccd_rect;
         let round_f64 = |v: f64| -> i32 { if v > 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 } };
         let cx = round_f64(1023.5 - x0 as f64); // [CODE ScanMain 0x45bc38]
         let cy_base = if mode == 0 { 1535.5 } else { 1536.0 }; // [CODE ScanMain 0x45bc4e / 0x45bc87]
@@ -386,7 +438,7 @@ pub mod finescan {
          .u32(0)             // +0x34 LightexpIR (0)
          .u32(0)             // +0x38 hardcoded 0
          .u32(af_flag)       // +0x3c per-frame AF / post-clamp settle flag [CODE ScanMain 0x434cdc]
-         .u32(0)             // +0x40 offset table param (0)
+         .i32(focus_offset_001mm) // +0x40 Menu 0441 focus offset table param
          .u32(ice)           // +0x44 Digital ICE / scratch flag (0=off, 1=on)
          .u32(ice)           // +0x48 Digital ICE secondary flag (0=off, 1=on)
          .i32(cx)            // +0x4c round(1023.5 - x0)
@@ -537,8 +589,12 @@ pub mod represcan {
     pub const MAGNI: usize = 0x34;
     pub const LEN: usize = 0x38;
 
+    /// Fine-step (`0.10 mm`) in `0.01 mm` units.
+    pub const FINE_STEP_001MM: i32 = 10;
     /// Micro-step (`X` / `C`) in `0.01 mm` units (`0.50 mm`).
     pub const MICRO_STEP_001MM: i32 = 50;
+    /// 1 mm step in `0.01 mm` units (`1.00 mm`).
+    pub const STEP_1MM_001MM: i32 = 100;
     /// Coarse-step (`Z` / `V`) in `0.01 mm` units (`2.00 mm`).
     pub const COARSE_STEP_001MM: i32 = 200;
 
@@ -653,10 +709,18 @@ pub mod s2 {
 
     /// AF_EXECUTION (0x3106, 28 bytes): auto-focus request sent after prescan completion (#185) [DATA].
     pub fn af_execution(frame: u32) -> Vec<u8> {
+        af_execution_with_offset(frame, 0)
+    }
+
+    /// AF_EXECUTION (0x3106, 28 bytes) with Menu `0441` focus offset in `0.01 mm` at `+0x18`.
+    pub fn af_execution_with_offset(frame: u32, focus_offset_001mm: i32) -> Vec<u8> {
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
-        for w in [0x3au32, 0x0f, 1, frame, 0, 0] {
-            b.u32(w);
-        }
+        b.u32(0x3a)
+         .u32(0x0f)
+         .u32(1)
+         .u32(frame)
+         .u32(0)
+         .i32(focus_offset_001mm);
         b.finish()
     }
 }

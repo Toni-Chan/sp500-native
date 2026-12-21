@@ -155,6 +155,18 @@ pub struct UserSettingsInput {
     pub contact_sheet_logo_path: String,
     pub contact_sheet_bg_path: String,
     pub contact_sheet_footer: String,
+    #[serde(default)]
+    pub folder_template: Option<String>,
+    #[serde(default)]
+    pub out_dir: Option<String>,
+    #[serde(default)]
+    pub af_mode: Option<String>,
+    #[serde(default)]
+    pub focus_offset_001mm: Option<i32>,
+    #[serde(default)]
+    pub mask_offset_x_001mm: Option<i32>,
+    #[serde(default)]
+    pub mask_offset_y_001mm: Option<i32>,
 }
 
 #[tauri::command]
@@ -183,6 +195,36 @@ pub fn set_user_settings(
         g.contact_sheet_logo_path = settings.contact_sheet_logo_path.trim().to_string();
         g.contact_sheet_bg_path = settings.contact_sheet_bg_path.trim().to_string();
         g.contact_sheet_footer = settings.contact_sheet_footer.trim().to_string();
+        if let Some(ref tpl) = settings.folder_template {
+            let trimmed = tpl.trim();
+            g.cfg.meta.folder_template = Some(if trimmed.is_empty() {
+                scanflow::DEFAULT_FOLDER_TEMPLATE.to_string()
+            } else {
+                trimmed.to_string()
+            });
+            g.cfg.meta.folder_override = None;
+        }
+        if let Some(ref dir) = settings.out_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                g.cfg.out_dir = PathBuf::from(trimmed);
+            }
+        }
+        if let Some(ref af) = settings.af_mode {
+            if let Some(parsed) = scanflow::AfMode::parse(af) {
+                g.cfg.af_mode = parsed;
+                g.cfg.af_before_finescan = parsed != scanflow::AfMode::Off;
+            }
+        }
+        if let Some(fo) = settings.focus_offset_001mm {
+            g.cfg.focus_offset_001mm = fo.clamp(-200, 200);
+        }
+        if let Some(mx) = settings.mask_offset_x_001mm {
+            g.cfg.mask_offset_x_001mm = mx.clamp(-200, 200);
+        }
+        if let Some(my) = settings.mask_offset_y_001mm {
+            g.cfg.mask_offset_y_001mm = my.clamp(-200, 200);
+        }
     }
     state.save_persistent_settings();
     let snap = state.snapshot();
@@ -350,6 +392,35 @@ pub fn update_config(
             }
             // Folder name is driven by `folder_template`; clear any legacy manual override
             g.cfg.meta.folder_override = None;
+            if let Some(af) = scanflow::AfMode::parse(&cfg.af_mode) {
+                if af != g.cfg.af_mode {
+                    g.cfg.af_mode = af;
+                    g.cfg.af_before_finescan = af != scanflow::AfMode::Off;
+                    persist_changed = true;
+                }
+            }
+            let fo = cfg.focus_offset_001mm.clamp(-200, 200);
+            if fo != g.cfg.focus_offset_001mm {
+                g.cfg.focus_offset_001mm = fo;
+                persist_changed = true;
+            }
+            let mx = cfg.mask_offset_x_001mm.clamp(-200, 200);
+            let my = cfg.mask_offset_y_001mm.clamp(-200, 200);
+            if mx != g.cfg.mask_offset_x_001mm || my != g.cfg.mask_offset_y_001mm {
+                g.cfg.mask_offset_x_001mm = mx;
+                g.cfg.mask_offset_y_001mm = my;
+                persist_changed = true;
+            }
+            if !cfg.active_format_id.trim().is_empty() && cfg.active_format_id != g.active_format_id {
+                g.active_format_id = cfg.active_format_id.clone();
+                g.apply_active_format();
+                persist_changed = true;
+            }
+            if !cfg.format_presets.is_empty() && cfg.format_presets != g.format_presets {
+                g.format_presets = cfg.format_presets.clone();
+                g.apply_active_format();
+                persist_changed = true;
+            }
             g.cfg.afc_feed = (
                 cfg.afc_feed_full.clamp(3600, 4000),
                 cfg.afc_feed_half.clamp(1900, 2000),
@@ -433,11 +504,12 @@ pub fn start_roll(app: AppHandle, state: State<'_, AppState>) {
 #[tauri::command]
 pub fn cancel_roll(app: AppHandle, state: State<'_, AppState>) {
     state.film_confirm.cancel();
+    scanflow::align_cancel(&state.frame_align);
     let sh = state.inner.lock().unwrap().shared.clone();
     if let Some(sh) = sh {
         scanflow::request_cancel(&sh);
         let mut g = state.inner.lock().unwrap();
-        g.status = "Cancellation requested — stopping after current scanner step…".into();
+        g.status = "Cancelling — ejecting remaining film…".into();
         g.status_kind = StatusKind::Warn;
     }
     state.emit_snapshot(&app);
@@ -816,8 +888,12 @@ pub fn nudge_frame_position(
         let cur = slot.frame_shift;
         let next = match action.trim().to_ascii_lowercase().as_str() {
             "frame_back" | "frame-back" | "z" => (cur - represcan::COARSE_STEP_001MM).clamp(-max_s, max_s),
+            "step1_back" | "step1-back" => (cur - represcan::STEP_1MM_001MM).clamp(-max_s, max_s),
             "micro_back" | "micro-back" | "x" => (cur - represcan::MICRO_STEP_001MM).clamp(-max_s, max_s),
+            "fine_back" | "fine-back" => (cur - represcan::FINE_STEP_001MM).clamp(-max_s, max_s),
+            "fine_fwd" | "fine-fwd" => (cur + represcan::FINE_STEP_001MM).clamp(-max_s, max_s),
             "micro_fwd" | "micro-fwd" | "c" => (cur + represcan::MICRO_STEP_001MM).clamp(-max_s, max_s),
+            "step1_fwd" | "step1-fwd" => (cur + represcan::STEP_1MM_001MM).clamp(-max_s, max_s),
             "frame_fwd" | "frame-fwd" | "v" => (cur + represcan::COARSE_STEP_001MM).clamp(-max_s, max_s),
             "reset" | "center" | "0" => 0,
             other => return Err(format!("Unknown frame position action: {other}")),
@@ -836,6 +912,195 @@ pub fn nudge_frame_position(
         state.emit_snapshot(&app);
     }
     Ok(next_shift)
+}
+
+#[tauri::command]
+pub fn set_frame_shift_exact(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    frame: u32,
+    shift_001mm: i32,
+) -> Result<i32, String> {
+    use sp500_core::payload::represcan;
+    let (sh, clamped, changed) = {
+        let mut g = state.inner.lock().unwrap();
+        let max_s = represcan::max_shift_for_mask(g.cfg.mask);
+        let clamped = shift_001mm.clamp(-max_s, max_s);
+        let slot = g
+            .frames
+            .iter_mut()
+            .find(|s| s.frame == frame)
+            .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
+        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        }
+        let changed = slot.frame_shift != clamped;
+        if changed {
+            slot.frame_shift = clamped;
+            slot.state = FrameState::Adjusting;
+        }
+        (g.shared.clone(), clamped, changed)
+    };
+    if changed {
+        if let Some(sh) = sh {
+            scanflow::set_frame_shift(&sh, frame, clamped);
+        }
+        state.emit_snapshot(&app);
+    }
+    Ok(clamped)
+}
+
+/// Reset CMY/D adjustments to neutral `(0, 0, 0, 0)` on `from_frame` and all subsequent editable
+/// frames (`frame <= from_frame`) — used when toggling Hold OFF per SP500 manual §10.10.
+#[tauri::command]
+pub fn reset_adjust_from(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from_frame: u32,
+) -> Result<u32, String> {
+    let neutral = Adjust::default();
+    let (sh, editable) = {
+        let mut g = state.inner.lock().unwrap();
+        let mut editable = vec![];
+        for slot in g.frames.iter_mut() {
+            if slot.frame <= from_frame
+                && matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting)
+            {
+                slot.adjust = neutral;
+                slot.state = FrameState::Adjusting;
+                editable.push(slot.frame);
+            }
+        }
+        (g.shared.clone(), editable)
+    };
+    if let Some(sh) = sh {
+        for &f in &editable {
+            scanflow::mark_adjusting(&sh, f, neutral);
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(editable.len() as u32)
+}
+
+#[tauri::command]
+pub fn unpass_frame(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    frame: u32,
+) -> Result<bool, String> {
+    let sh = state.inner.lock().unwrap().shared.clone();
+    let Some(sh) = sh else { return Ok(false); };
+    let ok = scanflow::unpass_frame(&sh, frame);
+    if ok {
+        let mut g = state.inner.lock().unwrap();
+        if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+            if slot.state == FrameState::Passed {
+                slot.state = FrameState::Adjusting;
+            }
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(ok)
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct BatchFrameItemDto {
+    pub frame: u32,
+    pub pass: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BatchConfirmResultDto {
+    pub queued: u32,
+    pub passed: u32,
+}
+
+#[tauri::command]
+pub fn confirm_batch_frames(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    items: Vec<BatchFrameItemDto>,
+) -> Result<BatchConfirmResultDto, String> {
+    let (sh, payload) = {
+        let g = state.inner.lock().unwrap();
+        let mut out = Vec::with_capacity(items.len());
+        for it in &items {
+            if let Some(slot) = g.frames.iter().find(|s| s.frame == it.frame) {
+                out.push((slot.frame, slot.adjust, Some(slot.frontier), it.pass));
+            }
+        }
+        (g.shared.clone(), out)
+    };
+    let Some(sh) = sh else {
+        return Ok(BatchConfirmResultDto { queued: 0, passed: 0 });
+    };
+    let (queued, passed) = scanflow::confirm_batch(&sh, &payload);
+    if queued > 0 || passed > 0 {
+        let mut g = state.inner.lock().unwrap();
+        for &(frame, _adj, _fp, pass) in &payload {
+            if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting | FrameState::Passed) {
+                    slot.state = if pass { FrameState::Passed } else { FrameState::Queued };
+                }
+            }
+            if g.waiting_for == Some(frame) {
+                g.waiting_for = None;
+            }
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(BatchConfirmResultDto { queued, passed })
+}
+
+#[tauri::command]
+pub fn save_format_presets(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    presets: Vec<crate::bridge::ScanFormatPresetDto>,
+    active_id: String,
+) -> Result<SnapshotDto, String> {
+    {
+        let mut g = state.inner.lock().unwrap();
+        if presets.is_empty() {
+            return Err("At least one format preset is required.".into());
+        }
+        g.format_presets = presets;
+        if g.format_presets.iter().any(|p| p.id == active_id) {
+            g.active_format_id = active_id;
+        } else if let Some(first_vis) = g.format_presets.iter().find(|p| p.visible) {
+            g.active_format_id = first_vis.id.clone();
+        } else {
+            g.active_format_id = g.format_presets[0].id.clone();
+        }
+        g.apply_active_format();
+    }
+    state.save_persistent_settings();
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn select_format_preset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SnapshotDto, String> {
+    {
+        let mut g = state.inner.lock().unwrap();
+        if g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
+            return Err("Scan format is locked once prescan begins.".into());
+        }
+        if !g.format_presets.iter().any(|p| p.id == id) {
+            return Err(format!("Format preset '{id}' not found."));
+        }
+        g.active_format_id = id;
+        g.apply_active_format();
+    }
+    state.save_persistent_settings();
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1045,7 +1310,7 @@ pub fn render_frame_buffer(
     frame_shift: Option<i32>,
 ) -> Result<Response, String> {
     let want_neutral = neutral.unwrap_or(false);
-    let (fine_opt, img_opt, film, eff_adj, eff_fp, eff_shift, roll_base, has_ir) = {
+    let (fine_opt, img_opt, film, eff_adj, eff_fp, eff_shift, roll_base, has_ir, mask, mag_rate_pct, center_off) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
@@ -1058,7 +1323,8 @@ pub fn render_frame_buffer(
             None
         };
         let img_opt = if fine_opt.is_none() { slot.img.clone() } else { None };
-        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, eff_shift, g.roll_base, has_ir)
+        let center_off = if g.cfg.auto_center_frame { slot.center_offset_ccd } else { (0, 0) };
+        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, eff_shift, g.roll_base, has_ir, g.cfg.mask, g.cfg.mag_rate_pct, center_off)
     };
     if let Some((fw, fh, rgb8)) = fine_opt {
         let is_bw = film == sp500_core::scanflow::FilmType::BwNeg
@@ -1067,7 +1333,7 @@ pub fn render_frame_buffer(
         return Ok(Response::new(bytes));
     }
     let img = img_opt.ok_or("Frame not prescanned yet")?;
-    let bytes = imaging::render_binary_with_base_and_shift(
+    let bytes = imaging::render_binary_with_options(
         &img,
         film,
         eff_adj,
@@ -1075,6 +1341,9 @@ pub fn render_frame_buffer(
         roll_base,
         want_neutral,
         eff_shift,
+        mask,
+        mag_rate_pct,
+        center_off,
     );
     Ok(Response::new(bytes))
 }

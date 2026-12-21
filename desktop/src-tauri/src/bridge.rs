@@ -88,6 +88,73 @@ pub enum StatusKind {
     Error,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanFormatPresetDto {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_output_def")]
+    pub output_def: String,
+    #[serde(default)]
+    pub scan_mode: String,
+    #[serde(default)]
+    pub target_short: usize,
+    #[serde(default)]
+    pub target_long: usize,
+    #[serde(default = "default_mag_100")]
+    pub mag_rate_pct: u16,
+    #[serde(default = "default_true")]
+    pub auto_center: bool,
+    #[serde(default)]
+    pub full_gate: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+pub fn default_format_presets() -> Vec<ScanFormatPresetDto> {
+    let mk = |id: &str, label: &str, def: &str, mode: &str, s: usize, l: usize, mag: u16, ac: bool, vis: bool| {
+        ScanFormatPresetDto {
+            id: id.into(),
+            label: label.into(),
+            output_def: def.into(),
+            scan_mode: mode.into(),
+            target_short: s,
+            target_long: l,
+            mag_rate_pct: mag,
+            auto_center: ac,
+            full_gate: false,
+            visible: vis,
+            builtin: true,
+        }
+    };
+    vec![
+        // 6 default visible presets (matching Frontier Menu 0220 Simple Setting 1–6)
+        mk("16base", "16-Base", "16base", "Mode2", 2240, 3360, 100, true, true),
+        mk("4base", "4-Base", "4base", "Mode1", 1232, 1840, 100, true, true),
+        mk("10x15", "10×15\"", "10x15", "Mode2", 3000, 4500, 100, true, true),
+        mk("12x18", "Max 12×18\"", "12x18", "Mode2", 3600, 5400, 100, true, true),
+        mk("bobach_85", "Full Border / Bobach (85%)", "native", "Mode2", 0, 0, 85, true, true),
+        mk("native", "Native 1:1", "native", "Mode2", 0, 0, 100, false, true),
+        // Hidden-by-default official Menu 0220 / 0241 print sizes (300 dpi)
+        mk("1base", "1-Base (600×400)", "1base", "Mode0", 400, 600, 100, true, false),
+        mk("3r", "3R (89×127 mm)", "custom", "Mode1", 1050, 1500, 100, true, false),
+        mk("4r", "4R (102×152 mm)", "custom", "Mode1", 1200, 1800, 100, true, false),
+        mk("5r", "5R (127×178 mm)", "custom", "Mode2", 1500, 2100, 100, true, false),
+        mk("6r", "6R (152×203 mm)", "custom", "Mode2", 1800, 2400, 100, true, false),
+        mk("6rw", "6RW (152×216 mm)", "custom", "Mode2", 1800, 2550, 100, true, false),
+        mk("8r", "8R (203×254 mm)", "custom", "Mode2", 2400, 3000, 100, true, false),
+        mk("8rw", "8RW (203×305 mm)", "custom", "Mode2", 2400, 3600, 100, true, false),
+        mk("a5", "A5 (148×210 mm)", "custom", "Mode2", 1748, 2480, 100, true, false),
+        mk("a4", "A4 (210×297 mm)", "custom", "Mode2", 2480, 3508, 100, true, false),
+        mk("bobach_16base", "Full Border 16-Base (85%)", "16base", "Mode2", 2240, 3360, 85, true, false),
+    ]
+}
+
+fn default_mag_100() -> u16 { 100 }
+fn default_af_mode() -> String { "each-film".into() }
+fn default_active_format_id() -> String { "16base".into() }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigDto {
     pub backend: BackendKind,
@@ -172,6 +239,22 @@ pub struct ConfigDto {
     pub contact_sheet_bg_path: String,
     #[serde(default)]
     pub contact_sheet_footer: String,
+    #[serde(default = "default_af_mode")]
+    pub af_mode: String,
+    #[serde(default)]
+    pub focus_offset_001mm: i32,
+    #[serde(default = "default_active_format_id")]
+    pub active_format_id: String,
+    #[serde(default = "default_format_presets")]
+    pub format_presets: Vec<ScanFormatPresetDto>,
+    #[serde(default = "default_mag_100")]
+    pub mag_rate_pct: u16,
+    #[serde(default = "default_true")]
+    pub auto_center_frame: bool,
+    #[serde(default)]
+    pub mask_offset_x_001mm: i32,
+    #[serde(default)]
+    pub mask_offset_y_001mm: i32,
 }
 
 fn default_true() -> bool { true }
@@ -376,6 +459,8 @@ pub struct SnapshotDto {
     pub passed_count: usize,
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
+    pub worker_frame: Option<u32>,
+    pub af_active: bool,
     pub represcan_busy: bool,
     pub represcan_frame: Option<u32>,
     pub frames: Vec<FrameDto>,
@@ -394,6 +479,7 @@ pub struct FrameSlotData {
     pub adjust: Adjust,
     pub frontier: FrontierParams,
     pub frame_shift: i32,
+    pub center_offset_ccd: (i32, i32),
     pub state: FrameState,
     pub outputs: Vec<String>,
     pub error: Option<String>,
@@ -442,6 +528,7 @@ pub struct BridgeInner {
     pub discovered_frames: Option<usize>,
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
+    pub af_active: bool,
     pub represcan_busy: bool,
     pub represcan_frame: Option<u32>,
     pub frames: Vec<FrameSlotData>,
@@ -454,9 +541,47 @@ pub struct BridgeInner {
     pub contact_sheet_logo_path: String,
     pub contact_sheet_bg_path: String,
     pub contact_sheet_footer: String,
+    pub active_format_id: String,
+    pub format_presets: Vec<ScanFormatPresetDto>,
 }
 
 impl BridgeInner {
+    pub fn apply_active_format(&mut self) {
+        let Some(p) = self
+            .format_presets
+            .iter()
+            .find(|p| p.id == self.active_format_id)
+            .cloned()
+        else {
+            return;
+        };
+        if p.output_def == "custom" && p.target_short > 0 && p.target_long > 0 {
+            self.cfg.output_def = OutputDefinition::Native;
+            self.cfg.custom_target = Some(match self.cfg.mask {
+                sp500_core::payload::ScanMask::Full135 => sp500_core::render::OutputTarget::Exact {
+                    short: p.target_short,
+                    long: p.target_long,
+                },
+                sp500_core::payload::ScanMask::Half135 => {
+                    sp500_core::render::OutputTarget::LongEdge(p.target_long)
+                }
+            });
+        } else {
+            self.cfg.output_def = parse_output_def(&p.output_def);
+            self.cfg.custom_target = None;
+        }
+        if !p.scan_mode.trim().is_empty() {
+            self.cfg.resolution = parse_resolution(&p.scan_mode);
+        }
+        self.cfg.full_gate = p.full_gate;
+        self.cfg.mag_rate_pct = if p.mag_rate_pct == 0 {
+            100
+        } else {
+            p.mag_rate_pct.clamp(50, 200)
+        };
+        self.cfg.auto_center_frame = p.auto_center;
+    }
+
     pub fn contact_sheet_config(&self) -> sp500_core::contact_sheet::ContactSheetConfig {
         let non_empty = |s: &str| {
             let t = s.trim();
@@ -623,6 +748,18 @@ pub struct PersistentSettings {
     pub contact_sheet_bg_path: String,
     #[serde(default)]
     pub contact_sheet_footer: String,
+    #[serde(default = "default_af_mode")]
+    pub af_mode: String,
+    #[serde(default)]
+    pub focus_offset_001mm: i32,
+    #[serde(default = "default_active_format_id")]
+    pub active_format_id: String,
+    #[serde(default)]
+    pub format_presets: Vec<ScanFormatPresetDto>,
+    #[serde(default)]
+    pub mask_offset_x_001mm: i32,
+    #[serde(default)]
+    pub mask_offset_y_001mm: i32,
 }
 
 impl Default for PersistentSettings {
@@ -646,6 +783,12 @@ impl Default for PersistentSettings {
             contact_sheet_logo_path: String::new(),
             contact_sheet_bg_path: String::new(),
             contact_sheet_footer: String::new(),
+            af_mode: default_af_mode(),
+            focus_offset_001mm: 0,
+            active_format_id: default_active_format_id(),
+            format_presets: default_format_presets(),
+            mask_offset_x_001mm: 0,
+            mask_offset_y_001mm: 0,
         }
     }
 }
@@ -810,6 +953,7 @@ fn state_slug(s: FrameState) -> &'static str {
         FrameState::Scanning => "scanning",
         FrameState::Done => "done",
         FrameState::Passed => "passed",
+        FrameState::Skipped => "skipped",
         FrameState::Failed => "failed",
     }
 }
@@ -914,12 +1058,31 @@ impl AppState {
         cfg.meta.use_roll_subfolder = true;
         cfg.eject_at_end = true;
         cfg.write_sidecar = debug_mode;
+        let format_presets = if saved.format_presets.is_empty() {
+            default_format_presets()
+        } else {
+            saved.format_presets
+        };
+        let active_format_id = if saved.active_format_id.trim().is_empty() {
+            saved
+                .output_def
+                .clone()
+                .filter(|id| format_presets.iter().any(|p| p.id == *id))
+                .unwrap_or_else(default_active_format_id)
+        } else {
+            saved.active_format_id
+        };
+        cfg.af_mode = scanflow::AfMode::parse(&saved.af_mode).unwrap_or(scanflow::AfMode::EachFilm);
+        cfg.af_before_finescan = cfg.af_mode != scanflow::AfMode::Off;
+        cfg.focus_offset_001mm = saved.focus_offset_001mm.clamp(-200, 200);
+        cfg.mask_offset_x_001mm = saved.mask_offset_x_001mm.clamp(-200, 200);
+        cfg.mask_offset_y_001mm = saved.mask_offset_y_001mm.clamp(-200, 200);
         let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(2400);
 
-        let inner = BridgeInner {
+        let mut inner = BridgeInner {
             backend,
             mock_scenario: MockScenario::AppNormal,
             mock_fine_ms,
@@ -966,6 +1129,7 @@ impl AppState {
             discovered_frames: None,
             waiting_for: None,
             scanning: None,
+            af_active: false,
             represcan_busy: false,
             represcan_frame: None,
             frames: vec![],
@@ -978,7 +1142,12 @@ impl AppState {
             contact_sheet_logo_path: saved.contact_sheet_logo_path,
             contact_sheet_bg_path: saved.contact_sheet_bg_path,
             contact_sheet_footer: saved.contact_sheet_footer,
+            active_format_id,
+            format_presets,
         };
+        if !cfg!(test) {
+            inner.apply_active_format();
+        }
 
         Self {
             dev: Arc::new(Mutex::new(None)),
@@ -1033,6 +1202,12 @@ impl AppState {
             contact_sheet_logo_path: g.contact_sheet_logo_path.clone(),
             contact_sheet_bg_path: g.contact_sheet_bg_path.clone(),
             contact_sheet_footer: g.contact_sheet_footer.clone(),
+            af_mode: g.cfg.af_mode.code().into(),
+            focus_offset_001mm: g.cfg.focus_offset_001mm,
+            active_format_id: g.active_format_id.clone(),
+            format_presets: g.format_presets.clone(),
+            mask_offset_x_001mm: g.cfg.mask_offset_x_001mm,
+            mask_offset_y_001mm: g.cfg.mask_offset_y_001mm,
         };
         drop(g);
         s.save();
@@ -1112,6 +1287,14 @@ impl AppState {
             contact_sheet_logo_path: g.contact_sheet_logo_path.clone(),
             contact_sheet_bg_path: g.contact_sheet_bg_path.clone(),
             contact_sheet_footer: g.contact_sheet_footer.clone(),
+            af_mode: g.cfg.af_mode.code().into(),
+            focus_offset_001mm: g.cfg.focus_offset_001mm,
+            active_format_id: g.active_format_id.clone(),
+            format_presets: g.format_presets.clone(),
+            mag_rate_pct: g.cfg.mag_rate_pct,
+            auto_center_frame: g.cfg.auto_center_frame,
+            mask_offset_x_001mm: g.cfg.mask_offset_x_001mm,
+            mask_offset_y_001mm: g.cfg.mask_offset_y_001mm,
         };
 
         // IMPORTANT: Never lock `g.shared` (sh.0) here!
@@ -1132,13 +1315,13 @@ impl AppState {
             if slot.img.is_some() {
                 prescanned_count += 1;
             }
-            if matches!(st, FrameState::Queued | FrameState::Scanning | FrameState::Done | FrameState::Passed) {
+            if matches!(st, FrameState::Queued | FrameState::Scanning | FrameState::Done | FrameState::Passed | FrameState::Skipped) {
                 confirmed_count += 1;
             }
-            if matches!(st, FrameState::Done | FrameState::Passed) {
+            if matches!(st, FrameState::Done | FrameState::Passed | FrameState::Skipped) {
                 done_count += 1;
             }
-            if st == FrameState::Passed {
+            if matches!(st, FrameState::Passed | FrameState::Skipped) {
                 passed_count += 1;
             }
             let (width, height, has_ir) = slot
@@ -1215,6 +1398,8 @@ impl AppState {
             passed_count,
             waiting_for,
             scanning,
+            worker_frame: scanning.or(waiting_for),
+            af_active: g.af_active,
             represcan_busy: g.represcan_busy,
             represcan_frame: g.represcan_frame,
             frames,
@@ -1842,8 +2027,14 @@ impl AppState {
                                     g.align_prompt = None;
                                     g.align_auto_failed = false;
                                     g.roll_stage = RollStageDto::Prescanning;
+                                    let center_off = if g.cfg.auto_center_frame {
+                                        img.detect_frame_center_offset(g.cfg.mask)
+                                    } else {
+                                        (0, 0)
+                                    };
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.img = Some(img);
+                                        slot.center_offset_ccd = center_off;
                                         slot.state = FrameState::Prescanned;
                                     } else {
                                         let default_fp = g.cfg.frontier;
@@ -1855,15 +2046,12 @@ impl AppState {
                                             adjust: Adjust::default(),
                                             frontier: default_fp,
                                             frame_shift: 0,
+                                            center_offset_ccd: center_off,
                                             state: FrameState::Prescanned,
                                             outputs: vec![],
                                             error: None,
                                         });
                                         g.frames.sort_by_key(|s| s.frame);
-                                    }
-                                    if g.cfg.film == FilmType::ColorNeg {
-                                        let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, 1.08);
                                     }
                                     frame_ready = Some(frame);
                                 }
@@ -1985,19 +2173,27 @@ impl AppState {
                                     g.status = format!("Frame F{frame:02} fine scan written");
                                     g.status_kind = StatusKind::Ok;
                                 }
+                                Event::AfStatus { active, frame } => {
+                                    g.af_active = active;
+                                    if active {
+                                        g.status = format!("Auto-focusing film plane (Frame F{frame:02})…");
+                                        g.status_kind = StatusKind::Info;
+                                    }
+                                }
                                 Event::FramePassed { frame } => {
                                     if g.waiting_for == Some(frame) {
                                         g.waiting_for = None;
                                     }
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
-                                        slot.state = FrameState::Passed;
+                                        slot.state = FrameState::Skipped;
                                     }
-                                    g.status = format!("Frame F{frame:02} PASS (skipped)");
+                                    g.status = format!("Frame F{frame:02} skipped (PASS)");
                                     g.status_kind = StatusKind::Info;
                                 }
                                 Event::Done { saved } => {
                                     g.waiting_for = None;
                                     g.scanning = None;
+                                    g.af_active = false;
                                     g.represcan_busy = false;
                                     g.represcan_frame = None;
                                     g.insert_prompt = None;
@@ -2011,7 +2207,7 @@ impl AppState {
                                         let mut cs_slots: Vec<&FrameSlotData> = g
                                             .frames
                                             .iter()
-                                            .filter(|s| s.state != FrameState::Passed && (s.fine_img.is_some() || s.img.is_some()))
+                                            .filter(|s| !matches!(s.state, FrameState::Passed | FrameState::Skipped) && (s.fine_img.is_some() || s.img.is_some()))
                                             .collect();
                                         cs_slots.sort_by_key(|s| s.frame);
                                         let mut cs_frames = Vec::with_capacity(cs_slots.len());
@@ -2193,7 +2389,7 @@ impl AppState {
                         use sp500_core::controller::{Phase as CtlPhase, RollStage};
                         if s.roll_stage == RollStage::IntakePrescanned {
                             // a previous roll finished its intake prescan: start a new roll from configure
-                            s.roll_stage = RollStage::Idle;
+                            s.roll_stage = sp500_core::controller::RollStage::Idle;
                         }
                         if s.roll_stage == RollStage::Idle {
                             if s.phase != CtlPhase::Initialized {
@@ -2268,9 +2464,23 @@ impl AppState {
                     }
                     state_ref.emit_snapshot(&app);
 
-                    let res = res.and_then(|_| s.fine_worker(&cfg, &sh, &mut handle_event));
+                    let cancelled_before_fine = sh.0.lock().unwrap().cancel;
+                    let res = if cancelled_before_fine {
+                        if s.arming.allow_hw && s.film_present_now().is_some() {
+                            handle_event(Event::Step("Cancelling — ejecting remaining film (FILMEJECT 0x3119)…".into()));
+                            if let Err(e) = s.eject() {
+                                handle_event(Event::Warn(format!("Cancel eject warning: {e:?}")));
+                            }
+                            s.roll_stage = sp500_core::controller::RollStage::Idle;
+                        }
+                        handle_event(Event::Warn("Cancelled — remaining film ejected".into()));
+                        Ok(0)
+                    } else {
+                        res.and_then(|_| s.fine_worker(&cfg, &sh, &mut handle_event))
+                    };
                     {
                         let mut g = inner.lock().unwrap();
+                        g.af_active = false;
                         Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
                     }
                     if let Err(e) = res {
@@ -2918,6 +3128,7 @@ mod tests {
                                     adjust: Adjust::default(),
                                     frontier: FrontierParams::default(),
                                     frame_shift: 0,
+                                    center_offset_ccd: (0, 0),
                                     state: FrameState::Prescanned,
                                     outputs: vec![],
                                     error: None,
@@ -2956,7 +3167,7 @@ mod tests {
                                 g.waiting_for = None;
                             }
                             if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
-                                s.state = FrameState::Passed;
+                                s.state = FrameState::Skipped;
                             }
                         }
                         Event::Done { .. } => {
@@ -3017,6 +3228,7 @@ mod tests {
                     adjust: Adjust::default(),
                     frontier: FrontierParams::default(),
                     frame_shift: 0,
+                    center_offset_ccd: (0, 0),
                     state: FrameState::Prescanned,
                     outputs: vec![],
                     error: None,
@@ -3135,6 +3347,7 @@ mod tests {
             contact_sheet_logo_path: "C:\\Lab\\logo.png".into(),
             contact_sheet_bg_path: "C:\\Lab\\sheet_bg.png".into(),
             contact_sheet_footer: "Thank you for shooting film".into(),
+            ..Default::default()
         };
         s.save_to(&p).expect("save_to");
         let loaded = PersistentSettings::load_from(&p);
@@ -3240,5 +3453,45 @@ mod tests {
             installed,
             PathBuf::from("/users/me/AppData/Local/SP500Native/logs")
         );
+    }
+
+    #[test]
+    fn persistent_settings_v140_roundtrip_and_legacy_backcompat() {
+        // Legacy v1.3.1 JSON missing all v1.4.0 fields must deserialize cleanly via #[serde(default)]
+        let legacy_json = r#"{"out_dir":"/tmp/scans","roll_prefix":"0012","author":"Legacy"}"#;
+        let legacy: PersistentSettings = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert_eq!(legacy.af_mode, "each-film");
+        assert_eq!(legacy.focus_offset_001mm, 0);
+        assert_eq!(legacy.active_format_id, "16base");
+        assert!(legacy.format_presets.is_empty());
+
+        // v1.4.0 roundtrip with custom preset & offsets
+        let mut s = PersistentSettings::default();
+        s.af_mode = "each-frame".into();
+        s.focus_offset_001mm = -15;
+        s.mask_offset_x_001mm = 20;
+        s.mask_offset_y_001mm = -10;
+        s.active_format_id = "bobach_85".into();
+        s.format_presets.push(ScanFormatPresetDto {
+            id: "custom_1".into(),
+            label: "My Lab 85%".into(),
+            output_def: "custom".into(),
+            scan_mode: "Mode2".into(),
+            target_short: 2400,
+            target_long: 3600,
+            mag_rate_pct: 85,
+            auto_center: true,
+            full_gate: false,
+            visible: true,
+            builtin: false,
+        });
+        let json = serde_json::to_string(&s).expect("serialize");
+        let back: PersistentSettings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.af_mode, "each-frame");
+        assert_eq!(back.focus_offset_001mm, -15);
+        assert_eq!(back.mask_offset_x_001mm, 20);
+        assert_eq!(back.mask_offset_y_001mm, -10);
+        assert_eq!(back.active_format_id, "bobach_85");
+        assert!(back.format_presets.iter().any(|p| p.id == "custom_1" && p.mag_rate_pct == 85));
     }
 }

@@ -21,8 +21,18 @@ pub fn renderer_for_with_frontier(film: FilmType, adjust: Adjust, frontier: Fron
 pub fn renderer_for_with_base(
     film: FilmType,
     adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+) -> SimplePositive {
+    renderer_for_with_base_and_mag(film, adjust, frontier, roll_base, 100)
+}
+
+pub fn renderer_for_with_base_and_mag(
+    film: FilmType,
+    adjust: Adjust,
     mut frontier: FrontierParams,
     roll_base: Option<RollBaseDensity>,
+    mag_rate_pct: u16,
 ) -> SimplePositive {
     let base = match film {
         FilmType::ColorPos => {
@@ -40,7 +50,10 @@ pub fn renderer_for_with_base(
         }
         FilmType::ColorNeg => SimplePositive::for_negative(),
     };
-    base.with_adjust(adjust).with_frontier(frontier).with_roll_base(roll_base)
+    base.with_adjust(adjust)
+        .with_frontier(frontier)
+        .with_roll_base(roll_base)
+        .with_border_inset(crate::render::border_inset_for_mag(mag_rate_pct))
 }
 
 pub fn to8(px16: &[u16]) -> Vec<u8> { px16.iter().map(|&v| (v >> 8) as u8).collect() }
@@ -171,8 +184,8 @@ pub fn write_frame_with_base_and_preview(
     roll_base: Option<RollBaseDensity>,
     preview_max_dim: Option<usize>,
 ) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
-    let r = renderer_for_with_base(cfg.film, adjust, cfg.frontier, roll_base)
-        .with_output_target(cfg.output_def.target_dims(cfg.mask));
+    let r = renderer_for_with_base_and_mag(cfg.film, adjust, cfg.frontier, roll_base, cfg.mag_rate_pct)
+        .with_output_target(cfg.effective_output_target());
     let (out_w, out_h, px) = r.render_with_dims(f);
     let preview = preview_max_dim.map(|md| {
         let (pw, ph, rgb8) = downsample_rgb16_to_rgb8(out_w, out_h, &px, md);

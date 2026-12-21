@@ -2,6 +2,23 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.4.0] — 2026-12-20
+
+Addresses 11 real-world Frontier SP500 workflow, optics, framing, and UI improvements verified against the official Fujifilm SP500 manuals (`0220`, `0241`, `0323`, `0420`, `0441`, and operator §10.10 / §6.1).
+
+### New Features & Fixes
+- **Autofocus Control (Menu `0323` & `0441`):** Added `AfMode` (`EachFilm`, `EachFrame`, `Off`), `--af` CLI flag, Stage 2 / Settings AF selector, and Focus Offset (`0441`, `0.01 mm` units) mapped to `0x3106 +0x18` and `0x3110 +0x40`.
+- **Finer Frame Positioning:** Added `0.10 mm` (`X`/`C`) and `1.00 mm` (`Z`/`V`) fine-scan shifts (`Shift+X`/`Shift+C` = `0.50 mm`, `Shift+Z`/`Shift+V` = `2.00 mm`), editable `±0.00 mm` exact shift input, `25 ms` pulsed fine-jog buttons (`Fine ◀` / `Fine ▶`), and a dashed center crosshair overlay on the live `RTSCAN` canvas.
+- **Menu `0241` Print Magnification & Auto-Centering:** Added `ccd_rect_for_mag` (`50–200%`, e.g., `85%` → `(16, 16, 2016, 1504)` for Bobach/full-border masks), automatic 1D luminance-profile frame centering (`detect_frame_center_offset`), widened metering border insets (`border_inset_for_mag`), narrower `PreFineLut::fit_with_crop` (`0.78` at `<=90%`), and Menu `0420` manual X/Y mask offsets.
+- **Fixed Frame Shift Carryover:** `fine_worker` now tracks `applied_shift_001mm` and sends differential `delta_shift = frame_shift - applied_shift_001mm` in `0x3110 +0x10` so shifting one frame never shifts subsequent frames.
+- **Fixed Hold Logic (SP500 Manual §10.10):** Hold ON highlights the grading panel and live-couples CMY/D to subsequent frames; Hold OFF resets CMY/D on the current and all subsequent editable frames via `reset_adjust_from`.
+- **Eliminated Post-Prescan Wait & Added Live AF Banner:** Reduced trailing `0x710c` grace deadline from `10 s` to `1500 ms` once frames arrive, stopped recomputing `RollBaseDensity` on every incoming prescan frame, prioritized rendering the first editable frame immediately after prescan, and added an inline AF / white-calibration banner.
+- **Reversible `PASS` & 1-Up vs 6-Up `Enter` Logic:** Added `FrameState::Skipped` (committed atomically when the worker passes a frame), `unpass_frame`, and `confirm_batch`. In 1-Up Loupe, `Space` toggles PASS/Undo PASS until skipped; in 6-Up Light Table, `Space` stages PASS (`Shift+Space` toggles page) and `Enter` / **Confirm 6-Frame Batch (↵)** commits the 6-frame page atomically and advances.
+- **Fixed `Shift + F2` Rotate All Shortcut:** Bound `Shift + F2` (alongside `F8`) to rotate all remaining unconfirmed frames 90° CW (`[` / `]` for single-frame CCW / CW).
+- **Force Cancel Ejects Remaining Film:** Cancelling mid-prescan, mid-align, or in `fine_worker` now sends `FILMEJECT (0x3119)` when armed and film is loaded, and resets `roll_stage` to `Idle`.
+- **Simplified Start Order Screen (Stage 2):** Moved **Save Destination Folder** and **Folder Name Template** (with token chips) into **User & Lab Settings** (`#author-dialog`), leaving a compact storage path summary + **Settings…** button on Stage 2.
+- **Full `0220` / `0241` Format Preset Manager:** Added customizable persistent format presets (6 default visible matching `0220` Simple Setting 1–6 including `Full Border / Bobach (85%)`, plus 11 hidden built-in print sizes `1-Base`, `3R`–`8RW`, `A5`, `A4`, `Full Border 16-Base`) with visibility toggles, `mag_rate_pct`, `auto_center`, scan mode, dimensions, and add/delete custom formats.
+
 ## [1.3.1] — 2026-12-18
 
 Adds full-gate `3646×5470` capture with true Frontier S2 output presets, a clean-room 2-stage anti-aliasing resizer, and sub-pixel inter-shot registration + `0x3110 +0x3c` AF settle handling to eliminate intermittent 800% 45° diagonal artifacts.

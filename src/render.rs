@@ -608,6 +608,21 @@ pub struct SimplePositive {
     pub frontier: FrontierParams,
     /// Optional Frontier-style anti-aliased output sizing target before rotation (`None` = native 1:1).
     pub output_target: Option<OutputTarget>,
+    /// Percentage of each border excluded from auto-exposure/AWB metering (`0..=25`, default `4`).
+    /// Increased automatically for wide/Bobach Menu `0241` magnifications so black frame borders
+    /// never skew exposure or white balance.
+    pub border_inset_pct: u8,
+}
+
+/// Recommended metering border inset percentage for Menu `0241` print magnification (`50..=200%`).
+pub fn border_inset_for_mag(mag_rate_pct: u16) -> u8 {
+    if mag_rate_pct >= 98 {
+        4
+    } else if mag_rate_pct >= 92 {
+        7
+    } else {
+        10
+    }
 }
 
 /// Desired output sizing constraint applied after color rendering and before Hyper-Tone,
@@ -649,6 +664,7 @@ impl SimplePositive {
             roll_base: None,
             frontier: FrontierParams::neutral(),
             output_target: None,
+            border_inset_pct: 4,
         }
     }
     /// Full Frontier S2 color/tone/Image Intelligence negative renderer.
@@ -674,6 +690,7 @@ impl SimplePositive {
             roll_base: None,
             frontier: fp,
             output_target: None,
+            border_inset_pct: 4,
         }
     }
     pub fn for_bw() -> Self {
@@ -694,6 +711,10 @@ impl SimplePositive {
     }
     pub fn with_output_long_edge(mut self, long_edge: Option<usize>) -> Self {
         self.output_target = long_edge.map(OutputTarget::LongEdge);
+        self
+    }
+    pub fn with_border_inset(mut self, pct: u8) -> Self {
+        self.border_inset_pct = pct.min(25);
         self
     }
 }
@@ -1502,8 +1523,10 @@ impl Renderer for SimplePositive {
         let is_neg = !self.invert;
 
         // Pass 1: Subsampled interior Setup analysis (~300x450 grid — identical statistics on prescan & Mode 2!)
-        // Skip outer 4% border on real frames so slightly misaligned carrier mask edges never poison histograms.
-        let (bx, by) = if f.w >= 100 && f.h >= 100 { (f.w / 25, f.h / 25) } else { (0, 0) };
+        // Skip outer border (`border_inset_pct`, default 4%) on real frames so slightly misaligned
+        // carrier mask edges or wide-gate black borders never poison histograms.
+        let inset = self.border_inset_pct.min(25) as usize;
+        let (bx, by) = if f.w >= 100 && f.h >= 100 { (f.w * inset / 100, f.h * inset / 100) } else { (0, 0) };
         let step = ((f.w.max(f.h) / 360).max(1)).min(8);
 
         let mut hists_full = [[0.0f64; 2048]; 3];

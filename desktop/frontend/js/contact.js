@@ -22,10 +22,13 @@ export function renderContactSheet({
   waitingFor,
   page,
   thumbCache,
+  batchPassSet,
   onSelect,
   onOpenLoupe,
   onConfirm,
   onPass,
+  onUnpass,
+  onToggleBatchPass,
 }) {
   // Reverse scan order: highest frame first (N..1)
   const ordered = [...frames].reverse();
@@ -47,11 +50,15 @@ export function renderContactSheet({
 
   gridEl.innerHTML = "";
   for (const f of slice) {
+    const isStagedPass = Boolean(batchPassSet && batchPassSet.has(f.frame));
+    const isLockedSkip = f.state === "skipped";
     const tile = document.createElement("div");
     tile.className = "contact-tile";
     if (f.frame === selectedFrame) tile.classList.add("selected");
     if (waitingFor === f.frame) tile.classList.add("waiting");
     if (f.state === "passed") tile.classList.add("passed");
+    if (isStagedPass) tile.classList.add("staged-pass");
+    if (isLockedSkip) tile.classList.add("skipped");
 
     const media = document.createElement("div");
     media.className = "contact-tile-media";
@@ -85,6 +92,11 @@ export function renderContactSheet({
       wt.className = "thumb-wait-tag";
       wt.textContent = "WAITING";
       media.appendChild(wt);
+    } else if (isStagedPass) {
+      const wt = document.createElement("span");
+      wt.className = "thumb-wait-tag";
+      wt.textContent = "PASS (staged)";
+      media.appendChild(wt);
     }
 
     const foot = document.createElement("div");
@@ -94,17 +106,39 @@ export function renderContactSheet({
     fLbl.style.fontWeight = "700";
     fLbl.textContent = `F${String(f.frame).padStart(2, "0")}`;
     const stLbl = document.createElement("span");
-    stLbl.className = `pill pill-${stateTone(f.state)}`;
-    stLbl.textContent = shortState(f.state);
+    stLbl.className = `pill pill-${isStagedPass ? "amber" : stateTone(f.state)}`;
+    stLbl.textContent = isStagedPass ? "PASS*" : shortState(f.state);
     foot.append(fLbl, stLbl);
 
     tile.append(media, foot);
 
     const editable = f.state === "prescanned" || f.state === "adjusting";
-    if (editable) {
+    const reversiblePass = f.state === "passed";
+    if (editable || reversiblePass) {
       const qBar = document.createElement("div");
       qBar.className = "contact-quick-actions";
-      if (onPass) {
+      if (onToggleBatchPass) {
+        const pBtn = document.createElement("button");
+        pBtn.type = "button";
+        pBtn.className = "btn btn-subtle btn-xs";
+        pBtn.textContent = (isStagedPass || reversiblePass) ? "Undo PASS" : "PASS";
+        pBtn.title = "Toggle staged PASS before batch Enter (Space)";
+        pBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          onToggleBatchPass(f.frame);
+        });
+        qBar.appendChild(pBtn);
+      } else if (reversiblePass && onUnpass) {
+        const uBtn = document.createElement("button");
+        uBtn.type = "button";
+        uBtn.className = "btn btn-subtle btn-xs";
+        uBtn.textContent = "Undo PASS";
+        uBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          onUnpass(f.frame);
+        });
+        qBar.appendChild(uBtn);
+      } else if (editable && onPass) {
         const pBtn = document.createElement("button");
         pBtn.type = "button";
         pBtn.className = "btn btn-subtle btn-xs";
@@ -116,15 +150,17 @@ export function renderContactSheet({
         });
         qBar.appendChild(pBtn);
       }
-      const qBtn = document.createElement("button");
-      qBtn.type = "button";
-      qBtn.className = "btn btn-primary btn-xs";
-      qBtn.textContent = "Confirm ↵";
-      qBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        onConfirm(f.frame);
-      });
-      qBar.appendChild(qBtn);
+      if (editable) {
+        const qBtn = document.createElement("button");
+        qBtn.type = "button";
+        qBtn.className = "btn btn-primary btn-xs";
+        qBtn.textContent = "Confirm ↵";
+        qBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          onConfirm(f.frame);
+        });
+        qBar.appendChild(qBtn);
+      }
       tile.appendChild(qBar);
     }
 
@@ -161,6 +197,7 @@ export function shortState(state) {
     case "scanning": return "Scanning";
     case "done": return "Done";
     case "passed": return "PASS";
+    case "skipped": return "Skipped";
     case "failed": return "Failed";
     default: return state;
   }

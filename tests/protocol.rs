@@ -665,7 +665,7 @@ fn pass_frame_skips_finescan_and_finishes_roll() {
     assert_eq!(done_frames, vec![3, 1]);
     let st = sh.0.lock().unwrap();
     assert_eq!(st.frames[0].state, scanflow::FrameState::Done);
-    assert_eq!(st.frames[1].state, scanflow::FrameState::Passed);
+    assert_eq!(st.frames[1].state, scanflow::FrameState::Skipped);
     assert_eq!(st.frames[2].state, scanflow::FrameState::Done);
     assert!(st.frames[1].outputs.is_empty(), "passed frame must export zero files");
     let _ = std::fs::remove_dir_all(&dir);
@@ -722,4 +722,171 @@ fn represcan_payload_and_finescan_shift_match_scanmain() {
     assert_eq!(dec.film_end, None);
     assert_eq!(dec.image_area().unwrap().tag, 0x0200_0042);
     assert_eq!(dec.image_area().unwrap().size, 555_264);
+}
+
+#[test]
+fn v140_mag_0241_roi_auto_center_and_border_inset() {
+    use sp500_core::payload::{finescan, ScanMask};
+    assert_eq!(finescan::ccd_rect_for_mag(ScanMask::Full135, 85, 0, 0), (16, 16, 2016, 1504));
+    assert_eq!(finescan::ccd_rect_for_mag(ScanMask::Full135, 100, 0, 0), (148, 118, 1752, 1300));
+    assert_eq!(sp500_core::render::border_inset_for_mag(100), 4);
+    assert_eq!(sp500_core::render::border_inset_for_mag(95), 7);
+    assert_eq!(sp500_core::render::border_inset_for_mag(85), 10);
+
+    // Off-center active window inside opaque metal mask (> 900) shifted +4 px right, +5 px down
+    let (w, h) = (241usize, 384usize);
+    let mut rgb = vec![980u16; w * h * 3];
+    let (ax0, ay0, aw, ah) = packed::Frame10::PRESCAN_135_ACTIVE_RECT;
+    let dx = 4usize;
+    let dy = 5usize;
+    for y in (ay0 + dy)..(ay0 + dy + ah).min(h) {
+        for x in (ax0 + dx)..(ax0 + dx + aw).min(w) {
+            let i = (y * w + x) * 3;
+            rgb[i] = 350;
+            rgb[i + 1] = 400;
+            rgb[i + 2] = 450;
+        }
+    }
+    let f = packed::Frame10 { w, h, rgb, ir: None };
+    let (ox, oy) = f.detect_frame_center_offset(ScanMask::Full135);
+    assert_eq!(ox, 32, "expected +4px * 8 = +32 CCD X offset, got {ox}");
+    assert_eq!(oy, 20, "expected +5px * 4 = +20 CCD Y offset, got {oy}");
+}
+
+#[test]
+fn v140_af_mode_and_focus_offset_payloads() {
+    use sp500_core::payload::{finescan, s2, Reader};
+    assert_eq!(scanflow::AfMode::parse("each-film"), Some(scanflow::AfMode::EachFilm));
+    assert_eq!(scanflow::AfMode::parse("each-frame"), Some(scanflow::AfMode::EachFrame));
+    assert_eq!(scanflow::AfMode::parse("off"), Some(scanflow::AfMode::Off));
+
+    let af_p = s2::af_execution_with_offset(12, -25);
+    let r = Reader { b: &af_p };
+    assert_eq!(r.i32(0x18), Some(-25));
+
+    let fs_p = finescan::s2_with_rect_exp_shift_af_focus(
+        12, 2, (16, 16, 2016, 1504), [400, 700, 1000], 0, 50, true, 15,
+    );
+    let rf = Reader { b: &fs_p };
+    assert_eq!(rf.u32(finescan::F3C), Some(1));
+    assert_eq!(rf.i32(finescan::F40), Some(15));
+    assert_eq!(rf.i32(finescan::F10), Some(-50));
+}
+
+#[test]
+fn v140_differential_shift_prevents_carryover() {
+    let dir = std::env::temp_dir().join(format!("sp500_diff_shift_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let log = capture::CaptureLog::memory();
+    let mock = mock::MockScanner::app();
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(
+        mock,
+        safety::Policy { allow_hw: true, ..safety::Policy::read_only() },
+        log.clone(),
+    ));
+    let cfg = scanflow::QuickScanConfig {
+        out_dir: dir.clone(),
+        frames: 3,
+        settle_ms: 50,
+        film_wait_ms: 100,
+        ..Default::default()
+    };
+    let sh = scanflow::new_pipeline(3);
+    scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+
+    // Shift frame 3 by +1.00 mm (+100), leave frame 2 and frame 1 at 0.00 mm
+    assert!(scanflow::set_frame_shift(&sh, 3, 100));
+    assert!(scanflow::confirm(&sh, 3, render::Adjust::default()));
+    assert!(scanflow::confirm(&sh, 2, render::Adjust::default()));
+    assert!(scanflow::confirm(&sh, 1, render::Adjust::default()));
+
+    let mut steps = vec![];
+    let saved = scanflow::fine_worker(&mut s, &cfg, &sh, &mut |e| {
+        if let scanflow::Event::Step(m) = e {
+            steps.push(m);
+        }
+    }).unwrap();
+    assert_eq!(saved, 3);
+    let f3_step = steps.iter().find(|m| m.contains("Fine scan frame 3")).expect("frame 3 step");
+    let f2_step = steps.iter().find(|m| m.contains("Fine scan frame 2")).expect("frame 2 step");
+    let f1_step = steps.iter().find(|m| m.contains("Fine scan frame 1")).expect("frame 1 step");
+    assert!(f3_step.contains("Δ+1.00mm"), "got: {f3_step}");
+    assert!(f2_step.contains("Δ-1.00mm"), "frame 2 must compensate -1.00mm carryover, got: {f2_step}");
+    assert!(f1_step.contains("Δ+0.00mm"), "frame 1 must send 0.00mm delta, got: {f1_step}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v140_reversible_pass_and_confirm_batch() {
+    let dir = std::env::temp_dir().join(format!("sp500_rev_pass_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mock = mock::MockScanner::app();
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(
+        mock,
+        safety::Policy { allow_hw: true, ..safety::Policy::read_only() },
+        capture::CaptureLog::memory(),
+    ));
+    let cfg = scanflow::QuickScanConfig {
+        out_dir: dir.clone(),
+        frames: 3,
+        settle_ms: 50,
+        film_wait_ms: 100,
+        ..Default::default()
+    };
+    let sh = scanflow::new_pipeline(3);
+    scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+
+    // Reversible pass before worker skips past it
+    assert!(scanflow::pass_frame(&sh, 2));
+    assert_eq!(sh.0.lock().unwrap().frames[1].state, scanflow::FrameState::Passed);
+    assert!(scanflow::unpass_frame(&sh, 2));
+    assert_eq!(sh.0.lock().unwrap().frames[1].state, scanflow::FrameState::Adjusting);
+
+    // Atomic batch commit: F3 confirm, F2 pass, F1 confirm
+    let (q, p) = scanflow::confirm_batch(&sh, &[
+        (3, render::Adjust::default(), None, false),
+        (2, render::Adjust::default(), None, true),
+        (1, render::Adjust::default(), None, false),
+    ]);
+    assert_eq!((q, p), (2, 1));
+    let saved = scanflow::fine_worker(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+    assert_eq!(saved, 2);
+    // Once worker committed F2 to Skipped, unpass_frame must refuse
+    assert_eq!(sh.0.lock().unwrap().frames[1].state, scanflow::FrameState::Skipped);
+    assert!(!scanflow::unpass_frame(&sh, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v140_force_cancel_ejects_film() {
+    let dir = std::env::temp_dir().join(format!("sp500_cancel_eject_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mock = mock::MockScanner::app();
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(
+        mock,
+        safety::Policy { allow_hw: true, ..safety::Policy::read_only() },
+        capture::CaptureLog::memory(),
+    ));
+    let cfg = scanflow::QuickScanConfig {
+        out_dir: dir.clone(),
+        frames: 3,
+        settle_ms: 50,
+        film_wait_ms: 100,
+        ..Default::default()
+    };
+    let sh = scanflow::new_pipeline(3);
+    scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+    scanflow::request_cancel(&sh);
+    let mut steps = vec![];
+    let saved = scanflow::fine_worker(&mut s, &cfg, &sh, &mut |e| {
+        if let scanflow::Event::Step(m) = e {
+            steps.push(m);
+        }
+    }).unwrap();
+    assert_eq!(saved, 0);
+    assert!(
+        steps.iter().any(|m| m.contains("FILMEJECT")),
+        "expected FILMEJECT on cancel, steps: {steps:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -252,7 +252,13 @@ impl PreFineLut {
     /// Fit a per-channel linear 10-bit reconciliation LUT mapping `fine` (or Area A Rectify) onto
     /// `sig` (computed from the prescan) [CODE ExpCorrUtil::_PreFineUtil@152 Mode 4].
     pub fn fit(fine: &Frame10, sig: &PrescanSignature) -> Self {
-        let (hist, f_ave, total) = interior_histograms(fine, 0.90);
+        Self::fit_with_crop(fine, sig, 0.90)
+    }
+
+    /// Like [`Self::fit`], allowing a narrower central `crop_frac` (e.g. `0.78` for wide/Bobach
+    /// Menu `0241` magnifications <= 90%) so black frame borders do not skew the PreFine LUT.
+    pub fn fit_with_crop(fine: &Frame10, sig: &PrescanSignature, crop_frac: f64) -> Self {
+        let (hist, f_ave, total) = interior_histograms(fine, crop_frac.clamp(0.40, 1.0));
         if total == 0 {
             return Self::identity();
         }

@@ -182,7 +182,41 @@ pub fn render_binary_with_base_and_shift(
     neutral: bool,
     shift_001mm: i32,
 ) -> Vec<u8> {
-    let active = frame.crop_135_prescan_active();
+    render_binary_with_options(
+        frame,
+        film,
+        adjust,
+        frontier,
+        roll_base,
+        neutral,
+        shift_001mm,
+        sp500_core::payload::ScanMask::Full135,
+        100,
+        (0, 0),
+    )
+}
+
+/// Render a 10-bit prescan frame with full Menu `0241` magnification, centering offset,
+/// `RollBaseDensity`, and preview-only film-advance shift (`shift_001mm` in `0.01 mm` units).
+#[allow(clippy::too_many_arguments)]
+pub fn render_binary_with_options(
+    frame: &Frame10,
+    film: FilmType,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    neutral: bool,
+    shift_001mm: i32,
+    mask: sp500_core::payload::ScanMask,
+    mag_rate_pct: u16,
+    center_offset_ccd: (i32, i32),
+) -> Vec<u8> {
+    let active = frame.crop_135_prescan_for_mag(
+        mask,
+        mag_rate_pct,
+        center_offset_ccd.0,
+        center_offset_ccd.1,
+    );
     let (eff_adj, eff_fp) = if neutral {
         let mut base = FrontierParams::default();
         // Keep the frame's orientation even in Before/Neutral comparison so split-view lines up!
@@ -193,13 +227,13 @@ pub fn render_binary_with_base_and_shift(
     };
     let is_bw = film == FilmType::BwNeg || matches!(eff_fp.monotone, MonotoneMode::Bw);
     let (out_w, out_h, px16) = if shift_001mm == 0 {
-        let r = export::renderer_for_with_base(film, eff_adj, eff_fp, roll_base);
+        let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct);
         r.render_with_dims(&active)
     } else {
         // Render in unrotated sensor coordinates first so AE/AWB/tone are unaffected by the matte margin.
         let mut unrot_fp = eff_fp;
         unrot_fp.orientation = Orientation::Rot0;
-        let r = export::renderer_for_with_base(film, eff_adj, unrot_fp, roll_base);
+        let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct);
         let (sw, sh, base_px) = r.render_with_dims(&active);
         // Prescan sensor pitch along film-advance axis: m * 16.442 = 0.584 * 16.442 = 9.60 px/mm
         // [CODE ScanMain 0x458529; matches 326 px / 34.1 mm (135F) and 154 px / 16.1 mm (135H)].

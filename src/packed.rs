@@ -95,6 +95,142 @@ impl Frame10 {
             self.clone()
         }
     }
+
+    /// Detect residual frame centering offset `(dx_ccd, dy_ccd)` inside a raw SP500 135 prescan
+    /// using 1D column/row mean luminance profiles (rejecting opaque carrier mask `> 900` and
+    /// deep rebate/sprocket gaps `< 120`).
+    ///
+    /// Clamped to `±12 px` prescan (`±96` CCD X / `±48` CCD Y). Returns `(0, 0)` on non-raw frames
+    /// or when borders are ambiguous / uniform.
+    pub fn detect_frame_center_offset(&self, mask: crate::payload::ScanMask) -> (i32, i32) {
+        let is_raw = match mask {
+            crate::payload::ScanMask::Full135 => self.is_raw_135_full_prescan(),
+            crate::payload::ScanMask::Half135 => self.is_raw_135_half_prescan(),
+        };
+        if !is_raw {
+            return (0, 0);
+        }
+        let (ax0, ay0, aw, ah) = match mask {
+            crate::payload::ScanMask::Full135 => Self::PRESCAN_135_ACTIVE_RECT,
+            crate::payload::ScanMask::Half135 => Self::PRESCAN_135H_ACTIVE_RECT,
+        };
+        let (w, h) = (self.w, self.h);
+        let x_in0 = w / 10;
+        let x_in1 = w.saturating_sub(x_in0);
+        let y_in0 = h / 10;
+        let y_in1 = h.saturating_sub(y_in0);
+        if x_in1 <= x_in0 || y_in1 <= y_in0 {
+            return (0, 0);
+        }
+
+        // 1D mean profiles across the interior band
+        let mut col_mean = vec![0.0f64; w];
+        let y_cnt = (y_in1 - y_in0) as f64;
+        for x in 0..w {
+            let mut sum = 0.0f64;
+            for y in y_in0..y_in1 {
+                let i = (y * w + x) * 3;
+                sum += ((self.rgb[i] & 0x3ff) as f64
+                    + (self.rgb[i + 1] & 0x3ff) as f64
+                    + (self.rgb[i + 2] & 0x3ff) as f64)
+                    / 3.0;
+            }
+            col_mean[x] = sum / y_cnt;
+        }
+        let mut row_mean = vec![0.0f64; h];
+        let x_cnt = (x_in1 - x_in0) as f64;
+        for y in 0..h {
+            let row = y * w;
+            let mut sum = 0.0f64;
+            for x in x_in0..x_in1 {
+                let i = (row + x) * 3;
+                sum += ((self.rgb[i] & 0x3ff) as f64
+                    + (self.rgb[i + 1] & 0x3ff) as f64
+                    + (self.rgb[i + 2] & 0x3ff) as f64)
+                    / 3.0;
+            }
+            row_mean[y] = sum / x_cnt;
+        }
+
+        let is_film = |v: f64| v >= 120.0 && v <= 900.0;
+        let find_span = |profile: &[f64]| -> Option<(usize, usize)> {
+            let n = profile.len();
+            if n < 12 {
+                return None;
+            }
+            let mut lo = None;
+            for i in 0..(n - 2) {
+                if is_film(profile[i]) && is_film(profile[i + 1]) && is_film(profile[i + 2]) {
+                    lo = Some(i);
+                    break;
+                }
+            }
+            let mut hi = None;
+            for i in (2..n).rev() {
+                if is_film(profile[i]) && is_film(profile[i - 1]) && is_film(profile[i - 2]) {
+                    hi = Some(i);
+                    break;
+                }
+            }
+            let (l, r) = (lo?, hi?);
+            if r <= l {
+                return None;
+            }
+            // Reject uniform / borderless profiles (no carrier border found on either side)
+            // or tiny spurious spans (< 40% of dimension).
+            let span = r - l + 1;
+            if span * 100 < n * 40 || (l == 0 && r == n - 1) {
+                return None;
+            }
+            Some((l, r))
+        };
+
+        let dx_ccd = if let Some((l, r)) = find_span(&col_mean) {
+            let nom_cx = ax0 as f64 + (aw.saturating_sub(1)) as f64 * 0.5;
+            let det_cx = (l + r) as f64 * 0.5;
+            ((det_cx - nom_cx).round() as i32).clamp(-12, 12) * 8
+        } else {
+            0
+        };
+        let dy_ccd = if let Some((l, r)) = find_span(&row_mean) {
+            let nom_cy = ay0 as f64 + (ah.saturating_sub(1)) as f64 * 0.5;
+            let det_cy = (l + r) as f64 * 0.5;
+            ((det_cy - nom_cy).round() as i32).clamp(-12, 12) * 4
+        } else {
+            0
+        };
+        (dx_ccd, dy_ccd)
+    }
+
+    /// Crop a raw SP500 135 prescan to match Menu `0241` print magnification and centering offset.
+    /// Delegates to [`Self::crop_135_prescan_active`] when `mag_rate_pct >= 99` and offsets are `0`.
+    /// Leaves [`Self::crop_135_prescan_active`] itself unchanged for `RollBaseDensity`/`FineKoryo`.
+    pub fn crop_135_prescan_for_mag(
+        &self,
+        mask: crate::payload::ScanMask,
+        mag_rate_pct: u16,
+        offset_x_ccd: i32,
+        offset_y_ccd: i32,
+    ) -> Frame10 {
+        if mag_rate_pct >= 99 && offset_x_ccd == 0 && offset_y_ccd == 0 {
+            return self.crop_135_prescan_active();
+        }
+        let is_raw = match mask {
+            crate::payload::ScanMask::Full135 => self.is_raw_135_full_prescan(),
+            crate::payload::ScanMask::Half135 => self.is_raw_135_half_prescan(),
+        };
+        if !is_raw {
+            return self.clone();
+        }
+        let (cond_x0, cond_y0) = mask.prescan_cond_origin();
+        let (rx0, ry0, rw, rh) =
+            crate::payload::finescan::ccd_rect_for_mag(mask, mag_rate_pct, offset_x_ccd, offset_y_ccd);
+        let px0 = ((rx0 as i32 / 8) - cond_x0 as i32).clamp(0, self.w.saturating_sub(16) as i32) as usize;
+        let py0 = ((ry0 as i32 / 4) - cond_y0 as i32).clamp(0, self.h.saturating_sub(16) as i32) as usize;
+        let pw = ((rw + 4) / 8).clamp(16, (self.w - px0) as u32) as usize;
+        let ph = ((rh + 2) / 4).clamp(16, (self.h - py0) as u32) as usize;
+        self.crop(px0, py0, pw, ph)
+    }
 }
 
 pub fn unpack_plane(buf: &[u8], pi: &PackInfo, plane: usize, le: bool) -> Vec<u16> {

@@ -32,6 +32,18 @@ const ui = {
   btnAuthorSave: $("btn-author-save"),
   inpAuthorName: $("inp-author-name"),
   inpAuthorCopyright: $("inp-author-copyright"),
+  inpAuthorOutdir: $("inp-author-outdir"),
+  btnAuthorBrowseOutdir: $("btn-author-browse-outdir"),
+  inpAuthorFolderTemplate: $("inp-author-folder-template"),
+  btnAuthorResetFolderTemplate: $("btn-author-reset-folder-template"),
+  lblAuthorFolderPreview: $("lbl-author-folder-preview"),
+  selAuthorAfMode: $("sel-author-af-mode"),
+  inpAuthorFocusOffset: $("inp-author-focus-offset"),
+  inpAuthorMaskX: $("inp-author-mask-x"),
+  inpAuthorMaskY: $("inp-author-mask-y"),
+  settingsFormatsSection: $("settings-formats-section"),
+  fmtManagerList: $("fmt-manager-list"),
+  btnFmtAdd: $("btn-fmt-add"),
   chkCsEnabled: $("chk-cs-enabled"),
   csSettingsFields: $("cs-settings-fields"),
   selCsStyle: $("sel-cs-style"),
@@ -202,6 +214,10 @@ const ui = {
   lblDef10x15: $("lbl-def-10x15"),
   lblDef12x18: $("lbl-def-12x18"),
   lblDefNative: $("lbl-def-native"),
+  setupDefGrid: $("setup-def-grid"),
+  btnSetupManageFormats: $("btn-setup-manage-formats"),
+  btnSetupOpenSettings: $("btn-setup-open-settings"),
+  lblSetupStorageSummary: $("lbl-setup-storage-summary"),
   setupNativeModeRow: $("setup-native-mode-row"),
   inpSetupOrderId: $("inp-setup-order-id"),
   inpSetupRequestUser: $("inp-setup-request-user"),
@@ -209,11 +225,6 @@ const ui = {
   inpSetupCamera: $("inp-setup-camera"),
   inpSetupLens: $("inp-setup-lens"),
   inpSetupFilmStock: $("inp-setup-film-stock"),
-  inpSetupFolderTemplate: $("inp-setup-folder-template"),
-  btnSetupResetFolderTemplate: $("btn-setup-reset-folder-template"),
-  inpSetupOutdir: $("inp-setup-outdir"),
-  btnSetupBrowse: $("btn-setup-browse"),
-  lblSetupPreview: $("lbl-setup-preview"),
   setupFilmBar: $("setup-film-bar"),
   setupFilmLed: $("setup-film-led"),
   setupFilmText: $("setup-film-text"),
@@ -236,7 +247,9 @@ const ui = {
   rtscanCanvas: $("rtscan-canvas"),
   btnShiftFrameBack: $("btn-shift-frame-back"),
   btnShiftMicroBack: $("btn-shift-micro-back"),
+  btnShiftFineBack: $("btn-shift-fine-back"),
   btnShiftStop: $("btn-shift-stop"),
+  btnShiftFineFwd: $("btn-shift-fine-fwd"),
   btnShiftMicroFwd: $("btn-shift-micro-fwd"),
   btnShiftFrameFwd: $("btn-shift-frame-fwd"),
   btnAlignPauseAuto: $("btn-align-pause-auto"),
@@ -250,6 +263,7 @@ const ui = {
   contactPageLabel: $("contact-page-label"),
   btnPagePrev: $("btn-page-prev"),
   btnPageNext: $("btn-page-next"),
+  btnContactConfirmBatch: $("btn-contact-confirm-batch"),
   contactGrid: $("contact-grid"),
 
   // Filmstrip
@@ -307,6 +321,7 @@ const ui = {
   btnFrRot180: $("btn-fr-rot-180"),
   btnFrRotAll: $("btn-fr-rot-all"),
   lblFrPos: $("lbl-fr-pos"),
+  inpFrPosMm: $("inp-fr-pos-mm"),
   btnFrPosZ: $("btn-fr-pos-z"),
   btnFrPosX: $("btn-fr-pos-x"),
   btnFrPos0: $("btn-fr-pos-0"),
@@ -345,6 +360,8 @@ const appState = {
   viewMode: "loupe", // "loupe" | "contact"
   contactPage: 0,
   clipboard: null,
+  batchPassSet: new Set(),
+  draftFormatPresets: [],
   holdGrade: false,
   holdSyncTimer: null,
   holdSyncPending: null,
@@ -634,6 +651,12 @@ function updateFramePosControls(f = getSelectedFrameDto()) {
   if (ui.lblFrPos) {
     ui.lblFrPos.textContent = formatShiftMm(shiftVal);
   }
+  if (ui.inpFrPosMm) {
+    if (document.activeElement !== ui.inpFrPosMm) {
+      ui.inpFrPosMm.value = (shiftVal * 0.01).toFixed(2);
+    }
+    ui.inpFrPosMm.disabled = !editable;
+  }
   const btns = [ui.btnFrPosZ, ui.btnFrPosX, ui.btnFrPos0, ui.btnFrPosC, ui.btnFrPosV];
   for (const b of btns) {
     if (!b) continue;
@@ -656,8 +679,12 @@ async function nudgeSelectedFramePosition(action) {
   const cur = f.frame_shift || 0;
   let nextShift = cur;
   if (action === "frame_back") nextShift = Math.max(-maxShift, Math.min(maxShift, cur - 200));
+  else if (action === "step1_back") nextShift = Math.max(-maxShift, Math.min(maxShift, cur - 100));
   else if (action === "micro_back") nextShift = Math.max(-maxShift, Math.min(maxShift, cur - 50));
+  else if (action === "fine_back") nextShift = Math.max(-maxShift, Math.min(maxShift, cur - 10));
+  else if (action === "fine_fwd") nextShift = Math.max(-maxShift, Math.min(maxShift, cur + 10));
   else if (action === "micro_fwd") nextShift = Math.max(-maxShift, Math.min(maxShift, cur + 50));
+  else if (action === "step1_fwd") nextShift = Math.max(-maxShift, Math.min(maxShift, cur + 100));
   else if (action === "frame_fwd") nextShift = Math.max(-maxShift, Math.min(maxShift, cur + 200));
   else if (action === "reset") nextShift = 0;
   if (nextShift === cur) return;
@@ -922,6 +949,12 @@ function readConfigFromDom() {
     lens: ui.inpLens ? ui.inpLens.value : (cur.lens || ""),
     film_stock: ui.inpFilmStock ? ui.inpFilmStock.value : (cur.film_stock || ""),
     folder_template: ui.inpFolderTemplate ? ui.inpFolderTemplate.value : (cur.folder_template || DEFAULT_FOLDER_TEMPLATE),
+    af_mode: cur.af_mode || "each-film",
+    focus_offset_001mm: cur.focus_offset_001mm || 0,
+    active_format_id: cur.active_format_id || "16base",
+    format_presets: cur.format_presets || [],
+    mask_offset_x_001mm: cur.mask_offset_x_001mm || 0,
+    mask_offset_y_001mm: cur.mask_offset_y_001mm || 0,
     roll_folder: cur.roll_folder || "",
     use_roll_subfolder: cur.use_roll_subfolder !== false,
     ir_scratch: document.querySelector('[data-ir][aria-checked="true"]')?.dataset.ir || cur.ir_scratch || "normal",
@@ -1141,6 +1174,9 @@ function setHoldGradeUi(active) {
   if (ui.holdGradeDot) {
     ui.holdGradeDot.classList.toggle("hidden", !appState.holdGrade);
   }
+  if (ui.gradingCard) {
+    ui.gradingCard.classList.toggle("is-held", appState.holdGrade);
+  }
 }
 
 async function flushHoldAdjustSync() {
@@ -1359,6 +1395,11 @@ async function confirmFrameByNum(frameNum) {
 
 async function passFrameByNum(frameNum) {
   try {
+    const f = appState.snap?.frames?.find((x) => x.frame === frameNum);
+    if (f && f.state === "passed") {
+      await api.unpassFrame(frameNum);
+      return;
+    }
     const res = await api.passFrame(frameNum);
     if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
       selectFrame(res.next_frame);
@@ -1366,6 +1407,73 @@ async function passFrameByNum(frameNum) {
     }
   } catch (err) {
     console.error("pass_frame failed:", err);
+  }
+}
+
+function getCurrentContactPageFrames() {
+  const frames = appState.snap?.frames || [];
+  const ordered = [...frames].reverse();
+  const pageSize = 6;
+  const totalPages = Math.max(1, Math.ceil(ordered.length / pageSize));
+  const clampedPage = Math.max(0, Math.min(appState.contactPage, totalPages - 1));
+  return {
+    slice: ordered.slice(clampedPage * pageSize, (clampedPage + 1) * pageSize),
+    page: clampedPage,
+    totalPages,
+  };
+}
+
+function toggleBatchPassFrame(frameNum) {
+  const f = appState.snap?.frames?.find((x) => x.frame === frameNum);
+  if (!f || f.state === "skipped" || f.state === "queued" || f.state === "scanning" || f.state === "done") return;
+  if (f.state === "passed") {
+    api.unpassFrame(frameNum).catch((err) => console.error("unpass_frame failed:", err));
+    return;
+  }
+  if (appState.batchPassSet.has(frameNum)) {
+    appState.batchPassSet.delete(frameNum);
+  } else {
+    appState.batchPassSet.add(frameNum);
+  }
+  renderContactView();
+}
+
+function toggleBatchPassPage() {
+  const { slice } = getCurrentContactPageFrames();
+  const editable = slice.filter((f) => isFrameEditable(f));
+  if (editable.length === 0) return;
+  const allStaged = editable.every((f) => appState.batchPassSet.has(f.frame));
+  for (const f of editable) {
+    if (allStaged) appState.batchPassSet.delete(f.frame);
+    else appState.batchPassSet.add(f.frame);
+  }
+  renderContactView();
+}
+
+async function confirmCurrentContactBatch() {
+  try {
+    await flushHoldAdjustSync();
+    const { slice, page, totalPages } = getCurrentContactPageFrames();
+    const items = [];
+    for (const f of slice) {
+      if (isFrameEditable(f) || f.state === "passed") {
+        items.push({
+          frame: f.frame,
+          pass: appState.batchPassSet.has(f.frame) || f.state === "passed",
+        });
+      }
+    }
+    if (items.length === 0) return;
+    await api.confirmBatchFrames(items);
+    for (const it of items) {
+      appState.batchPassSet.delete(it.frame);
+    }
+    if (page < totalPages - 1) {
+      appState.contactPage = page + 1;
+    }
+    renderContactView();
+  } catch (err) {
+    console.error("confirm_batch_frames failed:", err);
   }
 }
 
@@ -1534,10 +1642,13 @@ function renderContactView() {
     waitingFor: appState.snap.waiting_for,
     page: appState.contactPage,
     thumbCache: appState.thumbCache,
+    batchPassSet: appState.batchPassSet,
     onSelect: (f) => selectFrame(f),
     onOpenLoupe: (f) => selectFrame(f, true),
     onConfirm: (f) => confirmFrameByNum(f),
     onPass: (f) => passFrameByNum(f),
+    onUnpass: (f) => api.unpassFrame(f),
+    onToggleBatchPass: (f) => toggleBatchPassFrame(f),
   });
 }
 
@@ -1644,20 +1755,28 @@ function updateInspectorPanel() {
 
   const inAdjustPhase = snap.phase === "adjusting";
   const editable = inAdjustPhase && isFrameEditable(f);
+  const canUnpass = inAdjustPhase && f.state === "passed";
   const locked = inAdjustPhase && !editable && f.state !== "pending";
 
   ui.inspLockNotice.classList.toggle("hidden", !locked);
   if (locked) {
     ui.inspLockNotice.textContent =
       f.state === "passed"
-        ? "Passed (skipped) — this frame will not be fine-scanned or exported."
-        : "Confirmed & locked for fine scan. Select an unconfirmed frame to adjust.";
+        ? "Passed (reversible) — press Space or Undo PASS before scanner skips past this frame."
+        : f.state === "skipped"
+          ? "Skipped — scanner has passed this frame."
+          : "Confirmed & locked for fine scan. Select an unconfirmed frame to adjust.";
   }
   ui.gradingCard.classList.toggle("disabled", !editable);
   if (ui.frontierCard) ui.frontierCard.classList.toggle("disabled", !editable);
-  ui.keypadCard.classList.toggle("disabled", !editable);
+  ui.keypadCard.classList.toggle("disabled", !editable && !canUnpass);
   ui.btnConfirmFrame.disabled = !editable;
-  if (ui.btnPassFrame) ui.btnPassFrame.disabled = !editable;
+  if (ui.btnPassFrame) {
+    ui.btnPassFrame.disabled = !(editable || canUnpass);
+    ui.btnPassFrame.classList.toggle("is-unpass", canUnpass);
+    const lbl = ui.btnPassFrame.querySelector("span");
+    if (lbl) lbl.textContent = canUnpass ? "Undo PASS" : t("insp.pass");
+  }
   ui.btnPasteAdj.disabled = !editable || !appState.clipboard;
 
   updateInspectorControls(f);
@@ -2027,13 +2146,55 @@ function updateRollSetupStage(snap) {
     ui.lblSetupFullGateSub.textContent = t(isHalf ? "lbl.full_gate_sub_half" : "lbl.full_gate_sub");
   }
 
+function renderSetupDefGrid(cfg, locked, isHalf, fullGate) {
+  if (!ui.setupDefGrid) return;
+  const presets = Array.isArray(cfg.format_presets) && cfg.format_presets.length > 0
+    ? cfg.format_presets
+    : [
+        { id: "16base", label: "16-Base", output_def: "16base", scan_mode: "Mode2", target_short: 2240, target_long: 3360, mag_rate_pct: 100, auto_center: true, visible: true },
+        { id: "4base", label: "4-Base", output_def: "4base", scan_mode: "Mode1", target_short: 1232, target_long: 1840, mag_rate_pct: 100, auto_center: true, visible: true },
+        { id: "10x15", label: "10×15\"", output_def: "10x15", scan_mode: "Mode2", target_short: 3000, target_long: 4500, mag_rate_pct: 100, auto_center: true, visible: true },
+        { id: "12x18", label: "Max 12×18\"", output_def: "12x18", scan_mode: "Mode2", target_short: 3600, target_long: 5400, mag_rate_pct: 100, auto_center: true, visible: true },
+        { id: "bobach_85", label: "Full Border / Bobach (85%)", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 85, auto_center: true, visible: true },
+        { id: "native", label: "Native 1:1", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 100, auto_center: false, visible: true },
+      ];
+  const visible = presets.filter((p) => p.visible !== false);
+  const activeId = cfg.active_format_id || cfg.output_def || "16base";
+  ui.setupDefGrid.innerHTML = "";
+  for (const p of visible) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "opt-tile";
+    btn.dataset.setupFormatId = p.id;
+    btn.setAttribute("aria-checked", String(p.id === activeId));
+    btn.disabled = locked;
+    const title = document.createElement("strong");
+    title.textContent = p.label;
+    const sub = document.createElement("small");
+    const dimTxt = p.target_long > 0 && p.target_short > 0
+      ? (isHalf ? `${p.target_long} px` : `${p.target_long}×${p.target_short}`)
+      : nativeSensorDims(p.scan_mode || cfg.resolution || "Mode1", isHalf, Boolean(p.full_gate || fullGate)).split(" · ")[0];
+    const magTxt = (p.mag_rate_pct && p.mag_rate_pct !== 100) ? ` · ${p.mag_rate_pct}%` : "";
+    sub.textContent = `${dimTxt} · ${p.scan_mode || "Mode2"}${magTxt}`;
+    btn.append(title, sub);
+    btn.addEventListener("click", async () => {
+      if (locked || !hasTauri()) return;
+      try {
+        const snap = await api.selectFormatPreset(p.id);
+        applySnapshot(snap);
+      } catch (err) {
+        console.error("select_format_preset failed:", err);
+      }
+    });
+    ui.setupDefGrid.appendChild(btn);
+  }
+}
+
   // Sync setup output definition, native scan mode & film tiles + inputs
-  document.querySelectorAll("[data-setup-def]").forEach((b) => {
-    b.setAttribute("aria-checked", String(b.dataset.setupDef === selDef));
-    b.disabled = locked;
-  });
+  renderSetupDefGrid(cfg, locked, isHalf, fullGate);
+  const activePreset = (cfg.format_presets || []).find((p) => p.id === cfg.active_format_id);
   if (ui.setupNativeModeRow) {
-    ui.setupNativeModeRow.classList.toggle("hidden", selDef !== "native");
+    ui.setupNativeModeRow.classList.toggle("hidden", (activePreset ? activePreset.output_def : selDef) !== "native");
   }
   document.querySelectorAll("[data-setup-res]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.setupRes === nativeRes));
@@ -2041,6 +2202,10 @@ function updateRollSetupStage(snap) {
   });
   document.querySelectorAll("[data-setup-film]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.setupFilm === cfg.film));
+    b.disabled = locked;
+  });
+  document.querySelectorAll("[data-setup-af]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupAf === (cfg.af_mode || "each-film")));
     b.disabled = locked;
   });
   const orderIdStr = cfg.order_id_str || formatOrderId(cfg.roll_id ?? 1);
@@ -2066,21 +2231,12 @@ function updateRollSetupStage(snap) {
     if (document.activeElement !== ui.inpSetupFilmStock) ui.inpSetupFilmStock.value = cfg.film_stock || "";
     ui.inpSetupFilmStock.disabled = locked;
   }
-  if (ui.inpSetupFolderTemplate) {
-    if (document.activeElement !== ui.inpSetupFolderTemplate) {
-      ui.inpSetupFolderTemplate.value = cfg.folder_template || DEFAULT_FOLDER_TEMPLATE;
-    }
-    ui.inpSetupFolderTemplate.disabled = locked;
+  if (ui.lblSetupStorageSummary) {
+    const tpl = cfg.folder_template || DEFAULT_FOLDER_TEMPLATE;
+    ui.lblSetupStorageSummary.textContent = `${cfg.out_dir || ""} / ${cfg.roll_folder || tpl}`;
   }
-  if (ui.btnSetupResetFolderTemplate) ui.btnSetupResetFolderTemplate.disabled = locked;
-  document.querySelectorAll("[data-setup-format]").forEach((b) => {
-    b.setAttribute("aria-checked", String(b.dataset.setupFormat === cfg.format));
-    b.disabled = locked;
-  });
-  document.querySelectorAll("[data-setup-ir]").forEach((b) => {
-    b.setAttribute("aria-checked", String(b.dataset.setupIr === (cfg.ir_scratch || "normal")));
-    b.disabled = locked || cfg.film === "BwNeg";
-  });
+  if (ui.btnSetupOpenSettings) ui.btnSetupOpenSettings.disabled = locked;
+  if (ui.btnSetupManageFormats) ui.btnSetupManageFormats.disabled = locked;
   if (ui.chkSetupAutoExp) {
     ui.chkSetupAutoExp.checked = cfg.auto_lightexp !== false;
     ui.chkSetupAutoExp.disabled = locked;
@@ -2093,10 +2249,6 @@ function updateRollSetupStage(snap) {
     ui.chkSetupManualAlign.checked = Boolean(cfg.manual_first_frame);
     ui.chkSetupManualAlign.disabled = locked;
   }
-  if (document.activeElement !== ui.inpSetupOutdir) ui.inpSetupOutdir.value = cfg.out_dir;
-  ui.inpSetupOutdir.disabled = locked;
-  ui.btnSetupBrowse.disabled = locked;
-  ui.lblSetupPreview.textContent = ui.lblFilenamePreview.textContent;
 
   updateAutoStartUi(snap);
 
@@ -2180,6 +2332,19 @@ async function refreshRtScanCanvas() {
     ctx.scale(scale, scale);
     ctx.drawImage(tmp, 0, 0);
     ctx.restore();
+
+    // Subtle dashed center crosshair overlay to aid manual gate framing
+    ctx.save();
+    ctx.strokeStyle = "rgba(34, 211, 238, 0.5)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(canvas.width / 2, 0);
+    ctx.lineTo(canvas.width / 2, canvas.height);
+    ctx.moveTo(0, canvas.height / 2);
+    ctx.lineTo(canvas.width, canvas.height / 2);
+    ctx.stroke();
+    ctx.restore();
   } catch (_) {
     // Live strip frame not ready yet
   } finally {
@@ -2190,7 +2355,14 @@ async function refreshRtScanCanvas() {
 function updateWorkerBanner(snap) {
   const b = ui.workerBanner;
   ui.workerBannerActions.innerHTML = "";
-  b.classList.remove("scanning", "waiting", "error", "complete", "idle");
+  b.classList.remove("scanning", "waiting", "error", "complete", "idle", "af-active");
+
+  if (snap.af_active) {
+    b.classList.add("af-active");
+    ui.workerBannerDot.className = "led led-info led-pulse";
+    ui.workerBannerText.textContent = "Auto-focusing film plane (AF_EXECUTION 0x3106)…";
+    return;
+  }
 
   if (snap.carrier_link_error) {
     b.classList.add("error");
@@ -2297,6 +2469,13 @@ function updateWorkerBanner(snap) {
     ui.workerBannerDot.className = "led led-ok led-pulse";
     const resTxt = snap.prescan_resolution ? ` • ${snap.prescan_resolution} low-res` : "";
     ui.workerBannerText.textContent = `Intake prescan forward: ${snap.prescanned_count} frame(s) found${resTxt}…`;
+    return;
+  }
+
+  if (snap.calib_requested && !snap.busy) {
+    b.classList.add("waiting");
+    ui.workerBannerDot.className = "led led-warn";
+    ui.workerBannerText.textContent = "White calibration recommended (0x311a) — remove film before calibrating.";
     return;
   }
 
@@ -2765,6 +2944,7 @@ function applySnapshot(snap) {
   }
   if (snap.frames.length === 0) {
     appState.stickyLook = null;
+    appState.batchPassSet.clear();
     if (appState.holdGrade) setHoldGradeUi(false);
   }
   const isAlignNow = snap.roll_stage === "aligning_frame";
@@ -2895,17 +3075,27 @@ function applySnapshot(snap) {
   renderFilmstripView();
   if (appState.viewMode === "contact") renderContactView();
 
-  // Render any newly available or stale prescans
+  // Render any newly available or stale prescans (on prescan completion, paint first editable frame immediately)
   const film = snap.config.film;
-  const hasStale = snap.frames.some((f) => {
-    if (!f.has_image) return false;
-    const c = appState.thumbCache.get(f.frame);
-    return !c || c.key !== frameCacheKey(film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image), f.frame_shift || 0);
-  });
-  if (hasStale) {
-    renderAllStaleThumbs().then(() => refreshSelectedFrameDisplay(false));
+  if (prescanJustFinished && appState.selectedFrame !== null) {
+    const sel = appState.selectedFrame;
+    ensureFrameRendered(sel, true, true).then(() => {
+      refreshSelectedFrameDisplay(false);
+      renderFilmstripView();
+      if (appState.viewMode === "contact") renderContactView();
+      return renderAllStaleThumbs();
+    }).then(() => refreshSelectedFrameDisplay(false));
   } else {
-    refreshSelectedFrameDisplay(false);
+    const hasStale = snap.frames.some((f) => {
+      if (!f.has_image) return false;
+      const c = appState.thumbCache.get(f.frame);
+      return !c || c.key !== frameCacheKey(film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image), f.frame_shift || 0);
+    });
+    if (hasStale) {
+      renderAllStaleThumbs().then(() => refreshSelectedFrameDisplay(false));
+    } else {
+      refreshSelectedFrameDisplay(false);
+    }
   }
 
   // Refresh log drawer if log grew
@@ -3292,22 +3482,29 @@ function bindEvents() {
 
   const resetFolderTemplate = () => {
     if (ui.inpFolderTemplate) ui.inpFolderTemplate.value = DEFAULT_FOLDER_TEMPLATE;
-    if (ui.inpSetupFolderTemplate) ui.inpSetupFolderTemplate.value = DEFAULT_FOLDER_TEMPLATE;
+    if (ui.inpAuthorFolderTemplate) ui.inpAuthorFolderTemplate.value = DEFAULT_FOLDER_TEMPLATE;
     pushConfigUpdate(true);
   };
   if (ui.btnResetFolderTemplate) ui.btnResetFolderTemplate.addEventListener("click", resetFolderTemplate);
-  if (ui.btnSetupResetFolderTemplate) ui.btnSetupResetFolderTemplate.addEventListener("click", resetFolderTemplate);
+  if (ui.btnAuthorResetFolderTemplate) {
+    ui.btnAuthorResetFolderTemplate.addEventListener("click", () => {
+      if (ui.inpAuthorFolderTemplate) ui.inpAuthorFolderTemplate.value = DEFAULT_FOLDER_TEMPLATE;
+      if (ui.lblAuthorFolderPreview) ui.lblAuthorFolderPreview.textContent = DEFAULT_FOLDER_TEMPLATE;
+    });
+  }
 
   document.querySelectorAll(".token-chip[data-tpl-token]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const token = btn.dataset.tplToken;
-      const target = btn.closest(".token-chips")?.dataset.tokenTarget === "setup"
-        ? ui.inpSetupFolderTemplate
+      const scope = btn.closest(".token-chips")?.dataset.tokenTarget;
+      const target = scope === "author"
+        ? ui.inpAuthorFolderTemplate
         : ui.inpFolderTemplate;
       insertTemplateToken(target, token);
-      const nextVal = target?.value || DEFAULT_FOLDER_TEMPLATE;
-      if (ui.inpFolderTemplate && target !== ui.inpFolderTemplate) ui.inpFolderTemplate.value = nextVal;
-      if (ui.inpSetupFolderTemplate && target !== ui.inpSetupFolderTemplate) ui.inpSetupFolderTemplate.value = nextVal;
+      if (scope === "author") {
+        if (ui.lblAuthorFolderPreview && target) ui.lblAuthorFolderPreview.textContent = target.value;
+        return;
+      }
       pushConfigUpdate(true);
     });
   });
@@ -3405,26 +3602,38 @@ function bindEvents() {
       pushConfigUpdate(false);
     });
   }
-  if (ui.inpSetupFolderTemplate) {
-    ui.inpSetupFolderTemplate.addEventListener("input", () => {
-      if (ui.inpFolderTemplate) ui.inpFolderTemplate.value = ui.inpSetupFolderTemplate.value;
-      pushConfigUpdate(false);
+  document.querySelectorAll("[data-setup-af]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const val = btn.dataset.setupAf;
+      const cur = readConfigFromDom();
+      if (!cur || !hasTauri()) return;
+      cur.af_mode = val;
+      try {
+        const snap = await api.updateConfig(cur);
+        applySnapshot(snap);
+      } catch (err) {
+        console.error("update_config af_mode failed:", err);
+      }
+    });
+  });
+  if (ui.btnSetupOpenSettings) {
+    ui.btnSetupOpenSettings.addEventListener("click", () => {
+      if (ui.btnAuthor) ui.btnAuthor.click();
     });
   }
-  document.querySelectorAll("[data-setup-format]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const val = btn.dataset.setupFormat;
-      document.querySelectorAll("[data-format]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b.dataset.format === val))
-      );
-      pushConfigUpdate(true);
+  if (ui.btnSetupManageFormats) {
+    ui.btnSetupManageFormats.addEventListener("click", () => {
+      if (ui.btnAuthor) ui.btnAuthor.click();
+      window.setTimeout(() => {
+        if (ui.settingsFormatsSection && ui.settingsFormatsSection.scrollIntoView) {
+          ui.settingsFormatsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }, 60);
     });
-  });
-  ui.inpSetupOutdir.addEventListener("input", () => {
-    ui.inpOutDir.value = ui.inpSetupOutdir.value;
-    pushConfigUpdate(false);
-  });
-  ui.btnSetupBrowse.addEventListener("click", () => api.pickOutputFolder());
+  }
+  if (ui.btnContactConfirmBatch) {
+    ui.btnContactConfirmBatch.addEventListener("click", () => confirmCurrentContactBatch());
+  }
   ui.btnSetupStart.addEventListener("click", () => {
     stopAutoStartCountdown();
     api.startRoll();
@@ -3488,6 +3697,18 @@ function bindEvents() {
   };
   bindAlignJogButton(ui.btnShiftFrameBack, "frame_back");
   bindAlignJogButton(ui.btnShiftMicroBack, "micro_back");
+  if (ui.btnShiftFineBack) {
+    ui.btnShiftFineBack.addEventListener("click", () => {
+      pauseAlignAutoConfirm();
+      api.shiftFilm("fine_back");
+    });
+  }
+  if (ui.btnShiftFineFwd) {
+    ui.btnShiftFineFwd.addEventListener("click", () => {
+      pauseAlignAutoConfirm();
+      api.shiftFilm("fine_fwd");
+    });
+  }
   bindAlignJogButton(ui.btnShiftMicroFwd, "micro_fwd");
   bindAlignJogButton(ui.btnShiftFrameFwd, "frame_fwd");
   if (ui.btnShiftStop) {
@@ -3637,10 +3858,101 @@ function bindEvents() {
       }
     };
 
+    const renderFormatManager = () => {
+      if (!ui.fmtManagerList) return;
+      ui.fmtManagerList.innerHTML = "";
+      appState.draftFormatPresets.forEach((p, idx) => {
+        const row = document.createElement("div");
+        row.className = "fmt-row";
+
+        const chkVis = document.createElement("input");
+        chkVis.type = "checkbox";
+        chkVis.checked = p.visible !== false;
+        chkVis.title = "Show on Stage 2";
+        chkVis.addEventListener("change", () => { p.visible = chkVis.checked; });
+
+        const inpLbl = document.createElement("input");
+        inpLbl.type = "text";
+        inpLbl.value = p.label || "";
+        inpLbl.addEventListener("input", () => { p.label = inpLbl.value; });
+
+        const selMode = document.createElement("select");
+        ["Mode0", "Mode1", "Mode2"].forEach((m) => {
+          const o = document.createElement("option");
+          o.value = m;
+          o.textContent = m;
+          if ((p.scan_mode || "Mode2") === m) o.selected = true;
+          selMode.appendChild(o);
+        });
+        selMode.addEventListener("change", () => { p.scan_mode = selMode.value; });
+
+        const inpW = document.createElement("input");
+        inpW.type = "number";
+        inpW.min = "0";
+        inpW.max = "10000";
+        inpW.value = String(p.target_long || 0);
+        inpW.title = "Long edge px (0 = native)";
+        inpW.addEventListener("input", () => {
+          p.target_long = Math.max(0, Number(inpW.value) || 0);
+          if (!p.builtin && p.target_long > 0 && p.target_short > 0) p.output_def = "custom";
+        });
+
+        const inpH = document.createElement("input");
+        inpH.type = "number";
+        inpH.min = "0";
+        inpH.max = "10000";
+        inpH.value = String(p.target_short || 0);
+        inpH.title = "Short edge px (0 = native)";
+        inpH.addEventListener("input", () => {
+          p.target_short = Math.max(0, Number(inpH.value) || 0);
+          if (!p.builtin && p.target_long > 0 && p.target_short > 0) p.output_def = "custom";
+        });
+
+        const inpMag = document.createElement("input");
+        inpMag.type = "number";
+        inpMag.min = "50";
+        inpMag.max = "200";
+        inpMag.value = String(p.mag_rate_pct || 100);
+        inpMag.title = "0241 Print Magnification % (50–200; 85 = Bobach/wide)";
+        inpMag.addEventListener("input", () => {
+          p.mag_rate_pct = Math.max(50, Math.min(200, Number(inpMag.value) || 100));
+        });
+
+        const chkCtr = document.createElement("input");
+        chkCtr.type = "checkbox";
+        chkCtr.checked = p.auto_center !== false;
+        chkCtr.title = "Auto-center frame opening";
+        chkCtr.addEventListener("change", () => { p.auto_center = chkCtr.checked; });
+
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "icon-btn";
+        btnDel.textContent = "×";
+        btnDel.disabled = Boolean(p.builtin);
+        btnDel.title = p.builtin ? "Built-in preset (uncheck to hide)" : "Delete custom format";
+        btnDel.addEventListener("click", () => {
+          appState.draftFormatPresets.splice(idx, 1);
+          renderFormatManager();
+        });
+
+        row.append(chkVis, inpLbl, selMode, inpW, inpH, inpMag, chkCtr, btnDel);
+        ui.fmtManagerList.appendChild(row);
+      });
+    };
+
     ui.btnAuthor.addEventListener("click", () => {
       const cfg = appState.snap?.config;
       if (ui.inpAuthorName) ui.inpAuthorName.value = cfg?.author || "";
       if (ui.inpAuthorCopyright) ui.inpAuthorCopyright.value = cfg?.copyright || "";
+      if (ui.inpAuthorOutdir) ui.inpAuthorOutdir.value = cfg?.out_dir || "";
+      if (ui.inpAuthorFolderTemplate) ui.inpAuthorFolderTemplate.value = cfg?.folder_template || DEFAULT_FOLDER_TEMPLATE;
+      if (ui.lblAuthorFolderPreview) ui.lblAuthorFolderPreview.textContent = cfg?.folder_template || DEFAULT_FOLDER_TEMPLATE;
+      if (ui.selAuthorAfMode) ui.selAuthorAfMode.value = cfg?.af_mode || "each-film";
+      if (ui.inpAuthorFocusOffset) ui.inpAuthorFocusOffset.value = ((cfg?.focus_offset_001mm || 0) * 0.01).toFixed(2);
+      if (ui.inpAuthorMaskX) ui.inpAuthorMaskX.value = ((cfg?.mask_offset_x_001mm || 0) * 0.01).toFixed(2);
+      if (ui.inpAuthorMaskY) ui.inpAuthorMaskY.value = ((cfg?.mask_offset_y_001mm || 0) * 0.01).toFixed(2);
+      appState.draftFormatPresets = (cfg?.format_presets || []).map((p) => Object.assign({}, p));
+      renderFormatManager();
       if (ui.chkCsEnabled) ui.chkCsEnabled.checked = cfg?.contact_sheet_enabled !== false;
       if (ui.selCsStyle) ui.selCsStyle.value = cfg?.contact_sheet_style || "fuji";
       const acc = cfg?.contact_sheet_accent || "#00915A";
@@ -3653,6 +3965,36 @@ function bindEvents() {
       if (ui.inpCsBg) ui.inpCsBg.value = cfg?.contact_sheet_bg_path || "";
       updateCsMiniPreview();
       ui.authorDialog.showModal();
+    });
+
+    ui.btnFmtAdd?.addEventListener("click", () => {
+      const id = `custom_${Date.now()}`;
+      appState.draftFormatPresets.push({
+        id,
+        label: "Custom (85%)",
+        output_def: "custom",
+        scan_mode: "Mode2",
+        target_short: 2400,
+        target_long: 3600,
+        mag_rate_pct: 85,
+        auto_center: true,
+        full_gate: false,
+        visible: true,
+        builtin: false,
+      });
+      renderFormatManager();
+    });
+
+    ui.btnAuthorBrowseOutdir?.addEventListener("click", async () => {
+      if (!hasTauri()) return;
+      const picked = await api.pickOutputFolder();
+      if (picked && ui.inpAuthorOutdir) {
+        ui.inpAuthorOutdir.value = picked;
+      }
+    });
+
+    ui.inpAuthorFolderTemplate?.addEventListener("input", () => {
+      if (ui.lblAuthorFolderPreview) ui.lblAuthorFolderPreview.textContent = ui.inpAuthorFolderTemplate.value;
     });
 
     ui.chkCsEnabled?.addEventListener("change", updateCsMiniPreview);
@@ -3712,9 +4054,21 @@ function bindEvents() {
         contact_sheet_logo_path: ui.inpCsLogo?.value || "",
         contact_sheet_bg_path: ui.inpCsBg?.value || "",
         contact_sheet_footer: ui.inpCsFooter?.value || "",
+        out_dir: ui.inpAuthorOutdir?.value || null,
+        folder_template: ui.inpAuthorFolderTemplate?.value || null,
+        af_mode: ui.selAuthorAfMode?.value || null,
+        focus_offset_001mm: Math.round((Number(ui.inpAuthorFocusOffset?.value) || 0) * 100),
+        mask_offset_x_001mm: Math.round((Number(ui.inpAuthorMaskX?.value) || 0) * 100),
+        mask_offset_y_001mm: Math.round((Number(ui.inpAuthorMaskY?.value) || 0) * 100),
       };
       if (hasTauri()) {
-        const snap = await api.setUserSettings(settings);
+        let snap = await api.setUserSettings(settings);
+        if (appState.draftFormatPresets.length > 0) {
+          snap = await api.saveFormatPresets(
+            appState.draftFormatPresets,
+            snap?.config?.active_format_id || "16base"
+          );
+        }
         applySnapshot(snap);
       }
       ui.authorDialog.close();
@@ -3859,23 +4213,55 @@ function bindEvents() {
   if (ui.btnFrRotCw) ui.btnFrRotCw.addEventListener("click", () => rotateSelectedFrame(90));
   if (ui.btnFrRot180) ui.btnFrRot180.addEventListener("click", () => rotateSelectedFrame(180));
   if (ui.btnFrRotAll) ui.btnFrRotAll.addEventListener("click", () => rotateAllRemainingFrames(90));
-  if (ui.btnFrPosZ) ui.btnFrPosZ.addEventListener("click", () => nudgeSelectedFramePosition("frame_back"));
-  if (ui.btnFrPosX) ui.btnFrPosX.addEventListener("click", () => nudgeSelectedFramePosition("micro_back"));
+  if (ui.btnFrPosZ) ui.btnFrPosZ.addEventListener("click", () => nudgeSelectedFramePosition("step1_back"));
+  if (ui.btnFrPosX) ui.btnFrPosX.addEventListener("click", () => nudgeSelectedFramePosition("fine_back"));
   if (ui.btnFrPos0) ui.btnFrPos0.addEventListener("click", () => nudgeSelectedFramePosition("reset"));
-  if (ui.btnFrPosC) ui.btnFrPosC.addEventListener("click", () => nudgeSelectedFramePosition("micro_fwd"));
-  if (ui.btnFrPosV) ui.btnFrPosV.addEventListener("click", () => nudgeSelectedFramePosition("frame_fwd"));
+  if (ui.btnFrPosC) ui.btnFrPosC.addEventListener("click", () => nudgeSelectedFramePosition("fine_fwd"));
+  if (ui.btnFrPosV) ui.btnFrPosV.addEventListener("click", () => nudgeSelectedFramePosition("step1_fwd"));
+  if (ui.inpFrPosMm) {
+    const commitExactPos = async () => {
+      const f = getSelectedFrameDto();
+      if (!f || !isFrameEditable(f)) return;
+      const valMm = Number(ui.inpFrPosMm.value);
+      if (!Number.isFinite(valMm)) return;
+      const isHalf = (appState.snap?.config?.mask || "135f") === "135h";
+      const maxShift = isHalf ? 900 : 1800;
+      const nextShift = Math.max(-maxShift, Math.min(maxShift, Math.round(valMm * 100)));
+      f.frame_shift = nextShift;
+      f.state = "adjusting";
+      updateFramePosControls(f);
+      if (hasTauri()) {
+        await api.setFrameShiftExact(f.frame, nextShift);
+      }
+      refreshSelectedFrameDisplay(true);
+    };
+    ui.inpFrPosMm.addEventListener("change", commitExactPos);
+    ui.inpFrPosMm.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        ui.inpFrPosMm.blur();
+      }
+    });
+  }
 
   if (ui.btnHoldGrade) {
     ui.btnHoldGrade.addEventListener("click", async () => {
       const nextHold = !appState.holdGrade;
+      const f = getSelectedFrameDto();
       if (!nextHold) {
-        // Flush any in-flight linked change from before unclicking, then decouple subsequent frames
+        // SP500 manual §10.10: Hold OFF resets CMY/D on the current frame and all subsequent editable frames
         await flushHoldAdjustSync();
         setHoldGradeUi(false);
+        if (f && hasTauri()) {
+          const count = await api.resetAdjustFrom(f.frame);
+          if (count > 0) {
+            await renderAllStaleThumbs();
+            refreshSelectedFrameDisplay(true);
+          }
+        }
         return;
       }
       setHoldGradeUi(true);
-      const f = getSelectedFrameDto();
       if (f && isFrameEditable(f)) {
         await scheduleHoldAdjustSync(f.frame, f.adjust, true);
       }
@@ -4149,7 +4535,11 @@ function bindKeyboardShortcuts() {
     // 4. Official Fujifilm Frontier SP500 Function Keys (Function_Pattern.csv: MONITOR, FILM_TO_FILE)
     if (e.key === "F2") {
       e.preventDefault();
-      rotateSelectedFrame(e.shiftKey ? -90 : 90);
+      if (e.shiftKey) {
+        rotateAllRemainingFrames(90);
+      } else {
+        rotateSelectedFrame(90);
+      }
       return;
     }
     if (e.key === "F3") {
@@ -4198,16 +4588,24 @@ function bindKeyboardShortcuts() {
       return;
     }
 
-    // 5. Frontier SP500 PASS (`Space` = PASS current frame, `Shift+Space` = ALL PASS) [ShOpKeyEvent.dll 0x20 -> 0x051B]
+    // 5. Frontier SP500 PASS (`Space` = PASS/Undo in 1-Up Loupe; staged toggle in 6-Up Light Table)
     if (e.code === "Space") {
       if (appState.snap?.phase === "adjusting") {
         blurSidePanelControl(active);
         e.preventDefault();
         e.stopPropagation();
-        if (e.shiftKey) {
-          api.passAllRemaining();
-        } else if (appState.selectedFrame !== null) {
-          passFrameByNum(appState.selectedFrame);
+        if (appState.viewMode === "contact") {
+          if (e.shiftKey) {
+            toggleBatchPassPage();
+          } else if (appState.selectedFrame !== null) {
+            toggleBatchPassFrame(appState.selectedFrame);
+          }
+        } else {
+          if (e.shiftKey) {
+            api.passAllRemaining();
+          } else if (appState.selectedFrame !== null) {
+            passFrameByNum(appState.selectedFrame);
+          }
         }
       }
       return;
@@ -4246,11 +4644,15 @@ function bindKeyboardShortcuts() {
 
     // Confirm / START (`Enter` / `NumpadEnter` per ShOpKeyEvent.dll 0x0D -> 0x04FA)
     if (e.key === "Enter" || e.code === "NumpadEnter") {
-      if (appState.snap?.phase === "adjusting" && appState.selectedFrame !== null) {
+      if (appState.snap?.phase === "adjusting") {
         blurSidePanelControl(active);
         e.preventDefault();
         e.stopPropagation();
-        confirmFrameByNum(appState.selectedFrame);
+        if (appState.viewMode === "contact") {
+          confirmCurrentContactBatch();
+        } else if (appState.selectedFrame !== null) {
+          confirmFrameByNum(appState.selectedFrame);
+        }
       }
       return;
     }
@@ -4278,15 +4680,14 @@ function bindKeyboardShortcuts() {
     // Darkroom & view hotkeys
     const k = e.key.toLowerCase();
 
-    // Per-frame fine-tune film positioning (`Z`, `X`, `C`, `V`):
-    // Stored on the frame and reflected immediately on the preview image (in BOTH 1-pic Loupe and
-    // 6-pic Light Table); the real offset is sent to the scanner only when fine-scanning that frame.
+    // Per-frame fine-tune film positioning (`Z`/`X`/`C`/`V`; Shift = coarser 2.0/0.5 mm step)
     if (appState.snap?.phase === "adjusting" && (k === "z" || k === "x" || k === "c" || k === "v")) {
       blurSidePanelControl(active);
       e.preventDefault();
       e.stopPropagation();
-      const posAction =
-        k === "z" ? "frame_back" : k === "x" ? "micro_back" : k === "c" ? "micro_fwd" : "frame_fwd";
+      const posAction = e.shiftKey
+        ? (k === "z" ? "frame_back" : k === "x" ? "micro_back" : k === "c" ? "micro_fwd" : "frame_fwd")
+        : (k === "z" ? "step1_back" : k === "x" ? "fine_back" : k === "c" ? "fine_fwd" : "step1_fwd");
       nudgeSelectedFramePosition(posAction);
       return;
     }

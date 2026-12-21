@@ -603,7 +603,8 @@ fn per_frame_represcan_shifts_preview_and_finescan_concurrently() {
     let (saved, mock_after) = handle.join().expect("worker panicked");
     assert_eq!(saved, 3);
     assert_eq!(mock_after.represcan_requests, vec![(3, 50), (1, -200)]);
-    assert_eq!(mock_after.finescan_shifts, vec![(3, 50), (2, 0), (1, -200)]);
+    // Differential delta_shift compensation: F3=+50, F2=0-50=-50, F1=-200-0=-200
+    assert_eq!(mock_after.finescan_shifts, vec![(3, 50), (2, -50), (1, -200)]);
     assert_eq!(mock_after.pending_blocks(), 0, "all CMM blocks from prescan, represcan, and finescan must be released");
 
     // Verify shifted preview pixels actually changed compared to original prescan
@@ -662,7 +663,8 @@ fn deferred_frame_shift_sends_zero_represcans_and_applies_on_finescan() {
         s.c.link.t.represcan_requests.is_empty(),
         "deferred preview shift must never interrupt fine scanning with 0x310f re-prescans"
     );
-    assert_eq!(s.c.link.t.finescan_shifts, vec![(3, 0), (2, -150), (1, 200)]);
+    // Differential delta_shift compensation: F3=0, F2=-150, F1=200-(-150)=+350
+    assert_eq!(s.c.link.t.finescan_shifts, vec![(3, 0), (2, -150), (1, 350)]);
     assert_eq!(s.c.link.t.pending_blocks(), 0);
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -23,7 +23,7 @@
           </svg>
           <span class="brand-name">SP500</span>
           <span class="brand-sub">NATIVE</span>
-          <span id="app-version" class="pill pill-muted mono">v1.3.1</span>
+          <span id="app-version" class="pill pill-muted mono">v1.4.0</span>
         </div>
 
         <div class="divider-v debug-only" aria-hidden="true"></div>
@@ -533,7 +533,7 @@
               <button type="button" class="seg-btn" data-zoom="2" aria-checked="false">200%</button>
             </div>
 
-            <button type="button" id="btn-rotate-ccw" class="icon-btn" title="Rotate frame 90° CCW (Shift+F2 or [)" aria-label="Rotate frame counter-clockwise">
+            <button type="button" id="btn-rotate-ccw" class="icon-btn" title="Rotate frame 90° CCW ([)" aria-label="Rotate frame counter-clockwise">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
             </button>
             <button type="button" id="btn-rotate-cw" class="icon-btn" title="Rotate frame 90° CW (F2 or ])" aria-label="Rotate frame clockwise">
@@ -758,32 +758,11 @@
               </div>
 
               <div class="setup-section">
-                <label class="setup-label" data-i18n="stage2.s2_res">2. Output Definition (Frontier Anti-Aliasing)</label>
+                <div class="setup-label-row">
+                  <label class="setup-label" data-i18n="stage2.s2_res">2. Scan Format &amp; Print Magnification (0220 / 0241)</label>
+                  <button type="button" id="btn-setup-manage-formats" class="link-btn" data-i18n="btn.manage_formats">Manage Formats (0241)…</button>
+                </div>
                 <div class="option-grid option-grid-3" id="setup-def-grid" role="radiogroup" aria-label="Output definition">
-                  <button type="button" class="opt-tile" data-setup-def="1base" aria-checked="false">
-                    <strong>1-Base</strong>
-                    <small id="lbl-def-1base">600×400 · Mode 0 AA</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-def="4base" aria-checked="false">
-                    <strong>4-Base</strong>
-                    <small id="lbl-def-4base">1840×1232 · Mode 1 AA</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-def="16base" aria-checked="true">
-                    <strong>16-Base</strong>
-                    <small id="lbl-def-16base">3360×2240 · Mode 2 AA</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-def="10x15" aria-checked="false">
-                    <strong>10×15"</strong>
-                    <small id="lbl-def-10x15">4500×3000 · Mode 2 AA</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-def="12x18" aria-checked="false">
-                    <strong>Max 12×18"</strong>
-                    <small id="lbl-def-12x18">5400×3600 · Mode 2</small>
-                  </button>
-                  <button type="button" class="opt-tile" data-setup-def="native" aria-checked="false">
-                    <strong>Native 1:1</strong>
-                    <small id="lbl-def-native">2600×1751 · Mode 1</small>
-                  </button>
                 </div>
                 <div id="setup-native-mode-row" class="field hidden" style="margin-top:8px">
                   <label data-i18n="lbl.native_scan_mode">Sensor Scan Mode (Native 1:1)</label>
@@ -850,33 +829,21 @@
               </div>
 
               <div class="setup-grid-2">
-                <div class="field folder-template-box">
-                  <div class="field-head">
-                    <label for="inp-setup-folder-template" data-i18n="lbl.folder_template">Folder Name Template</label>
-                    <button type="button" id="btn-setup-reset-folder-template" class="link-btn" data-i18n="btn.default_tpl" title="Reset to {ID}_{RequestUser}_{FilmType}_{Date}">Default</button>
-                  </div>
-                  <input type="text" id="inp-setup-folder-template" class="mono" value="{ID}_{RequestUser}_{FilmType}_{Date}" placeholder="{ID}_{RequestUser}_{FilmType}_{Date}" spellcheck="false" />
-                  <div class="token-chips" data-token-target="setup">
-                    <button type="button" class="token-chip mono" data-tpl-token="{ID}" title="4-digit Order ID (0000–9999)">{ID}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{RequestUser}" title="Requested User / Customer">{RequestUser}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{FilmType}" title="Film Type (C41 / Slide / BW)">{FilmType}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{FilmStock}" title="Film Stock">{FilmStock}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{Camera}" title="Camera">{Camera}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{Lens}" title="Lens">{Lens}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{Date}" title="Scan Date (YYYYMMDD)">{Date}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{Mask}" title="Scanning Mask (135F / 135H)">{Mask}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{Author}" title="Operator / Author">{Author}</button>
-                    <button type="button" class="token-chip mono" data-tpl-token="{Roll}" title="File Prefix / Roll Name">{Roll}</button>
+                <div class="field">
+                  <label data-i18n="lbl.af_mode">Autofocus Mode (0323)</label>
+                  <div class="segmented segmented-full" id="grp-setup-af" role="radiogroup" aria-label="Autofocus mode">
+                    <button type="button" class="seg-btn" data-setup-af="each-film" aria-checked="true" data-i18n="af.each_film">Each Film</button>
+                    <button type="button" class="seg-btn" data-setup-af="each-frame" aria-checked="false" data-i18n="af.each_frame">Each Frame</button>
+                    <button type="button" class="seg-btn" data-setup-af="off" aria-checked="false" data-i18n="af.off">Off</button>
                   </div>
                 </div>
 
-                <div class="field">
-                  <label for="inp-setup-outdir" data-i18n="lbl.save_dir">Save Destination Folder</label>
-                  <div class="path-row">
-                    <input type="text" id="inp-setup-outdir" class="mono" spellcheck="false" />
-                    <button type="button" id="btn-setup-browse" class="btn btn-subtle btn-sm" data-i18n="btn.browse_dots">Browse…</button>
+                <div class="setup-storage-bar">
+                  <div class="setup-storage-copy">
+                    <strong data-i18n="lbl.save_dir">Save Destination</strong>
+                    <span id="lbl-setup-storage-summary" class="mono">—</span>
                   </div>
-                  <div id="lbl-setup-preview" class="field-hint mono"></div>
+                  <button type="button" id="btn-setup-open-settings" class="btn btn-subtle btn-sm" data-i18n="btn.settings_dots">Settings…</button>
                 </div>
               </div>
 
@@ -963,14 +930,20 @@
                 <button type="button" id="btn-shift-frame-back" class="btn btn-subtle btn-sm" title="Shift backward 1 frame (Z, Shift+Left, or PageUp; hold to jog)">
                   ◀◀ Frame <kbd>Z</kbd>
                 </button>
-                <button type="button" id="btn-shift-micro-back" class="btn btn-subtle btn-sm" title="Minute shift backward (X or Left Arrow; hold to jog)">
-                  ◀ Micro <kbd>X</kbd>
+                <button type="button" id="btn-shift-micro-back" class="btn btn-subtle btn-sm" title="Minute shift backward (Shift+X or Left Arrow; hold to jog)">
+                  ◀ Micro <kbd>Shift+X</kbd>
+                </button>
+                <button type="button" id="btn-shift-fine-back" class="btn btn-subtle btn-sm" title="Fine 25ms pulse backward (X)">
+                  ‹ Fine <kbd>X</kbd>
                 </button>
                 <button type="button" id="btn-shift-stop" class="btn btn-subtle btn-sm" title="Immediate motor stop (Space)">
                   ■ Stop <kbd>Space</kbd>
                 </button>
-                <button type="button" id="btn-shift-micro-fwd" class="btn btn-subtle btn-sm" title="Minute shift forward (C or Right Arrow; hold to jog)">
-                  Micro ▶ <kbd>C</kbd>
+                <button type="button" id="btn-shift-fine-fwd" class="btn btn-subtle btn-sm" title="Fine 25ms pulse forward (C)">
+                  Fine › <kbd>C</kbd>
+                </button>
+                <button type="button" id="btn-shift-micro-fwd" class="btn btn-subtle btn-sm" title="Minute shift forward (Shift+C or Right Arrow; hold to jog)">
+                  Micro ▶ <kbd>Shift+C</kbd>
                 </button>
                 <button type="button" id="btn-shift-frame-fwd" class="btn btn-subtle btn-sm" title="Shift forward 1 frame (V, Shift+Right, or PageDown; hold to jog)">
                   Frame ▶▶ <kbd>V</kbd>
@@ -1015,6 +988,7 @@
                 <button type="button" id="btn-page-prev" class="btn btn-subtle btn-sm" data-i18n="contact.prev">‹ Prev 6</button>
                 <span id="contact-page-label" class="mono muted">1 / 1</span>
                 <button type="button" id="btn-page-next" class="btn btn-subtle btn-sm" data-i18n="contact.next">Next 6 ›</button>
+                <button type="button" id="btn-contact-confirm-batch" class="btn btn-primary btn-sm contact-batch-btn" data-i18n="contact.confirm_batch" title="Confirm all 6 frames on this page (Enter)">Confirm 6-Frame Batch (↵)</button>
               </div>
             </div>
             <div id="contact-grid" class="contact-grid"></div>
@@ -1143,7 +1117,7 @@
             <div class="batch-strip">
               <button type="button" id="btn-copy-adj" class="btn btn-subtle btn-xs" data-i18n="insp.copy" title="Copy frame grade (Ctrl/Cmd+C)">Copy</button>
               <button type="button" id="btn-paste-adj" class="btn btn-subtle btn-xs" disabled data-i18n="insp.paste" title="Paste copied grade (Ctrl/Cmd+V)">Paste</button>
-              <button type="button" id="btn-hold-grade" class="btn btn-subtle btn-xs" title="Hold: immediately apply this frame's CMY/D to all subsequent frames and keep changes linked until unclicked"><span data-i18n="insp.hold">Hold</span><span id="hold-grade-dot" class="hidden" aria-hidden="true"> ●</span></button>
+              <button type="button" id="btn-hold-grade" class="btn btn-subtle btn-xs" title="Hold ON: keep CMY/D for this frame and subsequent frames. Hold OFF: reset CMY/D on this frame and subsequent frames."><span data-i18n="insp.hold">Hold</span><span id="hold-grade-dot" class="hidden" aria-hidden="true"> ●</span></button>
               <button type="button" id="btn-apply-remaining" class="btn btn-subtle btn-xs" data-i18n="insp.apply_rest" title="Apply this frame's full grade to all unconfirmed frames">Apply Rest</button>
             </div>
             <div id="clipboard-hint" class="clipboard-hint mono hidden"></div>
@@ -1272,21 +1246,22 @@
             <div class="fr-rot-row">
               <span class="fr-rot-label"><span data-i18n="insp.orientation">Orientation</span> <span id="lbl-fr-rot" class="mono muted">0°</span></span>
               <div class="fr-rot-btns">
-                <button type="button" id="btn-fr-rot-ccw" class="btn btn-subtle btn-xs" title="Rotate 90° CCW (Shift+F2)">↺ 90°</button>
-                <button type="button" id="btn-fr-rot-cw" class="btn btn-subtle btn-xs" title="Rotate 90° CW (F2)">↻ F2</button>
+                <button type="button" id="btn-fr-rot-ccw" class="btn btn-subtle btn-xs" title="Rotate 90° CCW ([)">↺ 90°</button>
+                <button type="button" id="btn-fr-rot-cw" class="btn btn-subtle btn-xs" title="Rotate 90° CW (F2 or ])">↻ F2</button>
                 <button type="button" id="btn-fr-rot-180" class="btn btn-subtle btn-xs" title="Rotate 180°">180°</button>
-                <button type="button" id="btn-fr-rot-all" class="btn btn-subtle btn-xs" title="Rotate ALL remaining unconfirmed frames 90° CW (F8)">All F8</button>
+                <button type="button" id="btn-fr-rot-all" class="btn btn-subtle btn-xs" title="Rotate ALL remaining unconfirmed frames 90° CW (Shift+F2 / F8)">All ⇧F2</button>
               </div>
             </div>
 
             <div class="fr-rot-row" id="fr-pos-row">
-              <span class="fr-rot-label"><span data-i18n="insp.frame_pos">Frame Pos</span> <span id="lbl-fr-pos" class="mono muted">0.00 mm</span></span>
+              <span class="fr-rot-label"><span data-i18n="insp.frame_pos">Frame Pos</span> <span id="lbl-fr-pos" class="mono muted hidden">0.00 mm</span></span>
               <div class="fr-rot-btns">
-                <button type="button" id="btn-fr-pos-z" class="btn btn-subtle btn-xs" title="Shift Frame Back −2.00 mm (Z)">◀◀ Z</button>
-                <button type="button" id="btn-fr-pos-x" class="btn btn-subtle btn-xs" title="Micro Shift Back −0.50 mm (X)">◀ X</button>
+                <button type="button" id="btn-fr-pos-z" class="btn btn-subtle btn-xs" title="Shift Frame Back −1.00 mm (Z; Shift+Z = −2.00 mm)">◀◀ -1.0</button>
+                <button type="button" id="btn-fr-pos-x" class="btn btn-subtle btn-xs" title="Fine Shift Back −0.10 mm (X; Shift+X = −0.50 mm)">◀ -0.1</button>
+                <input type="number" id="inp-fr-pos-mm" class="pos-mm-input mono" step="0.05" min="-18" max="18" value="0.00" aria-label="Frame shift in millimeters" />
+                <button type="button" id="btn-fr-pos-c" class="btn btn-subtle btn-xs" title="Fine Shift Forward +0.10 mm (C; Shift+C = +0.50 mm)">+0.1 ▶</button>
+                <button type="button" id="btn-fr-pos-v" class="btn btn-subtle btn-xs" title="Shift Frame Forward +1.00 mm (V; Shift+V = +2.00 mm)">+1.0 ▶▶</button>
                 <button type="button" id="btn-fr-pos-0" class="btn btn-subtle btn-xs" title="Reset Frame Shift to 0.00 mm">0</button>
-                <button type="button" id="btn-fr-pos-c" class="btn btn-subtle btn-xs" title="Micro Shift Forward +0.50 mm (C)">C ▶</button>
-                <button type="button" id="btn-fr-pos-v" class="btn btn-subtle btn-xs" title="Shift Frame Forward +2.00 mm (V)">V ▶▶</button>
               </div>
             </div>
           </section>
@@ -1423,20 +1398,20 @@
         <div class="sc-row"><span>Yellow + / −</span><span><kbd>6</kbd> / <kbd>9</kbd></span></div>
         <div class="sc-row"><span>Density + / − / Reset D</span><span><kbd>3</kbd> / <kbd>1</kbd> / <kbd>2</kbd></span></div>
         <div class="sc-row"><span>Reset CMYD Neutral</span><span><kbd>0</kbd> / <kbd>Bksp</kbd> / <kbd>R</kbd></span></div>
-        <div class="sc-row"><span>Confirm Frame (START)</span><span><kbd>Enter</kbd></span></div>
-        <div class="sc-row"><span>PASS (Skip Frame)</span><span><kbd>Space</kbd></span></div>
-        <div class="sc-row"><span>PASS All Remaining</span><span><kbd>F9</kbd> / <kbd>Shift+Space</kbd></span></div>
-        <div class="sc-row"><span>Film &amp; Per-Frame Position Shift</span><span><kbd>Z</kbd> <kbd>X</kbd> <kbd>C</kbd> <kbd>V</kbd></span></div>
+        <div class="sc-row"><span>Confirm Frame / 6-Up Batch</span><span><kbd>Enter</kbd></span></div>
+        <div class="sc-row"><span>PASS / Undo PASS (1-Up) / Stage (6-Up)</span><span><kbd>Space</kbd></span></div>
+        <div class="sc-row"><span>PASS All Remaining / Toggle Page</span><span><kbd>F9</kbd> / <kbd>Shift+Space</kbd></span></div>
+        <div class="sc-row"><span>Frame Shift ±0.1 / ±1.0 mm (⇧ = ±0.5 / ±2.0)</span><span><kbd>X</kbd> <kbd>C</kbd> / <kbd>Z</kbd> <kbd>V</kbd></span></div>
       </div>
       <div class="shortcut-group">
         <h4>SP500 Function Keys &amp; Darkroom</h4>
-        <div class="sc-row"><span>Rotate 90° CW / CCW</span><span><kbd>F2</kbd> / <kbd>Shift+F2</kbd></span></div>
+        <div class="sc-row"><span>Rotate 90° CW / CCW</span><span><kbd>F2</kbd> / <kbd>[</kbd> <kbd>]</kbd></span></div>
         <div class="sc-row"><span>Next Unconfirmed Frame</span><span><kbd>F3</kbd> / <kbd>W</kbd></span></div>
         <div class="sc-row"><span>Auto Correction (Reset All)</span><span><kbd>F4</kbd></span></div>
         <div class="sc-row"><span>Cycle Sharpness / Monotone</span><span><kbd>F5</kbd> / <kbd id="kbd-alt-f5">Alt+F5</kbd></span></div>
         <div class="sc-row"><span>Toggle 6-Up ↔ Loupe</span><span><kbd>F6</kbd> / <kbd>F12</kbd> / <kbd>G</kbd></span></div>
         <div class="sc-row"><span>Apply Grade to Remaining</span><span><kbd>F7</kbd></span></div>
-        <div class="sc-row"><span>Rotate ALL Remaining 90°</span><span><kbd>F8</kbd></span></div>
+        <div class="sc-row"><span>Rotate ALL Remaining 90° CW</span><span><kbd>Shift+F2</kbd> / <kbd>F8</kbd></span></div>
         <div class="sc-row"><span>Before / After Compare</span><span><kbd>F10</kbd> / <kbd>\</kbd></span></div>
         <div class="sc-row"><span>Cycle Tone Curve Preset</span><span><kbd>F11</kbd></span></div>
         <div class="sc-row"><span>Split / Clipping / Logs</span><span><kbd>S</kbd> / <kbd>K</kbd> / <kbd>`</kbd></span></div>
@@ -1468,6 +1443,74 @@
           <input type="text" id="inp-author-copyright" data-i18n-placeholder="dlg.author_copyright_ph" placeholder="e.g. Copyright 2026 Jane Doe" spellcheck="false" />
         </div>
       </div>
+
+      <div class="settings-divider"></div>
+
+      <div class="settings-section-title" data-i18n="dlg.sec_storage">Storage &amp; File Naming</div>
+      <div class="field">
+        <label for="inp-author-outdir" data-i18n="lbl.save_dir">Save Destination Folder</label>
+        <div class="path-row">
+          <input type="text" id="inp-author-outdir" class="mono" spellcheck="false" />
+          <button type="button" id="btn-author-browse-outdir" class="btn btn-subtle btn-sm" data-i18n="btn.browse_dots">Browse…</button>
+        </div>
+      </div>
+      <div class="field folder-template-box">
+        <div class="field-head">
+          <label for="inp-author-folder-template" data-i18n="lbl.folder_template">Folder Name Template</label>
+          <button type="button" id="btn-author-reset-folder-template" class="link-btn" data-i18n="btn.default_tpl">Default</button>
+        </div>
+        <input type="text" id="inp-author-folder-template" class="mono" value="{ID}_{RequestUser}_{FilmType}_{Date}" placeholder="{ID}_{RequestUser}_{FilmType}_{Date}" spellcheck="false" />
+        <div class="token-chips" data-token-target="author">
+          <button type="button" class="token-chip mono" data-tpl-token="{ID}">{ID}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{RequestUser}">{RequestUser}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{FilmType}">{FilmType}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{FilmStock}">{FilmStock}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{Camera}">{Camera}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{Lens}">{Lens}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{Date}">{Date}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{Mask}">{Mask}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{Author}">{Author}</button>
+          <button type="button" class="token-chip mono" data-tpl-token="{Roll}">{Roll}</button>
+        </div>
+        <div id="lbl-author-folder-preview" class="field-hint mono"></div>
+      </div>
+
+      <div class="settings-divider"></div>
+
+      <div class="settings-section-title" data-i18n="dlg.sec_af">Autofocus (0323 / 0441) &amp; Mask Offset (0420)</div>
+      <div class="field-row">
+        <div class="field">
+          <label for="sel-author-af-mode" data-i18n="lbl.af_mode">AF Mode (0323)</label>
+          <select id="sel-author-af-mode">
+            <option value="each-film">Each Film</option>
+            <option value="each-frame">Each Frame</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="inp-author-focus-offset" data-i18n="lbl.focus_offset">Focus Offset (mm, 0441)</label>
+          <input type="number" id="inp-author-focus-offset" class="mono" step="0.05" min="-2" max="2" value="0.00" />
+        </div>
+        <div class="field">
+          <label for="inp-author-mask-x" data-i18n="lbl.mask_off_x">Mask Offset X (mm, 0420)</label>
+          <input type="number" id="inp-author-mask-x" class="mono" step="0.05" min="-2" max="2" value="0.00" />
+        </div>
+        <div class="field">
+          <label for="inp-author-mask-y" data-i18n="lbl.mask_off_y">Mask Offset Y (mm, 0420)</label>
+          <input type="number" id="inp-author-mask-y" class="mono" step="0.05" min="-2" max="2" value="0.00" />
+        </div>
+      </div>
+
+      <div class="settings-divider"></div>
+
+      <div class="settings-section-title" id="settings-formats-section" style="display:flex;justify-content:space-between;align-items:center;">
+        <span data-i18n="dlg.sec_formats">Scan Formats &amp; Print Magnification (0220 / 0241)</span>
+        <button type="button" id="btn-fmt-add" class="btn btn-subtle btn-xs" data-i18n="btn.add_format">+ Add Custom Format</button>
+      </div>
+      <div class="fmt-row-head">
+        <span>On</span><span>Label</span><span>Mode</span><span>W (px)</span><span>H (px)</span><span>Mag %</span><span>Ctr</span><span></span>
+      </div>
+      <div id="fmt-manager-list" class="fmt-manager-list"></div>
 
       <div class="settings-divider"></div>
 

@@ -56,6 +56,8 @@ USAGE:
   --no-rtscan           (roll/scan/probe) skip the S2 RTSCAN bracket (0x3107/0x3109/0x310a) around 0x311b+0x311d
   --no-s2-mode          (roll/scan/probe) skip the S2 mode setup (0x3130 WRT_MODE and 0xb38a sk0 start)
   --no-af               (roll/scan) skip post-prescan AF_EXECUTION (0x3106) before reverse fine scans
+  --af each-film|each-frame|off   Menu 0323 autofocus mode (default each-film)
+  --mag <50..200>       Menu 0241 print magnification rate in percent (default 100; 85 = Bobach/wide border)
   --loop                (roll) stay connected after each roll (no re-init) and loop for the next strip
                         (implies --eject; names rolls <roll>_1, <roll>_2, ... until Ctrl+C)
 
@@ -130,7 +132,7 @@ struct Args { mock_silent: bool, mock_loader: bool, mock_resumed: bool, calibrat
               quality: u8, raw: bool, mode: Resolution, output_def: scanflow::OutputDefinition, full_gate: bool, film: FilmType, mask: sp500_core::payload::ScanMask, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
               no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool,
-              prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, loop_rolls: bool,
+              prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, af_mode: scanflow::AfMode, mag_rate_pct: u16, loop_rolls: bool,
               ir: packed::IrScratchStrength, no_auto_exp: bool,
               frontier: sp500_core::render::FrontierParams, adjust: sp500_core::render::Adjust,
               camera: String, lens: String, film_stock: String, roll_folder: Option<String>,
@@ -142,7 +144,7 @@ fn parse() -> Result<Args, String> {
                        quality: 92, raw: false, mode: Resolution::Mode1, output_def: scanflow::OutputDefinition::Native, full_gate: false, film: FilmType::ColorNeg, mask: sp500_core::payload::ScanMask::Full135, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
                        no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false,
-                       prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, loop_rolls: false,
+                       prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, af_mode: scanflow::AfMode::EachFilm, mag_rate_pct: 100, loop_rolls: false,
                        ir: packed::IrScratchStrength::Normal, no_auto_exp: false,
                        frontier: sp500_core::render::FrontierParams::default(), adjust: sp500_core::render::Adjust::default(),
                        camera: String::new(), lens: String::new(), film_stock: String::new(), roll_folder: None,
@@ -163,7 +165,13 @@ fn parse() -> Result<Args, String> {
             "--prescan-only" => a.prescan_only = true,
             "--no-rtscan" => a.no_rtscan = true,
             "--no-s2-mode" => a.no_s2_mode = true,
-            "--no-af" => a.no_af = true,
+            "--no-af" => { a.no_af = true; a.af_mode = scanflow::AfMode::Off; }
+            "--af" => a.af_mode = scanflow::AfMode::parse(&val("--af")?)
+                .ok_or_else(|| "unknown --af mode (use each-film|each-frame|off)".to_string())?,
+            "--mag" => {
+                let m: u16 = val("--mag")?.parse().map_err(|_| "bad --mag (expected 50..200)")?;
+                a.mag_rate_pct = m.clamp(50, 200);
+            }
             "--no-auto-exp" => a.no_auto_exp = true,
             "--ir" => {
                 let s = val("--ir")?;
@@ -518,6 +526,7 @@ fn main() {
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
                                      carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake,
                                      rtscan_intake: !a.no_rtscan, s2_mode_init: !a.no_s2_mode, af_before_finescan: !a.no_af,
+                                     af_mode: a.af_mode, mag_rate_pct: a.mag_rate_pct,
                                      auto_lightexp: !a.no_auto_exp, ir_scratch: a.ir, frontier: a.frontier, meta: roll_meta, ..Default::default() };
     let init_serial = init_params.as_ref().map(|f| f.serial);
     let arming = controller::Arming { allow_hw: policy.allow_hw, start_app: policy.allow_boot };
@@ -700,7 +709,7 @@ fn main() {
                     Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                     Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                     Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                    Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } => {}
+                    Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::AfStatus { .. } => {}
                     Event::Done { saved } => println!("done: {saved} frame(s) saved to {}", pre_dir.display()), Event::Failed(m) => println!("FAILED: {m}"),
                 };
                 match ctl.intake_prescan(&cur_cfg, &sh, emit) {
@@ -848,7 +857,7 @@ fn main() {
                 Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                 Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                 Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } => {}
+                Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::AfStatus { .. } => {}
                 Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
             });
             if let Err(e) = &r { println!("scan stopped: {e:?}"); log.err(format!("scan stopped: {e:?}")); }
