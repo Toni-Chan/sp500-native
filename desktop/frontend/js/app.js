@@ -1019,8 +1019,8 @@ function makeScaledCanvas(imageData, maxSide) {
 }
 
 function storeRenderedFrame(frame, key, graded, keepFullInLoupe = true) {
-  const thumbCanvas = makeScaledCanvas(graded.imageData, 180);
-  const contactCanvas = makeScaledCanvas(graded.imageData, 360);
+  const thumbCanvas = makeScaledCanvas(graded.imageData, 220);
+  const contactCanvas = makeScaledCanvas(graded.imageData, 960);
   appState.thumbCache.set(frame, { key, thumbCanvas, contactCanvas });
   if (keepFullInLoupe) {
     appState.loupeCache.delete(frame);

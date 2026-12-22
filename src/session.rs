@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Default per-transfer timeout. LukeUsbDp's pipe-3 reader uses INFINITE [CODE]; we bound it. [ESTIMATE]
-pub const MSG_TIMEOUT_MS: u32 = 3000;
+pub const MSG_TIMEOUT_MS: u32 = 5000;
 
 pub struct LchLink<T: Transport> {
     pub t: T,
@@ -38,8 +38,9 @@ impl<T: Transport> LchLink<T> {
     fn await_ack(&mut self, lch: u8, seq: u8) -> Result<()> {
         let deadline = Instant::now() + Duration::from_millis(self.msg_timeout_ms as u64);
         loop {
-            if Instant::now() > deadline { return Err(Error::Timeout); }
-            let (h, body) = self.read_one(self.msg_timeout_ms)?;
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+            if left == 0 { return Err(Error::Timeout); }
+            let Some((h, body)) = self.read_one_opt(left.min(500))? else { continue; };
             match h.kind {
                 LchType::Ack | LchType::AckShort if h.lch == lch && h.seq == seq => {
                     return if h.kind == LchType::AckShort { Err(Error::Device(lch::err::NAK_SHORT)) } else { Ok(()) };
@@ -50,21 +51,43 @@ impl<T: Transport> LchLink<T> {
         }
     }
 
-    /// Read one header (+inline or large payload). Acks incoming data automatically.
-    fn read_one(&mut self, timeout_ms: u32) -> Result<(LchHeader, Option<Vec<u8>>)> {
-        let raw = self.t.read(Pipe::MsgIn, lch::MSG_IN_BUF, timeout_ms)?;
+    /// Read one header (+inline or large payload). Returns `Ok(None)` only on an idle `MsgIn` poll timeout;
+    /// timeouts after a header has already arrived (ACK write or `DataIn` payload phase) fail immediately
+    /// with pipe/byte context instead of being swallowed by `recv_timeout`. Acks incoming data automatically.
+    fn read_one_opt(&mut self, timeout_ms: u32) -> Result<Option<(LchHeader, Option<Vec<u8>>)>> {
+        let raw = match self.t.read(Pipe::MsgIn, lch::MSG_IN_BUF, timeout_ms) {
+            Ok(b) => b,
+            Err(Error::Timeout) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let h = LchHeader::decode(&raw)?;
         match h.kind {
             LchType::Inline => {
                 let body = raw[lch::HEADER_LEN..].to_vec();
                 if body.len() < h.len as usize { return Err(Error::Short { need: h.len as usize, got: body.len() }); }
-                self.t.write(Pipe::MsgOut, &lch::ack_for(&h, h.len), self.msg_timeout_ms)?;
-                Ok((h, Some(body[..h.len as usize].to_vec())))
+                if let Err(e) = self.t.write(Pipe::MsgOut, &lch::ack_for(&h, h.len), self.msg_timeout_ms) {
+                    return Err(match e {
+                        Error::Timeout => Error::Io(format!(
+                            "EP 0x03 ACK timeout for lch {} seq {} inline len {}",
+                            h.lch, h.seq, h.len
+                        )),
+                        other => other,
+                    });
+                }
+                Ok(Some((h, Some(body[..h.len as usize].to_vec()))))
             }
             LchType::LargeAnnounce => {
-                self.t.write(Pipe::MsgOut, &lch::ack_for(&h, h.len), self.msg_timeout_ms)?;
+                if let Err(e) = self.t.write(Pipe::MsgOut, &lch::ack_for(&h, h.len), self.msg_timeout_ms) {
+                    return Err(match e {
+                        Error::Timeout => Error::Io(format!(
+                            "EP 0x03 ACK timeout for lch {} seq {} large len {}",
+                            h.lch, h.seq, h.len
+                        )),
+                        other => other,
+                    });
+                }
                 let mut body = Vec::with_capacity(h.len as usize);
-                let to = lch::large_read_timeout_ms(h.len, self.speed_mbps);
+                let to = lch::large_read_timeout_ms(h.len, self.speed_mbps).max(15_000);
                 // 0.2.18 / 0.3.8: USB 2.0 High-Speed Bulk-IN (`wMaxPacketSize = 512`) anomalies on EP 0x82:
                 // 1. Transfers whose length is an exact multiple of 512 B (e.g. 12,147,200 B fine-scan shots)
                 //    are terminated by a Zero-Length Packet (ZLP) that arrives as a 0-byte read at the start
@@ -79,7 +102,16 @@ impl<T: Transport> LchLink<T> {
                 let mut skipped_stray = false;
                 while body.len() < h.len as usize {
                     let want = (h.len as usize - body.len()).min(lch::LARGE_CHUNK);
-                    let chunk = self.t.read(Pipe::DataIn, want, to)?;
+                    let chunk = match self.t.read(Pipe::DataIn, want, to) {
+                        Ok(c) => c,
+                        Err(Error::Timeout) => {
+                            return Err(Error::Io(format!(
+                                "EP 0x82 DataIn timeout on lch {} seq {} after {}/{} bytes (timeout {} ms)",
+                                h.lch, h.seq, body.len(), h.len, to
+                            )));
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if chunk.is_empty() {
                         if body.is_empty() && !skipped_zlp {
                             skipped_zlp = true;
@@ -96,9 +128,9 @@ impl<T: Transport> LchLink<T> {
                     }
                     body.extend_from_slice(&chunk);
                 }
-                Ok((h, Some(body)))
+                Ok(Some((h, Some(body))))
             }
-            _ => Ok((h, None)),
+            _ => Ok(Some((h, None))),
         }
     }
 
@@ -109,8 +141,7 @@ impl<T: Transport> LchLink<T> {
             if let Some(b) = self.pending[lch as usize].pop_front() { return Ok(b); }
             let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
             if left == 0 { return Err(Error::Timeout); }
-            let (h, body) = self.read_one(left.min(500))
-                .or_else(|e| if e == Error::Timeout { Ok((LchHeader { lch: 0xff, kind: LchType::Waiting, seq: 0, len: 0 }, None)) } else { Err(e) })?;
+            let Some((h, body)) = self.read_one_opt(left.min(500))? else { continue; };
             if let Some(b) = body { self.pending[h.lch as usize].push_back(b); }
         }
     }
@@ -411,14 +442,47 @@ impl<T: Transport> EdbClient<T> {
 
     /// Send a request and wait up to `timeout_ms` for `req|0x4000`; other EDBs go to `inbox`.
     pub fn request_timeout(&mut self, did: u16, ec_: u16, payload: Vec<u8>, timeout_ms: u32) -> Result<Edb> {
-        self.send(did, ec_, payload)?;
+        let benign_timeout = matches!(ec_, ec::LDR_1090 | ec::LDR_1077 | ec::WRT_MODE | ec::CY_AFC_FEED);
+        if let Err(e) = self.send(did, ec_, payload) {
+            if e == Error::Timeout {
+                let msg = format!(
+                    "TIMEOUT sending {} ({ec_:#06x} -> {did:#04x}): no lch0 ACK within {} ms",
+                    ec::name(ec_),
+                    self.link.msg_timeout_ms
+                );
+                if benign_timeout { self.log.note(msg); } else { self.log.err(msg); }
+            }
+            return Err(e);
+        }
         if self.policy.dry_run { return Err(Error::Refused("dry-run: nothing sent".into())); }
         let want = edb::response_ec(ec_);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
             let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
-            if left == 0 { return Err(Error::Timeout); }
-            let e = self.recv_timeout(left)?;
+            if left == 0 {
+                let msg = format!(
+                    "TIMEOUT waiting {timeout_ms} ms for reply {want:#06x} to {} ({ec_:#06x} -> {did:#04x}); inbox={} state_history={}",
+                    ec::name(ec_),
+                    self.inbox.len(),
+                    self.state_history.len()
+                );
+                if benign_timeout { self.log.note(msg); } else { self.log.err(msg); }
+                return Err(Error::Timeout);
+            }
+            let e = match self.recv_timeout(left) {
+                Ok(e) => e,
+                Err(Error::Timeout) => {
+                    let msg = format!(
+                        "TIMEOUT waiting {timeout_ms} ms for reply {want:#06x} to {} ({ec_:#06x} -> {did:#04x}); inbox={} state_history={}",
+                        ec::name(ec_),
+                        self.inbox.len(),
+                        self.state_history.len()
+                    );
+                    if benign_timeout { self.log.note(msg); } else { self.log.err(msg); }
+                    return Err(Error::Timeout);
+                }
+                Err(err) => return Err(err),
+            };
             if e.ec == want { return Ok(e); }
             if e.ec == ec::NN_SEND_ERROR {
                 if let Some(se) = crate::nn::SendError::decode(e.sid, e.did, &e.payload) {

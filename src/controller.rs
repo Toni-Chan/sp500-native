@@ -725,8 +725,13 @@ impl<T: Transport> ScannerController<T> {
                     ));
                 }
             }
-            if opts.scan.mask != crate::payload::ScanMask::Full135 && self.film_present_now().is_none() {
-                let _ = self.scanner.sk_notice_mask(opts.scan.mask);
+            if self.film_present_now().is_none() {
+                if resumed || opts.scan.mask != crate::payload::ScanMask::Full135 {
+                    let _ = self.scanner.sk_notice_mask(opts.scan.mask);
+                }
+            } else if resumed {
+                // Film is already in the carrier on resume: record the active mask without firing 0xb38a mid-intake.
+                self.scanner.last_notified_mask = Some(opts.scan.mask);
             }
         }
         if initialized && opts.calibrate {

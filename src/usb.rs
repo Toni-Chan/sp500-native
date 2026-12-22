@@ -205,8 +205,15 @@ impl UsbScanner {
                                 let _ = tx.send(Err("Disconnected".into()));
                                 break;
                             }
-                            Err(e) => { log.err(format!("IN ep84 {e:?}")); let _ = tx.send(Err(format!("{e:?}")));
-                                        std::thread::sleep(Duration::from_millis(100)); }
+                            Err(e) => {
+                                let is_intentional_cancel = matches!(e, nusb::transfer::TransferError::Cancelled)
+                                    && stop.load(Ordering::Relaxed);
+                                if !is_intentional_cancel {
+                                    log.err(format!("IN ep84 {e:?}"));
+                                    let _ = tx.send(Err(format!("{e:?}")));
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
                         }
                         if !stop.load(Ordering::Relaxed) { ep_msg_in.submit(Buffer::new(req)); }
                     }
@@ -232,7 +239,14 @@ impl UsbScanner {
                                         log.err("IN ep85 Disconnected");
                                         break;
                                     }
-                                    Err(e) => { log.err(format!("IN ep85 {e:?}")); std::thread::sleep(Duration::from_millis(500)); }
+                                    Err(e) => {
+                                        let is_intentional_cancel = matches!(e, nusb::transfer::TransferError::Cancelled)
+                                            && stop.load(Ordering::Relaxed);
+                                        if !is_intentional_cancel {
+                                            log.err(format!("IN ep85 {e:?}"));
+                                        }
+                                        std::thread::sleep(Duration::from_millis(500));
+                                    }
                                 }
                                 if !stop.load(Ordering::Relaxed) { ep85.submit(Buffer::new(mp)); }
                             }
@@ -252,7 +266,13 @@ impl UsbScanner {
         let c = ep.transfer_blocking(Buffer::from(data.to_vec()), to);
         let st = match &c.status { Ok(()) => format!("ok:{}", c.actual_len), Err(e) => format!("err:{e:?}") };
         log.transfer("OUT", addr, data, &st);
-        c.status.map_err(|e| match e { nusb::transfer::TransferError::Cancelled => Error::Timeout, e => Error::Io(format!("OUT {addr:02x}: {e:?}")) })?;
+        c.status.map_err(|e| match e {
+            nusb::transfer::TransferError::Cancelled => {
+                log.err(format!("OUT ep{addr:02x} timeout ({} bytes, {timeout_ms} ms)", data.len()));
+                Error::Timeout
+            }
+            e => Error::Io(format!("OUT {addr:02x}: {e:?}")),
+        })?;
         if !data.is_empty() && data.len() % maxpkt == 0 {
             let z = ep.transfer_blocking(Buffer::new(0), to);
             log.transfer("OUT", addr, &[], &format!("zlp:{:?}", z.status));
@@ -285,7 +305,15 @@ impl Transport for UsbScanner {
                 let mut d = c.buffer.into_vec(); d.truncate(max);
                 match st {
                     Ok(()) => { self.log.transfer("IN", 0x82, &d, "ok"); Ok(d) }
-                    Err(nusb::transfer::TransferError::Cancelled) => { if !d.is_empty() { self.log.transfer("IN", 0x82, &d, "partial-timeout"); Ok(d) } else { Err(Error::Timeout) } }
+                    Err(nusb::transfer::TransferError::Cancelled) => {
+                        if !d.is_empty() {
+                            self.log.transfer("IN", 0x82, &d, "partial-timeout");
+                            Ok(d)
+                        } else {
+                            self.log.err(format!("IN ep82 timeout (requested {max} bytes, {timeout_ms} ms)"));
+                            Err(Error::Timeout)
+                        }
+                    }
                     Err(e) => { self.log.err(format!("IN ep82 {e:?}")); Err(Error::Io(format!("EP 0x82: {e:?}"))) }
                 }
             }

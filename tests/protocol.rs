@@ -1079,3 +1079,48 @@ fn wrt_mode_fixed_feed_and_split_vertical_centering() {
     cfg85.auto_center_frame = false;
     assert_eq!(cfg85.split_vertical_centering((0, 40)), (0, 0));
 }
+
+#[test]
+fn lch_large_read_data_in_timeout_fails_fast_instead_of_spinning() {
+    use sp500_core::lch::{LchHeader, LchType};
+    use sp500_core::transport::{Pipe, Transport};
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    struct DataInTimeoutTransport {
+        msg_in: VecDeque<Vec<u8>>,
+    }
+    impl Transport for DataInTimeoutTransport {
+        fn write(&mut self, _pipe: Pipe, data: &[u8], _timeout_ms: u32) -> sp500_core::Result<usize> {
+            Ok(data.len())
+        }
+        fn read(&mut self, pipe: Pipe, _max: usize, _timeout_ms: u32) -> sp500_core::Result<Vec<u8>> {
+            match pipe {
+                Pipe::MsgIn => self.msg_in.pop_front().ok_or(Error::Timeout),
+                Pipe::DataIn => Err(Error::Timeout),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let t = DataInTimeoutTransport {
+        msg_in: VecDeque::from([
+            LchHeader { lch: 2, kind: LchType::LargeAnnounce, seq: 9, len: 21_904 }.encode().to_vec(),
+        ]),
+    };
+    let mut link = session::LchLink::new(t);
+    let t0 = Instant::now();
+    let res = link.recv_timeout(2, 10_000);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 1_000,
+        "DataIn timeout after LargeAnnounce ACK must fail fast, took {elapsed:?}"
+    );
+    match res {
+        Err(Error::Io(msg)) => assert!(
+            msg.contains("EP 0x82 DataIn timeout"),
+            "unexpected error message: {msg}"
+        ),
+        other => panic!("expected Err(Error::Io(\"EP 0x82 DataIn timeout...\")), got {other:?}"),
+    }
+}

@@ -836,6 +836,47 @@ fn frame_execution_w2_zero_enters_manual_first_frame_align() {
     assert!(saw_align_prompt, "0x711b status=0 w2=0 must emit FrameAlignRequired");
 }
 
+#[test]
+fn startup_resumed_syncs_mask_before_first_scan_and_recovers_stale_rtscan() {
+    let mut m = MockScanner::app_already_initialized().with_upload_demo().with_frames_on_strip(1);
+    m.film_on_init = false;
+    // Simulate a previous session that closed without sending RTSCAN_COMPLETION 0x310a.
+    m.rtscan_active = true;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized && rep.resumed, "expected resumed startup: {}", rep.summary);
+    assert_eq!(
+        c.scanner.c.link.t.sk_starts, 1,
+        "resumed startup must send NoticeMask2Gmb 0xb38a while carrier is empty"
+    );
+    assert_eq!(
+        c.scanner.last_notified_mask,
+        Some(sp500_core::payload::ScanMask::Full135)
+    );
+
+    let sh = scanflow::new_pipeline(1);
+    let mut cf = cfg();
+    cf.frames = 1;
+    c.prescan_roll(&cf, &sh, &mut |_| {})
+        .expect("first scan on resumed session must recover stale rtscan and succeed");
+    assert_eq!(
+        c.scanner.c.link.t.sk_starts, 1,
+        "first scan after resume must NOT send a duplicate 0xb38a mid-intake with film loaded"
+    );
+    assert!(
+        c.scanner.c.link.t.rtscan_stops >= 2,
+        "expected stale RTSCAN recovery stop (0x310a) before retrying 0x3107 plus normal exit stop"
+    );
+    assert_eq!(
+        c.scanner.c.link.t.rtscan_starts, 1,
+        "expected 0x3107 retry to succeed once stale RTSCAN was cleared"
+    );
+}
+
 
 
 

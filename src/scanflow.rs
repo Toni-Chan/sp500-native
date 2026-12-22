@@ -2015,7 +2015,19 @@ impl<T: Transport> Scanner<T> {
             return Ok(());
         }
         emit(Event::Step("RTSCAN_EXECUTION 0x3107: starting real-time strip scan for film intake".into()));
-        self.rtscan_start(cfg)?;
+        if let Err(e) = self.rtscan_start(cfg) {
+            if matches!(e, Error::Device(1) | Error::Timeout) {
+                self.c.log.warn(format!(
+                    "RTSCAN_EXECUTION 0x3107 failed ({e:?}); sending RTSCAN_COMPLETION 0x310a to clear any stale real-time scan state from a previous session and retrying once"
+                ));
+                let _ = self.rtscan_stop();
+                let _ = self.c.listen(200);
+                self.c.inbox.retain(|m| !matches!(m.ec, 0x7107 | 0x7109 | ec::IND_MSG_DISPLAY));
+                self.rtscan_start(cfg)?;
+            } else {
+                return Err(e);
+            }
+        }
         let res = (|| -> Result<()> {
             // Optional initial poll before 0x311b, matching S2 #105/#106
             let _ = self.get_rtscan_and_pull();
@@ -2030,6 +2042,10 @@ impl<T: Transport> Scanner<T> {
                     break self.c.inbox.remove(i).unwrap();
                 }
                 if std::time::Instant::now() > deadline {
+                    self.c.log.err(format!(
+                        "TIMEOUT waiting 180 s for FRAME_EXECUTION reply 0x711b (rt_pulled={rt_pulled}; {})",
+                        self.prescan_state_diag("on 0x711b timeout")
+                    ));
                     return Err(Error::Timeout);
                 }
                 match self.c.recv_timeout(40) {
@@ -2057,11 +2073,24 @@ impl<T: Transport> Scanner<T> {
                         }
                     }
                 }
-                if let Ok(Some(bytes)) = self.get_rtscan_and_pull() {
-                    rt_pulled += 1;
-                    if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask)) {
-                        al.0.lock().unwrap().latest_frame = Some(frame.clone());
-                        emit(Event::RtScan { frame });
+                match self.get_rtscan_and_pull() {
+                    Ok(Some(bytes)) => {
+                        rt_pulled += 1;
+                        if let (Some(al), Some(frame)) = (align, RtScanFrame::from_dtm_bytes_for_mask(&bytes, cfg.mask)) {
+                            al.0.lock().unwrap().latest_frame = Some(frame.clone());
+                            emit(Event::RtScan { frame });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(Error::Timeout) => {
+                        self.c.log.warn("GET_RTSCAN 0x3109 / DTM strip pull timed out during FRAME_EXECUTION (continuing)");
+                    }
+                    Err(e @ Error::Io(_)) => {
+                        self.c.log.err(format!("Fatal transport error during GET_RTSCAN strip pull: {e:?}"));
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        self.c.log.warn(format!("GET_RTSCAN strip pull error during FRAME_EXECUTION: {e:?}"));
                     }
                 }
             };
@@ -2758,8 +2787,18 @@ impl<T: Transport> Scanner<T> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
-            if left == 0 { return Err(Error::Timeout); }
-            let e = self.c.recv_timeout(left)?;
+            if left == 0 {
+                self.c.log.err(format!("TIMEOUT waiting {ms} ms for {} ({want:#06x})", ec::name(want)));
+                return Err(Error::Timeout);
+            }
+            let e = match self.c.recv_timeout(left) {
+                Ok(e) => e,
+                Err(Error::Timeout) => {
+                    self.c.log.err(format!("TIMEOUT waiting {ms} ms for {} ({want:#06x})", ec::name(want)));
+                    return Err(Error::Timeout);
+                }
+                Err(err) => return Err(err),
+            };
             if e.ec == want { return Ok(e); }
             self.c.inbox.push_back(e);
         }
@@ -2793,7 +2832,16 @@ impl<T: Transport> Scanner<T> {
         let tx = self.c.next_dtm_tx();
         self.c.log.note(format!("DTM read: tx {tx} tag {tag:#010x} size {size} block {}/{nblocks} flag 2", block + 1));
         self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::read_req(tx, tag, size, nblocks, block, 2))?;
-        let b = self.c.link.recv_timeout(ids::lch_index::DTM_DATA_LOW, timeout_ms)?;
+        let b = match self.c.link.recv_timeout(ids::lch_index::DTM_DATA_LOW, timeout_ms) {
+            Ok(b) => b,
+            Err(e) => {
+                self.c.log.err(format!(
+                    "DTM pull_tagged failed (tx {tx} tag {tag:#010x} size {size} block {}/{nblocks}, timeout {timeout_ms} ms): {e:?}",
+                    block + 1
+                ));
+                return Err(e);
+            }
+        };
         self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::release_req(tx, tag, nblocks, block))?;
         let _ = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 2000); // type 5
         if b.len() as u32 != size { self.c.log.note(format!("DTM block: got {} bytes, requested {size}", b.len())); }

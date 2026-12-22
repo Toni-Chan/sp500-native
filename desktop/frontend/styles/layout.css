@@ -127,7 +127,7 @@
 /* Center Darkroom Stage */
 .stage {
   display: grid;
-  grid-template-rows: 40px 34px minmax(0, 1fr) 138px;
+  grid-template-rows: 40px 34px minmax(0, 1fr) 172px;
   min-width: 0;
   min-height: 0;
   background: var(--well-bg);
@@ -256,7 +256,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 6px 12px;
   overflow-x: auto;
   overflow-y: hidden;
   background-image:

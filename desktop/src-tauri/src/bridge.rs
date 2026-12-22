@@ -1940,6 +1940,7 @@ impl AppState {
                             g.status_kind = StatusKind::Error;
                         } else if rep.initialized {
                             if let Some(err_detail) = calib_failed_detail {
+                                log.err(format!("Connect white calibration failed: {err_detail}"));
                                 g.status = format!("Initialized, but white calibration failed — {err_detail}");
                                 g.status_kind = StatusKind::Error;
                             } else {
@@ -1952,6 +1953,9 @@ impl AppState {
                             g.status = "Connected in read-only mode (arm “Allow hardware commands” in Safety to initialize).".into();
                             g.status_kind = StatusKind::Warn;
                         } else {
+                            if rep.stage != Stage::Loader && allow_hw {
+                                log.err(format!("Connect did not initialize: {}", rep.summary));
+                            }
                             g.status = rep.summary.clone();
                             g.status_kind = if rep.stage == Stage::Loader { StatusKind::Warn } else { StatusKind::Error };
                         }
@@ -1960,6 +1964,7 @@ impl AppState {
                     *dev.lock().unwrap() = Some(s);
                 }
                 Err(e) => {
+                    log.err(format!("Connect failed: {e}"));
                     let refreshed_drv = if backend == BackendKind::Usb {
                         crate::win_driver::probe_status()
                     } else {
@@ -2075,7 +2080,15 @@ impl AppState {
                     // arming follows the Safety switch (mock counts as armed, as before)
                     s.arming.allow_hw = allow;
                     s.scanner.c.policy.allow_hw = allow;
+                    let last_step = Arc::new(Mutex::new(String::from("roll startup")));
+                    let last_step_cb = last_step.clone();
                     let mut handle_event = |e: Event| {
+                        match &e {
+                            Event::Step(msg) => *last_step_cb.lock().unwrap() = msg.clone(),
+                            Event::FineStart { frame } => *last_step_cb.lock().unwrap() = format!("Fine scan frame F{frame:02}"),
+                            Event::AfStatus { active: true, frame } => *last_step_cb.lock().unwrap() = format!("Auto-focus frame F{frame:02}"),
+                            _ => {}
+                        }
                         let mut frame_ready: Option<u32> = None;
                         let mut rtscan_ready = false;
                         let mut auto_demo_frames: Option<u32> = None;
@@ -2611,8 +2624,14 @@ impl AppState {
                         Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
                     }
                     if let Err(e) = res {
-                        log.err(format!("scan stopped: {e:?}"));
-                        handle_event(Event::Failed(format!("{e:?}")));
+                        let msg = if matches!(e, sp500_core::Error::Timeout) {
+                            let step = last_step.lock().unwrap().clone();
+                            format!("Timeout during: {step}")
+                        } else {
+                            format!("{e:?}")
+                        };
+                        log.err(format!("scan stopped: {msg}"));
+                        handle_event(Event::Failed(msg));
                     }
                     s.scanner.c.policy.allow_hw = false;
                     s.arming.allow_hw = false;

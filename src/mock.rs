@@ -701,6 +701,15 @@ impl MockScanner {
                 self.reply(&e, resp(e.ec), 8, |_| {});
             }
             ec::RTSCAN_EXECUTION => {
+                if self.rtscan_active {
+                    // Matches PPC25 zSGB_Main_0_m0_2e4s0p: refuses 0x3107 when Gsgb_FlgRealTimeScan != 0.
+                    self.reply(&e, resp(e.ec), 8, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                    self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| {
+                        p[4..6].copy_from_slice(&0x3201u16.to_be_bytes());
+                        p[6..8].copy_from_slice(&0x3201u16.to_be_bytes());
+                    });
+                    return;
+                }
                 self.rtscan_active = true;
                 self.rtscan_starts += 1;
                 self.rtscan_pulls = 0;
