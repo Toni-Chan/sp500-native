@@ -719,7 +719,7 @@ fn represcan_payload_and_finescan_shift_match_scanmain() {
     assert_eq!(r.u32(represcan::RECT_Y0), Some(30));
     assert_eq!(r.u32(represcan::RECT_W), Some(1752));
     assert_eq!(r.u32(represcan::RECT_H), Some(325));
-    assert_eq!(r.i32(represcan::SHIFT), Some(-150)); // negated per ScanMain 0x42de46
+    assert_eq!(r.i32(represcan::SHIFT), Some(150)); // un-negated; Roll 0024 verified (+shift -> Frame N+1 / raw y=383)
     assert_eq!(r.u32(represcan::MAGNI), Some(58));
     assert_eq!(represcan::dims_from_payload(&p_full), Some((241, 384)));
     assert_eq!(represcan::shift_from_payload(&p_full), Some(150));
@@ -729,11 +729,11 @@ fn represcan_payload_and_finescan_shift_match_scanmain() {
     assert_eq!(represcan::dims_from_payload(&p_half), Some((241, 212)));
     assert_eq!(represcan::shift_from_payload(&p_half), Some(-2500));
 
-    // FINESCAN_EXECUTION (0x3110 +0x10) carries the exact same negated shift [ScanMain 0x434c57]
+    // FINESCAN_EXECUTION (0x3110 +0x10) carries the exact same un-negated shift (Roll 0024 verified)
     let fs = finescan::s2_with_mask_exp_and_shift(ScanMask::Full135, 7, 1, [100, 200, 300], 1, 150);
     assert_eq!(fs.len(), finescan::LEN);
     let rf = Reader { b: &fs };
-    assert_eq!(rf.i32(finescan::F10), Some(-150));
+    assert_eq!(rf.i32(finescan::F10), Some(150));
     assert_eq!(finescan::shift_from_payload(&fs), Some(150));
 
     // REPRESCAN_EXECUTION_RES (0x710f, 364 bytes) decodes TagArea A (+0x10) & B (+0x2c)
@@ -802,7 +802,7 @@ fn v140_af_mode_and_focus_offset_payloads() {
     let rf = Reader { b: &fs_p };
     assert_eq!(rf.u32(finescan::F3C), Some(1));
     assert_eq!(rf.i32(finescan::F40), Some(15));
-    assert_eq!(rf.i32(finescan::F10), Some(-50));
+    assert_eq!(rf.i32(finescan::F10), Some(50));
 }
 
 #[test]

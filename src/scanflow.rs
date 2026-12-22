@@ -2695,7 +2695,7 @@ impl<T: Transport> Scanner<T> {
             p[finescan::FRAME..finescan::FRAME + 4].copy_from_slice(&(frame as i32).to_be_bytes()); // [CODE]
             let f = u32::from_be_bytes(p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].try_into().unwrap()) & !0x3c00;
             p[finescan::MODE_FLAGS..finescan::MODE_FLAGS + 4].copy_from_slice(&(f | eff_res.bit()).to_be_bytes()); // [CODE]
-            p[finescan::F10..finescan::F10 + 4].copy_from_slice(&shift_001mm.saturating_neg().to_be_bytes()); // [CODE]
+            p[finescan::F10..finescan::F10 + 4].copy_from_slice(&shift_001mm.to_be_bytes()); // un-negated; Roll 0024 verified
             p
         };
         let r = self.req(ec::FINESCAN_EXECUTION, p, 300_000)?;
@@ -2710,7 +2710,7 @@ impl<T: Transport> Scanner<T> {
     /// 56 B -> `0x710f`, 364 B + DTM TagArea A/B) [CODE ScanMain `CScnEvsPINm::RequestRePreScan` 0x42ddc5].
     pub fn represcan_frame(&mut self, cfg: &QuickScanConfig, frame: u32, shift_001mm: i32) -> Result<Block> {
         let p = crate::payload::represcan::s2_for_mask(cfg.mask, frame, shift_001mm);
-        let wire_shift = shift_001mm.saturating_neg();
+        let wire_shift = shift_001mm;
         self.c.log.note(format!(
             "REPRESCAN_EXECUTION 0x310f frame {frame} mask={} shift={:+.2}mm (wire={wire_shift}) [CODE ScanMain 0x42ddc5]",
             cfg.mask.code(), shift_001mm as f32 * 0.01

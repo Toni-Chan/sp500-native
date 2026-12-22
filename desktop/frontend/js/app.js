@@ -2167,18 +2167,20 @@ function updateRollSetupStage(snap) {
     ui.lblSetupSlideHint.classList.toggle("hidden", cfg.film !== "ColorPos");
   }
 
+const FALLBACK_FORMAT_PRESETS = [
+  { id: "16base", label: "16-Base", output_def: "16base", scan_mode: "Mode2", target_short: 2240, target_long: 3360, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+  { id: "4base", label: "4-Base", output_def: "4base", scan_mode: "Mode1", target_short: 1232, target_long: 1840, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+  { id: "10x15", label: "10×15\"", output_def: "10x15", scan_mode: "Mode2", target_short: 3000, target_long: 4500, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+  { id: "12x18", label: "Max 12×18\"", output_def: "12x18", scan_mode: "Mode2", target_short: 3600, target_long: 5400, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+  { id: "bobach_85", label: "Full Border / Bobach (85%)", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 85, auto_center: true, visible: true, builtin: true },
+  { id: "native", label: "Native 1:1", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+];
+
 function renderSetupDefGrid(cfg, locked, isHalf) {
   if (!ui.setupDefGrid) return;
   const presets = Array.isArray(cfg.format_presets) && cfg.format_presets.length > 0
     ? cfg.format_presets
-    : [
-        { id: "16base", label: "16-Base", output_def: "16base", scan_mode: "Mode2", target_short: 2240, target_long: 3360, mag_rate_pct: 100, auto_center: false, visible: true },
-        { id: "4base", label: "4-Base", output_def: "4base", scan_mode: "Mode1", target_short: 1232, target_long: 1840, mag_rate_pct: 100, auto_center: false, visible: true },
-        { id: "10x15", label: "10×15\"", output_def: "10x15", scan_mode: "Mode2", target_short: 3000, target_long: 4500, mag_rate_pct: 100, auto_center: false, visible: true },
-        { id: "12x18", label: "Max 12×18\"", output_def: "12x18", scan_mode: "Mode2", target_short: 3600, target_long: 5400, mag_rate_pct: 100, auto_center: false, visible: true },
-        { id: "bobach_85", label: "Full Border / Bobach (85%)", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 85, auto_center: true, visible: true },
-        { id: "native", label: "Native 1:1", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 100, auto_center: false, visible: true },
-      ];
+    : FALLBACK_FORMAT_PRESETS;
   const visible = presets.filter((p) => p.visible !== false);
   const activeId = cfg.active_format_id || cfg.output_def || "16base";
   ui.setupDefGrid.innerHTML = "";
@@ -3256,7 +3258,6 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   });
-  if (ui.chkSetupFullGate) ui.chkSetupFullGate.addEventListener("change", () => pushConfigUpdate(true));
   if (ui.chkSetupAutoExp) ui.chkSetupAutoExp.addEventListener("change", () => pushConfigUpdate(true));
   if (ui.chkSetupAlsoRaw) ui.chkSetupAlsoRaw.addEventListener("change", () => pushConfigUpdate(true));
   if (ui.chkSetupEject) ui.chkSetupEject.addEventListener("change", () => pushConfigUpdate(true));
@@ -3770,7 +3771,10 @@ function bindEvents() {
       if (ui.inpAuthorAfcFull) ui.inpAuthorAfcFull.value = ((cfg?.afc_feed_full || 3810) * 0.01).toFixed(2);
       if (ui.inpAuthorAfcHalf) ui.inpAuthorAfcHalf.value = ((cfg?.afc_feed_half || 1940) * 0.01).toFixed(2);
       if (ui.selAuthorFeedMode) ui.selAuthorFeedMode.value = cfg?.fixed_feed_mode ? "fixed" : "auto";
-      appState.draftFormatPresets = (cfg?.format_presets || []).map((p) => Object.assign({}, p));
+      const sourcePresets = Array.isArray(cfg?.format_presets) && cfg.format_presets.length > 0
+        ? cfg.format_presets
+        : FALLBACK_FORMAT_PRESETS;
+      appState.draftFormatPresets = sourcePresets.map((p) => Object.assign({}, p));
       renderFormatManager();
       if (ui.chkCsEnabled) ui.chkCsEnabled.checked = cfg?.contact_sheet_enabled !== false;
       if (ui.selCsStyle) ui.selCsStyle.value = cfg?.contact_sheet_style || "fuji";
@@ -3801,6 +3805,16 @@ function bindEvents() {
         builtin: false,
       });
       renderFormatManager();
+      if (ui.fmtManagerList) {
+        ui.fmtManagerList.scrollTop = ui.fmtManagerList.scrollHeight;
+        const rows = ui.fmtManagerList.querySelectorAll(".fmt-row");
+        const lastRow = rows[rows.length - 1];
+        const labelInput = lastRow?.querySelector('input[type="text"]');
+        if (labelInput) {
+          labelInput.focus();
+          labelInput.select();
+        }
+      }
     });
 
     ui.btnAuthorBrowseOutdir?.addEventListener("click", async () => {

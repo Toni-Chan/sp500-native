@@ -435,7 +435,7 @@ pub mod finescan {
         b.u32(1)             // +0x04 job_id
          .u32(frame)         // +0x08 frame (1..N)
          .u32(mode_flags)    // +0x0c 0x040f / 0x080f / 0x100f / 0x200f
-         .i32(clamped_shift.saturating_neg()) // +0x10 negated shift in 0.01 mm [CODE ScanMain 0x434c57]
+         .i32(clamped_shift) // +0x10 signed shift in 0.01 mm (un-negated; Roll 0024 verified +shift advances CYA25 toward Frame N+1 / raw y=383)
          .u32(x0)            // +0x14 ccd_x0
          .u32(y0)            // +0x18 ccd_y0
          .u32(w)             // +0x1c ccd_w
@@ -461,11 +461,11 @@ pub mod finescan {
         out
     }
 
-    /// Read logical signed shift offset (`0.01 mm` units, un-negated) from a 0x3110 payload (`+0x10`).
+    /// Read logical signed shift offset (`0.01 mm` units) from a 0x3110 payload (`+0x10`).
     pub fn shift_from_payload(p: &[u8]) -> Option<i32> {
         if p.len() < F10 + 4 { return None; }
         let wire = i32::from_be_bytes([p[F10], p[F10 + 1], p[F10 + 2], p[F10 + 3]]);
-        Some(wire.saturating_neg())
+        Some(wire)
     }
 
     /// Read requested CCD `(w, h)` from a 0x3110 payload if non-zero and plausible.
@@ -651,7 +651,7 @@ pub mod represcan {
          .u32(ra[1])                    // +0x24 rect_a.y0
          .u32(ra[2])                    // +0x28 rect_a.w
          .u32(ra[3])                    // +0x2c rect_a.h
-         .i32(clamped.saturating_neg()) // +0x30 negated shift in 0.01 mm [CODE ScanMain 0x42de46]
+         .i32(clamped)                  // +0x30 signed shift in 0.01 mm (un-negated; matches 0x3110 +0x10, Roll 0024 verified)
          .u32(finescan::DEFAULT_MAGNI); // +0x34 magni = 58 [CODE ScanMain 0x458a39]
         let out = b.finish();
         debug_assert_eq!(out.len(), LEN);
@@ -666,11 +666,11 @@ pub mod represcan {
         if w > 0 && h > 0 && w <= 16_384 && h <= 16_384 { Some((w, h)) } else { None }
     }
 
-    /// Read logical signed shift offset (`0.01 mm` units, un-negated) from a `0x310f` payload (`+0x30`).
+    /// Read logical signed shift offset (`0.01 mm` units) from a `0x310f` payload (`+0x30`).
     pub fn shift_from_payload(p: &[u8]) -> Option<i32> {
         if p.len() < SHIFT + 4 { return None; }
         let wire = i32::from_be_bytes([p[SHIFT], p[SHIFT + 1], p[SHIFT + 2], p[SHIFT + 3]]);
-        Some(wire.saturating_neg())
+        Some(wire)
     }
 }
 

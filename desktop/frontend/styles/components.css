@@ -1967,6 +1967,9 @@ body.no-native-dialog .modal-dialog.is-open-fallback {
   max-height: 74vh;
   overflow-y: auto;
 }
+.modal-body-scroll > * {
+  flex-shrink: 0;
+}
 .settings-section-title {
   font-size: 11px;
   font-weight: 700;
@@ -2793,7 +2796,9 @@ body[data-debug="false"] .debug-only {
   flex-direction: column;
   gap: 6px;
   margin-top: 6px;
-  max-height: 230px;
+  flex: 0 0 auto;
+  min-height: 120px;
+  max-height: 260px;
   overflow-y: auto;
   padding-right: 4px;
 }
@@ -2802,6 +2807,7 @@ body[data-debug="false"] .debug-only {
   grid-template-columns: 22px minmax(110px, 1.4fr) 68px 66px 66px 66px 54px 28px;
   gap: 5px;
   align-items: center;
+  flex-shrink: 0;
   padding: 5px 6px;
   border-radius: 5px;
   border: 1px solid var(--border-subtle);
