@@ -86,6 +86,10 @@ pub struct MockScanner {
     pub real_wire_prescan: bool,
     /// 0.2.17: AF_EXECUTION 0x3106 frame numbers received (at payload `+0x10`).
     pub af_executions: Vec<u32>,
+    /// Recorded film-mode words received in `RTSCAN_EXECUTION 0x3107 +0x08` (`1=CN, 2=CR, 3=BW`).
+    pub rtscan_film_modes: Vec<u32>,
+    /// Recorded film-mode words received in `AF_EXECUTION 0x3106 +0x0c` (`1=CN, 2=CR, 3=BW`).
+    pub af_film_modes: Vec<u32>,
     /// 0.2.17: raw payloads received for FINESCAN_EXECUTION 0x3110 (for tests).
     pub finescan_payloads: Vec<Vec<u8>>,
     /// 0.2.17: SK_B389 0xb389 indications received.
@@ -181,7 +185,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, represcan_requests: vec![], finescan_shifts: vec![], film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -694,6 +698,10 @@ impl MockScanner {
                 self.rtscan_active = true;
                 self.rtscan_starts += 1;
                 self.rtscan_pulls = 0;
+                if e.payload.len() >= 0x0c {
+                    let fm = u32::from_be_bytes(e.payload[0x08..0x0c].try_into().unwrap());
+                    self.rtscan_film_modes.push(fm);
+                }
                 if e.payload.len() >= 0x1c {
                     let w = u32::from_be_bytes(e.payload[0x14..0x18].try_into().unwrap()) as usize;
                     let h = u32::from_be_bytes(e.payload[0x18..0x1c].try_into().unwrap()) as usize;
@@ -838,6 +846,10 @@ impl MockScanner {
                 });
             }
             ec::AF_EXECUTION => {
+                if e.payload.len() >= 0x10 {
+                    let fm = u32::from_be_bytes(e.payload[0x0c..0x10].try_into().unwrap());
+                    self.af_film_modes.push(fm);
+                }
                 let frame = u32::from_be_bytes(e.payload.get(0x10..0x14).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
                 self.af_executions.push(frame);
                 self.reply(&e, resp(e.ec), 0x0c, |_| {});

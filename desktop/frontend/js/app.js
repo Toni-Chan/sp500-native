@@ -667,8 +667,7 @@ async function nudgeSelectedFramePosition(action) {
   const f = getSelectedFrameDto();
   if (!f || !isFrameEditable(f)) return;
 
-  const isHalf = (snap.config?.mask || "135f") === "135h";
-  const maxShift = isHalf ? 900 : 1800;
+  const maxShift = 30000;
   const cur = f.frame_shift || 0;
   let nextShift = cur;
   if (action === "frame_back") nextShift = Math.max(-maxShift, Math.min(maxShift, cur - 200));
@@ -4024,8 +4023,7 @@ function bindEvents() {
       if (!f || !isFrameEditable(f)) return;
       const valMm = Number(ui.inpFrPosMm.value);
       if (!Number.isFinite(valMm)) return;
-      const isHalf = (appState.snap?.config?.mask || "135f") === "135h";
-      const maxShift = isHalf ? 900 : 1800;
+      const maxShift = 30000;
       const nextShift = Math.max(-maxShift, Math.min(maxShift, Math.round(valMm * 100)));
       f.frame_shift = nextShift;
       f.state = "adjusting";

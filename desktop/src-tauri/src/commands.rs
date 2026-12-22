@@ -257,6 +257,7 @@ pub fn update_config(
     cfg: ConfigDto,
 ) -> Result<SnapshotDto, String> {
     let mut persist_changed = false;
+    let mut film_sync: Option<(sp500_core::payload::ScanMask, sp500_core::scanflow::FilmType)> = None;
     {
         let mut g = state.inner.lock().unwrap();
         let locked_job = g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting);
@@ -312,7 +313,12 @@ pub fn update_config(
             if let Some(m) = sp500_core::payload::ScanMask::parse(&cfg.mask) {
                 g.cfg.mask = m;
             }
-            g.cfg.film = parse_film(&cfg.film);
+            let next_film = parse_film(&cfg.film);
+            let film_changed = next_film != g.cfg.film;
+            g.cfg.film = next_film;
+            if film_changed && g.connected && g.initialized && !g.busy && !matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
+                film_sync = Some((g.active_mask, next_film));
+            }
             let next_res = parse_resolution(&cfg.resolution);
             if next_res != g.cfg.resolution {
                 g.cfg.resolution = next_res;
@@ -429,6 +435,9 @@ pub fn update_config(
     }
     if persist_changed {
         state.save_persistent_settings();
+    }
+    if let Some((mask, film)) = film_sync {
+        state.spawn_sync_film_mode(app.clone(), mask, film);
     }
     let snap = state.snapshot();
     state.emit_snapshot(&app);

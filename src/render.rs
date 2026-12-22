@@ -629,6 +629,9 @@ pub struct SimplePositive {
     pub wb_strength: f32,
     /// Apply generic SP500 Nega FFPF density matrix (`INPUT_MTX` + `INPUT_1DLUT_2`) [CODE NegaInput_RD3.prf].
     pub nega_profile: bool,
+    /// Apply clean-room SP500 Reversal (`ColorPos` / E-6 slide) dye-crosstalk matrix & physical log-density
+    /// transmittance tone reproduction (`RevInput_RD3.prf` / `StatusM` -> `sRGB` architectural equivalent).
+    pub rev_profile: bool,
     /// Mild density-space chroma separation before operator C/M/Y/D `Adjust` (`1.0` = neutral).
     pub color_boost: f32,
     /// Optional roll-level clear film-base calibration (`CalculateBaseDensity`).
@@ -674,6 +677,19 @@ const SP500_NEGA_MTX: [[f32; 3]; 3] = [
 ];
 const SP500_NEGA_GAIN: [f32; 3] = [1.108_398, 1.052_734, 0.892_578];
 
+/// Clean-room neutral-preserving reversal (E-6 slide) dye-crosstalk separation matrix
+/// (row sums = 1.000 so pure grey remains bit-neutral; derived parametrically from SP500
+/// reversal channel separation characteristics without copying proprietary LUT tables).
+const SP500_REV_MTX: [[f32; 3]; 3] = [
+    [ 1.071, -0.055, -0.016],
+    [-0.007,  1.046, -0.039],
+    [ 0.012, -0.154,  1.142],
+];
+
+/// Reversal keystep width ratio relative to negative master (`corrch-sys.dat` Rec 1: CMY 4 / D 8
+/// vs Rec 0 negative CMY 8 / D 15 ≈ 0.52).
+const REV_ADJUST_SCALE: f32 = 0.52;
+
 impl SimplePositive {
     /// Strict per-channel negative renderer (C/M/Y keys stay bit-independent across channels).
     /// For full Frontier S2 Image Intelligence (Fuji palette, Auto Hyper-Tone, Hyper-Sharpness,
@@ -689,6 +705,7 @@ impl SimplePositive {
             shoulder_k: 0.0,
             wb_strength: 0.55,
             nega_profile: true,
+            rev_profile: false,
             color_boost: 1.08,
             roll_base: None,
             frontier: FrontierParams::neutral(),
@@ -700,22 +717,28 @@ impl SimplePositive {
     pub fn for_frontier() -> Self {
         Self::for_negative().with_frontier(FrontierParams::frontier())
     }
+    /// Clean-room Frontier-style E-6 reversal (colour positive / slide) renderer:
+    /// maps 10-bit log optical density (`256 codes/D`) through physical transparency transmittance
+    /// with photographic dynamic-range compression and exact sRGB OETF, preserving authentic slide
+    /// colour balance and deep shadows while excluding opaque black slide frame borders.
     pub fn for_positive() -> Self {
         let mut fp = FrontierParams::default();
         fp.film_channel = FilmChannel::Slide;
         fp.skin_weight = false;
+        fp.green_shift = false;
         fp.over_under = ExposureCorrection::Low;
         Self {
             invert: true,
-            lo_pct: 0.40,
-            hi_pct: 99.60,
+            lo_pct: 0.35,
+            hi_pct: 99.65,
             gamma: 2.2,
             adjust: Adjust::default(),
-            density_span: 0.0,
+            density_span: 2.80,
             shoulder_k: 0.0,
             wb_strength: 0.0,
             nega_profile: false,
-            color_boost: 1.0,
+            rev_profile: true,
+            color_boost: 1.03,
             roll_base: None,
             frontier: fp,
             output_target: None,
@@ -854,13 +877,40 @@ fn frontier_hd_paper_srgb(t: f32, k: f32, extra_shoulder: f32) -> f32 {
     frontier_pd_neutral_srgb(1, pd)
 }
 
+/// Convert relative slide optical density `delta_d` (`0.0` = brightest slide Dmin highlight,
+/// `d_span` = deepest shadow density) to display `sRGB` via physical transparency transmittance
+/// with mild dynamic-range compression (`alpha = 0.78`) and exact sRGB OETF.
+#[inline]
+fn reversal_density_to_srgb(delta_d: f32, d_span: f32) -> f32 {
+    const ALPHA: f32 = 0.78;
+    let d_span = d_span.clamp(1.2, 3.8);
+    let t_min = 10.0f32.powf(-ALPHA * d_span);
+    let t_raw = 10.0f32.powf(-ALPHA * delta_d.clamp(0.0, d_span));
+    let lin = ((t_raw - t_min) / (1.0 - t_min).max(1e-5)).clamp(0.0, 1.0);
+    if lin <= 0.003_130_8 {
+        (12.92 * lin).clamp(0.0, 1.0)
+    } else {
+        (1.055 * lin.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+    }
+}
+
 #[inline(always)]
 fn input_dippa(r0: f32, g0: f32, b0: f32, nega_profile: bool, color_boost: f32) -> [f32; 3] {
+    input_density(r0, g0, b0, nega_profile, false, color_boost)
+}
+
+#[inline(always)]
+fn input_density(r0: f32, g0: f32, b0: f32, nega_profile: bool, rev_profile: bool, color_boost: f32) -> [f32; 3] {
     let (mut r, mut g, mut b) = if nega_profile {
         let r1 = SP500_NEGA_MTX[0][0] * r0 + SP500_NEGA_MTX[0][1] * g0 + SP500_NEGA_MTX[0][2] * b0;
         let g1 = SP500_NEGA_MTX[1][0] * r0 + SP500_NEGA_MTX[1][1] * g0 + SP500_NEGA_MTX[1][2] * b0;
         let b1 = SP500_NEGA_MTX[2][0] * r0 + SP500_NEGA_MTX[2][1] * g0 + SP500_NEGA_MTX[2][2] * b0;
         (r1 * SP500_NEGA_GAIN[0], g1 * SP500_NEGA_GAIN[1], b1 * SP500_NEGA_GAIN[2])
+    } else if rev_profile {
+        let r1 = (SP500_REV_MTX[0][0] * r0 + SP500_REV_MTX[0][1] * g0 + SP500_REV_MTX[0][2] * b0).max(0.0);
+        let g1 = (SP500_REV_MTX[1][0] * r0 + SP500_REV_MTX[1][1] * g0 + SP500_REV_MTX[1][2] * b0).max(0.0);
+        let b1 = (SP500_REV_MTX[2][0] * r0 + SP500_REV_MTX[2][1] * g0 + SP500_REV_MTX[2][2] * b0).max(0.0);
+        (r1, g1, b1)
     } else {
         (r0, g0, b0)
     };
@@ -1581,7 +1631,7 @@ impl Renderer for SimplePositive {
                 let r0 = (f.rgb[idx] & 0x3ff) as f32;
                 let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
                 let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
-                let dp = input_dippa(r0, g0, b0, self.nega_profile, self.color_boost);
+                let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
 
                 let dx = (x as f64 - cx_f) * inv_rx;
                 let r2 = dx * dx + dy * dy;
@@ -1594,16 +1644,22 @@ impl Renderer for SimplePositive {
                 }
                 tot_raw += 1.0;
 
-                // Reject opaque black carrier notches (< 22) and unexposed white carrier glare (> 840 all-ch or > 960 rail)
-                // on real-sized negative frames so carrier borders can never crush preview brightness.
-                let is_carrier_artifact = is_neg
-                    && f.w >= 100
+                // Reject carrier borders/artifacts on real-sized frames:
+                // - Negative: opaque black notches (< 22) and unexposed glare (> 840 all-ch or > 960 rail)
+                // - Slide/reversal: opaque black slide borders/inter-frame gaps (>= 980) and raw LED pinholes (<= 8),
+                //   keeping legitimate deep slide shadows (720..960 codes) intact.
+                let is_carrier_artifact = f.w >= 100
                     && f.h >= 100
-                    && ((r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
-                        || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
-                        || r0 > 960.0
-                        || g0 > 960.0
-                        || b0 > 960.0);
+                    && if is_neg {
+                        (r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
+                            || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
+                            || r0 > 960.0
+                            || g0 > 960.0
+                            || b0 > 960.0
+                    } else {
+                        (r0 >= 980.0 && g0 >= 980.0 && b0 >= 980.0)
+                            || (r0 <= 8.0 && g0 <= 8.0 && b0 <= 8.0)
+                    };
                 if !is_carrier_artifact {
                     for c in 0..3 {
                         let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
@@ -1616,7 +1672,7 @@ impl Renderer for SimplePositive {
             }
         }
         // Fallback if synthetic test frame consisted mostly of extreme rail values
-        let filter_carrier = is_neg && f.w >= 100 && f.h >= 100 && tot_full >= tot_raw * 0.15;
+        let filter_carrier = f.w >= 100 && f.h >= 100 && tot_full >= tot_raw * 0.15;
         if tot_full < tot_raw * 0.15 {
             hists_full = hists_raw;
             hists_subj = hists_raw;
@@ -1692,12 +1748,37 @@ impl Renderer for SimplePositive {
                 lo[c] = (lo[c] - 0.35 * extra).max(0.0);
                 hi[c] = (lo[c] + eff_span).max(lo[c] + 1.0);
             }
+        } else if !is_neg && self.rev_profile {
+            // Unified luminance density window for E-6 slides: identical [lo, hi] across all 3 channels
+            // preserves authentic slide emulsion color casts without cross-channel stretch distortion.
+            let lo_lum = 0.299 * frame_lo[0] + 0.587 * frame_lo[1] + 0.114 * frame_lo[2];
+            let hi_lum = 0.299 * frame_hi[0] + 0.587 * frame_hi[1] + 0.114 * frame_hi[2];
+            if f.w >= 64 && f.h >= 64 {
+                let dmin_anchor = lo_lum.min(110.0);
+                let blend = match fp.over_under {
+                    ExposureCorrection::Off => 0.15f32,
+                    ExposureCorrection::Low => 0.35,
+                    ExposureCorrection::Normal => 0.65,
+                    ExposureCorrection::High => 0.90,
+                };
+                let d_lo_eff = dmin_anchor + (lo_lum - dmin_anchor) * blend;
+                let span_lum = (hi_lum - d_lo_eff).clamp(460.0, 970.0);
+                lo = [d_lo_eff; 3];
+                hi = [d_lo_eff + span_lum; 3];
+            } else {
+                let min_lo = frame_lo[0].min(frame_lo[1]).min(frame_lo[2]);
+                let max_hi = frame_hi[0].max(frame_hi[1]).max(frame_hi[2]);
+                let span_lum = (max_hi - min_lo).max(1.0);
+                lo = [min_lo; 3];
+                hi = [min_lo + span_lum; 3];
+            }
         }
 
         let mut med = [0.5f32; 3];
         for c in 0..3 {
             let m_s = percentile_hist_f64(&hists_subj[c], tot_subj, 50.0);
-            med[c] = ((m_s - lo[c]) / (hi[c] - lo[c])).clamp(0.05, 0.95);
+            let norm = ((m_s - lo[c]) / (hi[c] - lo[c])).clamp(0.05, 0.95);
+            med[c] = if is_neg { norm } else { 1.0 - norm };
         }
 
         // Stage 8 (`UNDER_OVER`): protect thin/underexposed frames from turning milky & dense frames from clipping
@@ -1717,6 +1798,8 @@ impl Renderer for SimplePositive {
         // Stage 7 (`GRAY_BALANCE`) + Scene/Skin subject-weighted statistics (2nd subsampled pass)
         let wb_str = if is_neg {
             if fp.awb_high { self.wb_strength.max(0.85) } else { self.wb_strength }
+        } else if fp.awb_high {
+            0.42
         } else {
             0.0
         };
@@ -1746,19 +1829,29 @@ impl Renderer for SimplePositive {
                 let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
                 let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
                 if filter_carrier
-                    && ((r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
-                        || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
-                        || r0 > 960.0
-                        || g0 > 960.0
-                        || b0 > 960.0)
+                    && if is_neg {
+                        (r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
+                            || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
+                            || r0 > 960.0
+                            || g0 > 960.0
+                            || b0 > 960.0
+                    } else {
+                        (r0 >= 980.0 && g0 >= 980.0 && b0 >= 980.0)
+                            || (r0 <= 8.0 && g0 <= 8.0 && b0 <= 8.0)
+                    }
                 {
                     continue;
                 }
-                let dp = input_dippa(r0, g0, b0, self.nega_profile, self.color_boost);
+                let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
 
-                let tr = ((dp[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0) as f64;
-                let tg = ((dp[1] - lo[1]) / (hi[1] - lo[1])).clamp(0.0, 1.0) as f64;
-                let tb = ((dp[2] - lo[2]) / (hi[2] - lo[2])).clamp(0.0, 1.0) as f64;
+                let raw_tr = ((dp[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0) as f64;
+                let raw_tg = ((dp[1] - lo[1]) / (hi[1] - lo[1])).clamp(0.0, 1.0) as f64;
+                let raw_tb = ((dp[2] - lo[2]) / (hi[2] - lo[2])).clamp(0.0, 1.0) as f64;
+                let (tr, tg, tb) = if is_neg {
+                    (raw_tr, raw_tg, raw_tb)
+                } else {
+                    (1.0 - raw_tr, 1.0 - raw_tg, 1.0 - raw_tb)
+                };
                 let tm = (tr + tg + tb) * (1.0 / 3.0);
 
                 total_s2 += 1.0;
@@ -1937,6 +2030,42 @@ impl Renderer for SimplePositive {
                     scene_ch_bias[2] -= 0.008; // counteract slightly cool xenon flash
                 }
             }
+        } else if self.rev_profile && f.w >= 64 && f.h >= 64 {
+            // Gentle E-6 slide exposure & scene assist (protects intentionally dark/night slides)
+            let subj_key = if subj_lum_w > 0.0 { (subj_lum_sum / subj_lum_w) as f32 } else { avg_med };
+            if ou_w > 0.0 {
+                let meter_key = (0.55 * avg_med + 0.45 * subj_key).clamp(0.08, 0.90);
+                // Convert density-domain key to perceptual transmittance key (~18% grey ~ 0.46)
+                let night_slide = df_est > 0.55 && meter_key < 0.30;
+                if !night_slide {
+                    let target_key = 0.56f32;
+                    let strength = 0.35 * ou_w;
+                    let target_eff = (meter_key + strength * (target_key - meter_key)).clamp(0.15, 0.85);
+                    if (meter_key - 0.5).abs() > 0.02 {
+                        scene_gamma = (target_eff.ln() / meter_key.ln()).clamp(0.82, 1.18);
+                    }
+                }
+            }
+            match fp.scene {
+                SceneMode::Normal => {}
+                SceneMode::Cloudy => {
+                    scene_ch_bias[0] += 0.010;
+                    scene_ch_bias[2] -= 0.010;
+                    scene_mid_ctrl = 0.10;
+                }
+                SceneMode::Backlight => {
+                    scene_gamma = (scene_gamma * 0.90).clamp(0.80, 1.15);
+                    scene_sh_ctrl = -0.22;
+                    scene_hi_ctrl = -0.18;
+                    scene_shoulder_add = 0.12;
+                }
+                SceneMode::Strobe => {
+                    scene_hi_ctrl = -0.22;
+                    scene_shoulder_add = 0.14;
+                    scene_ch_bias[0] += 0.006;
+                    scene_ch_bias[2] -= 0.006;
+                }
+            }
         }
 
         // Stage 12-14 + 21 (`CFdiaProfile::Cascade` — Fused 4096-entry LUT per channel)
@@ -1946,24 +2075,44 @@ impl Renderer for SimplePositive {
         let hi_ctrl = t_hi + (fp.highlight as f32 * 0.045) + scene_hi_ctrl - ou_hi_protect;
         let eff_shoulder = (self.shoulder_k + scene_shoulder_add + (-hi_ctrl).max(0.0) * 0.15).max(0.0);
 
-        let use_pd_space = self.density_span > 0.0;
+        let use_pd_space = is_neg && self.density_span > 0.0;
+        let use_rev_curve = !is_neg && self.rev_profile && self.density_span > 0.0;
         const LUT_N: usize = 4096;
         let mut luts = [[0.0f32; LUT_N]; 3];
         for c in 0..3 {
             let mg = mid_gamma[c] * scene_gamma;
+            let rev_span_d = ((hi[c] - lo[c]) / SCANNER_CODES_PER_D_NORMAL).clamp(1.2, 3.8);
             for k in 0..LUT_N {
-                let mut t = k as f32 / (LUT_N - 1) as f32;
-                if self.invert { t = 1.0 - t; }
-                t = (t + scene_ch_bias[c]).clamp(0.0, 1.0);
-                if t > 0.0 && t < 1.0 && (mg - 1.0).abs() > 1e-4 {
-                    t = t.powf(mg);
-                }
-                // Stage 13 (`CONTRAST_KEY`) runs in density space before Stage 21 (`STDTONE`) [CODE IceScript.ini]
-                let t_shaped = shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl);
-                let y = if use_pd_space {
-                    frontier_stdtone_pd(t_shaped, self.density_span * 1.6346, eff_shoulder)
+                let norm = k as f32 / (LUT_N - 1) as f32;
+                let y = if use_rev_curve {
+                    // Physical transparency transmittance -> sRGB OETF (higher density = darker slide)
+                    let mut ys = reversal_density_to_srgb(norm * rev_span_d, rev_span_d);
+                    ys = (ys + scene_ch_bias[c]).clamp(0.0, 1.0);
+                    if ys > 0.0 && ys < 1.0 && (mg - 1.0).abs() > 1e-4 {
+                        ys = ys.powf(mg);
+                    }
+                    let mut ys = shape_tone_curve(ys, sh_ctrl, mid_ctrl, hi_ctrl);
+                    if eff_shoulder > 1e-4 && ys > 0.62 {
+                        let u = (ys - 0.62) / 0.38;
+                        let k_s = (1.0 / eff_shoulder.clamp(0.01, 2.0)).max(0.5);
+                        let u_soft = u * (1.0 + 1.0 / k_s) / (u + 1.0 / k_s);
+                        let blend = (eff_shoulder * 0.50).clamp(0.0, 0.70);
+                        ys = (0.62 + 0.38 * (u * (1.0 - blend) + u_soft * blend)).clamp(0.0, 1.0);
+                    }
+                    ys
                 } else {
-                    t_shaped.powf(1.0 / self.gamma)
+                    let mut t = if self.invert { 1.0 - norm } else { norm };
+                    t = (t + scene_ch_bias[c]).clamp(0.0, 1.0);
+                    if t > 0.0 && t < 1.0 && (mg - 1.0).abs() > 1e-4 {
+                        t = t.powf(mg);
+                    }
+                    // Stage 13 (`CONTRAST_KEY`) runs in density space before Stage 21 (`STDTONE`) [CODE IceScript.ini]
+                    let t_shaped = shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl);
+                    if use_pd_space {
+                        frontier_stdtone_pd(t_shaped, self.density_span * 1.6346, eff_shoulder)
+                    } else {
+                        t_shaped.powf(1.0 / self.gamma)
+                    }
                 };
                 luts[c][k] = y.clamp(0.0, 1.0);
             }
@@ -1974,7 +2123,13 @@ impl Renderer for SimplePositive {
         let mut off = [0.0f32; 3];
         let mut inv_span = [0.0f32; 3];
         for c in 0..3 {
-            let gain = if self.nega_profile { SP500_NEGA_GAIN[c] } else { 1.0 };
+            let gain = if self.nega_profile {
+                SP500_NEGA_GAIN[c]
+            } else if self.rev_profile {
+                REV_ADJUST_SCALE
+            } else {
+                1.0
+            };
             off[c] = adj_off[c] * gain * if self.invert { -1.0 } else { 1.0 };
             inv_span[c] = 1.0 / (hi[c] - lo[c]).max(1e-4);
         }
@@ -1987,7 +2142,7 @@ impl Renderer for SimplePositive {
             let r0 = (f.rgb[base] & 0x3ff) as f32;
             let g0 = (f.rgb[base + 1] & 0x3ff) as f32;
             let b0 = (f.rgb[base + 2] & 0x3ff) as f32;
-            let dp = input_dippa(r0, g0, b0, self.nega_profile, self.color_boost);
+            let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
 
             let tr = ((dp[0] + off[0] - lo[0]) * inv_span[0]).clamp(0.0, 1.0);
             let tg = ((dp[1] + off[1] - lo[1]) * inv_span[1]).clamp(0.0, 1.0);
@@ -2577,5 +2732,72 @@ mod tests {
         assert_eq!(px[(6 * w + 2990) * 3], 45000);
         assert!(px[(6 * w + 1500) * 3] > 45000);
         assert!(px[(6 * w + 1499) * 3] < 30000);
+    }
+
+    #[test]
+    fn slide_reversal_renderer_maps_log_density_physically_and_preserves_color() {
+        // Synthetic 120x180 E-6 slide in 10-bit log density (256 codes/D, higher = darker):
+        // - outer border: opaque black slide mount / inter-frame gap (1010)
+        // - top band (y 12..50): Dmin highlight (55)
+        // - mid band (y 50..110): 18% neutral grey (275, ~0.86 D above Dmin)
+        // - lower band (y 110..150): warm sunset patch (R=200, G=320, B=460)
+        // - bottom band (y 150..168): deep shadow (770, ~2.80 D above Dmin)
+        let (w, h) = (120usize, 180usize);
+        let mut rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let (r, g, b) = if y < 12 || y >= 168 || x < 8 || x >= 112 {
+                    (1010, 1010, 1010)
+                } else if y < 50 {
+                    (55, 55, 55)
+                } else if y < 110 {
+                    (275, 275, 275)
+                } else if y < 150 {
+                    (200, 320, 460)
+                } else {
+                    (770, 770, 770)
+                };
+                rgb[i] = r; rgb[i + 1] = g; rgb[i + 2] = b;
+            }
+        }
+        let f = Frame10 { w, h, rgb, ir: None };
+        let mut fp = FrontierParams::default();
+        fp.film_channel = FilmChannel::Slide;
+        fp.skin_weight = false;
+        fp.green_shift = false;
+        fp.sharpness = -3;
+        fp.hypertone = HypertoneLevel::Off;
+        fp.orientation = Orientation::Rot0;
+        let out = SimplePositive::for_positive().with_frontier(fp).render(&f);
+
+        let px = |x: usize, y: usize| -> (i32, i32, i32) {
+            let i = (y * w + x) * 3;
+            (out[i] as i32, out[i + 1] as i32, out[i + 2] as i32)
+        };
+        let hi = px(60, 30);
+        let mid = px(60, 80);
+        let warm = px(60, 130);
+        let sh = px(60, 160);
+
+        assert!(hi.1 > 56000, "slide highlight should be bright: {hi:?}");
+        assert!(
+            (22000..=39000).contains(&mid.1),
+            "18% grey slide midtone must NOT be washed out to ~56000: {mid:?}"
+        );
+        assert!(sh.1 < 10000, "slide deep shadow should stay crisp and dark: {sh:?}");
+        // Pure neutral patches stay neutral (SP500_REV_MTX rows sum to 1.000)
+        assert!((mid.0 - mid.1).abs() < 400 && (mid.2 - mid.1).abs() < 400, "neutral drifted: {mid:?}");
+        // Warm sunset cast is preserved (R > G > B)
+        assert!(warm.0 > warm.1 + 6000 && warm.1 > warm.2 + 6000, "warm slide color lost: {warm:?}");
+
+        // Operator DCMY adjustments: +D darkens, -D brightens, +C shifts toward cyan (lowers R)
+        let out_dark = SimplePositive::for_positive().with_frontier(fp).with_adjust(Adjust::new(0, 0, 0, 3)).render(&f);
+        let out_bright = SimplePositive::for_positive().with_frontier(fp).with_adjust(Adjust::new(0, 0, 0, -3)).render(&f);
+        let out_cyan = SimplePositive::for_positive().with_frontier(fp).with_adjust(Adjust::new(4, 0, 0, 0)).render(&f);
+        let mi = (80 * w + 60) * 3;
+        assert!(out_dark[mi + 1] < out[mi + 1], "+D must darken slide");
+        assert!(out_bright[mi + 1] > out[mi + 1], "-D must brighten slide");
+        assert!(out_cyan[mi] < out[mi], "+C must shift slide toward cyan (lower R)");
     }
 }

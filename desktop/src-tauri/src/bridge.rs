@@ -2424,6 +2424,12 @@ impl AppState {
                             }
                             let cr = s.configure(&cfg)?;
                             handle_event(Event::Step(format!("Configured: {} (applied on the PC, nothing sent)", cr.settings.join(", "))));
+                            if (s.active_film != cfg.film || s.active_mask != cfg.mask)
+                                && s.film_present_now().is_none()
+                                && allow
+                            {
+                                let _ = s.apply_film_mode(cfg.mask, cfg.film);
+                            }
                         }
                         if s.roll_stage != RollStage::FilmIn && s.roll_stage != RollStage::IntakePrescanned {
                             // 0.3.9: If film was already inserted while idle on Stage 2 (enabling the
@@ -2758,6 +2764,75 @@ impl AppState {
                 g.busy = false;
             }
             state_ref.emit_snapshot(&app);
+        });
+    }
+
+    /// Synchronize `WRT_MODE (0x3130)` with the selected mask & film type (`1=CN, 2=CR/Slide, 3=BW`)
+    /// while idle on Stage 2 (before film insertion) so the NC100AY carrier switches border detection
+    /// (`Cy_Z35ModeInf.FlmKnd`) prior to strip intake.
+    pub fn spawn_sync_film_mode(
+        &self,
+        app: AppHandle,
+        mask: sp500_core::payload::ScanMask,
+        film: FilmType,
+    ) {
+        let allow = {
+            let g = self.inner.lock().unwrap();
+            if g.busy
+                || !g.connected
+                || !g.initialized
+                || matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
+                || g.film_detected.is_some()
+                || g.carrier_link_error
+            {
+                return;
+            }
+            let allow = g.allow_hw || g.backend == BackendKind::Mock;
+            if !allow {
+                return;
+            }
+            allow
+        };
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let state_ref = self.clone();
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            if let Some(s) = guard.as_mut() {
+                let busy_now = {
+                    let g = inner.lock().unwrap();
+                    g.busy
+                        || !g.connected
+                        || !g.initialized
+                        || matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
+                };
+                if busy_now || s.film_present_now().is_some() {
+                    return;
+                }
+                s.arming.allow_hw = allow;
+                s.scanner.c.policy.allow_hw = allow;
+                let res = s.apply_film_mode(mask, film);
+                s.scanner.c.policy.allow_hw = false;
+                s.arming.allow_hw = false;
+                match res {
+                    Ok(()) => {
+                        log.note(format!(
+                            "WRT_MODE synced for idle film mode {} (mask={})",
+                            film.label(),
+                            mask.code()
+                        ));
+                    }
+                    Err(e) => {
+                        log.err(format!("apply_film_mode failed: {e:?}"));
+                        let mut g = inner.lock().unwrap();
+                        g.status = format!("Film mode sync failed: {e}");
+                        g.status_kind = StatusKind::Error;
+                        drop(g);
+                        state_ref.emit_snapshot(&app);
+                    }
+                }
+            }
         });
     }
 

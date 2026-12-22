@@ -97,12 +97,19 @@ impl Frame10 {
     }
 
     /// Detect residual frame centering offset `(dx_ccd, dy_ccd)` inside a raw SP500 135 prescan
-    /// using 1D column/row mean luminance profiles (rejecting opaque carrier mask `> 900` and
-    /// deep rebate/sprocket gaps `< 120`).
+    /// using 1D column/row mean luminance profiles (defaults to negative-film thresholds).
     ///
     /// Clamped to `±12 px` prescan (`±96` CCD X / `±48` CCD Y). Returns `(0, 0)` on non-raw frames
     /// or when borders are ambiguous / uniform.
     pub fn detect_frame_center_offset(&self, mask: crate::payload::ScanMask) -> (i32, i32) {
+        self.detect_frame_center_offset_for_film(mask, false)
+    }
+
+    /// Detect residual frame centering offset `(dx_ccd, dy_ccd)` inside a raw SP500 135 prescan
+    /// with film-polarity-aware luminance thresholds:
+    /// - Negative (`is_pos = false`): rejects opaque carrier mask (`> 900`) and deep rebate/sprocket gaps (`< 120`).
+    /// - Positive/slide (`is_pos = true`): keeps bright slide highlights (`>= 20`) and rejects opaque black slide borders (`> 860`).
+    pub fn detect_frame_center_offset_for_film(&self, mask: crate::payload::ScanMask, is_pos: bool) -> (i32, i32) {
         let is_raw = match mask {
             crate::payload::ScanMask::Full135 => self.is_raw_135_full_prescan(),
             crate::payload::ScanMask::Half135 => self.is_raw_135_half_prescan(),
@@ -152,7 +159,7 @@ impl Frame10 {
             row_mean[y] = sum / x_cnt;
         }
 
-        let is_film = |v: f64| v >= 120.0 && v <= 900.0;
+        let is_film = |v: f64| if is_pos { v >= 20.0 && v <= 860.0 } else { v >= 120.0 && v <= 900.0 };
         let find_span = |profile: &[f64]| -> Option<(usize, usize)> {
             let n = profile.len();
             if n < 12 {
@@ -1871,5 +1878,30 @@ mod tests {
             "dy={:?}",
             st_drift.shot_shifts_px[1]
         );
+    }
+
+    #[test]
+    fn detect_frame_center_offset_for_slide_keeps_bright_highlights() {
+        let (w, h) = (241usize, 384usize);
+        let mut rgb = vec![960u16; w * h * 3]; // opaque black slide mount/mask border
+        // Bright slide window (60 raw density codes) shifted +4 px right relative to nominal active rect
+        let (ax0, ay0, aw, ah) = Frame10::PRESCAN_135_ACTIVE_RECT;
+        let x0 = ax0 + 4;
+        let x1 = (ax0 + aw + 4).min(w);
+        for y in ay0..ay0 + ah {
+            for x in x0..x1 {
+                let i = (y * w + x) * 3;
+                rgb[i] = 60;
+                rgb[i + 1] = 60;
+                rgb[i + 2] = 60;
+            }
+        }
+        let slide = Frame10 { w, h, rgb, ir: None };
+        // Negative thresholds treat 60-code highlight as rebate gap -> (0, 0)
+        assert_eq!(slide.detect_frame_center_offset_for_film(crate::payload::ScanMask::Full135, false), (0, 0));
+        // Positive/slide thresholds recognize bright highlight as film -> +4 px = +32 CCD X
+        let (dx, dy) = slide.detect_frame_center_offset_for_film(crate::payload::ScanMask::Full135, true);
+        assert_eq!(dx, 32, "expected +4px (+32 CCD X) shift for bright slide frame, got dx={dx}");
+        assert_eq!(dy, 0);
     }
 }

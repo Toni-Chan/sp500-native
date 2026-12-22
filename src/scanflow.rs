@@ -52,6 +52,15 @@ pub enum FilmType { ColorNeg, ColorPos, BwNeg }
 impl FilmType {
     pub const ALL: [FilmType; 3] = [FilmType::ColorNeg, FilmType::ColorPos, FilmType::BwNeg];
     pub fn label(self) -> &'static str { match self { Self::ColorNeg => "Colour negative", Self::ColorPos => "Colour positive (slide)", Self::BwNeg => "B&W negative" } }
+    /// SP500 firmware film-kind word (`PPC25 0x0031bfa2` / `CYA25 Cy_Z35ModeInf.FlmKnd`):
+    /// `1 = ColorNeg`, `2 = ColorPos (Reversal / Slide)`, `3 = BwNeg` [CODE].
+    pub fn wire_mode(self) -> u16 {
+        match self {
+            Self::ColorNeg => 1,
+            Self::ColorPos => 2,
+            Self::BwNeg => 3,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier { Strip135, Mount135, Aps240 }
@@ -1550,11 +1559,14 @@ impl<T: Transport> Scanner<T> {
     pub fn prescan(&mut self, cfg: &QuickScanConfig, frame: u32, fast: bool) -> Result<Edb> {
         let (ec_, len, ind, cancel) = if fast { (ec::FIRST_PRESCAN_EXECUTION, 0xd4, ec::IND_FIRST_PRESCAN_COMPLETION, ec::FIRST_PRESCAN_CANCEL) } else { (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, ec::PRESCAN_CANCEL) };
         let mut p = if !fast && !cfg.payloads.contains_key(&ec_) {
-            crate::payload::prescan::s2_default_135()
+            crate::payload::prescan::s2_for_mask_and_film(cfg.mask, cfg.film.wire_mode())
         } else {
             self.payload(Some(cfg), ec_, len)
         };
-        if fast && !cfg.payloads.contains_key(&ec_) && p.len() >= 8 { p[4..8].copy_from_slice(&frame.to_be_bytes()); }
+        if fast && !cfg.payloads.contains_key(&ec_) {
+            if p.len() >= 8 { p[4..8].copy_from_slice(&frame.to_be_bytes()); }
+            if p.len() >= 0x1c { p[0x18..0x1c].copy_from_slice(&(cfg.film.wire_mode() as u32).to_be_bytes()); }
+        }
         let r = self.req(ec_, p, 120_000)?;
         let st = rd32(&r.payload, 4);
         if st != 0 {
@@ -1734,12 +1746,13 @@ impl<T: Transport> Scanner<T> {
     /// 0.2.16 / 1.1.0: RTSCAN_EXECUTION 0x3107 (40 bytes): starts real-time strip scanning
     /// (`121 x 181` for 135F, `121 x 97` for 135H) during film intake (`Gsgb_FlgRealTimeScan = 1`).
     pub fn rtscan_start(&mut self, cfg: &QuickScanConfig) -> Result<Edb> {
+        let film_mode = cfg.film.wire_mode();
         let p = cfg.payloads.get(&ec::RTSCAN_EXECUTION)
             .cloned()
-            .unwrap_or_else(|| crate::payload::s2::rtscan_execution_for_mask(cfg.mask));
+            .unwrap_or_else(|| crate::payload::s2::rtscan_execution_for_mask_and_film(cfg.mask, film_mode));
         let (x0, y0, w, h) = cfg.mask.rtscan_rect();
         self.c.log.note(format!(
-            "RTSCAN_EXECUTION 0x3107: start real-time strip scan ({w}x{h} @ {x0},{y0}, mask={}) before film load [CODE ScanMain]",
+            "RTSCAN_EXECUTION 0x3107: start real-time strip scan ({w}x{h} @ {x0},{y0}, mask={}, film_mode={film_mode}) before film load [CODE ScanMain]",
             cfg.mask.code()
         ));
         let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::RTSCAN_EXECUTION, p, 10_000)?;
@@ -1803,9 +1816,15 @@ impl<T: Transport> Scanner<T> {
 
     /// 1.4.0: AF_EXECUTION 0x3106 (28 bytes) with Menu `0441` focus offset in `0.01 mm` at `+0x18`.
     pub fn af_execution_with_offset(&mut self, frame: u32, focus_offset_001mm: i32) -> Result<Edb> {
-        let p = crate::payload::s2::af_execution_with_offset(frame, focus_offset_001mm);
+        self.af_execution_with_film_and_offset(frame, 1, focus_offset_001mm)
+    }
+
+    /// AF_EXECUTION 0x3106 (28 bytes) with explicit firmware film mode at `+0x0c` (`1 = CN`,
+    /// `2 = CR/Slide`, `3 = BW`) and Menu `0441` focus offset in `0.01 mm` at `+0x18`.
+    pub fn af_execution_with_film_and_offset(&mut self, frame: u32, film_mode: u16, focus_offset_001mm: i32) -> Result<Edb> {
+        let p = crate::payload::s2::af_execution_with_film_and_offset(frame, film_mode, focus_offset_001mm);
         self.c.log.note(format!(
-            "AF_EXECUTION 0x3106 frame {frame} focus_offset={:+.2}mm [DATA vmware.log]",
+            "AF_EXECUTION 0x3106 frame {frame} film_mode={film_mode} focus_offset={:+.2}mm [CODE PPC25]",
             focus_offset_001mm as f32 * 0.01
         ));
         let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::AF_EXECUTION, p, 60_000)?;
@@ -1866,11 +1885,7 @@ impl<T: Transport> Scanner<T> {
         emit: &mut dyn FnMut(Event),
     ) -> Result<()> {
         if cfg.s2_mode_init {
-            let film_mode = match cfg.film {
-                FilmType::ColorNeg => 1,
-                FilmType::ColorPos => 2,
-                FilmType::BwNeg => 3,
-            };
+            let film_mode = cfg.film.wire_mode();
             let _ = self.wrt_mode_for_mask(cfg.mask, film_mode)?;
             if self.last_notified_mask != Some(cfg.mask) {
                 let _ = self.sk_notice_mask(cfg.mask);
@@ -2161,13 +2176,19 @@ impl<T: Transport> Scanner<T> {
             (ec::PRESCAN_EXECUTION, 0x40, ec::IND_PRESCAN_COMPLETION, 0x710cu16, ec::PRESCAN_CANCEL)
         };
         let mut p = if !fast && !cfg.payloads.contains_key(&req) {
-            crate::payload::prescan::s2_for_mask(cfg.mask)
+            crate::payload::prescan::s2_for_mask_and_film(cfg.mask, cfg.film.wire_mode())
         } else {
             self.payload(Some(cfg), req, len)
         };
-        if fast && cfg.exp_intake_first_prescan && !cfg.payloads.contains_key(&req) && p.len() >= 8 {
-            // ScanMain sets 0x3112 +4 to 1 (or 2) [CODE FUN_004169c0]; the 0.2.12 run sent +4 = 1 [DATA]
-            p[4..8].copy_from_slice(&1u32.to_be_bytes());
+        if fast && !cfg.payloads.contains_key(&req) {
+            if cfg.exp_intake_first_prescan && p.len() >= 8 {
+                // ScanMain sets 0x3112 +4 to 1 (or 2) [CODE FUN_004169c0]; the 0.2.12 run sent +4 = 1 [DATA]
+                p[4..8].copy_from_slice(&1u32.to_be_bytes());
+            }
+            if p.len() >= 0x1c {
+                // FIRST_PRESCAN_EXECUTION +0x18 writes global PPC25 film mode 0x0031bfa2 [CODE PPC25 0x00070440]
+                p[0x18..0x1c].copy_from_slice(&(cfg.film.wire_mode() as u32).to_be_bytes());
+            }
         }
         let prescan_dims = if !fast { crate::payload::prescan::dims_from_payload(&p) } else { None };
         // 0.2.14: the state the prescan is sent in (read-only)
@@ -2538,7 +2559,7 @@ impl<T: Transport> Scanner<T> {
             let (x0, y0, cw, ch) = ccd_rect;
             let (ow, oh) = finescan::output_dims(eff_res as u32, cw, ch);
             self.c.log.note(format!(
-                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} mag={}% full_gate={} def={} mode {} (shots {}, flags {:#06x}, delta_shift={:+.2}mm, AF={}, focus_off={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} mag={}% full_gate={} def={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, AF={}, focus_off={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
                 cfg.mask.code(), cfg.mag_rate_pct, cfg.full_gate, cfg.output_def.code(), eff_res as u32, finescan::shots_for_mode(eff_res as u32),
                 eff_res.bit() | 0x0f, shift_001mm as f32 * 0.01, if per_frame_af { 1 } else { 0 }, focus_offset_001mm as f32 * 0.01,
                 lightexp.r, lightexp.g, lightexp.b, ice_flag,
@@ -2821,7 +2842,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             Some(img) => {
                 let sig = crate::expcorr::compute_fine_exposure(&img);
                 let center_off = if cfg.auto_center_frame {
-                    img.detect_frame_center_offset(cfg.mask)
+                    img.detect_frame_center_offset_for_film(cfg.mask, cfg.film == FilmType::ColorPos)
                 } else {
                     (0, 0)
                 };
@@ -2954,12 +2975,11 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             "AF_EXECUTION 0x3106: auto-focusing film plane on frame {n_frames} (offset {:+.2} mm) before reverse fine scans",
             cfg.focus_offset_001mm as f32 * 0.01
         )));
-        let af_res = s.af_execution_with_offset(n_frames, cfg.focus_offset_001mm);
+        let af_res = s.af_execution_with_film_and_offset(n_frames, cfg.film.wire_mode(), cfg.focus_offset_001mm);
         emit(Event::AfStatus { active: false, frame: n_frames });
         af_res?;
     }
     let mut last_scanned_frame: Option<u32> = None;
-    let mut applied_shift_001mm: i32 = 0;
     for frame in (1..=n_frames).rev() {
         // wait until this frame is confirmed or passed (skipped), servicing any queued per-frame
         // `REPRESCAN_EXECUTION 0x310f` positioning requests immediately between scans!
@@ -3058,14 +3078,13 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         let eff_ir = if cfg.film == FilmType::BwNeg { packed::IrScratchStrength::Off } else { cfg.ir_scratch };
         emit(Event::FineStart { frame });
         let eff_res = cfg.effective_resolution();
-        let delta_shift = frame_shift.saturating_sub(applied_shift_001mm);
         let ccd_rect = cfg.effective_ccd_rect_for_frame(slot_center_offset);
         let frame_ccd_dims = cfg.payloads.get(&ec::FINESCAN_EXECUTION)
             .and_then(|p| finescan::ccd_dims_from_payload(p))
             .or_else(|| cfg.s2_mode_init.then_some((ccd_rect.2 as usize, ccd_rect.3 as usize)));
         emit(Event::Step(format!(
-            "Fine scan frame {frame} ({} / {} / mag {}%), reverse order (shift {:+.2}mm Δ{:+.2}mm, Lightexp R={} G={} B={}, IR {})",
-            cfg.output_def.label(), eff_res.label(), cfg.mag_rate_pct, frame_shift as f32 * 0.01, delta_shift as f32 * 0.01,
+            "Fine scan frame {frame} ({} / {} / mag {}%), reverse order (shift {:+.2}mm, Lightexp R={} G={} B={}, IR {})",
+            cfg.output_def.label(), eff_res.label(), cfg.mag_rate_pct, frame_shift as f32 * 0.01,
             lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
         )));
         let per_frame_af = match eff_af_mode {
@@ -3085,7 +3104,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 frame,
                 ccd_rect,
                 lightexp,
-                delta_shift,
+                frame_shift,
                 per_frame_af,
                 cfg.focus_offset_001mm,
             );
@@ -3093,7 +3112,6 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 emit(Event::AfStatus { active: false, frame });
             }
             let r = r_res?;
-            applied_shift_001mm = frame_shift;
             last_scanned_frame = Some(frame);
             let blk = s.fetch_finescan(&r, cfg, frame_ccd_dims, 300_000)?;
             let stem = output_stem(&goal_dir, &cfg.roll, &date, frame, cfg.format.ext());

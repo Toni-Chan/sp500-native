@@ -219,6 +219,12 @@ pub fn render_binary_with_options(
     );
     let (eff_adj, eff_fp) = if neutral {
         let mut base = FrontierParams::default();
+        if film == FilmType::ColorPos {
+            base.film_channel = FilmChannel::Slide;
+            base.skin_weight = false;
+            base.green_shift = false;
+            base.over_under = ExposureCorrection::Off;
+        }
         // Keep the frame's orientation even in Before/Neutral comparison so split-view lines up!
         base.orientation = frontier.orientation;
         (Adjust::default(), base)

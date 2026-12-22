@@ -423,10 +423,11 @@ pub mod finescan {
         let ice = if ice_mode > 0 { 1u32 } else { 0u32 };
         let af_flag = if per_frame_af { 1u32 } else { 0u32 };
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
+        let clamped_shift = shift_001mm.clamp(-super::represcan::MAX_SHIFT_001MM, super::represcan::MAX_SHIFT_001MM);
         b.u32(1)             // +0x04 job_id
          .u32(frame)         // +0x08 frame (1..N)
          .u32(mode_flags)    // +0x0c 0x040f / 0x080f / 0x100f / 0x200f
-         .i32(shift_001mm.saturating_neg()) // +0x10 negated shift in 0.01 mm [CODE ScanMain 0x434c57]
+         .i32(clamped_shift.saturating_neg()) // +0x10 negated shift in 0.01 mm [CODE ScanMain 0x434c57]
          .u32(x0)            // +0x14 ccd_x0
          .u32(y0)            // +0x18 ccd_y0
          .u32(w)             // +0x1c ccd_w
@@ -523,15 +524,23 @@ pub mod prescan {
     }
 
     /// Exact 64-byte PRESCAN_EXECUTION (0x310c) payload for `Full135` (`241x384`) or `Half135` (`241x212`)
-    /// [DATA vmware.log #152 + CODE ScanMain 0x41d430 / 0x457c90].
+    /// with default film mode `1` (`ColorNeg`) [DATA vmware.log #152 + CODE ScanMain 0x41d430 / 0x457c90].
     pub fn s2_for_mask(mask: super::ScanMask) -> Vec<u8> {
+        s2_for_mask_and_film(mask, 1)
+    }
+
+    /// Exact 64-byte PRESCAN_EXECUTION (0x310c) payload with explicit [`ScanMask`] and firmware film mode
+    /// at `+0x08` (`1 = ColorNeg`, `2 = ColorPos/Reversal`, `3 = BwNeg`) — `PPC25` overwrites global
+    /// `0x0031bfa2` from `+0x08` on every `0x310c`! [CODE PPC25 0x0006fde0].
+    pub fn s2_for_mask_and_film(mask: super::ScanMask, film_mode: u16) -> Vec<u8> {
+        let mode = if film_mode == 0 { 1u32 } else { film_mode as u32 };
         let (cx, cy) = mask.prescan_cond_origin();
         let (pw, ph) = mask.prescan_dims();
         let ra = mask.prescan_rect_a();
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
         for w in [
             0x0000_0207u32, // +0x04 job/cond[0]
-            0x0000_0001,    // +0x08 cond[0x12]
+            mode,           // +0x08 cond[0x12] -> fw 0x0031bfa2 (1=CN, 2=CR/Slide, 3=BW)
             cx,             // +0x0c cond_x0 (8)
             cy,             // +0x10 cond_y0 (0 for 135F, 86 for 135H)
             pw as u32,      // +0x14 width = 241 (0xf1)
@@ -549,6 +558,12 @@ pub mod prescan {
             b.u32(w);
         }
         b.finish()
+    }
+
+    /// Read firmware film mode (`1 = ColorNeg`, `2 = ColorPos`, `3 = BwNeg`) from a `0x310c` payload (`+0x08`).
+    pub fn film_mode_from_payload(p: &[u8]) -> Option<u32> {
+        if p.len() < F08 + 4 { return None; }
+        Some(u32::from_be_bytes([p[F08], p[F08 + 1], p[F08 + 2], p[F08 + 3]]))
     }
 
     /// Read requested (width, height) from a 0x310c payload if non-zero and plausible.
@@ -598,12 +613,15 @@ pub mod represcan {
     /// Coarse-step (`Z` / `V`) in `0.01 mm` units (`2.00 mm`).
     pub const COARSE_STEP_001MM: i32 = 200;
 
-    /// Safe physical clamp `±max_001mm` for per-frame film shift (`±18.00 mm` for 135F, `±9.00 mm` for 135H).
-    pub fn max_shift_for_mask(mask: ScanMask) -> i32 {
-        match mask {
-            ScanMask::Full135 => 1800,
-            ScanMask::Half135 => 900,
-        }
+    /// Maximum logical per-frame film-advance shift (`±300.00 mm = ±30_000` in `0.01 mm` units).
+    /// Safely fits inside `PPC25`'s signed 16-bit `KrmOffSet` (`±327.67 mm`); `CYA25` clamps the
+    /// resulting target pulse position to physical strip bounds (`0x0205b6` / `0x0205de`) [CODE].
+    pub const MAX_SHIFT_001MM: i32 = 30_000;
+
+    /// Safe wire-protocol clamp `±MAX_SHIFT_001MM` for per-frame film shift on both 135F and 135H
+    /// (allowing shifts across omitted/missed frames — `CYA25` clamps safely to strip bounds).
+    pub fn max_shift_for_mask(_mask: ScanMask) -> i32 {
+        MAX_SHIFT_001MM
     }
 
     /// Build the 56-byte `REPRESCAN_EXECUTION` (0x310f) payload matching `ScanMain 0x42ddc5` [CODE].
@@ -697,11 +715,19 @@ pub mod s2 {
     }
 
     /// RTSCAN_EXECUTION (0x3107, 40 bytes) for `Full135` (`4, 6, 121, 181`) or `Half135` (`4, 48, 121, 97`)
-    /// [CODE ScanMain 0x457aa4..0x457ba4].
+    /// with default film mode `1` (`ColorNeg`) [CODE ScanMain 0x457aa4..0x457ba4].
     pub fn rtscan_execution_for_mask(mask: super::ScanMask) -> Vec<u8> {
+        rtscan_execution_for_mask_and_film(mask, 1)
+    }
+
+    /// RTSCAN_EXECUTION (0x3107, 40 bytes) with explicit [`ScanMask`] and firmware film mode at `+0x08`
+    /// (`1 = ColorNeg`, `2 = ColorPos/Reversal`, `3 = BwNeg`). `PPC25` writes `+0x08` into `0x0031bfa2`
+    /// and selects the positive vs negative `GSGB_inUpdateLUT` table accordingly [CODE PPC25 0x0006fc44].
+    pub fn rtscan_execution_for_mask_and_film(mask: super::ScanMask, film_mode: u16) -> Vec<u8> {
+        let mode = if film_mode == 0 { 1u32 } else { film_mode as u32 };
         let (x0, y0, w, h) = mask.rtscan_rect();
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
-        for word in [0x110u32, 1, x0, y0, w as u32, h as u32, 58, 7, 0] {
+        for word in [0x110u32, mode, x0, y0, w as u32, h as u32, 58, 7, 0] {
             b.u32(word);
         }
         b.finish()
@@ -709,15 +735,25 @@ pub mod s2 {
 
     /// AF_EXECUTION (0x3106, 28 bytes): auto-focus request sent after prescan completion (#185) [DATA].
     pub fn af_execution(frame: u32) -> Vec<u8> {
-        af_execution_with_offset(frame, 0)
+        af_execution_with_film_and_offset(frame, 1, 0)
     }
 
-    /// AF_EXECUTION (0x3106, 28 bytes) with Menu `0441` focus offset in `0.01 mm` at `+0x18`.
+    /// AF_EXECUTION (0x3106, 28 bytes) with Menu `0441` focus offset in `0.01 mm` at `+0x18`
+    /// and default film mode `1` (`ColorNeg`).
     pub fn af_execution_with_offset(frame: u32, focus_offset_001mm: i32) -> Vec<u8> {
+        af_execution_with_film_and_offset(frame, 1, focus_offset_001mm)
+    }
+
+    /// AF_EXECUTION (0x3106, 28 bytes) with explicit firmware film mode at `+0x0c` (`1 = ColorNeg`,
+    /// `2 = ColorPos/Reversal`, `3 = BwNeg`) and Menu `0441` focus offset at `+0x18`.
+    /// `PPC25` writes `+0x0c` into global `0x0031bfa2` right before subsequent `FINESCAN_EXECUTION`
+    /// commands read it [CODE PPC25 0x0006fb84].
+    pub fn af_execution_with_film_and_offset(frame: u32, film_mode: u16, focus_offset_001mm: i32) -> Vec<u8> {
+        let mode = if film_mode == 0 { 1u32 } else { film_mode as u32 };
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
         b.u32(0x3a)
          .u32(0x0f)
-         .u32(1)
+         .u32(mode)
          .u32(frame)
          .u32(0)
          .i32(focus_offset_001mm);

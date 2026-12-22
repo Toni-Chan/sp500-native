@@ -724,10 +724,10 @@ fn represcan_payload_and_finescan_shift_match_scanmain() {
     assert_eq!(represcan::dims_from_payload(&p_full), Some((241, 384)));
     assert_eq!(represcan::shift_from_payload(&p_full), Some(150));
 
-    // Half-frame 135H clamps at ±9.00 mm (±900)
+    // Half-frame 135H now allows full strip-safe shifts beyond ±9/±18 mm (CYA25 clamps to strip bounds)
     let p_half = represcan::s2_for_mask(ScanMask::Half135, 12, -2500);
     assert_eq!(represcan::dims_from_payload(&p_half), Some((241, 212)));
-    assert_eq!(represcan::shift_from_payload(&p_half), Some(-900));
+    assert_eq!(represcan::shift_from_payload(&p_half), Some(-2500));
 
     // FINESCAN_EXECUTION (0x3110 +0x10) carries the exact same negated shift [ScanMain 0x434c57]
     let fs = finescan::s2_with_mask_exp_and_shift(ScanMask::Full135, 7, 1, [100, 200, 300], 1, 150);
@@ -801,8 +801,8 @@ fn v140_af_mode_and_focus_offset_payloads() {
 }
 
 #[test]
-fn v140_differential_shift_prevents_carryover() {
-    let dir = std::env::temp_dir().join(format!("sp500_diff_shift_{}", std::process::id()));
+fn per_frame_shift_is_absolute_without_carryover() {
+    let dir = std::env::temp_dir().join(format!("sp500_abs_shift_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let log = capture::CaptureLog::memory();
     let mock = mock::MockScanner::app();
@@ -821,8 +821,11 @@ fn v140_differential_shift_prevents_carryover() {
     let sh = scanflow::new_pipeline(3);
     scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
 
-    // Shift frame 3 by +1.00 mm (+100), leave frame 2 and frame 1 at 0.00 mm
-    assert!(scanflow::set_frame_shift(&sh, 3, 100));
+    // Shift frame 3 by +6.00 mm (+600), leave frame 2 at 0.00 mm, shift frame 1 by -3.00 mm (-300).
+    // CYA25 computes Frame_Table[frame].pos + KrmOffSet on every RES_PRS, so each frame must receive
+    // its OWN absolute offset with zero cross-frame subtraction/carryover.
+    assert!(scanflow::set_frame_shift(&sh, 3, 600));
+    assert!(scanflow::set_frame_shift(&sh, 1, -300));
     assert!(scanflow::confirm(&sh, 3, render::Adjust::default()));
     assert!(scanflow::confirm(&sh, 2, render::Adjust::default()));
     assert!(scanflow::confirm(&sh, 1, render::Adjust::default()));
@@ -834,13 +837,124 @@ fn v140_differential_shift_prevents_carryover() {
         }
     }).unwrap();
     assert_eq!(saved, 3);
+    assert_eq!(
+        s.c.link.t.finescan_shifts,
+        vec![(3, 600), (2, 0), (1, -300)],
+        "CYA25 expects independent per-frame offsets from Frame_Table[frame].pos"
+    );
     let f3_step = steps.iter().find(|m| m.contains("Fine scan frame 3")).expect("frame 3 step");
     let f2_step = steps.iter().find(|m| m.contains("Fine scan frame 2")).expect("frame 2 step");
     let f1_step = steps.iter().find(|m| m.contains("Fine scan frame 1")).expect("frame 1 step");
-    assert!(f3_step.contains("Δ+1.00mm"), "got: {f3_step}");
-    assert!(f2_step.contains("Δ-1.00mm"), "frame 2 must compensate -1.00mm carryover, got: {f2_step}");
-    assert!(f1_step.contains("Δ+0.00mm"), "frame 1 must send 0.00mm delta, got: {f1_step}");
+    assert!(f3_step.contains("shift +6.00mm"), "got: {f3_step}");
+    assert!(f2_step.contains("shift +0.00mm"), "frame 2 must NOT inherit frame 3 offset, got: {f2_step}");
+    assert!(f1_step.contains("shift -3.00mm"), "got: {f1_step}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_frame_shift_beyond_18mm_allowed_within_i16_wire_range() {
+    use sp500_core::payload::{finescan, represcan, ScanMask};
+    for mask in [ScanMask::Full135, ScanMask::Half135] {
+        assert_eq!(represcan::max_shift_for_mask(mask), 30_000);
+        let rp_pos = represcan::s2_for_mask(mask, 2, 3_800);
+        assert_eq!(represcan::shift_from_payload(&rp_pos), Some(3_800));
+        let rp_neg = represcan::s2_for_mask(mask, 2, -5_500);
+        assert_eq!(represcan::shift_from_payload(&rp_neg), Some(-5_500));
+        let rp_clamp = represcan::s2_for_mask(mask, 2, 99_999);
+        assert_eq!(represcan::shift_from_payload(&rp_clamp), Some(30_000));
+    }
+    let fs_pos = finescan::s2_with_rect_exp_shift_af_focus(
+        2, 2, (16, 16, 1824, 1368), [400, 700, 1000], 0, 3_800, false, 0,
+    );
+    assert_eq!(finescan::shift_from_payload(&fs_pos), Some(3_800));
+    let fs_neg = finescan::s2_with_rect_exp_shift_af_focus(
+        2, 2, (16, 16, 1824, 1368), [400, 700, 1000], 0, -5_500, false, 0,
+    );
+    assert_eq!(finescan::shift_from_payload(&fs_neg), Some(-5_500));
+    let fs_clamp = finescan::s2_with_rect_exp_shift_af_focus(
+        2, 2, (16, 16, 1824, 1368), [400, 700, 1000], 0, -99_999, false, 0,
+    );
+    assert_eq!(finescan::shift_from_payload(&fs_clamp), Some(-30_000));
+}
+
+#[test]
+fn slide_mode_propagates_film_mode_2_across_all_scanner_commands() {
+    use sp500_core::payload::{prescan, s2, Reader};
+    let dir = std::env::temp_dir().join(format!("sp500_slide_mode_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut mock = mock::MockScanner::app();
+    mock.frames_on_strip = 2;
+    let mut s = scanflow::Scanner::new(session::EdbClient::with(
+        mock,
+        safety::Policy { allow_hw: true, ..safety::Policy::read_only() },
+        capture::CaptureLog::memory(),
+    ));
+    let cfg = scanflow::QuickScanConfig {
+        out_dir: dir.clone(),
+        film: scanflow::FilmType::ColorPos,
+        frames: 2,
+        settle_ms: 50,
+        film_wait_ms: 100,
+        s2_mode_init: true,
+        rtscan_intake: true,
+        af_before_finescan: true,
+        ..Default::default()
+    };
+    let sh = scanflow::new_pipeline(2);
+    scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+    assert!(scanflow::confirm(&sh, 2, render::Adjust::default()));
+    assert!(scanflow::confirm(&sh, 1, render::Adjust::default()));
+    let saved = scanflow::fine_worker(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+    assert_eq!(saved, 2);
+
+    // WRT_MODE (0x3130): final entry carries film_mode = 2 (lower u16)
+    let wrt_film_modes: Vec<u16> = s.c.link.t.wrt_modes.iter().map(|&w| (w & 0xffff) as u16).collect();
+    assert!(wrt_film_modes.contains(&2), "WRT_MODE must include film_mode=2 for ColorPos, got: {:?}", wrt_film_modes);
+    assert_eq!(s.c.link.t.rtscan_film_modes, vec![2], "RTSCAN_EXECUTION 0x3107 +0x08 must send 2");
+    assert_eq!(s.c.link.t.af_film_modes, vec![2], "AF_EXECUTION 0x3106 +0x0c must send 2");
+    let pre = s.c.link.t.prescan_payloads.last().expect("prescan payload");
+    assert_eq!(prescan::film_mode_from_payload(pre), Some(2), "PRESCAN_EXECUTION 0x310c +0x08 must send 2");
+
+    // Also verify B&W negative uses wire mode 3
+    let rt_bw = s2::rtscan_execution_for_mask_and_film(sp500_core::payload::ScanMask::Full135, scanflow::FilmType::BwNeg.wire_mode());
+    assert_eq!(Reader { b: &rt_bw }.u32(0x08), Some(3));
+    let af_bw = s2::af_execution_with_film_and_offset(1, scanflow::FilmType::BwNeg.wire_mode(), 0);
+    assert_eq!(Reader { b: &af_bw }.u32(0x0c), Some(3));
+    let pre_bw = prescan::s2_for_mask_and_film(sp500_core::payload::ScanMask::Half135, scanflow::FilmType::BwNeg.wire_mode());
+    assert_eq!(prescan::film_mode_from_payload(&pre_bw), Some(3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn controller_apply_film_mode_persists_across_mask_switch() {
+    use sp500_core::{controller::{Arming, ScannerController, StartupOptions}, payload::ScanMask};
+    let mut mock = mock::MockScanner::app();
+    mock.film_on_init = false;
+    let mut ctl = ScannerController::from_transport(
+        mock,
+        safety::Policy { allow_hw: true, ..safety::Policy::read_only() },
+        capture::CaptureLog::memory(),
+        Arming { allow_hw: true, start_app: false },
+    );
+    let opts = StartupOptions {
+        listen_ms: 20,
+        calibrate: false,
+        ..Default::default()
+    };
+    let rep = ctl.startup(&opts, &mut |_| {});
+    assert!(rep.initialized, "startup failed: {:?}", rep.summary);
+
+    ctl.arming.allow_hw = true;
+    ctl.scanner.c.policy.allow_hw = true;
+    ctl.apply_film_mode(ScanMask::Full135, scanflow::FilmType::ColorPos).unwrap();
+    assert_eq!(ctl.active_film, scanflow::FilmType::ColorPos);
+    assert_eq!(ctl.scanner.c.link.t.wrt_modes.last().map(|&w| (w & 0xffff) as u16), Some(2));
+
+    // Switching mask afterward must NOT clobber active_film back to 1 (ColorNeg)
+    ctl.apply_mask_and_calibrate(ScanMask::Half135, false).unwrap();
+    let last = *ctl.scanner.c.link.t.wrt_modes.last().unwrap();
+    assert_eq!((last >> 16) as u16, ScanMask::Half135.wrt_mode_mask_word());
+    assert_eq!((last & 0xffff) as u16, 2);
 }
 
 #[test]

@@ -146,6 +146,8 @@ pub struct ScannerController<T: Transport> {
     pub resumed_session: bool,
     /// Currently active physical 135 scanning mask (`Full135` or `Half135`).
     pub active_mask: crate::payload::ScanMask,
+    /// Currently active firmware film mode (`ColorNeg = 1`, `ColorPos = 2`, `BwNeg = 3`).
+    pub active_film: crate::scanflow::FilmType,
 }
 
 /// Shared flag the operator sets when the film is in but the scanner has not reported it. 0.2.12.
@@ -210,7 +212,8 @@ impl<T: Transport> ScannerController<T> {
     pub fn new(scanner: Scanner<T>, arming: Arming) -> Self {
         Self { scanner, arming, phase: Phase::Open, stage: Stage::Unknown, last_steps: vec![], readiness: None, roll_stage: RollStage::Idle,
                film_before_insert: false, roll_cfg: None, film_confirm: std::sync::Arc::new(Default::default()), resumed_session: false,
-               active_mask: crate::payload::ScanMask::Full135 }
+               active_mask: crate::payload::ScanMask::Full135,
+               active_film: crate::scanflow::FilmType::ColorNeg }
     }
     pub fn from_transport(t: T, policy: Policy, log: CaptureLog, arming: Arming) -> Self {
         Self::new(Scanner::new(EdbClient::with(t, policy, log)), arming)
@@ -672,13 +675,22 @@ impl<T: Transport> ScannerController<T> {
         let calib_requested = self.scanner.calib_requested
             || rd.as_ref().and_then(|r| r.calibration).map_or(false, |c| c.requested());
 
-        // 4. Apply non-default mask & optional startup White Calibration (`SCANNERCORRECT 0x311a`)
+        // 4. Apply non-default mask/film mode & optional startup White Calibration (`SCANNERCORRECT 0x311a`)
         let mut calibrated = false;
-        if initialized && !link_err && self.arming.allow_hw && opts.scan.mask != crate::payload::ScanMask::Full135 {
+        let film_mode = opts.scan.film.wire_mode();
+        if initialized
+            && !link_err
+            && self.arming.allow_hw
+            && (opts.scan.mask != crate::payload::ScanMask::Full135
+                || (opts.scan.film != crate::scanflow::FilmType::ColorNeg && self.film_present_now().is_none()))
+        {
             self.scanner.c.policy.allow_hw = true;
-            let _ = self.scanner.wrt_mode_for_mask(opts.scan.mask, 1);
-            let _ = self.scanner.sk_notice_mask(opts.scan.mask);
+            let _ = self.scanner.wrt_mode_for_mask(opts.scan.mask, film_mode);
+            if opts.scan.mask != crate::payload::ScanMask::Full135 {
+                let _ = self.scanner.sk_notice_mask(opts.scan.mask);
+            }
             self.active_mask = opts.scan.mask;
+            self.active_film = opts.scan.film;
         }
         if initialized && opts.calibrate {
             if link_err {
@@ -715,7 +727,8 @@ impl<T: Transport> ScannerController<T> {
                 match self.calibrate_for_mask(opts.scan.mask) {
                     Ok(_) => {
                         calibrated = true;
-                        let _ = self.scanner.wrt_mode_for_mask(opts.scan.mask, 1);
+                        let _ = self.scanner.wrt_mode_for_mask(opts.scan.mask, film_mode);
+                        self.active_film = opts.scan.film;
                         push_step(
                             on_step,
                             &mut steps,
@@ -820,9 +833,34 @@ impl<T: Transport> ScannerController<T> {
         }
     }
 
+    /// Send `WRT_MODE (0x3130)` to synchronize the active scanning mask and firmware film kind
+    /// (`1 = ColorNeg`, `2 = ColorPos/Reversal`, `3 = BwNeg`) before film insertion so the NC100AY
+    /// carrier switches border detection (`Cy_Z35ModeInf.FlmKnd`) prior to strip intake.
+    pub fn apply_film_mode(&mut self, mask: crate::payload::ScanMask, film: crate::scanflow::FilmType) -> Result<()> {
+        self.require_hw("film mode switch")?;
+        if self.phase != Phase::Initialized {
+            return Err(Error::Refused("film mode switch: connect and initialize the scanner first".into()));
+        }
+        if matches!(self.roll_stage, RollStage::WaitingForFilm | RollStage::FilmIn | RollStage::IntakePrescanned) {
+            return Err(Error::Refused("film mode switch: cannot change film mode while a roll is active".into()));
+        }
+        if self.readiness_now().map_or(false, |r| r.carrier_link_error) {
+            return Err(Error::Refused("film mode switch: carrier link error active — reinstall carrier first".into()));
+        }
+        let mode = film.wire_mode();
+        self.log().note(format!(
+            "CONTROLLER apply_film_mode: mask={} film={} (WRT_MODE 0x3130 film_mode={mode})",
+            mask.code(), film.label()
+        ));
+        let _ = self.scanner.wrt_mode_for_mask(mask, mode)?;
+        self.active_mask = mask;
+        self.active_film = film;
+        Ok(())
+    }
+
     /// Switch the 135 scanning mask (`Full135` <-> `Half135`) before scanning a roll, following the
     /// exact `ScanMain` `SetOvLapMask` sequence [CODE ScanMain 0x4477b0..0x448ab1, 0x442b79]:
-    /// 1. `WRT_MODE 0x3130` (`+0x04 = 0x0000` for 135F or `0x0003` for 135H, `+0x06 = 1`)
+    /// 1. `WRT_MODE 0x3130` (`+0x04 = 0x0000` for 135F or `0x0003` for 135H, `+0x06 = active_film`)
     /// 2. `NoticeMask2Gmb 0xb38a` (`+0x04 = 0x0001` for 135F or `0x0002` for 135H)
     /// 3. Optional `SCANNERCORRECT 0x311a` (`mode = 1` for 135F, `mode = 3` for 135H) to verify the
     ///    physical mask opening and build white calibration for the new mask.
@@ -846,17 +884,18 @@ impl<T: Transport> ScannerController<T> {
                 )));
             }
         }
+        let film_mode = self.active_film.wire_mode();
         self.log().note(format!(
-            "CONTROLLER apply_mask_and_calibrate: mask={} calibrate={calibrate} (0x3130 -> 0xb38a{})",
+            "CONTROLLER apply_mask_and_calibrate: mask={} film_mode={film_mode} calibrate={calibrate} (0x3130 -> 0xb38a{})",
             mask.code(),
             if calibrate { format!(" -> 0x311a mode {}", mask.calibrate_mode()) } else { String::new() }
         ));
-        let _ = self.scanner.wrt_mode_for_mask(mask, 1)?;
+        let _ = self.scanner.wrt_mode_for_mask(mask, film_mode)?;
         self.scanner.sk_notice_mask(mask)?;
         if calibrate {
             self.calibrate_for_mask(mask)?;
             // Re-affirm WRT_MODE after calibration, matching recovery trace L2348 [DATA]
-            let _ = self.scanner.wrt_mode_for_mask(mask, 1)?;
+            let _ = self.scanner.wrt_mode_for_mask(mask, film_mode)?;
         }
         self.active_mask = mask;
         Ok(())
