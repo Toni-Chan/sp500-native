@@ -25,12 +25,12 @@ use sp500_core::scanflow::{FilmType, RtScanFrame};
 pub const HEADER_BYTES: usize = 24;
 pub const HIST_BYTES: usize = 4 * 256 * 4;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
 pub struct AdjustDto {
-    pub c: i8,
-    pub m: i8,
-    pub y: i8,
-    pub d: i8,
+    pub c: f32,
+    pub m: f32,
+    pub y: f32,
+    pub d: f32,
 }
 
 impl From<Adjust> for AdjustDto {
@@ -41,7 +41,7 @@ impl From<Adjust> for AdjustDto {
 
 impl From<AdjustDto> for Adjust {
     fn from(a: AdjustDto) -> Self {
-        Adjust::new(a.c as i32, a.m as i32, a.y as i32, a.d as i32)
+        Adjust::from_f32(a.c, a.m, a.y, a.d)
     }
 }
 

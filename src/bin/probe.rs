@@ -194,9 +194,9 @@ fn parse() -> Result<Args, String> {
             "--monotone" => a.frontier.monotone = sp500_core::render::MonotoneMode::parse(&val("--monotone")?)?,
             "--rotate" => a.frontier.orientation = sp500_core::render::Orientation::from_degrees(val("--rotate")?.parse().map_err(|_| "bad --rotate")?)?,
             "--cmyd" => {
-                let v: Vec<i32> = val("--cmyd")?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-                if v.len() != 4 { return Err("--cmyd needs C,M,Y,D (4 integers in -10..10)".into()); }
-                a.adjust = sp500_core::render::Adjust::new(v[0], v[1], v[2], v[3]);
+                let v: Vec<f32> = val("--cmyd")?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if v.len() != 4 { return Err("--cmyd needs C,M,Y,D (4 numbers in -10..10)".into()); }
+                a.adjust = sp500_core::render::Adjust::from_f32(v[0], v[1], v[2], v[3]);
             }
             "--camera" => a.camera = val("--camera")?,
             "--lens" => a.lens = val("--lens")?,

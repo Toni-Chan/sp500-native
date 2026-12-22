@@ -52,11 +52,23 @@
   --ease-fast: 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
 
   /* Shell dimensions */
-  --topbar-h: 48px;
-  --sidebar-w: 282px;
-  --inspector-w: 312px;
+  --topbar-h: 44px;
+  --inspector-w: 360px;
   --drawer-bar-h: 34px;
   --drawer-open-h: 235px;
+}
+
+@media (max-width: 1180px) {
+  :root {
+    --inspector-w: 336px;
+  }
+}
+
+@media (max-height: 740px) {
+  :root {
+    --topbar-h: 40px;
+    --drawer-bar-h: 30px;
+  }
 }
 
 /* Calibrated viewing surround themes (default: 18% neutral gray) */

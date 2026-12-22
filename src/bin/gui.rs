@@ -415,13 +415,13 @@ impl eframe::App for App {
                         ui.add_enabled_ui(editable, |ui| {
                             egui::Grid::new("cmyd").num_columns(5).spacing([6.0, 6.0]).show(ui, |ui| {
                                 for (k, name) in [(0usize, "C  Cyan"), (1, "M  Magenta"), (2, "Y  Yellow"), (3, "D  Density")] {
-                                    let v: &mut i8 = match k { 0 => &mut a.c, 1 => &mut a.m, 2 => &mut a.y, _ => &mut a.d };
+                                    let v: &mut f32 = match k { 0 => &mut a.c, 1 => &mut a.m, 2 => &mut a.y, _ => &mut a.d };
                                     ui.label(name);
-                                    if ui.button(" - ").clicked() { *v = (*v as i32 - 1).clamp(-10, 10) as i8; }
+                                    if ui.button(" - ").clicked() { *v = (*v - 1.0).clamp(-10.0, 10.0); }
                                     ui.spacing_mut().slider_width = 150.0;
-                                    ui.add(egui::Slider::new(v, -10..=10).step_by(1.0).show_value(false));
-                                    if ui.button(" + ").clicked() { *v = (*v as i32 + 1).clamp(-10, 10) as i8; }
-                                    ui.label(RichText::new(format!("{:+}", v)).strong().monospace());
+                                    ui.add(egui::Slider::new(v, -10.0..=10.0).step_by(0.1).show_value(false));
+                                    if ui.button(" + ").clicked() { *v = (*v + 1.0).clamp(-10.0, 10.0); }
+                                    ui.label(RichText::new(format!("{:+.1}", v)).strong().monospace());
                                     ui.end_row();
                                 }
                             });

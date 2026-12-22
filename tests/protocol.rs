@@ -320,11 +320,38 @@ fn cmyd_step_sizes_and_clamp() {
     assert!(((-render::Adjust::new(1, 0, 0, 0).density_rgb()[0]) - 0.0363710).abs() < 1e-5);
     let mut c = render::Adjust::new(10, -10, 0, 0);
     c.bump(0, 1); c.bump(1, -1); c.bump(3, 25);
-    assert_eq!((c.c, c.m, c.d), (10, -10, 10));
-    assert_eq!(render::Adjust::new(99, 0, 0, -99), render::Adjust { c: 10, m: 0, y: 0, d: -10 });
+    assert_eq!((c.c, c.m, c.d), (10.0, -10.0, 10.0));
+    assert_eq!(render::Adjust::new(99, 0, 0, -99), render::Adjust { c: 10.0, m: 0.0, y: 0.0, d: -10.0 });
     // scanner 10-bit offset = half the 12-bit hub offset (256 vs 512 codes/D)
     let h = a.hub_offset_rgb(); let sc = a.scanner_offset_rgb();
     assert!((sc[0] * 2.0 - h[0]).abs() < 1e-4);
+}
+
+#[test]
+fn fractional_adjust_is_continuous() {
+    let half = render::Adjust::from_f32(0.5, 0.0, 0.0, 0.0);
+    let one = render::Adjust::new(1, 0, 0, 0);
+    assert!((half.density_rgb()[0] * 2.0 - one.density_rgb()[0]).abs() < 1e-6);
+
+    let pi = packed::PackInfo { xsize: 33, ysize: 8, dummy: 0, planes: 4 };
+    let f = mock::MockScanner::synthetic_negative(pi.width(), pi.ysize, 1);
+    let red_sum = |adj: render::Adjust| {
+        render::Renderer::render(&render::SimplePositive::for_negative().with_adjust(adj), &f)
+            .iter()
+            .step_by(3)
+            .map(|&x| x as u64)
+            .sum::<u64>()
+    };
+    let r0 = red_sum(render::Adjust::default());
+    let r05 = red_sum(half);
+    let r1 = red_sum(one);
+    assert!(r05 < r0 && r05 > r1, "expected r1 ({r1}) < r0.5 ({r05}) < r0 ({r0})");
+
+    let mut b = render::Adjust::from_f32(1.4, 0.0, 0.0, 0.0);
+    b.bump(0, 1);
+    assert!((b.c - 2.4).abs() < 1e-6);
+    b.bump(0, 20);
+    assert_eq!(b.c, 10.0);
 }
 
 #[test]

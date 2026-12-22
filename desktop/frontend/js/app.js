@@ -20,7 +20,6 @@ const ui = {
   connLed: $("conn-led"),
   btnSafety: $("btn-safety"),
   safetyBadgeText: $("safety-badge-text"),
-  btnToggleSidebar: $("btn-toggle-sidebar"),
   btnToggleDrawer: $("btn-toggle-drawer"),
   selLanguage: $("sel-language"),
   btnDebugMode: $("btn-debug-mode"),
@@ -85,41 +84,18 @@ const ui = {
   lblMockFine: $("lbl-mock-fine"),
   inpMockFrames: $("inp-mock-frames"),
 
-  // Sidebar & Job Config
+  // Workbench & Migrated Config Controls
   workbench: document.querySelector(".workbench"),
-  jobLockBadge: $("job-lock-badge"),
-  inpOrderId: $("inp-order-id"),
-  inpRoll: $("inp-roll"),
-  inpRequestUser: $("inp-request-user"),
-  inpCamera: $("inp-camera"),
-  inpLens: $("inp-lens"),
-  inpFilmStock: $("inp-film-stock"),
-  inpFolderTemplate: $("inp-folder-template"),
-  btnResetFolderTemplate: $("btn-reset-folder-template"),
-  lblRollFolderHint: $("lbl-roll-folder-hint"),
-  lblFilenamePreview: $("lbl-filename-preview"),
   selCarrier: $("sel-carrier"),
-  selOutputDef: $("sel-output-def"),
-  lblOutputDefHint: $("lbl-output-def-hint"),
-  sidebarNativeModeRow: $("sidebar-native-mode-row"),
-  selResolution: $("sel-resolution"),
-  chkFullGate: $("chk-full-gate"),
-  lblFullGateSub: $("lbl-full-gate-sub"),
   chkSetupFullGate: $("chk-setup-full-gate"),
   lblSetupFullGateSub: $("lbl-setup-full-gate-sub"),
-  chkAutoExp: $("chk-auto-exp"),
-  chkManualAlign: $("chk-manual-align"),
   chkSetupAutoExp: $("chk-setup-auto-exp"),
+  chkSetupAlsoRaw: $("chk-setup-also-raw"),
   chkSetupEject: $("chk-setup-eject"),
   chkSetupManualAlign: $("chk-setup-manual-align"),
-  btnEjectFilm: $("btn-eject-film"),
-  rowJpegQuality: $("row-jpeg-quality"),
-  rngJpegQuality: $("rng-jpeg-quality"),
-  lblJpegQuality: $("lbl-jpeg-quality"),
-  chkAlsoRaw: $("chk-also-raw"),
-  chkEject: $("chk-eject"),
-  inpOutDir: $("inp-out-dir"),
-  btnBrowseOut: $("btn-browse-out"),
+  rowSetupJpegQuality: $("row-setup-jpeg-quality"),
+  rngSetupJpegQuality: $("rng-setup-jpeg-quality"),
+  lblSetupJpegQuality: $("lbl-setup-jpeg-quality"),
   btnOpenOut: $("btn-open-out"),
   selPrescanKind: $("sel-prescan-kind"),
   chkCarrierInit: $("chk-carrier-init"),
@@ -129,24 +105,21 @@ const ui = {
   btnClearPayload: $("btn-clear-payload"),
   lblPayloadStatus: $("lbl-payload-status"),
 
-  // Hardware Card
-  hwCard: $("hw-summary-card"),
+  // Under-Panel Hardware Telemetry Strip
+  hwBar: $("hw-summary-bar"),
   hwStage: $("hw-stage"),
   hwCarrier: $("hw-carrier"),
   hwSerial: $("hw-serial"),
   hwFilm: $("hw-film"),
   btnCalibrate: $("btn-calibrate"),
   btnWatch: $("btn-watch"),
-  btnHwDetails: $("btn-hw-details"),
 
-  // Sidebar Actions
-  readinessHints: $("readiness-hints"),
-  btnStartRoll: $("btn-start-roll"),
-  btnStartRollLabel: $("btn-start-roll-label"),
+  // Right-Panel Roll & Hardware Actions
   activeRollActions: $("active-roll-actions"),
   btnAcceptAll: $("btn-accept-all"),
   btnPassAll: $("btn-pass-all"),
   btnCancelRoll: $("btn-cancel-roll"),
+  btnEjectFilm: $("btn-eject-film"),
   btnNewRoll: $("btn-new-roll"),
 
   // Stage & Toolbar
@@ -206,14 +179,6 @@ const ui = {
   lblMaskFullDims: $("lbl-mask-full-dims"),
   lblMaskHalfDims: $("lbl-mask-half-dims"),
   btnApplyMask: $("btn-apply-mask"),
-  btnSidebarApplyMask: $("btn-sidebar-apply-mask"),
-  lblMaskHint: $("lbl-mask-hint"),
-  lblDef1Base: $("lbl-def-1base"),
-  lblDef4Base: $("lbl-def-4base"),
-  lblDef16Base: $("lbl-def-16base"),
-  lblDef10x15: $("lbl-def-10x15"),
-  lblDef12x18: $("lbl-def-12x18"),
-  lblDefNative: $("lbl-def-native"),
   setupDefGrid: $("setup-def-grid"),
   btnSetupManageFormats: $("btn-setup-manage-formats"),
   btnSetupOpenSettings: $("btn-setup-open-settings"),
@@ -291,7 +256,6 @@ const ui = {
   btnHoldGrade: $("btn-hold-grade"),
   holdGradeDot: $("hold-grade-dot"),
   btnApplyRemaining: $("btn-apply-remaining"),
-  clipboardHint: $("clipboard-hint"),
   btnPassFrame: $("btn-pass-frame"),
   btnConfirmFrame: $("btn-confirm-frame"),
 
@@ -391,6 +355,8 @@ const appState = {
   staleRenderQueued: false,
   displayedKey: "",
   renderEpoch: 0,
+  adjustIpcInFlight: false,
+  adjustIpcPending: null,
 };
 
 const loupe = new LoupeController({
@@ -430,17 +396,45 @@ function getFrameFrontier(f) {
 
 function formatSharpness(v) {
   const n = Number(v) || 0;
-  if (n <= -3) return "Off (-3)";
-  if (n === 0) return "Normal (0)";
-  return n > 0 ? `High +${n}` : `Low ${n}`;
+  if (n <= -3) return "Off";
+  if (n === 0) return "0";
+  return n > 0 ? `+${n}` : String(n);
+}
+
+/** Clamp & round continuous linear CMYD slider value to 0.1 clicks in [-10, 10]. */
+function clampAdjLinear(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  const clamped = Math.max(-10, Math.min(10, n));
+  const rounded = Math.round(clamped * 10) / 10;
+  return rounded === 0 ? 0 : rounded;
 }
 
 function clampAdj(v) {
-  return Math.max(-10, Math.min(10, Math.round(v)));
+  return clampAdjLinear(v);
 }
 
 function formatSigned(v) {
   return v > 0 ? `+${v}` : String(v);
+}
+
+function formatAdjValue(v) {
+  const n = Number(v) || 0;
+  if (Math.abs(n) < 0.005) return "0";
+  const sign = n > 0 ? "+" : "-";
+  const abs = Math.abs(n);
+  const body = Math.abs(abs - Math.round(abs)) < 0.005 ? String(Math.round(abs)) : abs.toFixed(1);
+  return `${sign}${body}`;
+}
+
+function computeAdjustDensityRgb(adj) {
+  const k = [
+    8 * (Number(adj.c) || 0) + 15 * (Number(adj.d) || 0),
+    8 * (Number(adj.m) || 0) + 15 * (Number(adj.d) || 0),
+    8 * (Number(adj.y) || 0) + 15 * (Number(adj.d) || 0),
+  ];
+  const scale = -10000 / 4296 / 512;
+  return [k[0] * scale, k[1] * scale, k[2] * scale];
 }
 
 function getSelectedFrameDto() {
@@ -534,8 +528,7 @@ async function startNextRoll() {
   const curRoll = snap?.config?.roll || "";
   if (!/^\d{4}$/.test(curRoll)) {
     const bumped = nextRollName(prevName);
-    ui.inpRoll.value = bumped;
-    ui.inpSetupRoll.value = bumped;
+    if (ui.inpSetupRoll) ui.inpSetupRoll.value = bumped;
     pushConfigUpdate(true);
   }
 }
@@ -840,25 +833,6 @@ function updateAutoStartUi(snap) {
     const showMockInsert = onSetupIdle && Boolean(cfg.debug_mode) && cfg.backend === "mock" && !hasFilm;
     ui.btnMockInsertFilm.classList.toggle("hidden", !showMockInsert);
   }
-  if (ui.btnStartRoll && ui.btnStartRollLabel) {
-    const canSidebarStart =
-      snap.roll_stage === "complete"
-        ? snap.connected && snap.initialized && !snap.busy && !snap.carrier_link_error
-        : canStartNow;
-    ui.btnStartRoll.disabled = !canSidebarStart;
-    if (snap.roll_stage === "complete") {
-      ui.btnStartRollLabel.textContent =
-        appState.nextRollSec !== null && !appState.nextRollPaused
-          ? t("done.next_countdown", { sec: appState.nextRollSec })
-          : t("btn.prepare_next");
-    } else if (!hasFilm) {
-      ui.btnStartRollLabel.textContent = t("stage2.btn_insert_to_scan");
-    } else if (appState.autoStartSec !== null && !appState.autoStartPaused) {
-      ui.btnStartRollLabel.textContent = t("stage2.btn_start_now", { sec: appState.autoStartSec });
-    } else {
-      ui.btnStartRollLabel.textContent = t("stage2.btn_start");
-    }
-  }
 }
 
 function positionPopover(popoverEl, anchorEl) {
@@ -912,44 +886,65 @@ function insertTemplateToken(inputEl, token) {
 function readConfigFromDom() {
   const cur = appState.snap?.config;
   if (!cur) return null;
-  const parsedOrderId = ui.inpOrderId
-    ? parseOrderIdInput(ui.inpOrderId.value, cur.roll_id ?? 1)
+  const parsedOrderId = ui.inpSetupOrderId
+    ? parseOrderIdInput(ui.inpSetupOrderId.value, cur.roll_id ?? 1)
     : (cur.roll_id ?? 1);
-  const nextOutputDef = ui.selOutputDef ? ui.selOutputDef.value : (cur.output_def || "16base");
-  const nextResolution =
-    nextOutputDef === "native" && cur.output_def === "native"
-      ? ui.selResolution.value
-      : (cur.resolution || ui.selResolution.value);
+  const activeMask =
+    document.querySelector('[data-setup-mask][aria-checked="true"]')?.dataset.setupMask ||
+    document.querySelector('[data-init-mask][aria-checked="true"]')?.dataset.initMask ||
+    cur.mask ||
+    "135f";
+  const activeFilm =
+    document.querySelector('[data-setup-film][aria-checked="true"]')?.dataset.setupFilm ||
+    cur.film;
+  const activeRes =
+    document.querySelector('[data-setup-res][aria-checked="true"]')?.dataset.setupRes ||
+    cur.resolution ||
+    "Mode1";
+  const activeFormat =
+    document.querySelector('[data-setup-format][aria-checked="true"]')?.dataset.setupFormat ||
+    cur.format;
+  const activeIr =
+    document.querySelector('[data-setup-ir][aria-checked="true"]')?.dataset.setupIr ||
+    cur.ir_scratch ||
+    "normal";
+  const activeAf =
+    document.querySelector('[data-setup-af][aria-checked="true"]')?.dataset.setupAf ||
+    cur.af_mode ||
+    "each-film";
   return {
     ...cur,
-    backend: document.querySelector('[data-backend][aria-checked="true"]')?.dataset.backend || cur.backend,
-    mock_scenario: ui.selMockScenario.value,
-    mock_fine_ms: Number(ui.rngMockFine.value),
-    start_app: ui.chkStartApp.checked,
-    allow_hw: ui.chkAllowHw.checked,
+    backend:
+      document.querySelector('[data-backend][aria-checked="true"]')?.dataset.backend ||
+      document.querySelector('[data-init-backend][aria-checked="true"]')?.dataset.initBackend ||
+      cur.backend,
+    mock_scenario: ui.selMockScenario ? ui.selMockScenario.value : cur.mock_scenario,
+    mock_fine_ms: ui.rngMockFine ? Number(ui.rngMockFine.value) : cur.mock_fine_ms,
+    start_app: ui.chkStartApp ? ui.chkStartApp.checked : Boolean(cur.start_app),
+    allow_hw: ui.chkAllowHw ? ui.chkAllowHw.checked : Boolean(cur.allow_hw),
     calibrate_on_connect: ui.chkInitCalibrate ? ui.chkInitCalibrate.checked : Boolean(cur.calibrate_on_connect),
     debug_mode: Boolean(cur.debug_mode),
-    prescan_force: ui.chkPrescanForce.checked,
-    carrier_init: ui.chkCarrierInit.checked,
-    carrier: ui.selCarrier.value,
-    mask: document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || cur.mask || "135f",
-    film: document.querySelector('[data-film][aria-checked="true"]')?.dataset.film || cur.film,
-    output_def: nextOutputDef,
-    resolution: nextResolution,
-    full_gate: ui.chkFullGate ? ui.chkFullGate.checked : Boolean(cur.full_gate),
-    format: document.querySelector('[data-format][aria-checked="true"]')?.dataset.format || cur.format,
-    prescan_kind: ui.selPrescanKind.value,
-    jpeg_quality: Number(ui.rngJpegQuality.value),
-    also_raw: ui.chkAlsoRaw.checked,
+    prescan_force: ui.chkPrescanForce ? ui.chkPrescanForce.checked : Boolean(cur.prescan_force),
+    carrier_init: ui.chkCarrierInit ? ui.chkCarrierInit.checked : Boolean(cur.carrier_init),
+    carrier: ui.selCarrier ? ui.selCarrier.value : cur.carrier,
+    mask: activeMask,
+    film: activeFilm,
+    output_def: cur.output_def || "16base",
+    resolution: activeRes,
+    full_gate: ui.chkSetupFullGate ? ui.chkSetupFullGate.checked : Boolean(cur.full_gate),
+    format: activeFormat,
+    prescan_kind: ui.selPrescanKind ? ui.selPrescanKind.value : cur.prescan_kind,
+    jpeg_quality: ui.rngSetupJpegQuality ? Number(ui.rngSetupJpegQuality.value) : (cur.jpeg_quality ?? 92),
+    also_raw: ui.chkSetupAlsoRaw ? ui.chkSetupAlsoRaw.checked : Boolean(cur.also_raw),
     roll_id: parsedOrderId,
     order_id_str: formatOrderId(parsedOrderId),
-    roll: ui.inpRoll.value,
-    request_user: ui.inpRequestUser ? ui.inpRequestUser.value : (cur.request_user || ""),
-    camera: ui.inpCamera ? ui.inpCamera.value : (cur.camera || ""),
-    lens: ui.inpLens ? ui.inpLens.value : (cur.lens || ""),
-    film_stock: ui.inpFilmStock ? ui.inpFilmStock.value : (cur.film_stock || ""),
-    folder_template: ui.inpFolderTemplate ? ui.inpFolderTemplate.value : (cur.folder_template || DEFAULT_FOLDER_TEMPLATE),
-    af_mode: cur.af_mode || "each-film",
+    roll: ui.inpSetupRoll ? ui.inpSetupRoll.value : cur.roll,
+    request_user: ui.inpSetupRequestUser ? ui.inpSetupRequestUser.value : (cur.request_user || ""),
+    camera: ui.inpSetupCamera ? ui.inpSetupCamera.value : (cur.camera || ""),
+    lens: ui.inpSetupLens ? ui.inpSetupLens.value : (cur.lens || ""),
+    film_stock: ui.inpSetupFilmStock ? ui.inpSetupFilmStock.value : (cur.film_stock || ""),
+    folder_template: cur.folder_template || DEFAULT_FOLDER_TEMPLATE,
+    af_mode: activeAf,
     focus_offset_001mm: cur.focus_offset_001mm || 0,
     active_format_id: cur.active_format_id || "16base",
     format_presets: cur.format_presets || [],
@@ -957,14 +952,14 @@ function readConfigFromDom() {
     mask_offset_y_001mm: cur.mask_offset_y_001mm || 0,
     roll_folder: cur.roll_folder || "",
     use_roll_subfolder: cur.use_roll_subfolder !== false,
-    ir_scratch: document.querySelector('[data-ir][aria-checked="true"]')?.dataset.ir || cur.ir_scratch || "normal",
-    auto_lightexp: ui.chkAutoExp ? ui.chkAutoExp.checked : (cur.auto_lightexp !== false),
-    manual_first_frame: ui.chkManualAlign ? ui.chkManualAlign.checked : Boolean(cur.manual_first_frame),
-    frames: Math.max(1, Number(ui.inpMockFrames.value) || cur.frames || 6),
-    eject_at_end: ui.chkEject.checked,
-    out_dir: ui.inpOutDir.value,
-    afc_feed_full: Number(ui.inpAfcFull.value) || 3810,
-    afc_feed_half: Number(ui.inpAfcHalf.value) || 1940,
+    ir_scratch: activeIr,
+    auto_lightexp: ui.chkSetupAutoExp ? ui.chkSetupAutoExp.checked : (cur.auto_lightexp !== false),
+    manual_first_frame: ui.chkSetupManualAlign ? ui.chkSetupManualAlign.checked : Boolean(cur.manual_first_frame),
+    frames: ui.inpMockFrames ? Math.max(1, Number(ui.inpMockFrames.value) || cur.frames || 6) : (cur.frames || 6),
+    eject_at_end: ui.chkSetupEject ? ui.chkSetupEject.checked : Boolean(cur.eject_at_end),
+    out_dir: cur.out_dir,
+    afc_feed_full: ui.inpAfcFull ? (Number(ui.inpAfcFull.value) || 3810) : (cur.afc_feed_full || 3810),
+    afc_feed_half: ui.inpAfcHalf ? (Number(ui.inpAfcHalf.value) || 1940) : (cur.afc_feed_half || 1940),
   };
 }
 
@@ -992,7 +987,11 @@ function pushConfigUpdate(immediate = false) {
 
 function frameCacheKey(film, adj, frontier = null, hasFine = false, frameShift = 0) {
   const fp = frontier ? { ...defaultFrontier(), ...frontier } : defaultFrontier();
-  return `${film}:${hasFine ? "H" : "P"}:${frameShift || 0}:${adj.c},${adj.m},${adj.y},${adj.d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.green_shift ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
+  const c = (Number(adj.c) || 0).toFixed(2);
+  const m = (Number(adj.m) || 0).toFixed(2);
+  const y = (Number(adj.y) || 0).toFixed(2);
+  const d = (Number(adj.d) || 0).toFixed(2);
+  return `${film}:${hasFine ? "H" : "P"}:${frameShift || 0}:${c},${m},${y},${d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.green_shift ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
 }
 
 /* ---------------- Frame Image Rendering ---------------- */
@@ -1223,19 +1222,66 @@ function scheduleHoldAdjustSync(fromFrame, clamped, immediate = false) {
   return Promise.resolve();
 }
 
+async function flushAdjustIpcQueue() {
+  if (appState.adjustIpcInFlight) return;
+  appState.adjustIpcInFlight = true;
+  try {
+    while (appState.adjustIpcPending) {
+      const { frameNum, clamped, fp, key } = appState.adjustIpcPending;
+      appState.adjustIpcPending = null;
+      const [metrics, graded] = await Promise.all([
+        api.setFrameAdjust(frameNum, clamped),
+        api.renderFrame(frameNum, clamped, false, fp),
+      ]);
+      const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
+      if (!latest) continue;
+      latest.metrics = metrics;
+      const latestKey = frameCacheKey(
+        appState.snap.config.film,
+        latest.adjust,
+        getFrameFrontier(latest),
+        Boolean(latest.has_fine_image),
+        latest.frame_shift || 0
+      );
+      if (latestKey !== key) {
+        continue;
+      }
+      storeRenderedFrame(frameNum, key, graded, frameNum === appState.selectedFrame);
+      if (appState.selectedFrame === frameNum) {
+        appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}|${loupe.splitMode}`;
+        updateDensityReadout(metrics);
+        const neutral = (loupe.showBefore || loupe.splitMode)
+          ? (appState.neutralCache.get(frameNum)?.data || graded)
+          : graded;
+        loupe.setFrameData({ graded, neutral, frameMeta: latest });
+        drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? neutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
+      }
+      renderFilmstripView();
+      if (appState.viewMode === "contact") renderContactView();
+    }
+  } catch (err) {
+    console.error("set_frame_adjust failed:", err);
+  } finally {
+    appState.adjustIpcInFlight = false;
+    if (appState.adjustIpcPending) {
+      flushAdjustIpcQueue();
+    }
+  }
+}
+
 async function applyAdjustToSelected(nextAdj) {
   const snap = appState.snap;
   const f = getSelectedFrameDto();
   if (!snap || !isFrameEditable(f)) return;
 
   const clamped = {
-    c: clampAdj(nextAdj.c),
-    m: clampAdj(nextAdj.m),
-    y: clampAdj(nextAdj.y),
-    d: clampAdj(nextAdj.d),
+    c: clampAdjLinear(nextAdj.c),
+    m: clampAdjLinear(nextAdj.m),
+    y: clampAdjLinear(nextAdj.y),
+    d: clampAdjLinear(nextAdj.d),
   };
 
-  // Optimistic local state update for instant 60fps UI feedback
+  // Optimistic local state update for instant 60fps smooth dragging
   const frameNum = f.frame;
   const film = snap.config.film;
   const fp = getFrameFrontier(f);
@@ -1243,6 +1289,7 @@ async function applyAdjustToSelected(nextAdj) {
   f.adjust = clamped;
   f.state = "adjusting";
   f.state_label = "adjusting";
+  f.metrics = { ...(f.metrics || {}), density_rgb: computeAdjustDensityRgb(clamped) };
   updateInspectorControls(f);
 
   // When Hold is active, live-couple CMY/D edits onto all subsequent editable frames (`frame < frameNum`)
@@ -1250,33 +1297,9 @@ async function applyAdjustToSelected(nextAdj) {
     scheduleHoldAdjustSync(frameNum, clamped, false);
   }
 
-  try {
-    const [metrics, graded] = await Promise.all([
-      api.setFrameAdjust(frameNum, clamped),
-      api.renderFrame(frameNum, clamped, false, fp),
-    ]);
-    // Only apply if this adjustment is still the latest requested for this frame
-    const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
-    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest), Boolean(latest.has_fine_image), latest.frame_shift || 0) !== key) {
-      return;
-    }
-    latest.metrics = metrics;
-    storeRenderedFrame(frameNum, key, graded, frameNum === appState.selectedFrame);
-
-    if (appState.selectedFrame === frameNum) {
-      appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}|${loupe.splitMode}`;
-      updateDensityReadout(metrics);
-      const neutral = (loupe.showBefore || loupe.splitMode)
-        ? (appState.neutralCache.get(frameNum)?.data || graded)
-        : graded;
-      loupe.setFrameData({ graded, neutral, frameMeta: latest });
-      drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? neutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
-    }
-    renderFilmstripView();
-    if (appState.viewMode === "contact") renderContactView();
-  } catch (err) {
-    console.error("set_frame_adjust failed:", err);
-  }
+  // Coalesce continuous pointermove IPC calls so dragging never queues redundant renders
+  appState.adjustIpcPending = { frameNum, clamped, fp, key };
+  await flushAdjustIpcQueue();
 }
 
 async function applyFrontierToSelected(patch) {
@@ -1660,18 +1683,20 @@ function updateBipolarTrack(chan, val) {
   const thumb = row.querySelector(".track-thumb");
   const valEl = row.querySelector(".chan-val");
 
-  const pct = ((val + 10) / 20) * 100;
+  const n = Number(val) || 0;
+  const pct = ((n + 10) / 20) * 100;
   thumb.style.left = `${pct}%`;
-  if (val >= 0) {
+  if (n >= 0) {
     fill.style.left = "50%";
-    fill.style.width = `${(val / 10) * 50}%`;
+    fill.style.width = `${(n / 10) * 50}%`;
   } else {
     fill.style.left = `${pct}%`;
-    fill.style.width = `${(-val / 10) * 50}%`;
+    fill.style.width = `${(-n / 10) * 50}%`;
   }
-  track.setAttribute("aria-valuenow", String(val));
-  valEl.textContent = formatSigned(val);
-  valEl.classList.toggle("nonzero", val !== 0);
+  track.dataset.sign = n < -0.005 ? "neg" : n > 0.005 ? "pos" : "zero";
+  track.setAttribute("aria-valuenow", String(n));
+  valEl.textContent = formatAdjValue(n);
+  valEl.classList.toggle("nonzero", Math.abs(n) >= 0.005);
 }
 
 function updateDensityReadout(metrics) {
@@ -1759,8 +1784,14 @@ function updateInspectorPanel() {
   const locked = inAdjustPhase && !editable && f.state !== "pending";
 
   ui.inspLockNotice.classList.toggle("hidden", !locked);
-  if (locked) {
+  if (ui.inspLockNotice && locked) {
     ui.inspLockNotice.textContent =
+      f.state === "passed"
+        ? "Passed (reversible) — Space to undo."
+        : f.state === "skipped"
+          ? "Skipped — scanner has passed this frame."
+          : "Confirmed & locked for fine scan.";
+    ui.inspLockNotice.title =
       f.state === "passed"
         ? "Passed (reversible) — press Space or Undo PASS before scanner skips past this frame."
         : f.state === "skipped"
@@ -2128,16 +2159,6 @@ function updateRollSetupStage(snap) {
   if (ui.lblMaskHalfDims) {
     ui.lblMaskHalfDims.textContent = `Prescan 241×212 · Fine ${fullGate ? "3550×2574 (Full Gate)" : "3406×2446"}`;
   }
-  if (ui.lblDef1Base) ui.lblDef1Base.textContent = isHalf ? "600 px · Mode 0 AA" : "600×400 · Mode 0 AA";
-  if (ui.lblDef4Base) ui.lblDef4Base.textContent = isHalf ? "1840 px · Mode 1" : "1840×1232 · Mode 1 AA";
-  if (ui.lblDef16Base) ui.lblDef16Base.textContent = isHalf ? "3360 px · Mode 2 AA" : "3360×2240 · Mode 2 AA";
-  if (ui.lblDef10x15) ui.lblDef10x15.textContent = isHalf ? "native · Mode 2" : "4500×3000 · Mode 2 AA";
-  if (ui.lblDef12x18) {
-    ui.lblDef12x18.textContent = isHalf
-      ? "native · Mode 2"
-      : (fullGate ? "5400×3600 · Full Gate AA" : "5400×3600 · Mode 2 (+3.9%)");
-  }
-  if (ui.lblDefNative) ui.lblDefNative.textContent = nativeDimsText;
   if (ui.chkSetupFullGate) {
     ui.chkSetupFullGate.checked = fullGate;
     ui.chkSetupFullGate.disabled = locked;
@@ -2241,6 +2262,10 @@ function renderSetupDefGrid(cfg, locked, isHalf, fullGate) {
     ui.chkSetupAutoExp.checked = cfg.auto_lightexp !== false;
     ui.chkSetupAutoExp.disabled = locked;
   }
+  if (ui.chkSetupAlsoRaw) {
+    ui.chkSetupAlsoRaw.checked = Boolean(cfg.also_raw);
+    ui.chkSetupAlsoRaw.disabled = locked;
+  }
   if (ui.chkSetupEject) {
     ui.chkSetupEject.checked = Boolean(cfg.eject_at_end);
     ui.chkSetupEject.disabled = locked;
@@ -2248,6 +2273,24 @@ function renderSetupDefGrid(cfg, locked, isHalf, fullGate) {
   if (ui.chkSetupManualAlign) {
     ui.chkSetupManualAlign.checked = Boolean(cfg.manual_first_frame);
     ui.chkSetupManualAlign.disabled = locked;
+  }
+  document.querySelectorAll("[data-setup-format]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupFormat === cfg.format));
+    b.disabled = locked;
+  });
+  document.querySelectorAll("[data-setup-ir]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.setupIr === (cfg.ir_scratch || "normal")));
+    b.disabled = locked || cfg.film === "BwNeg";
+  });
+  if (ui.rowSetupJpegQuality) {
+    ui.rowSetupJpegQuality.classList.toggle("hidden", cfg.format !== "Jpeg");
+  }
+  if (ui.rngSetupJpegQuality) {
+    ui.rngSetupJpegQuality.value = String(cfg.jpeg_quality ?? 92);
+    ui.rngSetupJpegQuality.disabled = locked;
+  }
+  if (ui.lblSetupJpegQuality) {
+    ui.lblSetupJpegQuality.textContent = `${cfg.jpeg_quality ?? 92}%`;
   }
 
   updateAutoStartUi(snap);
@@ -2483,39 +2526,41 @@ function updateWorkerBanner(snap) {
 }
 
 function updateHardwareTelemetry(snap) {
-  ui.hwStage.textContent = snap.stage || "Unknown";
-  ui.hwCard.classList.toggle("fault", snap.carrier_link_error);
+  if (ui.hwStage) ui.hwStage.textContent = snap.stage || "Unknown";
+  if (ui.hwBar) ui.hwBar.classList.toggle("fault", Boolean(snap.carrier_link_error));
 
-  if (snap.carrier_link_error) {
-    ui.hwCarrier.textContent = "Link Error (0x14b4)";
-    ui.hwCarrier.style.color = "#fca5a5";
-  } else if (snap.carrier?.ready) {
-    ui.hwCarrier.textContent = snap.carrier.kind_name;
-    ui.hwCarrier.style.color = "var(--accent-emerald)";
-  } else if (snap.carrier && !snap.carrier.all_zero) {
-    ui.hwCarrier.textContent = "Not ready";
-    ui.hwCarrier.style.color = "#fbbf24";
-  } else {
-    ui.hwCarrier.textContent = "Not reported";
-    ui.hwCarrier.style.color = "";
+  if (ui.hwCarrier) {
+    if (snap.carrier_link_error) {
+      ui.hwCarrier.textContent = "Link Error (0x14b4)";
+      ui.hwCarrier.style.color = "#fca5a5";
+    } else if (snap.carrier?.ready) {
+      ui.hwCarrier.textContent = snap.carrier.kind_name;
+      ui.hwCarrier.style.color = "var(--accent-emerald)";
+    } else if (snap.carrier && !snap.carrier.all_zero) {
+      ui.hwCarrier.textContent = "Not ready";
+      ui.hwCarrier.style.color = "#fbbf24";
+    } else {
+      ui.hwCarrier.textContent = "Not reported";
+      ui.hwCarrier.style.color = "";
+    }
   }
 
-  ui.hwSerial.textContent = snap.unit_id ? String(snap.unit_id.serial) : "—";
-  ui.hwFilm.textContent = snap.film_detected || "—";
+  if (ui.hwSerial) ui.hwSerial.textContent = snap.unit_id ? String(snap.unit_id.serial) : "—";
+  if (ui.hwFilm) ui.hwFilm.textContent = snap.film_detected || "—";
   const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
   if (ui.btnCalibrate) {
     ui.btnCalibrate.disabled =
       !snap.connected || !snap.initialized || snap.busy || !hwAllowed || snap.carrier_link_error || Boolean(snap.film_detected);
     ui.btnCalibrate.textContent = snap.calibrated_this_session
-      ? "Calibrated ✓"
+      ? `${t("btn.calibrate")} ✓`
       : snap.calib_requested
-        ? "Calibrate *"
-        : "Calibrate";
+        ? `${t("btn.calibrate")} *`
+        : t("btn.calibrate");
   }
   if (ui.btnEjectFilm) {
     ui.btnEjectFilm.disabled = !snap.connected || !snap.initialized || snap.busy || !hwAllowed || snap.carrier_link_error;
   }
-  ui.btnWatch.disabled = !snap.connected || snap.busy;
+  if (ui.btnWatch) ui.btnWatch.disabled = !snap.connected || snap.busy;
 
   // Drawer Hardware Tab
   ui.hwUsbSpeed.textContent = snap.usb_speed || "";
@@ -2708,193 +2753,55 @@ function syncFormFromConfig(cfg, lockedJob, busy) {
   ui.chkPrescanForce.disabled = busy;
 
   // Safety badge status
-  ui.btnSafety.classList.remove("armed", "danger");
-  if (cfg.prescan_force) {
-    ui.btnSafety.classList.add("danger");
-    ui.safetyBadgeText.textContent = "Force Armed";
-  } else if (cfg.allow_hw || cfg.start_app) {
-    ui.btnSafety.classList.add("armed");
-    ui.safetyBadgeText.textContent = cfg.allow_hw ? "HW Armed" : "Boot Armed";
-  } else {
-    ui.safetyBadgeText.textContent = "Read-Only";
-  }
-
-  // Job fields (avoid clobbering active text input while user types)
-  ui.jobLockBadge.classList.toggle("hidden", !lockedJob);
-  const orderIdStr = cfg.order_id_str || formatOrderId(cfg.roll_id ?? 1);
-  if (ui.inpOrderId) {
-    if (document.activeElement !== ui.inpOrderId) ui.inpOrderId.value = orderIdStr;
-    ui.inpOrderId.disabled = lockedJob;
-  }
-  if (document.activeElement !== ui.inpRoll) ui.inpRoll.value = cfg.roll;
-  ui.inpRoll.disabled = lockedJob;
-  if (ui.inpRequestUser) {
-    if (document.activeElement !== ui.inpRequestUser) ui.inpRequestUser.value = cfg.request_user || "";
-    ui.inpRequestUser.disabled = lockedJob;
-  }
-  if (ui.inpCamera) {
-    if (document.activeElement !== ui.inpCamera) ui.inpCamera.value = cfg.camera || "";
-    ui.inpCamera.disabled = lockedJob;
-  }
-  if (ui.inpLens) {
-    if (document.activeElement !== ui.inpLens) ui.inpLens.value = cfg.lens || "";
-    ui.inpLens.disabled = lockedJob;
-  }
-  if (ui.inpFilmStock) {
-    if (document.activeElement !== ui.inpFilmStock) ui.inpFilmStock.value = cfg.film_stock || "";
-    ui.inpFilmStock.disabled = lockedJob;
-  }
-  if (ui.inpFolderTemplate) {
-    if (document.activeElement !== ui.inpFolderTemplate) {
-      ui.inpFolderTemplate.value = cfg.folder_template || DEFAULT_FOLDER_TEMPLATE;
+  if (ui.btnSafety) {
+    ui.btnSafety.classList.remove("armed", "danger");
+    if (cfg.prescan_force) {
+      ui.btnSafety.classList.add("danger");
+      ui.safetyBadgeText.textContent = "Force Armed";
+    } else if (cfg.allow_hw || cfg.start_app) {
+      ui.btnSafety.classList.add("armed");
+      ui.safetyBadgeText.textContent = cfg.allow_hw ? "HW Armed" : "Boot Armed";
+    } else {
+      ui.safetyBadgeText.textContent = "Read-Only";
     }
-    ui.inpFolderTemplate.disabled = lockedJob;
-  }
-  if (ui.btnResetFolderTemplate) ui.btnResetFolderTemplate.disabled = lockedJob;
-  document.querySelectorAll(".token-chip").forEach((b) => {
-    b.disabled = lockedJob;
-  });
-  if (ui.lblRollFolderHint) {
-    ui.lblRollFolderHint.textContent = lockedJob
-      ? `Locked until export completes → ${cfg.effective_out_dir || cfg.out_dir}`
-      : `Order #${orderIdStr} → ${cfg.effective_out_dir || cfg.out_dir}`;
   }
 
-  document.querySelectorAll("[data-film]").forEach((b) => {
-    b.setAttribute("aria-checked", String(b.dataset.film === cfg.film));
-    b.disabled = lockedJob;
-  });
-  ui.selCarrier.value = cfg.carrier;
-  ui.selCarrier.disabled = lockedJob;
+  // Init mask selector & debug/protocol overrides (left sidebar removed)
   const selMask = cfg.mask || "135f";
-  document.querySelectorAll("[data-mask]").forEach((b) => {
-    b.setAttribute("aria-checked", String(b.dataset.mask === selMask));
-    b.disabled = lockedJob;
-  });
   document.querySelectorAll("[data-init-mask]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.initMask === selMask));
     b.disabled = busy || lockedJob;
   });
-  if (ui.btnSidebarApplyMask) {
-    const snap = appState.snap;
-    ui.btnSidebarApplyMask.disabled =
-      !snap || !snap.initialized || busy || lockedJob || snap.carrier_link_error || Boolean(snap.film_seen);
-  }
-  const isHalfSide = selMask === "135h";
-  const fgSide = Boolean(cfg.full_gate);
-  if (ui.lblMaskHint) {
-    const active = appState.snap?.active_mask === "135h" ? "135 Half" : "135 Full";
-    ui.lblMaskHint.textContent = isHalfSide
-      ? `Scanner: ${active} · 241×212 pre · ${fgSide ? "1775×1288 / 3550×2574 (Full Gate)" : "1703×1224 / 3406×2446"}`
-      : `Scanner: ${active} · 241×384 pre · ${fgSide ? "2736×1823 / 5470×3646 (Full Gate)" : "2600×1751 / 5198×3502"}`;
-  }
-  const sideDef = cfg.output_def || "16base";
-  const sideNativeRes = cfg.resolution || "Mode1";
-  if (ui.selOutputDef) {
-    const optLabels = {
-      "1base": isHalfSide ? "1-Base — 600 px (Mode 0 AA)" : "1-Base — 600×400 (Mode 0 AA)",
-      "4base": isHalfSide ? "4-Base — 1840 px (Mode 1)" : "4-Base — 1840×1232 (Mode 1 AA)",
-      "16base": isHalfSide ? "16-Base — 3360 px (Mode 2 AA)" : "16-Base — 3360×2240 (Mode 2 AA)",
-      "10x15": isHalfSide ? "10×15\" — Native (Mode 2)" : "10×15\" — 4500×3000 (Mode 2 AA)",
-      "12x18": isHalfSide
-        ? "Max 12×18\" — Native (Mode 2)"
-        : (fgSide ? "Max 12×18\" — 5400×3600 (Full Gate AA)" : "Max 12×18\" — 5400×3600 (Mode 2 +3.9%)"),
-      "native": `Native 1:1 — ${nativeSensorDims(sideNativeRes, isHalfSide, fgSide)}`,
-    };
-    Array.from(ui.selOutputDef.options || []).forEach((opt) => {
-      if (optLabels[opt.value]) opt.textContent = optLabels[opt.value];
-    });
-    ui.selOutputDef.value = sideDef;
-    ui.selOutputDef.disabled = lockedJob;
-  }
-  if (ui.lblOutputDefHint) {
-    const effRes = sideDef === "native" ? sideNativeRes : (cfg.effective_resolution || sideNativeRes);
-    const modeShort = effRes === "Mode0" ? "Mode 0" : effRes === "Mode2" ? "Mode 2" : "Mode 1";
-    const shots = effRes === "Mode0" ? "1-shot" : effRes === "Mode2" ? "4-shot" : "2-shot";
-    const capDims = nativeSensorDims(effRes, isHalfSide, fgSide).split(" · ")[0];
-    const gateTag = fgSide ? " Full Gate" : "";
-    const targetText =
-      sideDef === "1base" ? (isHalfSide ? "600 px AA" : "600×400 AA")
-        : sideDef === "4base" ? (isHalfSide ? "1840 px" : "1840×1232 AA")
-          : sideDef === "16base" ? (isHalfSide ? "3360 px AA" : "3360×2240 AA")
-            : sideDef === "10x15" ? (isHalfSide ? "native 135H" : "4500×3000 AA")
-              : sideDef === "12x18" ? (isHalfSide ? "native 135H" : (fgSide ? "5400×3600 AA" : "5400×3600 (+3.9%)"))
-                : "1:1 raw";
-    ui.lblOutputDefHint.textContent = `Sensor: ${modeShort} (${shots}, ${capDims}${gateTag}) → ${targetText}`;
-  }
-  if (ui.sidebarNativeModeRow) {
-    ui.sidebarNativeModeRow.classList.toggle("hidden", sideDef !== "native");
-  }
-  ui.selResolution.value = sideNativeRes;
-  ui.selResolution.disabled = lockedJob || sideDef !== "native";
-  if (ui.selResolution.options?.length >= 3) {
-    if (isHalfSide) {
-      ui.selResolution.options[0].textContent = fgSide ? "Mode 0 — Base (~1775×1287, 1-shot)" : "Mode 0 — Base (~1703×1223, 1-shot)";
-      ui.selResolution.options[1].textContent = fgSide ? "Mode 1 — Standard (~1775×1288, 2-shot)" : "Mode 1 — Standard (~1703×1224, 2-shot)";
-      ui.selResolution.options[2].textContent = fgSide ? "Mode 2 — High (~3550×2574, 4-shot)" : "Mode 2 — High (~3406×2446, 4-shot)";
-    } else {
-      ui.selResolution.options[0].textContent = fgSide ? "Mode 0 — Base (~2735×1823, 1-shot)" : "Mode 0 — Base (~2599×1751, 1-shot)";
-      ui.selResolution.options[1].textContent = fgSide ? "Mode 1 — Standard (~2736×1823, 2-shot)" : "Mode 1 — Standard (~2600×1751, 2-shot)";
-      ui.selResolution.options[2].textContent = fgSide ? "Mode 2 — High (~5470×3646, 4-shot)" : "Mode 2 — High (~5198×3502, 4-shot)";
-    }
-  }
-  if (ui.chkFullGate) {
-    ui.chkFullGate.checked = fgSide;
-    ui.chkFullGate.disabled = lockedJob;
-  }
-  if (ui.lblFullGateSub) {
-    ui.lblFullGateSub.textContent = t(isHalfSide ? "lbl.full_gate_sub_half" : "lbl.full_gate_sub");
-  }
-  document.querySelectorAll("[data-ir]").forEach((b) => {
-    b.setAttribute("aria-checked", String(b.dataset.ir === (cfg.ir_scratch || "normal")));
-    b.disabled = lockedJob || cfg.film === "BwNeg";
-  });
-  if (ui.chkAutoExp) {
-    ui.chkAutoExp.checked = cfg.auto_lightexp !== false;
-    ui.chkAutoExp.disabled = lockedJob;
-  }
-  if (ui.chkManualAlign) {
-    ui.chkManualAlign.checked = Boolean(cfg.manual_first_frame);
-    ui.chkManualAlign.disabled = lockedJob;
-  }
-
-  document.querySelectorAll("[data-format]").forEach((b) => {
-    b.setAttribute("aria-checked", String(b.dataset.format === cfg.format));
+  document.querySelectorAll(".token-chip").forEach((b) => {
     b.disabled = lockedJob;
   });
-  ui.rowJpegQuality.classList.toggle("hidden", cfg.format !== "Jpeg");
-  ui.rngJpegQuality.value = String(cfg.jpeg_quality);
-  ui.rngJpegQuality.disabled = lockedJob;
-  ui.lblJpegQuality.textContent = `${cfg.jpeg_quality}%`;
-
-  ui.chkAlsoRaw.checked = cfg.also_raw;
-  ui.chkAlsoRaw.disabled = lockedJob;
-  ui.chkEject.checked = cfg.eject_at_end;
-  ui.chkEject.disabled = lockedJob;
-  if (document.activeElement !== ui.inpOutDir) ui.inpOutDir.value = cfg.out_dir;
-  ui.inpOutDir.disabled = lockedJob;
-  ui.btnBrowseOut.disabled = lockedJob;
-
-  ui.selPrescanKind.value = cfg.prescan_kind;
-  ui.selPrescanKind.disabled = lockedJob;
-  ui.chkCarrierInit.checked = cfg.carrier_init;
-  ui.chkCarrierInit.disabled = busy;
-  ui.inpAfcFull.value = String(cfg.afc_feed_full);
-  ui.inpAfcFull.disabled = lockedJob;
-  ui.inpAfcHalf.value = String(cfg.afc_feed_half);
-  ui.inpAfcHalf.disabled = lockedJob;
-
-  ui.btnLoadPayload.disabled = lockedJob;
-  ui.btnClearPayload.classList.toggle("hidden", !cfg.payload_file);
-  ui.lblPayloadStatus.textContent = cfg.payload_file
-    ? `${cfg.payload_count} EC override(s) loaded`
-    : "Using clean-room defaults";
-
-  const cleanRoll = (cfg.roll || "roll").replace(/[^a-zA-Z0-9_-]/g, "_") || "roll";
-  const rawPart = cfg.also_raw ? " + _raw.tif" : "";
-  const sidecarPart = cfg.debug_mode ? " + .json" : "";
-  const folderPart = cfg.roll_folder ? `${cfg.roll_folder}/` : "";
-  ui.lblFilenamePreview.textContent = `${folderPart}${cleanRoll}_${localDateStamp()}_F01.${formatExt(cfg.format)}${rawPart}${sidecarPart}`;
+  if (ui.selCarrier) {
+    ui.selCarrier.value = cfg.carrier;
+    ui.selCarrier.disabled = lockedJob;
+  }
+  if (ui.selPrescanKind) {
+    ui.selPrescanKind.value = cfg.prescan_kind;
+    ui.selPrescanKind.disabled = lockedJob;
+  }
+  if (ui.chkCarrierInit) {
+    ui.chkCarrierInit.checked = cfg.carrier_init;
+    ui.chkCarrierInit.disabled = busy;
+  }
+  if (ui.inpAfcFull) {
+    ui.inpAfcFull.value = String(cfg.afc_feed_full);
+    ui.inpAfcFull.disabled = lockedJob;
+  }
+  if (ui.inpAfcHalf) {
+    ui.inpAfcHalf.value = String(cfg.afc_feed_half);
+    ui.inpAfcHalf.disabled = lockedJob;
+  }
+  if (ui.btnLoadPayload) ui.btnLoadPayload.disabled = lockedJob;
+  if (ui.btnClearPayload) ui.btnClearPayload.classList.toggle("hidden", !cfg.payload_file);
+  if (ui.lblPayloadStatus) {
+    ui.lblPayloadStatus.textContent = cfg.payload_file
+      ? `${cfg.payload_count} EC override(s) loaded`
+      : "Using clean-room defaults";
+  }
 }
 
 let platformUiApplied = null;
@@ -3017,31 +2924,16 @@ function applySnapshot(snap) {
     ui.btnConnectLabel.textContent = t("btn.connect");
   }
 
-  ui.btnStartRoll.classList.toggle("hidden", snap.phase === "prescanning" || snap.phase === "adjusting");
-  updateAutoStartUi(snap);
-
-  ui.activeRollActions.classList.toggle("hidden", !(snap.busy || snap.phase === "adjusting"));
-  ui.btnAcceptAll.classList.toggle("hidden", snap.phase !== "adjusting");
+  if (ui.activeRollActions) {
+    ui.activeRollActions.classList.toggle("hidden", snap.phase !== "adjusting");
+  }
+  if (ui.btnAcceptAll) ui.btnAcceptAll.classList.toggle("hidden", snap.phase !== "adjusting");
   if (ui.btnPassAll) ui.btnPassAll.classList.toggle("hidden", snap.phase !== "adjusting");
-  ui.btnCancelRoll.classList.toggle("hidden", !snap.busy);
-  ui.btnNewRoll.classList.toggle("hidden", snap.phase !== "finished" || snap.busy);
-
-  // Readiness pills
-  ui.readinessHints.innerHTML = "";
-  if (snap.phase === "idle" || snap.phase === "finished") {
-    const addHint = (text, tone) => {
-      const p = document.createElement("span");
-      p.className = `pill pill-${tone}`;
-      p.textContent = text;
-      ui.readinessHints.appendChild(p);
-    };
-    addHint(snap.connected ? "✓ Connected" : "○ Connect first", snap.connected ? "emerald" : "muted");
-    addHint(snap.initialized ? "✓ Initialized" : "○ Awaiting Init", snap.initialized ? "emerald" : "muted");
-    if (snap.config.backend === "usb") {
-      addHint(snap.config.allow_hw ? "✓ HW Armed" : "○ Arm HW commands", snap.config.allow_hw ? "amber" : "muted");
-    } else {
-      addHint("Mock Safe Mode", "sky");
-    }
+  if (ui.btnCancelRoll) {
+    ui.btnCancelRoll.disabled = !snap.busy;
+  }
+  if (ui.btnNewRoll) {
+    ui.btnNewRoll.classList.toggle("hidden", snap.phase !== "finished" || snap.busy);
   }
 
   // Bottom status bar
@@ -3135,10 +3027,11 @@ function bindBipolarSliders() {
     const chan = track.dataset.track;
     let dragging = false;
 
+    // Continuous linear dragging (0.1 click resolution in [-10.0, +10.0])
     const valueFromPointer = (clientX) => {
       const r = track.getBoundingClientRect();
       const t = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
-      return clampAdj(t * 20 - 10);
+      return clampAdjLinear(t * 20 - 10);
     };
 
     track.addEventListener("pointerdown", (e) => {
@@ -3147,14 +3040,18 @@ function bindBipolarSliders() {
       const f = getSelectedFrameDto();
       if (!isFrameEditable(f)) return;
       const v = valueFromPointer(e.clientX);
-      if (v !== f.adjust[chan]) applyAdjustToSelected({ ...f.adjust, [chan]: v });
+      if (Math.abs(v - (Number(f.adjust[chan]) || 0)) >= 0.005) {
+        applyAdjustToSelected({ ...f.adjust, [chan]: v });
+      }
     });
     track.addEventListener("pointermove", (e) => {
       if (!dragging) return;
       const f = getSelectedFrameDto();
       if (!isFrameEditable(f)) return;
       const v = valueFromPointer(e.clientX);
-      if (v !== f.adjust[chan]) applyAdjustToSelected({ ...f.adjust, [chan]: v });
+      if (Math.abs(v - (Number(f.adjust[chan]) || 0)) >= 0.005) {
+        applyAdjustToSelected({ ...f.adjust, [chan]: v });
+      }
     });
     track.addEventListener("pointerup", () => {
       dragging = false;
@@ -3168,13 +3065,14 @@ function bindBipolarSliders() {
       resetChannel(chan);
       track.blur();
     });
+    // Wheel continues stepping in integer ±1 clicks
     track.addEventListener("wheel", (e) => {
       e.preventDefault();
       bumpChannel(chan, e.deltaY < 0 ? 1 : -1);
     }, { passive: false });
   });
 
-  // Stepper buttons & Keypad buttons
+  // Stepper buttons & Keypad buttons stay integer ±1 jumps
   document.querySelectorAll("[data-bump]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const [chan, delta] = btn.dataset.bump.split(",");
@@ -3290,23 +3188,15 @@ function bindEvents() {
     });
   });
 
-  // Film, Mask & Format segmented toggles
-  document.querySelectorAll("[data-mask]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-mask]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b === btn))
-      );
-      pushConfigUpdate(true);
-    });
-  });
+  // Mask toggles (Stage 1 Init & Stage 2 Setup)
   document.querySelectorAll("[data-init-mask]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const val = btn.dataset.initMask;
-      document.querySelectorAll("[data-mask]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b.dataset.mask === val))
-      );
       document.querySelectorAll("[data-init-mask]").forEach((b) =>
         b.setAttribute("aria-checked", String(b.dataset.initMask === val))
+      );
+      document.querySelectorAll("[data-setup-mask]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.setupMask === val))
       );
       pushConfigUpdate(true);
     });
@@ -3314,35 +3204,28 @@ function bindEvents() {
   document.querySelectorAll("[data-setup-mask]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const val = btn.dataset.setupMask;
-      document.querySelectorAll("[data-mask]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b.dataset.mask === val))
+      document.querySelectorAll("[data-setup-mask]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.setupMask === val))
+      );
+      document.querySelectorAll("[data-init-mask]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b.dataset.initMask === val))
       );
       pushConfigUpdate(true);
     });
   });
+  const activeMaskVal = () =>
+    document.querySelector('[data-setup-mask][aria-checked="true"]')?.dataset.setupMask ||
+    document.querySelector('[data-init-mask][aria-checked="true"]')?.dataset.initMask ||
+    appState.snap?.config.mask ||
+    "135f";
   if (ui.btnApplyMask) {
-    ui.btnApplyMask.addEventListener("click", () => {
-      const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
-      api.applyScanMask(sel, true);
-    });
-  }
-  if (ui.btnSidebarApplyMask) {
-    ui.btnSidebarApplyMask.addEventListener("click", () => {
-      const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
-      api.applyScanMask(sel, true);
-    });
+    ui.btnApplyMask.addEventListener("click", () => api.applyScanMask(activeMaskVal(), true));
   }
   if (ui.btnReidentifyCalib) {
-    ui.btnReidentifyCalib.addEventListener("click", () => {
-      const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
-      api.reidentifyCarrier(sel, true);
-    });
+    ui.btnReidentifyCalib.addEventListener("click", () => api.reidentifyCarrier(activeMaskVal(), true));
   }
   if (ui.btnReidentifyOnly) {
-    ui.btnReidentifyOnly.addEventListener("click", () => {
-      const sel = document.querySelector('[data-mask][aria-checked="true"]')?.dataset.mask || appState.snap?.config.mask || "135f";
-      api.reidentifyCarrier(sel, false);
-    });
+    ui.btnReidentifyOnly.addEventListener("click", () => api.reidentifyCarrier(activeMaskVal(), false));
   }
   if (ui.btnRecoveryMockReinstall) {
     ui.btnRecoveryMockReinstall.addEventListener("click", () => api.simulateMockCarrierEvent("reinstall"));
@@ -3357,25 +3240,9 @@ function bindEvents() {
     ui.btnMockCarrierReinstall.addEventListener("click", () => api.simulateMockCarrierEvent("reinstall"));
   }
 
-  document.querySelectorAll("[data-film]").forEach((btn) => {
+  document.querySelectorAll("[data-setup-format]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-film]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b === btn))
-      );
-      pushConfigUpdate(true);
-    });
-  });
-  document.querySelectorAll("[data-format]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-format]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b === btn))
-      );
-      pushConfigUpdate(true);
-    });
-  });
-  document.querySelectorAll("[data-ir]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-ir]").forEach((b) =>
+      document.querySelectorAll("[data-setup-format]").forEach((b) =>
         b.setAttribute("aria-checked", String(b === btn))
       );
       pushConfigUpdate(true);
@@ -3383,109 +3250,63 @@ function bindEvents() {
   });
   document.querySelectorAll("[data-setup-ir]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const val = btn.dataset.setupIr;
-      document.querySelectorAll("[data-ir]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b.dataset.ir === val))
+      document.querySelectorAll("[data-setup-ir]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b === btn))
       );
       pushConfigUpdate(true);
     });
   });
-  if (ui.chkFullGate) {
-    ui.chkFullGate.addEventListener("change", () => {
-      if (ui.chkSetupFullGate) ui.chkSetupFullGate.checked = ui.chkFullGate.checked;
-      pushConfigUpdate(true);
-    });
-  }
-  if (ui.chkSetupFullGate) {
-    ui.chkSetupFullGate.addEventListener("change", () => {
-      if (ui.chkFullGate) ui.chkFullGate.checked = ui.chkSetupFullGate.checked;
-      pushConfigUpdate(true);
-    });
-  }
-  if (ui.chkAutoExp) ui.chkAutoExp.addEventListener("change", () => pushConfigUpdate(true));
-  if (ui.chkSetupAutoExp) {
-    ui.chkSetupAutoExp.addEventListener("change", () => {
-      if (ui.chkAutoExp) ui.chkAutoExp.checked = ui.chkSetupAutoExp.checked;
-      pushConfigUpdate(true);
-    });
-  }
-  if (ui.chkSetupEject) {
-    ui.chkSetupEject.addEventListener("change", () => {
-      if (ui.chkEject) ui.chkEject.checked = ui.chkSetupEject.checked;
-      pushConfigUpdate(true);
-    });
-  }
-  if (ui.chkManualAlign) {
-    ui.chkManualAlign.addEventListener("change", () => {
-      if (ui.chkSetupManualAlign) ui.chkSetupManualAlign.checked = ui.chkManualAlign.checked;
-      pushConfigUpdate(true);
-    });
-  }
-  if (ui.chkSetupManualAlign) {
-    ui.chkSetupManualAlign.addEventListener("change", () => {
-      if (ui.chkManualAlign) ui.chkManualAlign.checked = ui.chkSetupManualAlign.checked;
-      pushConfigUpdate(true);
-    });
-  }
+  if (ui.chkSetupFullGate) ui.chkSetupFullGate.addEventListener("change", () => pushConfigUpdate(true));
+  if (ui.chkSetupAutoExp) ui.chkSetupAutoExp.addEventListener("change", () => pushConfigUpdate(true));
+  if (ui.chkSetupAlsoRaw) ui.chkSetupAlsoRaw.addEventListener("change", () => pushConfigUpdate(true));
+  if (ui.chkSetupEject) ui.chkSetupEject.addEventListener("change", () => pushConfigUpdate(true));
+  if (ui.chkSetupManualAlign) ui.chkSetupManualAlign.addEventListener("change", () => pushConfigUpdate(true));
 
-  // Form change bindings
+  // Form change bindings (popovers + debug hardware overrides)
   [
     ui.chkStartApp,
     ui.chkAllowHw,
     ui.chkPrescanForce,
     ui.selMockScenario,
     ui.selCarrier,
-    ui.selOutputDef,
-    ui.selResolution,
-    ui.chkAlsoRaw,
-    ui.chkEject,
     ui.selPrescanKind,
     ui.chkCarrierInit,
   ].filter(Boolean).forEach((el) => el.addEventListener("change", () => pushConfigUpdate(true)));
 
-  [ui.inpRoll, ui.inpRequestUser, ui.inpCamera, ui.inpLens, ui.inpFilmStock, ui.inpFolderTemplate, ui.inpMockFrames, ui.inpOutDir, ui.inpAfcFull, ui.inpAfcHalf]
+  [ui.inpMockFrames, ui.inpAfcFull, ui.inpAfcHalf]
     .filter(Boolean)
     .forEach((el) => el.addEventListener("input", () => pushConfigUpdate(false)));
 
   const handleOrderIdInput = (srcEl) => {
     const cleaned = srcEl.value.replace(/\D/g, "").slice(0, 4);
     if (srcEl.value !== cleaned) srcEl.value = cleaned;
-    if (ui.inpOrderId && srcEl !== ui.inpOrderId) ui.inpOrderId.value = cleaned;
-    if (ui.inpSetupOrderId && srcEl !== ui.inpSetupOrderId) ui.inpSetupOrderId.value = cleaned;
     if (cleaned.length > 0) {
       const nextIdStr = formatOrderId(Number.parseInt(cleaned, 10));
       const curCfg = appState.snap?.config;
       const curIdStr = curCfg ? (curCfg.order_id_str || formatOrderId(curCfg.roll_id ?? 1)) : "";
-      if (ui.inpRoll && (!ui.inpRoll.value.trim() || ui.inpRoll.value.trim() === curIdStr || /^\d{4}$/.test(ui.inpRoll.value.trim()))) {
-        ui.inpRoll.value = nextIdStr;
-        if (ui.inpSetupRoll) ui.inpSetupRoll.value = nextIdStr;
+      if (
+        ui.inpSetupRoll &&
+        (!ui.inpSetupRoll.value.trim() ||
+          ui.inpSetupRoll.value.trim() === curIdStr ||
+          /^\d{4}$/.test(ui.inpSetupRoll.value.trim()))
+      ) {
+        ui.inpSetupRoll.value = nextIdStr;
       }
       pushConfigUpdate(false);
     }
   };
   const handleOrderIdBlur = () => {
     const fallback = appState.snap?.config?.roll_id ?? 1;
-    const id = parseOrderIdInput(ui.inpOrderId?.value, fallback);
+    const id = parseOrderIdInput(ui.inpSetupOrderId?.value, fallback);
     const idStr = formatOrderId(id);
-    if (ui.inpOrderId) ui.inpOrderId.value = idStr;
     if (ui.inpSetupOrderId) ui.inpSetupOrderId.value = idStr;
     pushConfigUpdate(true);
   };
-  if (ui.inpOrderId) {
-    ui.inpOrderId.addEventListener("input", () => handleOrderIdInput(ui.inpOrderId));
-    ui.inpOrderId.addEventListener("blur", handleOrderIdBlur);
-  }
   if (ui.inpSetupOrderId) {
     ui.inpSetupOrderId.addEventListener("input", () => handleOrderIdInput(ui.inpSetupOrderId));
     ui.inpSetupOrderId.addEventListener("blur", handleOrderIdBlur);
   }
 
-  const resetFolderTemplate = () => {
-    if (ui.inpFolderTemplate) ui.inpFolderTemplate.value = DEFAULT_FOLDER_TEMPLATE;
-    if (ui.inpAuthorFolderTemplate) ui.inpAuthorFolderTemplate.value = DEFAULT_FOLDER_TEMPLATE;
-    pushConfigUpdate(true);
-  };
-  if (ui.btnResetFolderTemplate) ui.btnResetFolderTemplate.addEventListener("click", resetFolderTemplate);
   if (ui.btnAuthorResetFolderTemplate) {
     ui.btnAuthorResetFolderTemplate.addEventListener("click", () => {
       if (ui.inpAuthorFolderTemplate) ui.inpAuthorFolderTemplate.value = DEFAULT_FOLDER_TEMPLATE;
@@ -3496,26 +3317,23 @@ function bindEvents() {
   document.querySelectorAll(".token-chip[data-tpl-token]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const token = btn.dataset.tplToken;
-      const scope = btn.closest(".token-chips")?.dataset.tokenTarget;
-      const target = scope === "author"
-        ? ui.inpAuthorFolderTemplate
-        : ui.inpFolderTemplate;
+      const target = ui.inpAuthorFolderTemplate;
       insertTemplateToken(target, token);
-      if (scope === "author") {
-        if (ui.lblAuthorFolderPreview && target) ui.lblAuthorFolderPreview.textContent = target.value;
-        return;
-      }
-      pushConfigUpdate(true);
+      if (ui.lblAuthorFolderPreview && target) ui.lblAuthorFolderPreview.textContent = target.value;
     });
   });
-  ui.rngJpegQuality.addEventListener("input", () => {
-    ui.lblJpegQuality.textContent = `${ui.rngJpegQuality.value}%`;
-    pushConfigUpdate(false);
-  });
-  ui.rngMockFine.addEventListener("input", () => {
-    ui.lblMockFine.textContent = `${ui.rngMockFine.value} ms`;
-    pushConfigUpdate(false);
-  });
+  if (ui.rngSetupJpegQuality) {
+    ui.rngSetupJpegQuality.addEventListener("input", () => {
+      if (ui.lblSetupJpegQuality) ui.lblSetupJpegQuality.textContent = `${ui.rngSetupJpegQuality.value}%`;
+      pushConfigUpdate(false);
+    });
+  }
+  if (ui.rngMockFine) {
+    ui.rngMockFine.addEventListener("input", () => {
+      if (ui.lblMockFine) ui.lblMockFine.textContent = `${ui.rngMockFine.value} ms`;
+      pushConfigUpdate(false);
+    });
+  }
 
   // Connect / Disconnect
   ui.btnConnect.addEventListener("click", async () => {
@@ -3552,56 +3370,30 @@ function bindEvents() {
   });
   ui.btnInitDiagnostics.addEventListener("click", () => setDrawerOpen(true, "hardware"));
 
-  // Stage 2: Roll Setup controls (synced 1:1 with sidebar)
-  document.querySelectorAll("[data-setup-def]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (ui.selOutputDef) ui.selOutputDef.value = btn.dataset.setupDef;
-      pushConfigUpdate(true);
-    });
-  });
+  // Stage 2: Roll Setup controls (standalone — left sidebar removed)
   document.querySelectorAll("[data-setup-res]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      ui.selResolution.value = btn.dataset.setupRes;
+      document.querySelectorAll("[data-setup-res]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b === btn))
+      );
       pushConfigUpdate(true);
     });
   });
   document.querySelectorAll("[data-setup-film]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const val = btn.dataset.setupFilm;
-      document.querySelectorAll("[data-film]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b.dataset.film === val))
+      document.querySelectorAll("[data-setup-film]").forEach((b) =>
+        b.setAttribute("aria-checked", String(b === btn))
       );
       pushConfigUpdate(true);
     });
   });
-  if (ui.inpSetupRequestUser) {
-    ui.inpSetupRequestUser.addEventListener("input", () => {
-      if (ui.inpRequestUser) ui.inpRequestUser.value = ui.inpSetupRequestUser.value;
-      pushConfigUpdate(false);
-    });
-  }
-  ui.inpSetupRoll.addEventListener("input", () => {
-    ui.inpRoll.value = ui.inpSetupRoll.value;
-    pushConfigUpdate(false);
-  });
-  if (ui.inpSetupCamera) {
-    ui.inpSetupCamera.addEventListener("input", () => {
-      ui.inpCamera.value = ui.inpSetupCamera.value;
-      pushConfigUpdate(false);
-    });
-  }
-  if (ui.inpSetupLens) {
-    ui.inpSetupLens.addEventListener("input", () => {
-      ui.inpLens.value = ui.inpSetupLens.value;
-      pushConfigUpdate(false);
-    });
-  }
-  if (ui.inpSetupFilmStock) {
-    ui.inpSetupFilmStock.addEventListener("input", () => {
-      ui.inpFilmStock.value = ui.inpSetupFilmStock.value;
-      pushConfigUpdate(false);
-    });
-  }
+  [
+    ui.inpSetupRequestUser,
+    ui.inpSetupRoll,
+    ui.inpSetupCamera,
+    ui.inpSetupLens,
+    ui.inpSetupFilmStock,
+  ].filter(Boolean).forEach((el) => el.addEventListener("input", () => pushConfigUpdate(false)));
   document.querySelectorAll("[data-setup-af]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const val = btn.dataset.setupAf;
@@ -3741,64 +3533,72 @@ function bindEvents() {
     });
   }
 
-  // Roll Actions
-  ui.btnStartRoll.addEventListener("click", () => {
-    stopAutoStartCountdown();
-    if (appState.snap?.roll_stage === "complete") {
-      startNextRoll();
-    } else {
-      api.startRoll();
-    }
-  });
-  ui.btnAcceptAll.addEventListener("click", () => api.confirmAllRemaining());
+  // Right-Panel Roll & Hardware Actions
+  if (ui.btnAcceptAll) ui.btnAcceptAll.addEventListener("click", () => api.confirmAllRemaining());
   if (ui.btnPassAll) ui.btnPassAll.addEventListener("click", () => api.passAllRemaining());
-  ui.btnCancelRoll.addEventListener("click", () => api.cancelRoll());
-  ui.btnNewRoll.addEventListener("click", () => startNextRoll());
+  if (ui.btnCancelRoll) ui.btnCancelRoll.addEventListener("click", () => api.cancelRoll());
+  if (ui.btnNewRoll) ui.btnNewRoll.addEventListener("click", () => startNextRoll());
 
   // Folder / Payload / Calibrate / Eject / Watch
-  if (ui.btnCalibrate) ui.btnCalibrate.addEventListener("click", () => api.calibrateScanner());
+  if (ui.btnCalibrate) {
+    ui.btnCalibrate.addEventListener("click", (e) => {
+      e.stopPropagation();
+      api.calibrateScanner();
+    });
+  }
   if (ui.btnEjectFilm) ui.btnEjectFilm.addEventListener("click", () => api.ejectFilm());
-  ui.btnBrowseOut.addEventListener("click", () => api.pickOutputFolder());
-  ui.btnOpenOut.addEventListener("click", () => {
-    if (appState.snap) api.openFolder(appState.snap.config.effective_out_dir || appState.snap.config.out_dir);
+  if (ui.btnOpenOut) {
+    ui.btnOpenOut.addEventListener("click", () => {
+      if (appState.snap) api.openFolder(appState.snap.config.effective_out_dir || appState.snap.config.out_dir);
+    });
+  }
+  if (ui.btnOutputsOpenDir) {
+    ui.btnOutputsOpenDir.addEventListener("click", () => {
+      if (appState.snap) api.openFolder(appState.snap.config.effective_out_dir || appState.snap.config.out_dir);
+    });
+  }
+  if (ui.btnOpenLogDir) {
+    ui.btnOpenLogDir.addEventListener("click", () => {
+      if (appState.snap?.log_path) api.openFolder(appState.snap.log_path);
+    });
+  }
+  if (ui.btnLoadPayload) {
+    ui.btnLoadPayload.addEventListener("click", async () => {
+      try {
+        const snap = await api.pickPayloadFile();
+        if (snap) applySnapshot(snap);
+      } catch (err) {
+        ui.statusText.textContent = `Payload load error: ${err}`;
+      }
+    });
+  }
+  if (ui.btnClearPayload) {
+    ui.btnClearPayload.addEventListener("click", async () => {
+      const snap = await api.clearPayloadFile();
+      applySnapshot(snap);
+    });
+  }
+  if (ui.btnWatch) {
+    ui.btnWatch.addEventListener("click", () => {
+      setDrawerOpen(true, "hardware");
+      api.watchScanner(60000);
+    });
+  }
+  document.querySelectorAll("[data-hw-open]").forEach((chip) => {
+    chip.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setDrawerOpen(true, "hardware");
+    });
   });
-  ui.btnOutputsOpenDir.addEventListener("click", () => {
-    if (appState.snap) api.openFolder(appState.snap.config.effective_out_dir || appState.snap.config.out_dir);
-  });
-  ui.btnOpenLogDir.addEventListener("click", () => {
-    if (appState.snap?.log_path) api.openFolder(appState.snap.log_path);
-  });
-  ui.btnLoadPayload.addEventListener("click", async () => {
-    try {
-      const snap = await api.pickPayloadFile();
-      if (snap) applySnapshot(snap);
-    } catch (err) {
-      ui.statusText.textContent = `Payload load error: ${err}`;
-    }
-  });
-  ui.btnClearPayload.addEventListener("click", async () => {
-    const snap = await api.clearPayloadFile();
-    applySnapshot(snap);
-  });
-  ui.btnWatch.addEventListener("click", () => {
-    setDrawerOpen(true, "hardware");
-    api.watchScanner(60000);
-  });
-  ui.btnHwDetails.addEventListener("click", () => setDrawerOpen(true, "hardware"));
 
-  // Sidebar & Drawer Toggles
-  ui.btnToggleSidebar.addEventListener("click", () => {
-    const collapsed = ui.workbench.classList.toggle("sidebar-collapsed");
-    ui.btnToggleSidebar.classList.toggle("active", !collapsed);
-    window.setTimeout(() => loupe.render(), 40);
-  });
+  // Drawer Toggles
   ui.btnToggleDrawer.addEventListener("click", () => setDrawerOpen(!appState.drawerOpen));
   ui.btnDrawerChevron.addEventListener("click", (e) => {
     e.stopPropagation();
     setDrawerOpen(!appState.drawerOpen);
   });
   ui.drawerBar.addEventListener("click", (e) => {
-    if (e.target.closest(".drawer-tab") || e.target.closest("#btn-debug-mode")) return;
+    if (e.target.closest(".drawer-tab") || e.target.closest("#btn-debug-mode") || e.target.closest("#btn-calibrate") || e.target.closest("[data-hw-open]")) return;
     setDrawerOpen(!appState.drawerOpen);
   });
   if (ui.btnDebugMode) {
@@ -4274,8 +4074,8 @@ function bindEvents() {
     const fp = getFrameFrontier(f);
     appState.clipboard = { adjust: { ...f.adjust }, frontier: fp };
     ui.btnPasteAdj.disabled = !isFrameEditable(f);
-    ui.clipboardHint.textContent = `Copied: C${formatSigned(f.adjust.c)} M${formatSigned(f.adjust.m)} Y${formatSigned(f.adjust.y)} D${formatSigned(f.adjust.d)} · ${fp.scene}/${fp.tone} ${fp.rotate}°`;
-    ui.clipboardHint.classList.remove("hidden");
+    ui.btnPasteAdj.classList.add("has-clip");
+    ui.btnPasteAdj.title = `Paste: C${formatAdjValue(f.adjust.c)} M${formatAdjValue(f.adjust.m)} Y${formatAdjValue(f.adjust.y)} D${formatAdjValue(f.adjust.d)} · ${fp.scene}/${fp.tone} ${fp.rotate}°`;
   });
   ui.btnPasteAdj.addEventListener("click", async () => {
     if (!appState.clipboard) return;
@@ -4425,7 +4225,7 @@ function bindKeyboardShortcuts() {
   }, true);
   document.addEventListener("pointerup", (e) => {
     const el = e.target?.closest?.('input[type="range"], input[type="checkbox"], input[type="radio"], button, .bipolar-track');
-    if (el && el.closest("#inspector, #sidebar, .stage-toolbar")) {
+    if (el && el.closest("#inspector, .inspector, .stage-toolbar")) {
       window.setTimeout(() => blurSidePanelControl(el), 0);
     }
   }, true);

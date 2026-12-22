@@ -2,12 +2,19 @@
  * Frontier MS01-style 6-Up Light Table contact sheet view (paginated in reverse scan order).
  */
 
+function fmtAdjNum(v) {
+  const n = Number(v) || 0;
+  const abs = Math.abs(n);
+  const body = Math.abs(abs - Math.round(abs)) < 0.005 ? String(Math.round(abs)) : abs.toFixed(1);
+  return `${n > 0 ? "+" : "-"}${body}`;
+}
+
 function formatAdjShort(a) {
   const parts = [];
-  if (a.c) parts.push(`C${a.c > 0 ? "+" : ""}${a.c}`);
-  if (a.m) parts.push(`M${a.m > 0 ? "+" : ""}${a.m}`);
-  if (a.y) parts.push(`Y${a.y > 0 ? "+" : ""}${a.y}`);
-  if (a.d) parts.push(`D${a.d > 0 ? "+" : ""}${a.d}`);
+  if (Math.abs(Number(a.c) || 0) >= 0.005) parts.push(`C${fmtAdjNum(a.c)}`);
+  if (Math.abs(Number(a.m) || 0) >= 0.005) parts.push(`M${fmtAdjNum(a.m)}`);
+  if (Math.abs(Number(a.y) || 0) >= 0.005) parts.push(`Y${fmtAdjNum(a.y)}`);
+  if (Math.abs(Number(a.d) || 0) >= 0.005) parts.push(`D${fmtAdjNum(a.d)}`);
   return parts.join(" ");
 }
 

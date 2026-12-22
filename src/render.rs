@@ -24,11 +24,13 @@
 //! 7. **Orientation (`ROTATE`):** Exact 0 / 90 CW / 180 / 270 CW rotation.
 use crate::packed::Frame10;
 
-/// Per-frame operator corrections, the legacy C / M / Y / D keys. Each is an integer in -10..=10
-/// (the legacy manual allows up to 20 colour and 50 density steps; the owner set the range to ±10).
-/// Applied host-side only: no scanner request carries them (see docs/SCAN_FLOW.md "Adjustments").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Adjust { pub c: i8, pub m: i8, pub y: i8, pub d: i8 }
+/// Per-frame operator corrections, the legacy C / M / Y / D keys. Each is a continuous value in
+/// -10.0..=10.0 (the legacy manual allows up to 20 colour and 50 density steps; the owner set the
+/// range to ±10). Keyboard/button steps stay integer ±1, while linear UI sliders send fractional
+/// values rounded to 0.01 clicks. Applied host-side only: no scanner request carries them (see
+/// docs/SCAN_FLOW.md "Adjustments").
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Adjust { pub c: f32, pub m: f32, pub y: f32, pub d: f32 }
 
 /// Legacy "Key Step Width Setup", negative master channel: C/M/Y 8, Dc/Dm/Dy 15 key units per click.
 /// [DATA] SP500 condition setup manual and Param/imgp/corrch-sys.dat (reversal: 4 / 8).
@@ -36,6 +38,8 @@ pub const STEP_WIDTH_CMY: i32 = 8;
 pub const STEP_WIDTH_D: i32 = 15;
 pub const ADJUST_MIN: i8 = -10;
 pub const ADJUST_MAX: i8 = 10;
+pub const ADJUST_MIN_F32: f32 = -10.0;
+pub const ADJUST_MAX_F32: f32 = 10.0;
 /// FdiaSetup DCMY: one key unit = 10000/K 12-bit hub codes, K = 4296 on the negative hub. [CODE]
 pub const DCMY_K_NEG: f32 = 4296.0;
 /// Hub scale, negative: 512 codes per 1.0 D. [CODE formula, ESTIMATE-strong scale]
@@ -43,26 +47,51 @@ pub const HUB_CODES_PER_D: f32 = 512.0;
 /// 10-bit scanner domain, Normal mode: Rela = 256 codes per 1.0 D (Hi: 384). [CODE initialisers; DATA]
 pub const SCANNER_CODES_PER_D_NORMAL: f32 = 256.0;
 
+#[inline]
+fn clamp_adjust_f32(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let clamped = v.clamp(ADJUST_MIN_F32, ADJUST_MAX_F32);
+    let rounded = (clamped * 100.0).round() / 100.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
 impl Adjust {
     pub fn new(c: i32, m: i32, y: i32, d: i32) -> Self {
         Self {
-            c: c.clamp(-10, 10) as i8,
-            m: m.clamp(-10, 10) as i8,
-            y: y.clamp(-10, 10) as i8,
-            d: d.clamp(-10, 10) as i8,
+            c: c.clamp(ADJUST_MIN as i32, ADJUST_MAX as i32) as f32,
+            m: m.clamp(ADJUST_MIN as i32, ADJUST_MAX as i32) as f32,
+            y: y.clamp(ADJUST_MIN as i32, ADJUST_MAX as i32) as f32,
+            d: d.clamp(ADJUST_MIN as i32, ADJUST_MAX as i32) as f32,
         }
     }
-    pub fn is_neutral(&self) -> bool { *self == Adjust::default() }
-    /// Key units per channel (R, G, B) = 8·(C, M, Y) + 15·D. [DATA step widths; ESTIMATE C→R, M→G, Y→B]
+    pub fn from_f32(c: f32, m: f32, y: f32, d: f32) -> Self {
+        Self {
+            c: clamp_adjust_f32(c),
+            m: clamp_adjust_f32(m),
+            y: clamp_adjust_f32(y),
+            d: clamp_adjust_f32(d),
+        }
+    }
+    pub fn is_neutral(&self) -> bool {
+        self.c == 0.0 && self.m == 0.0 && self.y == 0.0 && self.d == 0.0
+    }
+    /// Continuous key units per channel (R, G, B) = 8·(C, M, Y) + 15·D. [DATA step widths; ESTIMATE C→R, M→G, Y→B]
+    pub fn key_units_rgb_f32(&self) -> [f32; 3] {
+        let (sc, sd) = (STEP_WIDTH_CMY as f32, STEP_WIDTH_D as f32);
+        [sc * self.c + sd * self.d, sc * self.m + sd * self.d, sc * self.y + sd * self.d]
+    }
+    /// Key units per channel (R, G, B) rounded to nearest integer for legacy API compatibility.
     pub fn key_units_rgb(&self) -> [i32; 3] {
-        let (c, m, y, d) = (self.c as i32, self.m as i32, self.y as i32, self.d as i32);
-        [STEP_WIDTH_CMY * c + STEP_WIDTH_D * d, STEP_WIDTH_CMY * m + STEP_WIDTH_D * d, STEP_WIDTH_CMY * y + STEP_WIDTH_D * d]
+        let k = self.key_units_rgb_f32();
+        [k[0].round() as i32, k[1].round() as i32, k[2].round() as i32]
     }
     /// Offset added to the 12-bit negative hub code of each channel: −key·10000/4296 (negated for
     /// negatives [CODE FdiaSetup FUN_100048f0]). Hub: higher code = denser negative = brighter print.
     pub fn hub_offset_rgb(&self) -> [f32; 3] {
-        let k = self.key_units_rgb();
-        [-(k[0] as f32) * 10000.0 / DCMY_K_NEG, -(k[1] as f32) * 10000.0 / DCMY_K_NEG, -(k[2] as f32) * 10000.0 / DCMY_K_NEG]
+        let k = self.key_units_rgb_f32();
+        [-k[0] * 10000.0 / DCMY_K_NEG, -k[1] * 10000.0 / DCMY_K_NEG, -k[2] * 10000.0 / DCMY_K_NEG]
     }
     /// The same offset expressed in 10-bit scanner codes (Normal mode, ×256/512).
     pub fn scanner_offset_rgb(&self) -> [f32; 3] {
@@ -75,9 +104,9 @@ impl Adjust {
         let h = self.hub_offset_rgb();
         [h[0] / HUB_CODES_PER_D, h[1] / HUB_CODES_PER_D, h[2] / HUB_CODES_PER_D]
     }
-    /// Change one key by `delta` clicks (clamped). 0 = C, 1 = M, 2 = Y, 3 = D.
+    /// Change one key by `delta` integer clicks (clamped). 0 = C, 1 = M, 2 = Y, 3 = D.
     pub fn bump(&mut self, key: usize, delta: i32) {
-        let f = |v: i8| (v as i32 + delta).clamp(ADJUST_MIN as i32, ADJUST_MAX as i32) as i8;
+        let f = |v: f32| clamp_adjust_f32(v + delta as f32);
         match key { 0 => self.c = f(self.c), 1 => self.m = f(self.m), 2 => self.y = f(self.y), _ => self.d = f(self.d) }
     }
 }

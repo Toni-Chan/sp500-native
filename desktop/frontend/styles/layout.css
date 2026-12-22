@@ -116,46 +116,12 @@
   }
 }
 
-/* Main 3-Column Workbench */
+/* Main 2-Column Workbench (left sidebar removed; hw state moved to bottom bar, Cancel/Eject to right panel) */
 .workbench {
   display: grid;
-  grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--inspector-w);
+  grid-template-columns: minmax(0, 1fr) var(--inspector-w);
   min-height: 0;
   overflow: hidden;
-}
-.workbench.sidebar-collapsed {
-  grid-template-columns: 0px minmax(0, 1fr) var(--inspector-w);
-}
-.workbench.sidebar-collapsed .sidebar {
-  visibility: hidden;
-  border-right: none;
-}
-
-/* Left Sidebar */
-.sidebar {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--bg-panel);
-  border-right: 1px solid var(--border-subtle);
-  overflow: hidden;
-}
-.sidebar-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 10px 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.sidebar-footer {
-  padding: 10px 12px 12px;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--bg-panel);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 
 /* Center Darkroom Stage */
@@ -301,11 +267,12 @@
   background-repeat: no-repeat;
 }
 
-/* Right Grading Inspector */
+/* Right Grading Inspector (No-Scroll Layout) */
 .inspector {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  height: 100%;
   background: var(--bg-panel);
   border-left: 1px solid var(--border-subtle);
   overflow: hidden;
@@ -314,10 +281,20 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px;
+  overflow-x: hidden;
+  padding: 6px 8px;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 5px;
+}
+.inspector-footer {
+  flex-shrink: 0;
+  padding: 5px 8px 6px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 /* Bottom Diagnostics Drawer */
@@ -346,17 +323,17 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 0 12px;
+  gap: 10px;
+  padding: 0 10px;
   background: #101216;
   cursor: pointer;
 }
 .drawer-status {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
+  gap: 7px;
+  min-width: 90px;
+  flex: 1 1 160px;
 }
 .status-text {
   white-space: nowrap;
