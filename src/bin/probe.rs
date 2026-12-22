@@ -98,7 +98,7 @@ OPTIONS:
  scan options:
   --out <dir> (default ./scans)  --roll <name>  --frames <n> (default 6)
   --format jpg|tif|png (default jpg)  --quality <1-100> (default 92)  --raw
-  --mode 0|1|2|3 (FINESCAN mode bit, default 1; used when --def native)  --def native|1base|4base|16base|10x15|12x18 (default native)  --full-gate  --film neg|pos|bw  --mask 135f|135h (default 135f)  --eject
+  --mode 0|1|2|3 (FINESCAN mode bit, default 1; used when --def native)  --def native|1base|4base|16base|10x15|12x18 (default native)  --film neg|pos|bw  --mask 135f|135h (default 135f)  --eject
   --ir off|low|normal|high   IR dust & scratch removal strength (default normal; auto-off for bw)
   --no-auto-exp              disable per-frame FineKoryo LED exposure in 0x3110 & PreFine LUT reconciliation
   --scene normal|cloudy|backlight|strobe   Frontier light-weighting / subject metering preset (default normal)
@@ -129,7 +129,7 @@ OPTIONS:
 
 struct Args { mock_silent: bool, mock_loader: bool, mock_resumed: bool, calibrate: bool, cmd: String, file: Option<PathBuf>, start_app: bool, listen: Option<u32>, allow_hw: bool, prescan: bool, dry_run: bool, payload_file: Option<PathBuf>, log_dir: Option<PathBuf>,
               allow_fs: bool, no_int: bool, index: usize, mock: bool, quiet: bool, out: PathBuf, roll: String, frames: u32, format: Format,
-              quality: u8, raw: bool, mode: Resolution, output_def: scanflow::OutputDefinition, full_gate: bool, film: FilmType, mask: sp500_core::payload::ScanMask, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
+              quality: u8, raw: bool, mode: Resolution, output_def: scanflow::OutputDefinition, film: FilmType, mask: sp500_core::payload::ScanMask, eject: bool, geom: Option<packed::PackInfo>, pk: scanflow::PrescanKind,
               compare: Option<PathBuf>, settle: u32, film_wait: u32, prescan_force: bool, init_from: Option<PathBuf>,
               no_carrier_init: bool, afc_feed: (u16, u16), watch: u32, insert_timeout: u32, warmup: u32, force_timeout: bool, exp_intake: bool,
               prescan_only: bool, no_rtscan: bool, no_s2_mode: bool, no_af: bool, af_mode: scanflow::AfMode, mag_rate_pct: u16, loop_rolls: bool,
@@ -141,7 +141,7 @@ struct Args { mock_silent: bool, mock_loader: bool, mock_resumed: bool, calibrat
 fn parse() -> Result<Args, String> {
     let mut a = Args { mock_silent: false, mock_loader: false, mock_resumed: false, calibrate: false, cmd: String::new(), file: None, start_app: false, listen: None, allow_hw: false, prescan: false, dry_run: false, payload_file: None, log_dir: None, allow_fs: false,
                        no_int: false, index: 0, mock: false, quiet: false, out: PathBuf::from("scans"), roll: "roll".into(), frames: 6, format: Format::Jpeg,
-                       quality: 92, raw: false, mode: Resolution::Mode1, output_def: scanflow::OutputDefinition::Native, full_gate: false, film: FilmType::ColorNeg, mask: sp500_core::payload::ScanMask::Full135, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
+                       quality: 92, raw: false, mode: Resolution::Mode1, output_def: scanflow::OutputDefinition::Native, film: FilmType::ColorNeg, mask: sp500_core::payload::ScanMask::Full135, eject: false, geom: None, pk: scanflow::PrescanKind::FirstThenNormal, exp_intake: false,
                        compare: None, settle: 8, film_wait: 30, prescan_force: false, init_from: None,
                        no_carrier_init: false, afc_feed: (3810, 1940), watch: 0, insert_timeout: 180, warmup: 0, force_timeout: false,
                        prescan_only: false, no_rtscan: false, no_s2_mode: false, no_af: false, af_mode: scanflow::AfMode::EachFilm, mag_rate_pct: 100, loop_rolls: false,
@@ -240,7 +240,9 @@ fn parse() -> Result<Args, String> {
             "--mode" => a.mode = Resolution::ALL[val("--mode")?.parse::<usize>().map_err(|_| "bad --mode")?.min(3)],
             "--def" => a.output_def = scanflow::OutputDefinition::parse(&val("--def")?)
                 .ok_or_else(|| "unknown --def (use native|1base|4base|16base|10x15|12x18)".to_string())?,
-            "--full-gate" => a.full_gate = true,
+            "--full-gate" => {
+                eprintln!("warning: --full-gate is deprecated and ignored (use Format Management mag_rate_pct instead)");
+            }
             "--film" => a.film = match val("--film")?.as_str() { "neg" => FilmType::ColorNeg, "pos" => FilmType::ColorPos, "bw" => FilmType::BwNeg, f => return Err(format!("unknown film {f}")) },
             "--mask" => a.mask = sp500_core::payload::ScanMask::parse(&val("--mask")?)
                 .ok_or_else(|| "unknown --mask (use 135f or 135h)".to_string())?,
@@ -361,7 +363,7 @@ fn main() {
             (fr, pi, rb)
         } else {
             let (cw, ch) = a.geom.map(|g| (g.xsize, g.ysize)).unwrap_or_else(|| {
-                let (_, _, mw, mh) = a.mask.finescan_ccd_rect_for(a.full_gate);
+                let (_, _, mw, mh) = a.mask.finescan_ccd_rect();
                 (mw as usize, mh as usize)
             });
             let shot_bytes = packed::PackInfo { xsize: cw, ysize: ch, dummy: 0, planes: 4 }.total_bytes();
@@ -403,7 +405,7 @@ fn main() {
             use_roll_subfolder: false,
             ..Default::default()
         };
-        let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, mask: a.mask, full_gate: a.full_gate, output_def: a.output_def, out_dir, frontier: a.frontier, meta, ..Default::default() };
+        let cfg = QuickScanConfig { format: a.format, jpeg_quality: a.quality, also_raw: a.raw, film: a.film, mask: a.mask, output_def: a.output_def, out_dir, frontier: a.frontier, meta, ..Default::default() };
         match sp500_core::export::write_frame_with_base(&frame, &cfg, &stem, &pi, 1, a.adjust, roll_base) {
             Ok(paths) => { for p in paths { println!("wrote {}", p.display()); } }
             Err(e) => { eprintln!("render failed: {e}"); std::process::exit(1); }
@@ -521,7 +523,7 @@ fn main() {
         use_roll_subfolder: a.cmd == "roll" && !a.no_roll_subfolder,
         ..Default::default()
     };
-    let mut scan_cfg = QuickScanConfig { film: a.film, mask: a.mask, full_gate: a.full_gate, resolution: a.mode, output_def: a.output_def, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
+    let mut scan_cfg = QuickScanConfig { film: a.film, mask: a.mask, resolution: a.mode, output_def: a.output_def, format: a.format, jpeg_quality: a.quality, also_raw: a.raw, out_dir: a.out.clone(),
                                      roll: a.roll.clone(), frames: a.frames, eject_at_end: a.eject, geom_override: a.geom, prescan_kind: a.pk, payloads: payloads.clone(),
                                      settle_ms: a.settle * 1000, film_wait_ms: a.film_wait * 1000, prescan_force: a.prescan_force,
                                      carrier_init: !a.no_carrier_init, afc_feed: a.afc_feed, exp_intake_first_prescan: a.exp_intake,

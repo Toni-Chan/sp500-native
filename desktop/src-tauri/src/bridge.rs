@@ -102,10 +102,8 @@ pub struct ScanFormatPresetDto {
     pub target_long: usize,
     #[serde(default = "default_mag_100")]
     pub mag_rate_pct: u16,
-    #[serde(default = "default_true")]
-    pub auto_center: bool,
     #[serde(default)]
-    pub full_gate: bool,
+    pub auto_center: bool,
     #[serde(default = "default_true")]
     pub visible: bool,
     #[serde(default)]
@@ -123,32 +121,76 @@ pub fn default_format_presets() -> Vec<ScanFormatPresetDto> {
             target_long: l,
             mag_rate_pct: mag,
             auto_center: ac,
-            full_gate: false,
             visible: vis,
             builtin: true,
         }
     };
     vec![
-        // 6 default visible presets (matching Frontier Menu 0220 Simple Setting 1–6)
-        mk("16base", "16-Base", "16base", "Mode2", 2240, 3360, 100, true, true),
-        mk("4base", "4-Base", "4base", "Mode1", 1232, 1840, 100, true, true),
-        mk("10x15", "10×15\"", "10x15", "Mode2", 3000, 4500, 100, true, true),
-        mk("12x18", "Max 12×18\"", "12x18", "Mode2", 3600, 5400, 100, true, true),
+        // 6 default visible presets (matching Frontier Menu 0220 Simple Setting 1–6).
+        // Regular 100% presets keep Frontier's fixed STD_SCAN_RANGE framing (auto_center: false);
+        // widened Bobach 85% presets keep motor auto-centering enabled (auto_center: true).
+        mk("16base", "16-Base", "16base", "Mode2", 2240, 3360, 100, false, true),
+        mk("4base", "4-Base", "4base", "Mode1", 1232, 1840, 100, false, true),
+        mk("10x15", "10×15\"", "10x15", "Mode2", 3000, 4500, 100, false, true),
+        mk("12x18", "Max 12×18\"", "12x18", "Mode2", 3600, 5400, 100, false, true),
         mk("bobach_85", "Full Border / Bobach (85%)", "native", "Mode2", 0, 0, 85, true, true),
         mk("native", "Native 1:1", "native", "Mode2", 0, 0, 100, false, true),
         // Hidden-by-default official Menu 0220 / 0241 print sizes (300 dpi)
-        mk("1base", "1-Base (600×400)", "1base", "Mode0", 400, 600, 100, true, false),
-        mk("3r", "3R (89×127 mm)", "custom", "Mode1", 1050, 1500, 100, true, false),
-        mk("4r", "4R (102×152 mm)", "custom", "Mode1", 1200, 1800, 100, true, false),
-        mk("5r", "5R (127×178 mm)", "custom", "Mode2", 1500, 2100, 100, true, false),
-        mk("6r", "6R (152×203 mm)", "custom", "Mode2", 1800, 2400, 100, true, false),
-        mk("6rw", "6RW (152×216 mm)", "custom", "Mode2", 1800, 2550, 100, true, false),
-        mk("8r", "8R (203×254 mm)", "custom", "Mode2", 2400, 3000, 100, true, false),
-        mk("8rw", "8RW (203×305 mm)", "custom", "Mode2", 2400, 3600, 100, true, false),
-        mk("a5", "A5 (148×210 mm)", "custom", "Mode2", 1748, 2480, 100, true, false),
-        mk("a4", "A4 (210×297 mm)", "custom", "Mode2", 2480, 3508, 100, true, false),
+        mk("1base", "1-Base (600×400)", "1base", "Mode0", 400, 600, 100, false, false),
+        mk("3r", "3R (89×127 mm)", "custom", "Mode1", 1050, 1500, 100, false, false),
+        mk("4r", "4R (102×152 mm)", "custom", "Mode1", 1200, 1800, 100, false, false),
+        mk("5r", "5R (127×178 mm)", "custom", "Mode2", 1500, 2100, 100, false, false),
+        mk("6r", "6R (152×203 mm)", "custom", "Mode2", 1800, 2400, 100, false, false),
+        mk("6rw", "6RW (152×216 mm)", "custom", "Mode2", 1800, 2550, 100, false, false),
+        mk("8r", "8R (203×254 mm)", "custom", "Mode2", 2400, 3000, 100, false, false),
+        mk("8rw", "8RW (203×305 mm)", "custom", "Mode2", 2400, 3600, 100, false, false),
+        mk("a5", "A5 (148×210 mm)", "custom", "Mode2", 1748, 2480, 100, false, false),
+        mk("a4", "A4 (210×297 mm)", "custom", "Mode2", 2480, 3508, 100, false, false),
         mk("bobach_16base", "Full Border 16-Base (85%)", "16base", "Mode2", 2240, 3360, 85, true, false),
     ]
+}
+
+pub fn format_presets_summary(
+    presets: &[ScanFormatPresetDto],
+    active_id: &str,
+    mask: sp500_core::payload::ScanMask,
+) -> String {
+    let enabled: Vec<String> = presets
+        .iter()
+        .filter(|p| p.visible)
+        .map(|p| {
+            let dims = if p.target_long > 0 && p.target_short > 0 {
+                format!("{}x{}", p.target_long, p.target_short)
+            } else {
+                "native".into()
+            };
+            format!(
+                "{}({} {} {}% ctr={})",
+                p.id,
+                p.scan_mode,
+                dims,
+                if p.mag_rate_pct == 0 { 100 } else { p.mag_rate_pct },
+                if p.auto_center { "on" } else { "off" }
+            )
+        })
+        .collect();
+    let active_desc = presets
+        .iter()
+        .find(|p| p.id == active_id)
+        .map(|p| {
+            let mag = if p.mag_rate_pct == 0 { 100 } else { p.mag_rate_pct };
+            let roi = sp500_core::payload::finescan::ccd_rect_for_mag(mask, mag, 0, 0);
+            format!(
+                "{} '{}' {} {}% ctr={} roi={}x{}@({},{})",
+                p.id, p.label, p.scan_mode, mag, p.auto_center, roi.2, roi.3, roi.0, roi.1
+            )
+        })
+        .unwrap_or_else(|| format!("{active_id} (custom/unlisted)"));
+    format!(
+        "Format Management (0220/0241/0421) active=[{active_desc}] enabled({}): [{}]",
+        enabled.len(),
+        enabled.join(", ")
+    )
 }
 
 fn default_mag_100() -> u16 { 100 }
@@ -171,8 +213,6 @@ pub struct ConfigDto {
     pub carrier: String,
     #[serde(default = "default_mask")]
     pub mask: String,
-    #[serde(default)]
-    pub full_gate: bool,
     pub film: String,
     pub resolution: String,
     #[serde(default = "default_output_def")]
@@ -253,7 +293,7 @@ pub struct ConfigDto {
     pub format_presets: Vec<ScanFormatPresetDto>,
     #[serde(default = "default_mag_100")]
     pub mag_rate_pct: u16,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_center_frame: bool,
     #[serde(default)]
     pub mask_offset_x_001mm: i32,
@@ -485,6 +525,8 @@ pub struct FrameSlotData {
     pub adjust: Adjust,
     pub frontier: FrontierParams,
     pub frame_shift: i32,
+    /// Film-advance shift already baked into `img` (0 for normal prescan, `shift_001mm` after `RePrescan`).
+    pub img_shift_001mm: i32,
     pub center_offset_ccd: (i32, i32),
     pub state: FrameState,
     pub outputs: Vec<String>,
@@ -579,7 +621,6 @@ impl BridgeInner {
         if !p.scan_mode.trim().is_empty() {
             self.cfg.resolution = parse_resolution(&p.scan_mode);
         }
-        self.cfg.full_gate = p.full_gate;
         self.cfg.mag_rate_pct = if p.mag_rate_pct == 0 {
             100
         } else {
@@ -716,8 +757,12 @@ pub fn log_dir() -> PathBuf {
 /// - Windows: `%LOCALAPPDATA%/SP500Native/settings.json`
 /// - macOS: `~/Library/Application Support/SP500Native/settings.json`
 /// - Linux: `$XDG_CONFIG_HOME/sp500-native/settings.json` (or `~/.config/sp500-native/settings.json`)
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistentSettings {
+    #[serde(default)]
+    pub settings_version: u32,
     #[serde(default)]
     pub out_dir: Option<String>,
     #[serde(default)]
@@ -726,8 +771,6 @@ pub struct PersistentSettings {
     pub output_def: Option<String>,
     #[serde(default)]
     pub resolution: Option<String>,
-    #[serde(default)]
-    pub full_gate: bool,
     #[serde(default)]
     pub order_id: Option<u32>,
     #[serde(default)]
@@ -777,11 +820,11 @@ pub struct PersistentSettings {
 impl Default for PersistentSettings {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             out_dir: None,
             roll_prefix: None,
             output_def: None,
             resolution: None,
-            full_gate: false,
             order_id: None,
             request_user: String::new(),
             folder_template: None,
@@ -1043,7 +1086,6 @@ impl AppState {
             if let Some(res) = saved.resolution.as_deref() {
                 cfg.resolution = parse_resolution(res);
             }
-            cfg.full_gate = saved.full_gate;
         }
         let order_id = saved.order_id.map(|v| v % 10_000).unwrap_or(1);
         cfg.meta.roll_id = order_id;
@@ -1073,10 +1115,23 @@ impl AppState {
         cfg.meta.use_roll_subfolder = true;
         cfg.eject_at_end = true;
         cfg.write_sidecar = debug_mode;
+        let mut migrated_settings = false;
         let format_presets = if saved.format_presets.is_empty() {
             default_format_presets()
         } else {
-            saved.format_presets
+            let mut list = saved.format_presets;
+            if saved.settings_version < CURRENT_SETTINGS_VERSION {
+                // One-time v2 migration: restore Frontier fixed framing (auto_center: false)
+                // on all built-in 100% presets while keeping widened/Bobach presets auto-centered.
+                for p in &mut list {
+                    let mag = if p.mag_rate_pct == 0 { 100 } else { p.mag_rate_pct };
+                    if p.builtin && mag >= 99 && p.auto_center {
+                        p.auto_center = false;
+                    }
+                }
+                migrated_settings = true;
+            }
+            list
         };
         let active_format_id = if saved.active_format_id.trim().is_empty() {
             saved
@@ -1167,9 +1222,14 @@ impl AppState {
         };
         if !cfg!(test) {
             inner.apply_active_format();
+            log.note(format_presets_summary(
+                &inner.format_presets,
+                &inner.active_format_id,
+                inner.cfg.mask,
+            ));
         }
 
-        Self {
+        let state = Self {
             dev: Arc::new(Mutex::new(None)),
             log,
             inner: Arc::new(Mutex::new(inner)),
@@ -1177,7 +1237,11 @@ impl AppState {
             frame_align: scanflow::new_frame_align(),
             idle_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exiting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        if !cfg!(test) && migrated_settings {
+            state.save_persistent_settings();
         }
+        state
     }
 
     pub fn is_exiting(&self) -> bool {
@@ -1204,11 +1268,11 @@ impl AppState {
         }
         let g = self.inner.lock().unwrap();
         let s = PersistentSettings {
+            settings_version: CURRENT_SETTINGS_VERSION,
             out_dir: Some(g.cfg.out_dir.display().to_string()),
             roll_prefix: Some(g.cfg.roll.clone()),
             output_def: Some(output_def_code(g.cfg.output_def).into()),
             resolution: Some(resolution_code(g.cfg.resolution).into()),
-            full_gate: g.cfg.full_gate,
             order_id: Some(g.cfg.meta.roll_id % 10_000),
             request_user: g.cfg.meta.request_user.clone(),
             folder_template: g.cfg.meta.folder_template.clone(),
@@ -1269,7 +1333,6 @@ impl AppState {
             carrier_init: g.cfg.carrier_init,
             carrier: carrier_code(g.cfg.carrier).into(),
             mask: g.cfg.mask.code().into(),
-            full_gate: g.cfg.full_gate,
             film: film_code(g.cfg.film).into(),
             resolution: resolution_code(g.cfg.resolution).into(),
             output_def: output_def_code(g.cfg.output_def).into(),
@@ -1530,7 +1593,11 @@ impl AppState {
         // Inspect uploaded unit ID file (Luke_U_idfile.bin) if present
         for u in &s.c.uploads {
             if let Ok(id) = IdFile::decode(&u.bytes) {
-                inner.unit_id = Some(UnitIdDto::from(&id));
+                let dto = UnitIdDto::from(&id);
+                if dto.opt_mag.is_finite() && (0.40..=0.80).contains(&dto.opt_mag) {
+                    inner.cfg.opt_mag = dto.opt_mag;
+                }
+                inner.unit_id = Some(dto);
             }
         }
     }
@@ -2064,6 +2131,7 @@ impl AppState {
                                         slot.img = Some(img);
                                         slot.center_offset_ccd = center_off;
                                         slot.frame_shift = auto_shift;
+                                        slot.img_shift_001mm = 0;
                                         slot.state = FrameState::Prescanned;
                                     } else {
                                         let default_fp = g.cfg.frontier;
@@ -2075,6 +2143,7 @@ impl AppState {
                                             adjust: Adjust::default(),
                                             frontier: default_fp,
                                             frame_shift: auto_shift,
+                                            img_shift_001mm: 0,
                                             center_offset_ccd: center_off,
                                             state: FrameState::Prescanned,
                                             outputs: vec![],
@@ -2090,6 +2159,7 @@ impl AppState {
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.img = Some(img);
                                         slot.frame_shift = shift_001mm;
+                                        slot.img_shift_001mm = shift_001mm;
                                         if matches!(slot.state, FrameState::Pending | FrameState::Prescanned) {
                                             slot.state = FrameState::Adjusting;
                                         }
@@ -2452,12 +2522,24 @@ impl AppState {
                                 }
                             }
                             let cr = s.configure(&cfg)?;
+                            {
+                                let g = inner.lock().unwrap();
+                                log.note(format_presets_summary(
+                                    &g.format_presets,
+                                    &g.active_format_id,
+                                    cfg.mask,
+                                ));
+                            }
                             handle_event(Event::Step(format!("Configured: {} (applied on the PC, nothing sent)", cr.settings.join(", "))));
-                            if (s.active_film != cfg.film || s.active_mask != cfg.mask)
-                                && s.film_present_now().is_none()
+                            if (!s.film_mode_synced || s.active_film != cfg.film || s.active_mask != cfg.mask)
                                 && allow
                             {
-                                let _ = s.apply_film_mode(cfg.mask, cfg.film);
+                                if let Err(e) = s.apply_film_mode(cfg.mask, cfg.film) {
+                                    handle_event(Event::Warn(format!(
+                                        "Could not sync film mode {} (WRT_MODE 0x3130): {e}. Eject and reinsert film to latch Slide/B&W mode.",
+                                        cfg.film.label()
+                                    )));
+                                }
                             }
                             if (s.active_afc_feed != cfg.afc_feed || s.active_fixed_feed != cfg.fixed_feed_mode)
                                 && s.film_present_now().is_none()
@@ -2821,7 +2903,6 @@ impl AppState {
                 || !g.connected
                 || !g.initialized
                 || matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
-                || g.film_detected.is_some()
                 || g.carrier_link_error
             {
                 return;
@@ -2846,7 +2927,7 @@ impl AppState {
                         || !g.initialized
                         || matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
                 };
-                if busy_now || s.film_present_now().is_some() {
+                if busy_now {
                     return;
                 }
                 s.arming.allow_hw = allow;
@@ -2857,16 +2938,22 @@ impl AppState {
                 match res {
                     Ok(()) => {
                         log.note(format!(
-                            "WRT_MODE synced for idle film mode {} (mask={})",
+                            "WRT_MODE synced for film mode {} (mask={}, film_present={})",
                             film.label(),
-                            mask.code()
+                            mask.code(),
+                            s.film_present_now().is_some()
                         ));
                     }
                     Err(e) => {
+                        let msg = if s.film_present_now().is_some() {
+                            format!("Film mode sync refused while film is inserted ({e}). Eject and reinsert strip for {} mode.", film.label())
+                        } else {
+                            format!("Film mode sync failed: {e}")
+                        };
                         log.err(format!("apply_film_mode failed: {e:?}"));
                         let mut g = inner.lock().unwrap();
-                        g.status = format!("Film mode sync failed: {e}");
-                        g.status_kind = StatusKind::Error;
+                        g.status = msg;
+                        g.status_kind = StatusKind::Warn;
                         drop(g);
                         state_ref.emit_snapshot(&app);
                     }
@@ -2891,7 +2978,6 @@ impl AppState {
                 || !g.connected
                 || !g.initialized
                 || matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
-                || g.film_detected.is_some()
                 || g.carrier_link_error
             {
                 return;
@@ -3311,6 +3397,7 @@ mod tests {
                                     adjust: Adjust::default(),
                                     frontier: FrontierParams::default(),
                                     frame_shift: 0,
+                                    img_shift_001mm: 0,
                                     center_offset_ccd: (0, 0),
                                     state: FrameState::Prescanned,
                                     outputs: vec![],
@@ -3411,6 +3498,7 @@ mod tests {
                     adjust: Adjust::default(),
                     frontier: FrontierParams::default(),
                     frame_shift: 0,
+                    img_shift_001mm: 0,
                     center_offset_ccd: (0, 0),
                     state: FrameState::Prescanned,
                     outputs: vec![],
@@ -3516,7 +3604,6 @@ mod tests {
             roll_prefix: Some("9999".into()),
             output_def: Some("8base".into()),
             resolution: Some("Mode2".into()),
-            full_gate: true,
             order_id: Some(9999),
             request_user: "Alice Chen".into(),
             folder_template: Some("{ID}_{RequestUser}_{FilmType}_{Date}".into()),
@@ -3538,7 +3625,6 @@ mod tests {
         assert_eq!(loaded.roll_prefix.as_deref(), Some("9999"));
         assert_eq!(loaded.output_def.as_deref(), Some("8base"));
         assert_eq!(loaded.resolution.as_deref(), Some("Mode2"));
-        assert!(loaded.full_gate);
         assert_eq!(loaded.order_id, Some(9999));
         assert_eq!(loaded.request_user, "Alice Chen");
         assert_eq!(loaded.folder_template.as_deref(), Some("{ID}_{RequestUser}_{FilmType}_{Date}"));
@@ -3587,11 +3673,11 @@ mod tests {
         {
             let mut g = state.inner.lock().unwrap();
             g.cfg.output_def = OutputDefinition::Max12x18;
-            g.cfg.full_gate = true;
+            g.cfg.mag_rate_pct = 85;
         }
         let s4 = state.snapshot();
         assert_eq!(s4.config.output_def, "12x18");
-        assert!(s4.config.full_gate);
+        assert_eq!(s4.config.mag_rate_pct, 85);
         assert_eq!(s4.config.effective_resolution, "Mode2");
     }
 
@@ -3664,7 +3750,6 @@ mod tests {
             target_long: 3600,
             mag_rate_pct: 85,
             auto_center: true,
-            full_gate: false,
             visible: true,
             builtin: false,
         });
@@ -3689,5 +3774,29 @@ mod tests {
         assert_eq!(back_feed.afc_feed_full, 3795);
         assert_eq!(back_feed.afc_feed_half, 1900);
         assert!(back_feed.fixed_feed_mode);
+    }
+
+    #[test]
+    fn default_presets_disable_auto_center_for_regular_100_and_keep_bobach_85() {
+        let presets = default_format_presets();
+        for p in &presets {
+            if p.mag_rate_pct >= 99 {
+                assert!(!p.auto_center, "100% preset {} must keep fixed Frontier framing", p.id);
+            } else {
+                assert!(p.auto_center, "widened preset {} should enable motor auto-centering", p.id);
+            }
+        }
+        let legacy_json = r#"{
+            "out_dir": "/tmp/scans",
+            "full_gate": true,
+            "active_format_id": "16base",
+            "format_presets": [
+                {"id":"16base","label":"16-Base","output_def":"16base","scan_mode":"Mode2","target_short":2240,"target_long":3360,"mag_rate_pct":100,"auto_center":true,"full_gate":true,"visible":true,"builtin":true},
+                {"id":"bobach_85","label":"Bobach","output_def":"native","scan_mode":"Mode2","target_short":0,"target_long":0,"mag_rate_pct":85,"auto_center":true,"visible":true,"builtin":true}
+            ]
+        }"#;
+        let parsed: PersistentSettings = serde_json::from_str(legacy_json).expect("legacy full_gate JSON must parse");
+        assert_eq!(parsed.settings_version, 0);
+        assert_eq!(parsed.format_presets.len(), 2);
     }
 }

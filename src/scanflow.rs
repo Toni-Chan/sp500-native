@@ -504,7 +504,7 @@ mod roll_meta_tests {
 
         let mut cfg = QuickScanConfig::default();
         assert_eq!(cfg.output_def, OutputDefinition::Native);
-        assert!(!cfg.full_gate);
+        assert!(!cfg.auto_center_frame);
         cfg.resolution = Resolution::Mode0;
         assert_eq!(cfg.effective_resolution(), Resolution::Mode0);
         cfg.output_def = OutputDefinition::Base1;
@@ -561,6 +561,32 @@ mod roll_meta_tests {
             "0000_BW_20261217"
         );
     }
+
+    #[test]
+    fn regular_100_keeps_fixed_std_scan_range_and_uses_exact_scanmain_pitch() {
+        let mut cfg = QuickScanConfig::default();
+        assert!(!cfg.auto_center_frame);
+        // Even if auto_center_frame is manually toggled on at 100%, CCD ROI stays fixed at STD_SCAN_RANGE
+        // and any vertical auto-centering residual routes cleanly to motor shift_001mm.
+        cfg.auto_center_frame = true;
+        cfg.mag_rate_pct = 100;
+        assert_eq!(cfg.effective_ccd_rect_for_frame((48, -64)), (148, 118, 1752, 1300));
+        let (abs_100, res_100) = cfg.split_vertical_centering((0, 40));
+        assert_eq!(abs_100, 0);
+        assert_eq!(res_100, 104); // 40 / 0.3840855 = 104.14 -> 104 (1.04 mm)
+        // ScanMain 0x45be20 subtracts Menu 0420 offset using exact 0.768243 / 0.384086 px per 0.01 mm.
+        cfg.mask_offset_x_001mm = 100; // +1.00 mm -> -77 CCD X
+        cfg.mask_offset_y_001mm = 100; // +1.00 mm -> -38 CCD Y
+        assert_eq!(cfg.effective_ccd_rect_for_frame((0, 0)), (71, 80, 1752, 1300));
+        // At 85% Bobach, CCD ROI is pinned at (16,16,2016,1504) and vertical offset routes to motor.
+        cfg.mask_offset_x_001mm = 0;
+        cfg.mask_offset_y_001mm = 0;
+        cfg.mag_rate_pct = 85;
+        assert_eq!(cfg.effective_ccd_rect_for_frame((0, 96)), (16, 16, 2016, 1504));
+        let (abs_dy, res_shift) = cfg.split_vertical_centering((0, 96));
+        assert_eq!(abs_dy, 0);
+        assert_eq!(res_shift, 250); // 96 / 0.3840855 = 249.94 -> 250 (2.50 mm)
+    }
 }
 
 /// Menu `0323` AF Function Setup (`NC100AR` carrier): controls when `AF_EXECUTION (0x3106)` runs
@@ -607,9 +633,8 @@ impl AfMode {
 pub struct QuickScanConfig {
     pub carrier: Carrier,
     pub mask: crate::payload::ScanMask,
-    /// Capture the full mask opening (`MASK_OPENING_RANGE`, e.g. 135F `1824×1368` -> Mode 2 `3646×5470`)
-    /// instead of standard borderless (`STD_SCAN_RANGE`), allowing zero-upscale AA into `3600×5400`.
-    pub full_gate: bool,
+    /// Scanner optical magnification (from UnitId `opt_mag`, defaults to `0.584`).
+    pub opt_mag: f64,
     pub film: FilmType,
     pub resolution: Resolution,
     pub output_def: OutputDefinition,
@@ -711,57 +736,75 @@ impl QuickScanConfig {
         self.custom_target.or_else(|| self.output_def.target_dims(self.mask))
     }
 
+    /// Effective scanner optical magnification clamped to sane hardware bounds (`0.40..=0.80`).
+    pub fn effective_opt_mag(&self) -> f64 {
+        let m = self.opt_mag;
+        if m.is_finite() && (0.40..=0.80).contains(&m) {
+            m
+        } else {
+            crate::payload::finescan::DEFAULT_OPT_MAG
+        }
+    }
+
     /// Split total desired vertical centering (Menu `0420` manual Y offset + optional auto-detected
     /// prescan center offset) into `(absorbed_dy_ccd, residual_shift_001mm)`.
     ///
-    /// At `100%` (`16base`), the CCD ROI has vertical slack inside `1536` lines and absorbs small
-    /// offsets directly (`residual_shift_001mm == 0`). At expanded/Bobach magnification (`85%`),
-    /// the CCD ROI is pinned (`y0 = 16..=16`, zero slack), so the unabsorbable residual routes cleanly
-    /// to the carrier motor (`FINESCAN_EXECUTION 0x3110 +0x10`) with zero double-counting.
+    /// At regular `100%` (`mag_rate_pct >= 99`), `auto_center_frame` is off by default so Frontier's
+    /// fixed `STD_SCAN_RANGE` + Menu `0420` framing is preserved verbatim. At widened/Bobach
+    /// magnification (`85%`), the CCD ROI is pinned at `(16, 16, 2016, 1504)`, so auto-centering
+    /// routes cleanly to the carrier motor (`FINESCAN_EXECUTION 0x3110 +0x10`) with zero double-counting.
     ///
     /// Sign check: `det_cy > nom_cy` (frame sits lower in raw prescan Y) -> positive `total_dy_ccd`
     /// -> positive `residual_shift_001mm`, which shifts the frame up in both `imaging.rs` and `0x3110`.
     pub fn split_vertical_centering(&self, slot_center_offset: (i32, i32)) -> (i32, i32) {
+        let opt_mag = self.effective_opt_mag();
+        let ccd_y_per_001mm =
+            4.0 * crate::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG * opt_mag / 100.0;
         let auto_dy = if self.auto_center_frame { slot_center_offset.1 } else { 0 };
-        // At m = 0.584: 9.60 prescan px/mm * 4 CCD lines/prescan px = 38.4 CCD lines/mm.
-        let manual_dy = (self.mask_offset_y_001mm as f64 * 0.384).round() as i32;
+        // ScanMain 0x45be20 subtracts Menu 0420 offset from (total - span) * 0.5.
+        let manual_dy = -(self.mask_offset_y_001mm as f64 * ccd_y_per_001mm).round() as i32;
         let total_dy_ccd = manual_dy + auto_dy;
         if total_dy_ccd == 0 {
             return (0, 0);
         }
         let mag = if self.mag_rate_pct == 0 { 100 } else { self.mag_rate_pct.clamp(50, 200) };
-        let (y0_nom, y0_act) = if mag != 100 {
-            let (_, y0_n, _, _) = crate::payload::finescan::ccd_rect_for_mag(self.mask, mag, 0, 0);
-            let (_, y0_a, _, _) = crate::payload::finescan::ccd_rect_for_mag(self.mask, mag, 0, total_dy_ccd);
-            (y0_n, y0_a)
+        let (_, y0_nom, _, _) = if mag != 100 {
+            crate::payload::finescan::ccd_rect_for_mag(self.mask, mag, 0, 0)
         } else {
-            let (_, y0_n, _, h) = self.mask.finescan_ccd_rect_for(self.full_gate);
-            let max_y0 = (1536i32 - 16 - h as i32).max(16);
-            let y0_a = ((y0_n as i32 + total_dy_ccd).clamp(16, max_y0) as u32 & !1).max(16);
-            (y0_n, y0_a)
+            self.mask.finescan_ccd_rect()
         };
+        let (_, y0_act, _, _) = self.effective_ccd_rect_for_frame(slot_center_offset);
         let absorbed_dy_ccd = y0_act as i32 - y0_nom as i32;
         let residual_dy_ccd = total_dy_ccd - absorbed_dy_ccd;
         if residual_dy_ccd == 0 {
             return (absorbed_dy_ccd, 0);
         }
-        let residual_shift_001mm = ((residual_dy_ccd as f64 / 38.4) * 100.0).round() as i32;
+        let residual_shift_001mm = (residual_dy_ccd as f64 / ccd_y_per_001mm).round() as i32;
         (absorbed_dy_ccd, residual_shift_001mm.clamp(-450, 450))
     }
 
     /// Effective `0x3110` CCD ROI `(x0, y0, w, h)` for a frame, combining Menu `0241` magnification,
-    /// `full_gate`, Menu `0420` manual X/Y offset (`0.01 mm`), and optional auto-detected center offset.
+    /// Menu `0420` manual X/Y offset (`0.01 mm`, subtracted per `ScanMain 0x45be20`), and (only on
+    /// widened gates `mag_rate_pct < 99`) optional auto-detected center offset.
+    ///
+    /// For regular `100%` scans (`mag_rate_pct >= 99`), auto-centering NEVER shifts the `0x3110`
+    /// CCD ROI so Frontier's fixed `STD_SCAN_RANGE` framing is preserved without pulling white borders.
     pub fn effective_ccd_rect_for_frame(&self, slot_center_offset: (i32, i32)) -> (u32, u32, u32, u32) {
-        let auto_dx = if self.auto_center_frame { slot_center_offset.0 } else { 0 };
-        let auto_dy = if self.auto_center_frame { slot_center_offset.1 } else { 0 };
-        // At m = 0.584 on the 2:1 staggered honeycomb CCD, ~73 px/mm horizontally (X) and 38.4 px/mm vertically (Y).
-        let off_x_ccd = (self.mask_offset_x_001mm as f64 * 0.73).round() as i32 + auto_dx;
-        let off_y_ccd = (self.mask_offset_y_001mm as f64 * 0.384).round() as i32 + auto_dy;
         let mag = if self.mag_rate_pct == 0 { 100 } else { self.mag_rate_pct.clamp(50, 200) };
+        let use_auto_on_ccd = self.auto_center_frame && mag < 99;
+        let auto_dx = if use_auto_on_ccd { slot_center_offset.0 } else { 0 };
+        let auto_dy = if use_auto_on_ccd { slot_center_offset.1 } else { 0 };
+        let opt_mag = self.effective_opt_mag();
+        let ccd_x_per_001mm = crate::payload::finescan::CCD_X_PX_PER_MM_AT_UNIT_MAG * opt_mag / 100.0;
+        let ccd_y_per_001mm =
+            4.0 * crate::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG * opt_mag / 100.0;
+        // ScanMain 0x45be20 subtracts Menu 0420 manual offset from (total - span) * 0.5.
+        let off_x_ccd = -(self.mask_offset_x_001mm as f64 * ccd_x_per_001mm).round() as i32 + auto_dx;
+        let off_y_ccd = -(self.mask_offset_y_001mm as f64 * ccd_y_per_001mm).round() as i32 + auto_dy;
         if mag != 100 {
             return crate::payload::finescan::ccd_rect_for_mag(self.mask, mag, off_x_ccd, off_y_ccd);
         }
-        let (x0, y0, w, h) = self.mask.finescan_ccd_rect_for(self.full_gate);
+        let (x0, y0, w, h) = self.mask.finescan_ccd_rect();
         if off_x_ccd == 0 && off_y_ccd == 0 {
             return (x0, y0, w, h);
         }
@@ -784,12 +827,12 @@ impl QuickScanConfig {
 }
 impl Default for QuickScanConfig {
     fn default() -> Self {
-        Self { carrier: Carrier::Strip135, mask: crate::payload::ScanMask::Full135, full_gate: false, film: FilmType::ColorNeg, resolution: Resolution::Mode1, output_def: OutputDefinition::Native, format: Format::Jpeg,
+        Self { carrier: Carrier::Strip135, mask: crate::payload::ScanMask::Full135, opt_mag: crate::payload::finescan::DEFAULT_OPT_MAG, film: FilmType::ColorNeg, resolution: Resolution::Mode1, output_def: OutputDefinition::Native, format: Format::Jpeg,
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
                eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
                exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true,
-               af_mode: AfMode::EachFilm, focus_offset_001mm: 0, mag_rate_pct: 100, auto_center_frame: true,
+               af_mode: AfMode::EachFilm, focus_offset_001mm: 0, mag_rate_pct: 100, auto_center_frame: false,
                mask_offset_x_001mm: 0, mask_offset_y_001mm: 0, fixed_feed_mode: false, custom_target: None,
                auto_lightexp: true, ir_scratch: packed::IrScratchStrength::Normal,
                frontier: crate::render::FrontierParams::default(),
@@ -2028,17 +2071,22 @@ impl<T: Transport> Scanner<T> {
             let w3 = rd32(&fe_reply.payload, 16);
             let w4 = rd32(&fe_reply.payload, 20);
             let w5 = rd32(&fe_reply.payload, 24);
-            let auto_failed = st != 0;
             // CYA25.cbf @0x02a740..0x02a756: when LOD_FLM cleanly detects Frame 1 (frame[1]+0x20 == 1, reported as
-            // 0x711b status==0 && w2==1), CYA25 enters sm3 st 10 where 0xb440 is a no-op; otherwise it enters st 5.
-            let carrier_auto_locked = !auto_failed && w2 == 1;
-            if auto_failed {
+            // 0x711b status==0 && w2==1), CYA25 enters sm3 st 10 where 0xb440 is a no-op; otherwise (status!=0 OR
+            // status==0 && w2==0) it enters sm3 st 5 waiting for manual Frame-1 alignment.
+            let carrier_auto_locked = st == 0 && w2 == 1;
+            let auto_failed = st != 0 || (align.is_some() && w2 == 0);
+            if st != 0 {
                 self.c.log.note(format!(
                     "FRAME_EXECUTION 0x711b status {st} (w1={w1} w2={w2} w3={w3} w4={w4} w5={w5}): scanner could not auto-find first frame"
                 ));
                 if align.is_none() {
                     return Err(Error::Device(st));
                 }
+            } else if w2 == 0 {
+                self.c.log.note(format!(
+                    "FRAME_EXECUTION 0x711b status 0 with w2=0 (CYA25 sm3 st 5, Frame 1 not auto-locked; w1={w1} w3={w3} w4={w4} w5={w5}): entering manual first-frame positioning"
+                ));
             } else {
                 self.c.log.note(format!(
                     "FRAME_EXECUTION reply 0x711b OK ({} bytes; w1={w1} w2={w2} w3={w3} w4={w4} w5={w5}; drained {rt_pulled} RTSCAN strip chunk(s))",
@@ -2059,8 +2107,10 @@ impl<T: Transport> Scanner<T> {
             // Interactive manual first-frame positioning loop (if auto-search failed OR operator requested manual align)
             if let Some(al) = align {
                 if auto_failed || cfg.manual_first_frame {
-                    let reason = if auto_failed {
+                    let reason = if st != 0 {
                         format!("Scanner could not auto-detect Frame 1 (0x711b status {st}). Use Z / X / C / V (or arrow keys) to align Frame 1, then press Enter to confirm.")
+                    } else if w2 == 0 {
+                        "Carrier entered manual Frame-1 alignment (0x711b w2=0, sm3 st 5). Use Z / X / C / V (or arrow keys) to align Frame 1, then press Enter to confirm.".into()
                     } else {
                         "Frame 1 loaded in live gate. Adjust with Z / X / C / V (or arrow keys), or press Enter to start prescan.".into()
                     };
@@ -2632,8 +2682,8 @@ impl<T: Transport> Scanner<T> {
             let (x0, y0, cw, ch) = ccd_rect;
             let (ow, oh) = finescan::output_dims(eff_res as u32, cw, ch);
             self.c.log.note(format!(
-                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} mag={}% full_gate={} def={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, AF={}, focus_off={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
-                cfg.mask.code(), cfg.mag_rate_pct, cfg.full_gate, cfg.output_def.code(), eff_res as u32, finescan::shots_for_mode(eff_res as u32),
+                "FINESCAN_EXECUTION 0x3110 frame {frame} mask={} mag={}% opt_mag={:.3} def={} mode {} (shots {}, flags {:#06x}, shift={:+.2}mm, AF={}, focus_off={:+.2}mm, Lightexp R={} G={} B={}, ICE {}, CCD ROI {}x{} @ ({},{}), out {}x{}, magni {}) [CODE ScanMain]",
+                cfg.mask.code(), cfg.mag_rate_pct, cfg.effective_opt_mag(), cfg.output_def.code(), eff_res as u32, finescan::shots_for_mode(eff_res as u32),
                 eff_res.bit() | 0x0f, shift_001mm as f32 * 0.01, if per_frame_af { 1 } else { 0 }, focus_offset_001mm as f32 * 0.01,
                 lightexp.r, lightexp.g, lightexp.b, ice_flag,
                 cw, ch, x0, y0, ow, oh, finescan::DEFAULT_MAGNI

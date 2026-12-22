@@ -763,7 +763,12 @@ fn v140_mag_0241_roi_auto_center_and_border_inset() {
     // Off-center active window inside opaque metal mask (> 900) shifted +4 px right, +5 px down
     let (w, h) = (241usize, 384usize);
     let mut rgb = vec![980u16; w * h * 3];
-    let (ax0, ay0, aw, ah) = packed::Frame10::PRESCAN_135_ACTIVE_RECT;
+    let (ax0, ay0, aw, ah) = packed::Frame10::prescan_rect_for_ccd_rect(
+        ScanMask::Full135,
+        ScanMask::Full135.finescan_ccd_rect(),
+        w,
+        h,
+    );
     let dx = 4usize;
     let dy = 5usize;
     for y in (ay0 + dy)..(ay0 + dy + ah).min(h) {
@@ -1043,13 +1048,20 @@ fn wrt_mode_fixed_feed_and_split_vertical_centering() {
     assert_eq!(u16::from_be_bytes([p_fixed[6], p_fixed[7]]), 2);
     assert_eq!(u16::from_be_bytes([p_fixed[8], p_fixed[9]]), 1);
 
-    // 100% (16base) absorbs ±48 CCD Y px completely in CCD ROI (motor shift = 0)
+    // 100% (16base) absorbs explicit Menu 0420 offset in CCD ROI (ScanMain 0x45be20 subtracts offset),
+    // while keeping STD_SCAN_RANGE immune to auto-centering (auto residual routes cleanly to motor).
     let mut cfg100 = scanflow::QuickScanConfig::default();
     cfg100.mag_rate_pct = 100;
+    cfg100.mask_offset_y_001mm = -125; // -(-1.25 mm) -> +48 CCD Y lines
+    let (abs_m, mot_m) = cfg100.split_vertical_centering((0, 0));
+    assert_eq!(abs_m, 48);
+    assert_eq!(mot_m, 0);
+
+    cfg100.mask_offset_y_001mm = 0;
     cfg100.auto_center_frame = true;
     let (abs100, mot100) = cfg100.split_vertical_centering((0, 48));
-    assert_eq!(abs100, 48);
-    assert_eq!(mot100, 0);
+    assert_eq!(abs100, 0);
+    assert_eq!(mot100, 125); // 48 / 0.3840855 = 124.97 -> 125 (1.25 mm)
 
     // 85% (Bobach) has y0 pinned at 16..=16, so 100% of dy_ccd routes cleanly to motor shift
     let mut cfg85 = scanflow::QuickScanConfig::default();

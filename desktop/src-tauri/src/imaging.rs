@@ -211,12 +211,49 @@ pub fn render_binary_with_options(
     mag_rate_pct: u16,
     center_offset_ccd: (i32, i32),
 ) -> Vec<u8> {
-    let active = frame.crop_135_prescan_for_mag(
+    let ccd_rect = sp500_core::payload::finescan::ccd_rect_for_mag(
         mask,
         mag_rate_pct,
         center_offset_ccd.0,
         center_offset_ccd.1,
     );
+    render_binary_with_ccd_rect(
+        frame,
+        film,
+        adjust,
+        frontier,
+        roll_base,
+        neutral,
+        shift_001mm,
+        mask,
+        mag_rate_pct,
+        ccd_rect,
+        sp500_core::payload::finescan::DEFAULT_OPT_MAG,
+    )
+}
+
+/// Render a 10-bit prescan frame using the exact `0x3110` CCD ROI (`ccd_rect`) and scanner
+/// optical magnification (`opt_mag`). For raw SP500 prescans (`241×384` / `241×212`), framing
+/// shifts sample directly from the full raw prescan BEFORE cropping so real film margins appear
+/// up to the physical prescan boundary, while AE/AWB/tone remain locked to the unshifted crop.
+#[allow(clippy::too_many_arguments)]
+pub fn render_binary_with_ccd_rect(
+    frame: &Frame10,
+    film: FilmType,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    neutral: bool,
+    shift_001mm: i32,
+    mask: sp500_core::payload::ScanMask,
+    mag_rate_pct: u16,
+    ccd_rect: (u32, u32, u32, u32),
+    opt_mag: f64,
+) -> Vec<u8> {
+    let is_raw = match mask {
+        sp500_core::payload::ScanMask::Full135 => frame.is_raw_135_full_prescan(),
+        sp500_core::payload::ScanMask::Half135 => frame.is_raw_135_half_prescan(),
+    };
     let (eff_adj, eff_fp) = if neutral {
         let mut base = FrontierParams::default();
         if film == FilmType::ColorPos {
@@ -232,29 +269,56 @@ pub fn render_binary_with_options(
         (adjust, frontier)
     };
     let is_bw = film == FilmType::BwNeg || matches!(eff_fp.monotone, MonotoneMode::Bw);
-    let (out_w, out_h, px16) = if shift_001mm == 0 {
-        let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct);
-        r.render_with_dims(&active)
+    let eff_opt_mag = if opt_mag.is_finite() && (0.40..=0.80).contains(&opt_mag) {
+        opt_mag
     } else {
-        // Render in unrotated sensor coordinates first so AE/AWB/tone are unaffected by the matte margin.
+        sp500_core::payload::finescan::DEFAULT_OPT_MAG
+    };
+    let (out_w, out_h, px16) = if is_raw {
+        let (px0, py0, pw, ph) =
+            Frame10::prescan_rect_for_ccd_rect(mask, ccd_rect, frame.w, frame.h);
+        let active = frame.crop(px0, py0, pw, ph);
+        // Exact ScanMain.exe .rdata 0x4784e0 prescan Y pitch: m * 16.442016202236797 px/mm (9.6021 at 0.584).
+        let px_per_mm =
+            eff_opt_mag * sp500_core::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG;
+        let dy_px = (shift_001mm as f64 * 0.01 * px_per_mm).round() as i32;
+        if dy_px == 0 {
+            let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct);
+            r.render_with_dims(&active)
+        } else {
+            let (shifted_raw, valid_rows) = frame.crop_with_y_shift_mask(px0, py0, pw, ph, dy_px);
+            let mut unrot_fp = eff_fp;
+            unrot_fp.orientation = Orientation::Rot0;
+            let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct);
+            let (sw, sh, mut base_px) = r.render_with_dims_using_stats(&active, &shifted_raw);
+            // Subtle dark film-gate matte (#14161a) only for rows genuinely outside the physical prescan.
+            let matte = [0x1400u16, 0x1600u16, 0x1a00u16];
+            let row_len = sw * 3;
+            for (y, &is_valid) in valid_rows.iter().enumerate().take(sh) {
+                if !is_valid {
+                    for px in base_px[y * row_len..(y + 1) * row_len].chunks_exact_mut(3) {
+                        px.copy_from_slice(&matte);
+                    }
+                }
+            }
+            sp500_core::render::rotate_rgb16(base_px, sw, sh, eff_fp.orientation)
+        }
+    } else if shift_001mm == 0 {
+        let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct);
+        r.render_with_dims(frame)
+    } else {
+        // Non-raw fallback (e.g. synthetic mock frames): render in unrotated space then shift rows.
         let mut unrot_fp = eff_fp;
         unrot_fp.orientation = Orientation::Rot0;
         let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct);
-        let (sw, sh, base_px) = r.render_with_dims(&active);
-        // Prescan sensor pitch along film-advance axis: m * 16.442 = 0.584 * 16.442 = 9.60 px/mm
-        // [CODE ScanMain 0x458529; matches 326 px / 34.1 mm (135F) and 154 px / 16.1 mm (135H)].
-        let px_per_mm = if frame.is_raw_135_prescan() {
-            9.60f32
-        } else {
-            sh as f32 / 36.0
-        };
-        let dy_px = (shift_001mm as f32 * 0.01 * px_per_mm).round() as i32;
+        let (sw, sh, base_px) = r.render_with_dims(frame);
+        let px_per_mm = sh as f64 / 36.0;
+        let dy_px = (shift_001mm as f64 * 0.01 * px_per_mm).round() as i32;
         let shifted = if dy_px == 0 {
             base_px
         } else {
             let row_len = sw * 3;
             let mut buf = vec![0u16; base_px.len()];
-            // Subtle dark film-gate matte (#14161a) on newly exposed unscanned margin
             let matte = [0x1400u16, 0x1600u16, 0x1a00u16];
             for y in 0..sh {
                 let sy = y as i32 + dy_px;
@@ -514,21 +578,32 @@ mod tests {
     #[test]
     fn prescan_241x384_is_cropped_to_active_35mm_frame_for_preview() {
         let f = MockScanner::synthetic_negative(241, 384, 1);
-        // Cropped 218x326 rotated 90° CW -> 326x218 horizontal landscape
+        // Full135 DEFAULT_CCD (148,118,1752,1300) -> prescan (11,30,219,325) rotated 90° CW -> 325x219
         let buf = render_binary(&f, FilmType::ColorNeg, Adjust::default(), false);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 326);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 218);
-        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 326 * 218 * 4);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 325);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 219);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 325 * 219 * 4);
     }
 
     #[test]
     fn prescan_241x212_135h_is_cropped_to_active_half_frame_for_preview() {
         let f = MockScanner::synthetic_negative(241, 212, 1);
-        // Cropped 213x154 rotated 90° CW -> 154x213
-        let buf = render_binary(&f, FilmType::ColorNeg, Adjust::default(), false);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 154);
+        // Half135 HALF_CCD (172,462,1704,612) -> prescan (14,30,213,153) rotated 90° CW -> 153x213
+        let buf = render_binary_with_options(
+            &f,
+            FilmType::ColorNeg,
+            Adjust::default(),
+            FrontierParams::default(),
+            None,
+            false,
+            0,
+            sp500_core::payload::ScanMask::Half135,
+            100,
+            (0, 0),
+        );
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 153);
         assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 213);
-        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 154 * 213 * 4);
+        assert_eq!(buf.len(), HEADER_BYTES + HIST_BYTES + 153 * 213 * 4);
     }
 
     #[test]
@@ -546,25 +621,32 @@ mod tests {
     }
 
     #[test]
-    fn preview_shift_slides_image_horizontally_without_ae_distortion() {
+    fn preview_shift_reveals_real_margins_and_matte_only_past_prescan_edge() {
         let f = MockScanner::synthetic_negative(241, 384, 2);
         let base = render_binary_with_base_and_shift(
             &f, FilmType::ColorNeg, Adjust::default(), FrontierParams::default(), None, false, 0,
         );
+        // +2.00mm (+19 px) stays fully inside 0..384 (30+325+19=374 <= 384), revealing real prescan pixels
         let shifted = render_binary_with_base_and_shift(
             &f, FilmType::ColorNeg, Adjust::default(), FrontierParams::default(), None, false, 200,
         );
-        // Same output dims (326x218 under default Rot90Cw)
         assert_eq!(&base[0..8], &shifted[0..8]);
         let px_off = HEADER_BYTES + HIST_BYTES;
-        let w = 326usize;
-        let dy = (200.0f32 * 0.01 * 9.60).round() as usize; // 19 px
-        // Under Rot90Cw, +2.00mm slides pixels RIGHT by 19 px -> left edge (x=0..19) is dark matte #14161a
+        let w = 325usize;
+        let dy = (200.0f64 * 0.01 * sp500_core::payload::finescan::DEFAULT_OPT_MAG
+            * sp500_core::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG)
+            .round() as usize; // 19 px
         let left_px = &shifted[px_off + (100 * w + 2) * 4..px_off + (100 * w + 2) * 4 + 4];
-        assert_eq!(left_px, &[0x14, 0x16, 0x1a, 255]);
-        // Interior pixel at (x=100+dy, y=100) must equal unshifted pixel at (x=100, y=100) bit-for-bit!
+        assert_ne!(left_px, &[0x14, 0x16, 0x1a, 255], "+2mm shift should show real prescan pixels, not matte");
         let base_mid = &base[px_off + (100 * w + 100) * 4..px_off + (100 * w + 100) * 4 + 4];
         let shft_mid = &shifted[px_off + (100 * w + 100 + dy) * 4..px_off + (100 * w + 100 + dy) * 4 + 4];
         assert_eq!(base_mid, shft_mid, "preview shift must not distort color/AE of shifted interior");
+
+        // +4.00mm (+38 px) exceeds raw prescan height (30+325+38=393 > 384) -> matte on outer left edge
+        let far = render_binary_with_base_and_shift(
+            &f, FilmType::ColorNeg, Adjust::default(), FrontierParams::default(), None, false, 400,
+        );
+        let far_left = &far[px_off + (100 * w + 2) * 4..px_off + (100 * w + 2) * 4 + 4];
+        assert_eq!(far_left, &[0x14, 0x16, 0x1a, 255]);
     }
 }

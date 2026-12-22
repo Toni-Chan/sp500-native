@@ -45,6 +45,7 @@ const ui = {
   selAuthorFeedMode: $("sel-author-feed-mode"),
   settingsFormatsSection: $("settings-formats-section"),
   fmtManagerList: $("fmt-manager-list"),
+  fmtManagerSummary: $("fmt-manager-summary"),
   btnFmtAdd: $("btn-fmt-add"),
   chkCsEnabled: $("chk-cs-enabled"),
   csSettingsFields: $("cs-settings-fields"),
@@ -90,8 +91,7 @@ const ui = {
   // Workbench & Migrated Config Controls
   workbench: document.querySelector(".workbench"),
   selCarrier: $("sel-carrier"),
-  chkSetupFullGate: $("chk-setup-full-gate"),
-  lblSetupFullGateSub: $("lbl-setup-full-gate-sub"),
+  lblSetupSlideHint: $("lbl-setup-slide-hint"),
   chkSetupAutoExp: $("chk-setup-auto-exp"),
   chkSetupAlsoRaw: $("chk-setup-also-raw"),
   chkSetupEject: $("chk-setup-eject"),
@@ -485,29 +485,27 @@ function resolutionLabel(res) {
   return map[res] || res;
 }
 
-function nativeSensorDims(res, isHalf, fullGate) {
-  if (isHalf) {
-    if (fullGate) {
-      return res === "Mode0" ? "1775×1287 · Mode 0" : res === "Mode2" ? "3550×2574 · Mode 2" : "1775×1288 · Mode 1";
-    }
-    return res === "Mode0" ? "1703×1223 · Mode 0" : res === "Mode2" ? "3406×2446 · Mode 2" : "1703×1224 · Mode 1";
-  }
-  if (fullGate) {
-    return res === "Mode0" ? "2735×1823 · Mode 0" : res === "Mode2" ? "5470×3646 · Mode 2" : "2736×1823 · Mode 1";
-  }
-  return res === "Mode0" ? "2599×1751 · Mode 0" : res === "Mode2" ? "5198×3502 · Mode 2" : "2600×1751 · Mode 1";
+function nativeSensorDims(res, isHalf, magPct = 100) {
+  const mag = Math.max(50, Math.min(200, Number(magPct) || 100));
+  const bw = isHalf ? 1704 : 1752;
+  const bh = isHalf ? 612 : 1300;
+  const cw = Math.max(240, Math.min(2016, Math.floor((Math.round((bw * 100) / mag) + 12) / 24) * 24));
+  const ch = Math.max(120, Math.min(1504, Math.floor((Math.round((bh * 100) / mag) + 2) / 4) * 4));
+  const ow = res === "Mode2" ? cw * 2 - 2 : cw - 1;
+  const oh = res === "Mode0" ? ch * 2 - 1 : res === "Mode2" ? ch * 4 - 2 : ch * 2;
+  const longSide = Math.max(ow, oh);
+  const shortSide = Math.min(ow, oh);
+  return `${longSide}×${shortSide} · ${res}`;
 }
 
-function outputDefLabel(def, res, isHalf, fullGate) {
+function outputDefLabel(def, res, isHalf, magPct = 100) {
   if (def === "1base") return isHalf ? "1-Base (600 px AA)" : "1-Base (600×400 AA)";
   if (def === "4base") return isHalf ? "4-Base (1840 px)" : "4-Base (1840×1232 AA)";
   if (def === "16base" || def === "8base") return isHalf ? "16-Base (3360 px AA)" : "16-Base (3360×2240 AA)";
   if (def === "10x15") return isHalf ? "10×15\" (native 135H)" : "10×15\" (4500×3000 AA)";
-  if (def === "12x18") {
-    if (isHalf) return "12×18\" (native 135H)";
-    return fullGate ? "Max 12×18\" (5400×3600 AA)" : "Max 12×18\" (5400×3600)";
-  }
-  return `Native 1:1 (${resolutionLabel(res)}${fullGate ? " · Full Gate" : ""})`;
+  if (def === "12x18") return isHalf ? "12×18\" (native 135H)" : "Max 12×18\" (5400×3600)";
+  const magSuffix = magPct && magPct !== 100 ? ` · ${magPct}%` : "";
+  return `Native 1:1 (${resolutionLabel(res)}${magSuffix})`;
 }
 
 function filmLabel(film) {
@@ -933,7 +931,6 @@ function readConfigFromDom() {
     film: activeFilm,
     output_def: cur.output_def || "16base",
     resolution: activeRes,
-    full_gate: ui.chkSetupFullGate ? ui.chkSetupFullGate.checked : Boolean(cur.full_gate),
     format: activeFormat,
     prescan_kind: ui.selPrescanKind ? ui.selPrescanKind.value : cur.prescan_kind,
     jpeg_quality: ui.rngSetupJpegQuality ? Number(ui.rngSetupJpegQuality.value) : (cur.jpeg_quality ?? 92),
@@ -994,7 +991,11 @@ function frameCacheKey(film, adj, frontier = null, hasFine = false, frameShift =
   const m = (Number(adj.m) || 0).toFixed(2);
   const y = (Number(adj.y) || 0).toFixed(2);
   const d = (Number(adj.d) || 0).toFixed(2);
-  return `${film}:${hasFine ? "H" : "P"}:${frameShift || 0}:${c},${m},${y},${d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.green_shift ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
+  const cfgNow = appState.snap?.config;
+  const geomTag = cfgNow
+    ? `${cfgNow.mag_rate_pct || 100}%:${cfgNow.mask_offset_x_001mm || 0},${cfgNow.mask_offset_y_001mm || 0}`
+    : "100%:0,0";
+  return `${film}:${hasFine ? "H" : "P"}:${geomTag}:${frameShift || 0}:${c},${m},${y},${d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.green_shift ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
 }
 
 /* ---------------- Frame Image Rendering ---------------- */
@@ -2154,31 +2155,27 @@ function updateRollSetupStage(snap) {
   }
   const selDef = cfg.output_def || "16base";
   const nativeRes = cfg.resolution || "Mode1";
-  const fullGate = Boolean(cfg.full_gate);
-  const nativeDimsText = nativeSensorDims(nativeRes, isHalf, fullGate);
+  const activeMag = cfg.mag_rate_pct || 100;
+  const nativeDimsText = nativeSensorDims(nativeRes, isHalf, activeMag);
   if (ui.lblMaskFullDims) {
-    ui.lblMaskFullDims.textContent = `Prescan 241×384 · Fine ${fullGate ? "5470×3646 (Full Gate)" : "5198×3502"}`;
+    ui.lblMaskFullDims.textContent = `Prescan 241×384 · Fine ${nativeSensorDims("Mode2", false, activeMag).split(" · ")[0]}`;
   }
   if (ui.lblMaskHalfDims) {
-    ui.lblMaskHalfDims.textContent = `Prescan 241×212 · Fine ${fullGate ? "3550×2574 (Full Gate)" : "3406×2446"}`;
+    ui.lblMaskHalfDims.textContent = `Prescan 241×212 · Fine ${nativeSensorDims("Mode2", true, activeMag).split(" · ")[0]}`;
   }
-  if (ui.chkSetupFullGate) {
-    ui.chkSetupFullGate.checked = fullGate;
-    ui.chkSetupFullGate.disabled = locked;
-  }
-  if (ui.lblSetupFullGateSub) {
-    ui.lblSetupFullGateSub.textContent = t(isHalf ? "lbl.full_gate_sub_half" : "lbl.full_gate_sub");
+  if (ui.lblSetupSlideHint) {
+    ui.lblSetupSlideHint.classList.toggle("hidden", cfg.film !== "ColorPos");
   }
 
-function renderSetupDefGrid(cfg, locked, isHalf, fullGate) {
+function renderSetupDefGrid(cfg, locked, isHalf) {
   if (!ui.setupDefGrid) return;
   const presets = Array.isArray(cfg.format_presets) && cfg.format_presets.length > 0
     ? cfg.format_presets
     : [
-        { id: "16base", label: "16-Base", output_def: "16base", scan_mode: "Mode2", target_short: 2240, target_long: 3360, mag_rate_pct: 100, auto_center: true, visible: true },
-        { id: "4base", label: "4-Base", output_def: "4base", scan_mode: "Mode1", target_short: 1232, target_long: 1840, mag_rate_pct: 100, auto_center: true, visible: true },
-        { id: "10x15", label: "10×15\"", output_def: "10x15", scan_mode: "Mode2", target_short: 3000, target_long: 4500, mag_rate_pct: 100, auto_center: true, visible: true },
-        { id: "12x18", label: "Max 12×18\"", output_def: "12x18", scan_mode: "Mode2", target_short: 3600, target_long: 5400, mag_rate_pct: 100, auto_center: true, visible: true },
+        { id: "16base", label: "16-Base", output_def: "16base", scan_mode: "Mode2", target_short: 2240, target_long: 3360, mag_rate_pct: 100, auto_center: false, visible: true },
+        { id: "4base", label: "4-Base", output_def: "4base", scan_mode: "Mode1", target_short: 1232, target_long: 1840, mag_rate_pct: 100, auto_center: false, visible: true },
+        { id: "10x15", label: "10×15\"", output_def: "10x15", scan_mode: "Mode2", target_short: 3000, target_long: 4500, mag_rate_pct: 100, auto_center: false, visible: true },
+        { id: "12x18", label: "Max 12×18\"", output_def: "12x18", scan_mode: "Mode2", target_short: 3600, target_long: 5400, mag_rate_pct: 100, auto_center: false, visible: true },
         { id: "bobach_85", label: "Full Border / Bobach (85%)", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 85, auto_center: true, visible: true },
         { id: "native", label: "Native 1:1", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 100, auto_center: false, visible: true },
       ];
@@ -2197,7 +2194,7 @@ function renderSetupDefGrid(cfg, locked, isHalf, fullGate) {
     const sub = document.createElement("small");
     const dimTxt = p.target_long > 0 && p.target_short > 0
       ? (isHalf ? `${p.target_long} px` : `${p.target_long}×${p.target_short}`)
-      : nativeSensorDims(p.scan_mode || cfg.resolution || "Mode1", isHalf, Boolean(p.full_gate || fullGate)).split(" · ")[0];
+      : nativeSensorDims(p.scan_mode || cfg.resolution || "Mode1", isHalf, p.mag_rate_pct || 100).split(" · ")[0];
     const magTxt = (p.mag_rate_pct && p.mag_rate_pct !== 100) ? ` · ${p.mag_rate_pct}%` : "";
     sub.textContent = `${dimTxt} · ${p.scan_mode || "Mode2"}${magTxt}`;
     btn.append(title, sub);
@@ -2215,7 +2212,7 @@ function renderSetupDefGrid(cfg, locked, isHalf, fullGate) {
 }
 
   // Sync setup output definition, native scan mode & film tiles + inputs
-  renderSetupDefGrid(cfg, locked, isHalf, fullGate);
+  renderSetupDefGrid(cfg, locked, isHalf);
   const activePreset = (cfg.format_presets || []).find((p) => p.id === cfg.active_format_id);
   if (ui.setupNativeModeRow) {
     ui.setupNativeModeRow.classList.toggle("hidden", (activePreset ? activePreset.output_def : selDef) !== "native");
@@ -2313,7 +2310,7 @@ function renderSetupDefGrid(cfg, locked, isHalf, fullGate) {
   ui.insertSummaryPills.innerHTML = "";
   const isHalfInsert = cfg.mask === "135h";
   const pills = [
-    outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, isHalfInsert, Boolean(cfg.full_gate)),
+    outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, isHalfInsert, cfg.mag_rate_pct || 100),
     filmLabel(cfg.film),
     cfg.format,
     cfg.roll || "roll",
@@ -3661,6 +3658,20 @@ function bindEvents() {
       }
     };
 
+    const updateFormatSummary = () => {
+      if (!ui.fmtManagerSummary) return;
+      const enabled = appState.draftFormatPresets.filter((p) => p.visible !== false);
+      const activeId = appState.snap?.config?.active_format_id || "";
+      const active = appState.draftFormatPresets.find((p) => p.id === activeId);
+      const listTxt = enabled
+        .map((p) => `${p.label || p.id} (${p.mag_rate_pct || 100}%)`)
+        .join(" · ");
+      ui.fmtManagerSummary.textContent = t("dlg.fmt_summary")
+        .replace("{count}", String(enabled.length))
+        .replace("{active}", active ? `${active.label || active.id} (${active.mag_rate_pct || 100}%)` : activeId || "-")
+        .replace("{list}", listTxt || "-");
+    };
+
     const renderFormatManager = () => {
       if (!ui.fmtManagerList) return;
       ui.fmtManagerList.innerHTML = "";
@@ -3672,12 +3683,12 @@ function bindEvents() {
         chkVis.type = "checkbox";
         chkVis.checked = p.visible !== false;
         chkVis.title = "Show on Stage 2";
-        chkVis.addEventListener("change", () => { p.visible = chkVis.checked; });
+        chkVis.addEventListener("change", () => { p.visible = chkVis.checked; updateFormatSummary(); });
 
         const inpLbl = document.createElement("input");
         inpLbl.type = "text";
         inpLbl.value = p.label || "";
-        inpLbl.addEventListener("input", () => { p.label = inpLbl.value; });
+        inpLbl.addEventListener("input", () => { p.label = inpLbl.value; updateFormatSummary(); });
 
         const selMode = document.createElement("select");
         ["Mode0", "Mode1", "Mode2"].forEach((m) => {
@@ -3687,7 +3698,7 @@ function bindEvents() {
           if ((p.scan_mode || "Mode2") === m) o.selected = true;
           selMode.appendChild(o);
         });
-        selMode.addEventListener("change", () => { p.scan_mode = selMode.value; });
+        selMode.addEventListener("change", () => { p.scan_mode = selMode.value; updateFormatSummary(); });
 
         const inpW = document.createElement("input");
         inpW.type = "number";
@@ -3719,12 +3730,13 @@ function bindEvents() {
         inpMag.title = "0241 Print Magnification % (50–200; 85 = Bobach/wide)";
         inpMag.addEventListener("input", () => {
           p.mag_rate_pct = Math.max(50, Math.min(200, Number(inpMag.value) || 100));
+          updateFormatSummary();
         });
 
         const chkCtr = document.createElement("input");
         chkCtr.type = "checkbox";
-        chkCtr.checked = p.auto_center !== false;
-        chkCtr.title = "Auto-center frame opening";
+        chkCtr.checked = Boolean(p.auto_center);
+        chkCtr.title = "Auto-center frame opening (enabled for widened 85% Bobach gates)";
         chkCtr.addEventListener("change", () => { p.auto_center = chkCtr.checked; });
 
         const btnDel = document.createElement("button");
@@ -3741,6 +3753,7 @@ function bindEvents() {
         row.append(chkVis, inpLbl, selMode, inpW, inpH, inpMag, chkCtr, btnDel);
         ui.fmtManagerList.appendChild(row);
       });
+      updateFormatSummary();
     };
 
     ui.btnAuthor.addEventListener("click", () => {
@@ -3784,7 +3797,6 @@ function bindEvents() {
         target_long: 3600,
         mag_rate_pct: 85,
         auto_center: true,
-        full_gate: false,
         visible: true,
         builtin: false,
       });

@@ -152,6 +152,8 @@ pub struct ScannerController<T: Transport> {
     pub active_afc_feed: (u16, u16),
     /// Last synced `WRT_MODE (0x3130 +0x08)` `FrmDtc135` flag (`false` = auto, `true` = fixed pitch).
     pub active_fixed_feed: bool,
+    /// True after `WRT_MODE (0x3130)` has been sent post-`INITIALIZE` with a non-zero `film_mode` (`1..=3`).
+    pub film_mode_synced: bool,
 }
 
 /// Shared flag the operator sets when the film is in but the scanner has not reported it. 0.2.12.
@@ -219,7 +221,8 @@ impl<T: Transport> ScannerController<T> {
                active_mask: crate::payload::ScanMask::Full135,
                active_film: crate::scanflow::FilmType::ColorNeg,
                active_afc_feed: (3810, 1940),
-               active_fixed_feed: false }
+               active_fixed_feed: false,
+               film_mode_synced: false }
     }
     pub fn from_transport(t: T, policy: Policy, log: CaptureLog, arming: Arming) -> Self {
         Self::new(Scanner::new(EdbClient::with(t, policy, log)), arming)
@@ -304,7 +307,10 @@ impl<T: Transport> ScannerController<T> {
         self.log().note("CONTROLLER prepare: PWRON + carrier power-on + INITIALIZE (allow_hw armed)");
         let steps = handshake::run_s7(&mut self.scanner, &o, on_step);
         let initialized = steps.iter().any(|r| r.id == "S7b" && r.outcome == Outcome::Ok);
-        if initialized { self.phase = Phase::Initialized; }
+        if initialized {
+            self.phase = Phase::Initialized;
+            self.film_mode_synced = false;
+        }
         let readiness = if steps.iter().any(|r| r.id == "S7c") { self.readiness_now() } else { None };
         let ready_for_prescan = readiness.as_ref().map_or(false, |r| r.ready_for_prescan())
             || (o.scan.prescan_force && readiness.as_ref().map_or(false, |r| !r.carrier_link_error));
@@ -693,29 +699,34 @@ impl<T: Transport> ScannerController<T> {
             opts.scan.afc_feed.0.clamp(3600, 4000),
             opts.scan.afc_feed.1.clamp(1900, 2000),
         );
-        if initialized && !link_err && self.arming.allow_hw && self.film_present_now().is_none() {
-            if resumed || self.active_afc_feed != clamped_feed {
+        if initialized && !link_err && self.arming.allow_hw {
+            if self.film_present_now().is_none() && (resumed || self.active_afc_feed != clamped_feed) {
                 self.scanner.c.policy.allow_hw = true;
                 let _ = self.scanner.set_afc_feed(clamped_feed.0, clamped_feed.1);
                 self.active_afc_feed = clamped_feed;
             }
-            if resumed
-                || opts.scan.mask != crate::payload::ScanMask::Full135
-                || opts.scan.film != crate::scanflow::FilmType::ColorNeg
-                || opts.scan.fixed_feed_mode
-            {
-                self.scanner.c.policy.allow_hw = true;
-                let _ = self.scanner.wrt_mode_for_mask_and_feed(
-                    opts.scan.mask,
-                    film_mode,
-                    opts.scan.fixed_feed_mode,
-                );
-                if opts.scan.mask != crate::payload::ScanMask::Full135 {
-                    let _ = self.scanner.sk_notice_mask(opts.scan.mask);
+            // Always send WRT_MODE (0x3130) with the active film_mode (1=ColorNeg, 2=ColorPos, 3=BwNeg)
+            // immediately after INITIALIZE / resume so CYA25 latches FlmKnd before LOD_FLM [DATA vmware.log L3613].
+            self.scanner.c.policy.allow_hw = true;
+            match self.scanner.wrt_mode_for_mask_and_feed(
+                opts.scan.mask,
+                film_mode,
+                opts.scan.fixed_feed_mode,
+            ) {
+                Ok(_) => {
+                    self.active_mask = opts.scan.mask;
+                    self.active_film = opts.scan.film;
+                    self.active_fixed_feed = opts.scan.fixed_feed_mode;
+                    self.film_mode_synced = true;
                 }
-                self.active_mask = opts.scan.mask;
-                self.active_film = opts.scan.film;
-                self.active_fixed_feed = opts.scan.fixed_feed_mode;
+                Err(e) => {
+                    self.log().note(format!(
+                        "STARTUP: WRT_MODE 0x3130 film_mode={film_mode} warning: {e:?} (will retry before roll start)"
+                    ));
+                }
+            }
+            if opts.scan.mask != crate::payload::ScanMask::Full135 && self.film_present_now().is_none() {
+                let _ = self.scanner.sk_notice_mask(opts.scan.mask);
             }
         }
         if initialized && opts.calibrate {
@@ -886,6 +897,7 @@ impl<T: Transport> ScannerController<T> {
         let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, mode, self.active_fixed_feed)?;
         self.active_mask = mask;
         self.active_film = film;
+        self.film_mode_synced = true;
         Ok(())
     }
 

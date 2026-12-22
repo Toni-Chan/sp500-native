@@ -277,6 +277,14 @@ pub mod finescan {
     pub const HALF_FULL_GATE_CCD_W: u32 = 1776;
     pub const HALF_FULL_GATE_CCD_H: u32 = 644;
     pub const DEFAULT_MAGNI: u32 = 58; // 0x3a = (0.584 * 100)
+    /// Default SP500 optical magnification `m = 0.584` (overridden per-scanner from UnitId `opt_mag`).
+    pub const DEFAULT_OPT_MAG: f64 = 0.584;
+    /// Exact `ScanMain.exe` `.rdata 0x4784d8`: CCD X pixels per mm at optical magnification `m = 1.0`.
+    /// At `m = 0.584`, `76.824336 px/mm` (`0.768243 px` per `0.01 mm`).
+    pub const CCD_X_PX_PER_MM_AT_UNIT_MAG: f64 = 131.548_521_363_788_18;
+    /// Exact `ScanMain.exe` `.rdata 0x4784e0`: prescan Y pixels per mm at optical magnification `m = 1.0`.
+    /// At `m = 0.584`, `9.602137 px/mm` (CCD Y = `4x` = `38.408550 lines/mm`, `0.384086 lines` per `0.01 mm`).
+    pub const PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG: f64 = 16.442_016_202_236_797;
 
     /// Number of pixel-shift shots per fine-scan mode (`0 -> 1, 1 -> 2, 2 -> 4, 3 -> 8`) [CODE ScanMain 0x410e10].
     pub fn shots_for_mode(mode: u32) -> usize {

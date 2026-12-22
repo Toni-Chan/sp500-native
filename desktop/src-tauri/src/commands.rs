@@ -323,7 +323,6 @@ pub fn update_config(
                 || parse_film(&cfg.film) != g.cfg.film
                 || parse_resolution(&cfg.resolution) != g.cfg.resolution
                 || parse_output_def(&cfg.output_def) != g.cfg.output_def
-                || cfg.full_gate != g.cfg.full_gate
                 || parse_format(&cfg.format) != g.cfg.format
                 || cfg.also_raw != g.cfg.also_raw
                 || cfg.roll != g.cfg.roll
@@ -359,10 +358,6 @@ pub fn update_config(
             let next_def = parse_output_def(&cfg.output_def);
             if next_def != g.cfg.output_def {
                 g.cfg.output_def = next_def;
-                persist_changed = true;
-            }
-            if cfg.full_gate != g.cfg.full_gate {
-                g.cfg.full_gate = cfg.full_gate;
                 persist_changed = true;
             }
             g.cfg.format = parse_format(&cfg.format);
@@ -1130,6 +1125,10 @@ pub fn save_format_presets(
             g.active_format_id = g.format_presets[0].id.clone();
         }
         g.apply_active_format();
+        state.log.note(format!(
+            "Saved {}",
+            crate::bridge::format_presets_summary(&g.format_presets, &g.active_format_id, g.cfg.mask)
+        ));
     }
     state.save_persistent_settings();
     let snap = state.snapshot();
@@ -1153,6 +1152,10 @@ pub fn select_format_preset(
         }
         g.active_format_id = id;
         g.apply_active_format();
+        state.log.note(format!(
+            "Selected {}",
+            crate::bridge::format_presets_summary(&g.format_presets, &g.active_format_id, g.cfg.mask)
+        ));
     }
     state.save_persistent_settings();
     let snap = state.snapshot();
@@ -1367,12 +1370,13 @@ pub fn render_frame_buffer(
     frame_shift: Option<i32>,
 ) -> Result<Response, String> {
     let want_neutral = neutral.unwrap_or(false);
-    let (fine_opt, img_opt, film, eff_adj, eff_fp, eff_shift, roll_base, has_ir, mask, mag_rate_pct, center_off) = {
+    let (fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, mask, mag_rate_pct, ccd_rect, opt_mag) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
         let eff_fp: FrontierParams = frontier.map(Into::into).unwrap_or(slot.frontier);
         let eff_shift: i32 = frame_shift.unwrap_or(slot.frame_shift);
+        let preview_shift: i32 = eff_shift.saturating_sub(slot.img_shift_001mm);
         let has_ir = slot.img.as_ref().map(|i| i.ir.is_some()).unwrap_or(false);
         let fine_opt = if !want_neutral && slot.fine_img.is_some() {
             slot.fine_img.clone()
@@ -1381,7 +1385,8 @@ pub fn render_frame_buffer(
         };
         let img_opt = if fine_opt.is_none() { slot.img.clone() } else { None };
         let center_off = if g.cfg.auto_center_frame { slot.center_offset_ccd } else { (0, 0) };
-        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, eff_shift, g.roll_base, has_ir, g.cfg.mask, g.cfg.mag_rate_pct, center_off)
+        let ccd_rect = g.cfg.effective_ccd_rect_for_frame(center_off);
+        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag())
     };
     if let Some((fw, fh, rgb8)) = fine_opt {
         let is_bw = film == sp500_core::scanflow::FilmType::BwNeg
@@ -1390,17 +1395,18 @@ pub fn render_frame_buffer(
         return Ok(Response::new(bytes));
     }
     let img = img_opt.ok_or("Frame not prescanned yet")?;
-    let bytes = imaging::render_binary_with_options(
+    let bytes = imaging::render_binary_with_ccd_rect(
         &img,
         film,
         eff_adj,
         eff_fp,
         roll_base,
         want_neutral,
-        eff_shift,
+        preview_shift,
         mask,
         mag_rate_pct,
-        center_off,
+        ccd_rect,
+        opt_mag,
     );
     Ok(Response::new(bytes))
 }

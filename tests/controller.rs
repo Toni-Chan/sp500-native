@@ -775,6 +775,67 @@ fn bobach_85_auto_centers_residual_y_offset_via_finescan_motor_shift() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn startup_always_sends_wrt_mode_with_active_film_mode() {
+    let mut c = ScannerController::from_transport(
+        MockScanner::app(),
+        Policy::read_only(),
+        CaptureLog::memory(),
+        Arming { allow_hw: true, start_app: true },
+    );
+    let mut opts = sp500_core::controller::StartupOptions::default();
+    opts.calibrate = false;
+    opts.scan.film = scanflow::FilmType::ColorNeg;
+    let rep = c.startup(&opts, &mut |_| {});
+    assert!(rep.initialized);
+    assert!(c.film_mode_synced);
+    assert_eq!(c.active_film, scanflow::FilmType::ColorNeg);
+    let last_wm = c.scanner.c.link.t.wrt_mode_payloads.last().expect("startup must send WRT_MODE");
+    let film_word = u16::from_be_bytes([last_wm[6], last_wm[7]]);
+    assert_eq!(film_word, 1, "ColorNeg must send film_mode=1 right after INITIALIZE");
+
+    // Switching to ColorPos (Slide) sends film_mode=2
+    c.apply_film_mode(sp500_core::payload::ScanMask::Full135, scanflow::FilmType::ColorPos).unwrap();
+    let slide_wm = c.scanner.c.link.t.wrt_mode_payloads.last().unwrap();
+    assert_eq!(u16::from_be_bytes([slide_wm[6], slide_wm[7]]), 2);
+}
+
+#[test]
+fn frame_execution_w2_zero_enters_manual_first_frame_align() {
+    let mut m = MockScanner::app().with_frames_on_strip(1);
+    m.real_wire_prescan = true;
+    m.fail_auto_frame_search_w2_zero = true;
+    let mut s = scanflow::Scanner::new(EdbClient::with(
+        m,
+        Policy { allow_hw: true, ..Policy::read_only() },
+        CaptureLog::memory(),
+    ));
+    let mut cfg = scanflow::QuickScanConfig::default();
+    cfg.film = scanflow::FilmType::ColorPos;
+    cfg.manual_first_frame = false;
+    let align = scanflow::new_frame_align();
+    let align_tx = align.clone();
+    let confirm_thread = std::thread::spawn(move || {
+        for _ in 0..80 {
+            if align_tx.0.lock().unwrap().active {
+                scanflow::align_confirm(&align_tx);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    });
+    let mut saw_align_prompt = false;
+    s.intake_prepare_film_with_align(&cfg, Some(&align), &mut |e| {
+        if matches!(e, scanflow::Event::FrameAlignRequired { auto_failed: true, .. }) {
+            saw_align_prompt = true;
+        }
+    })
+    .expect("w2==0 manual align must complete cleanly when confirmed");
+    assert!(confirm_thread.join().unwrap(), "manual align loop was never activated");
+    assert!(saw_align_prompt, "0x711b status=0 w2=0 must emit FrameAlignRequired");
+}
+
 
 
 

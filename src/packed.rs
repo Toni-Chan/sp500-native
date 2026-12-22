@@ -197,8 +197,15 @@ impl Frame10 {
             Some((l, r))
         };
 
-        let nom_cx = ax0 as f64 + (aw.saturating_sub(1)) as f64 * 0.5;
-        let nom_cy = ay0 as f64 + (ah.saturating_sub(1)) as f64 * 0.5;
+        let nom_cx = match mask {
+            crate::payload::ScanMask::Full135 => 120.0,
+            crate::payload::ScanMask::Half135 => 120.0,
+        };
+        let nom_cy = match mask {
+            crate::payload::ScanMask::Full135 => 192.0,
+            crate::payload::ScanMask::Half135 => 106.0,
+        };
+        let _ = (ax0, ay0, aw, ah);
 
         let dx_ccd = if let Some((l, r)) = find_span(&col_mean) {
             let det_cx = (l + r) as f64 * 0.5;
@@ -289,6 +296,9 @@ impl Frame10 {
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let p05 = sorted[(sorted.len().saturating_sub(1)) * 5 / 100];
             let p50 = sorted[sorted.len() / 2];
+            if !is_pos && p50 < 120.0 {
+                0
+            } else {
             let has_rebate = !is_pos && (p50 - p05) >= 35.0;
             let rebate_hi = (p05 + 35.0).min((p05 + p50) * 0.52);
             let mask_hi = (p50 + 220.0).max(560.0);
@@ -334,25 +344,42 @@ impl Frame10 {
                         run = 0;
                     }
                 }
+                // Require a real step-edge density transition from rebate/mask into exposed film
+                // so smooth dark skies or shadows do not hallucinate rebate borders.
+                let has_top_step = top_edge > 2 && top_edge < h && {
+                    let b0 = top_edge.saturating_sub(3);
+                    let b_mean = cy_mean[b0..top_edge].iter().sum::<f64>() / (top_edge - b0).max(1) as f64;
+                    let f1 = (top_edge + 3).min(h);
+                    let f_mean = cy_mean[top_edge..f1].iter().sum::<f64>() / (f1 - top_edge).max(1) as f64;
+                    (f_mean - b_mean).abs() >= 25.0
+                };
+                let has_bot_step = bot_edge < h - 3 && {
+                    let b0 = bot_edge + 1;
+                    let b1 = (b0 + 3).min(h);
+                    let b_mean = cy_mean[b0..b1].iter().sum::<f64>() / (b1 - b0).max(1) as f64;
+                    let f0 = bot_edge.saturating_sub(2);
+                    let f_mean = cy_mean[f0..=bot_edge].iter().sum::<f64>() / (bot_edge - f0 + 1).max(1) as f64;
+                    (f_mean - b_mean).abs() >= 25.0
+                };
                 let expected_h = match mask {
                     crate::payload::ScanMask::Full135 => 342.0f64,
                     crate::payload::ScanMask::Half135 => 166.0f64,
                 };
-                let det_cy = if top_edge > 2 && bot_edge < h - 3 {
+                let det_cy = if has_top_step && has_bot_step {
                     let span = (bot_edge - top_edge + 1) as f64;
                     if span >= expected_h * 0.72 && span <= expected_h * 1.12 {
                         Some((top_edge + bot_edge) as f64 * 0.5)
                     } else {
                         None
                     }
-                } else if top_edge > 4 && top_edge < h * 35 / 100 && bot_edge >= h - 3 {
+                } else if has_top_step && top_edge > 4 && top_edge < h * 35 / 100 && bot_edge >= h - 3 {
                     let above_border = (0..top_edge).filter(|&y| is_border_row(y)).count();
                     if above_border >= 4 {
                         Some(top_edge as f64 + expected_h * 0.5)
                     } else {
                         None
                     }
-                } else if bot_edge < h - 5 && bot_edge > h * 65 / 100 && top_edge <= 2 {
+                } else if has_bot_step && bot_edge < h - 5 && bot_edge > h * 65 / 100 && top_edge <= 2 {
                     let below_border = ((bot_edge + 1)..h).filter(|&y| is_border_row(y)).count();
                     if below_border >= 4 {
                         Some(bot_edge as f64 - expected_h * 0.5)
@@ -368,12 +395,70 @@ impl Frame10 {
                     0
                 }
             }
+            }
         };
         (dx_ccd, dy_ccd)
     }
 
-    /// Crop a raw SP500 135 prescan to match Menu `0241` print magnification and centering offset.
-    /// Delegates to [`Self::crop_135_prescan_active`] when `mag_rate_pct >= 99` and offsets are `0`.
+    /// Map a `0x3110` CCD ROI `(rx0, ry0, rw, rh)` into raw prescan pixel coordinates
+    /// `(px0, py0, pw, ph)` using the carrier mask's prescan origin `(cond_x0, cond_y0)`.
+    ///
+    /// For `Full135` `DEFAULT_CCD (148, 118, 1752, 1300)` returns `(11, 30, 219, 325)` (matching
+    /// `ScanMain` `prescan_rect_a = [148, 30, 1752, 325]`, exact CCD center `(120.0, 192.0)`).
+    /// For `Half135` `HALF_CCD (172, 462, 1704, 612)` returns `(14, 30, 213, 153)`.
+    pub fn prescan_rect_for_ccd_rect(
+        mask: crate::payload::ScanMask,
+        ccd_rect: (u32, u32, u32, u32),
+        img_w: usize,
+        img_h: usize,
+    ) -> (usize, usize, usize, usize) {
+        let (cond_x0, cond_y0) = mask.prescan_cond_origin();
+        let (rx0, ry0, rw, rh) = ccd_rect;
+        let max_x0 = img_w.saturating_sub(16) as f64;
+        let max_y0 = img_h.saturating_sub(16) as f64;
+        let px0 = ((rx0 as f64 / 8.0) - cond_x0 as f64).round().clamp(0.0, max_x0) as usize;
+        let py0 = ((ry0 as f64 / 4.0) - cond_y0 as f64).round().clamp(0.0, max_y0) as usize;
+        let pw = (rw as f64 / 8.0).round().clamp(16.0, (img_w - px0) as f64) as usize;
+        let ph = (rh as f64 / 4.0).round().clamp(16.0, (img_h - py0) as f64) as usize;
+        (px0, py0, pw, ph)
+    }
+
+    /// Crop a `cw × ch` window from this raw prescan at `(x0, y0 + dy_px)`, revealing real scanned
+    /// film margins outside `[y0, y0 + ch)` up to `0..self.h`. Rows outside `0..self.h` replicate
+    /// the nearest edge row (preventing spatial filter ringing) and return `false` in the validity
+    /// mask so callers can paint a subtle gate matte only where no physical pixels exist.
+    pub fn crop_with_y_shift_mask(
+        &self,
+        x0: usize,
+        y0: usize,
+        cw: usize,
+        ch: usize,
+        dy_px: i32,
+    ) -> (Frame10, Vec<bool>) {
+        let x0 = x0.min(self.w);
+        let cw = cw.min(self.w - x0);
+        let mut rgb = Vec::with_capacity(cw * ch * 3);
+        let mut ir = self.ir.as_ref().map(|_| Vec::with_capacity(cw * ch));
+        let mut valid = Vec::with_capacity(ch);
+        let max_sy = self.h.saturating_sub(1) as i32;
+        for y in 0..ch {
+            let raw_sy = y0 as i32 + y as i32 + dy_px;
+            let is_valid = raw_sy >= 0 && raw_sy <= max_sy;
+            valid.push(is_valid);
+            let sy = raw_sy.clamp(0, max_sy) as usize;
+            let row = sy * self.w;
+            let src_start = (row + x0) * 3;
+            let src_end = src_start + cw * 3;
+            rgb.extend_from_slice(&self.rgb[src_start..src_end]);
+            if let (Some(src_ir), Some(dst_ir)) = (self.ir.as_ref(), ir.as_mut()) {
+                dst_ir.extend_from_slice(&src_ir[(row + x0)..(row + x0 + cw)]);
+            }
+        }
+        (Frame10 { w: cw, h: ch, rgb, ir }, valid)
+    }
+
+    /// Crop a raw SP500 135 prescan to match the exact `0x3110` CCD ROI for Menu `0241` print
+    /// magnification and centering offset (eliminating any offset jump at `(0, 0)` vs non-zero).
     /// Leaves [`Self::crop_135_prescan_active`] itself unchanged for `RollBaseDensity`/`FineKoryo`.
     pub fn crop_135_prescan_for_mag(
         &self,
@@ -382,9 +467,6 @@ impl Frame10 {
         offset_x_ccd: i32,
         offset_y_ccd: i32,
     ) -> Frame10 {
-        if mag_rate_pct >= 99 && offset_x_ccd == 0 && offset_y_ccd == 0 {
-            return self.crop_135_prescan_active();
-        }
         let is_raw = match mask {
             crate::payload::ScanMask::Full135 => self.is_raw_135_full_prescan(),
             crate::payload::ScanMask::Half135 => self.is_raw_135_half_prescan(),
@@ -392,13 +474,9 @@ impl Frame10 {
         if !is_raw {
             return self.clone();
         }
-        let (cond_x0, cond_y0) = mask.prescan_cond_origin();
-        let (rx0, ry0, rw, rh) =
+        let ccd_rect =
             crate::payload::finescan::ccd_rect_for_mag(mask, mag_rate_pct, offset_x_ccd, offset_y_ccd);
-        let px0 = ((rx0 as i32 / 8) - cond_x0 as i32).clamp(0, self.w.saturating_sub(16) as i32) as usize;
-        let py0 = ((ry0 as i32 / 4) - cond_y0 as i32).clamp(0, self.h.saturating_sub(16) as i32) as usize;
-        let pw = ((rw + 4) / 8).clamp(16, (self.w - px0) as u32) as usize;
-        let ph = ((rh + 2) / 4).clamp(16, (self.h - py0) as u32) as usize;
+        let (px0, py0, pw, ph) = Self::prescan_rect_for_ccd_rect(mask, ccd_rect, self.w, self.h);
         self.crop(px0, py0, pw, ph)
     }
 }
@@ -2047,8 +2125,13 @@ mod tests {
     fn detect_frame_center_offset_for_slide_keeps_bright_highlights() {
         let (w, h) = (241usize, 384usize);
         let mut rgb = vec![960u16; w * h * 3]; // opaque black slide mount/mask border
-        // Bright slide window (60 raw density codes) shifted +4 px right relative to nominal active rect
-        let (ax0, ay0, aw, ah) = Frame10::PRESCAN_135_ACTIVE_RECT;
+        // Bright slide window (60 raw density codes) shifted +4 px right relative to true CCD center (11, 30, 219, 325)
+        let (ax0, ay0, aw, ah) = Frame10::prescan_rect_for_ccd_rect(
+            crate::payload::ScanMask::Full135,
+            crate::payload::ScanMask::Full135.finescan_ccd_rect(),
+            w,
+            h,
+        );
         let x0 = ax0 + 4;
         let x1 = (ax0 + aw + 4).min(w);
         for y in ay0..ay0 + ah {
@@ -2122,5 +2205,53 @@ mod tests {
         let dark = make_real_neg(20, 363, false, true);
         let (_, dy_dark) = dark.detect_frame_center_offset_for_film(crate::payload::ScanMask::Full135, false);
         assert_eq!(dy_dark, 0, "dark/uniform negative must return dy=0, got {dy_dark}");
+    }
+
+    #[test]
+    fn prescan_rect_for_ccd_rect_and_y_shift_mask_reveal_margins() {
+        let full = crate::payload::ScanMask::Full135;
+        let half = crate::payload::ScanMask::Half135;
+        assert_eq!(
+            Frame10::prescan_rect_for_ccd_rect(full, full.finescan_ccd_rect(), 241, 384),
+            (11, 30, 219, 325)
+        );
+        assert_eq!(
+            Frame10::prescan_rect_for_ccd_rect(half, half.finescan_ccd_rect(), 241, 212),
+            (14, 30, 213, 153)
+        );
+        let (w, h) = (241usize, 384usize);
+        let mut rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                rgb[(y * w + x) * 3] = y as u16;
+            }
+        }
+        let f = Frame10 { w, h, rgb, ir: None };
+        let (win, valid) = f.crop_with_y_shift_mask(11, 30, 219, 325, 19);
+        assert_eq!((win.w, win.h), (219, 325));
+        assert!(valid.iter().all(|&v| v), "30+325+19=374 stays inside 0..384");
+        assert_eq!(win.rgb[0], 49);
+        let (_win_far, valid_far) = f.crop_with_y_shift_mask(11, 30, 219, 325, 38);
+        assert!(valid_far[0]);
+        assert!(!valid_far[324], "30+324+38=392 exceeds 383 and must be marked invalid");
+    }
+
+    #[test]
+    fn detect_frame_center_offset_ignores_smooth_dark_shadow_gradient() {
+        let (w, h) = (241usize, 384usize);
+        let mut rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            // Smooth gradient from dark 130 at top to bright 380 at bottom with zero step edge
+            let v = (130 + y * 250 / h) as u16;
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                rgb[i] = v;
+                rgb[i + 1] = v;
+                rgb[i + 2] = v;
+            }
+        }
+        let f = Frame10 { w, h, rgb, ir: None };
+        let (_, dy) = f.detect_frame_center_offset_for_film(crate::payload::ScanMask::Full135, false);
+        assert_eq!(dy, 0, "smooth dark-to-bright shadow gradient must not hallucinate rebate shift");
     }
 }

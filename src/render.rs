@@ -473,6 +473,11 @@ pub trait Renderer {
     fn render_with_dims(&self, f: &Frame10) -> (usize, usize, Vec<u16>) {
         (f.w, f.h, self.render(f))
     }
+    /// Like [`Self::render_with_dims`], computing AE/AWB/tone statistics from `stats_frame` while
+    /// rendering pixels from `render_frame` (prevents exposure flicker during preview framing shifts).
+    fn render_with_dims_using_stats(&self, _stats_frame: &Frame10, render_frame: &Frame10) -> (usize, usize, Vec<u16>) {
+        self.render_with_dims(render_frame)
+    }
     fn name(&self) -> String;
 }
 
@@ -1599,8 +1604,13 @@ impl Renderer for SimplePositive {
     }
 
     fn render_with_dims(&self, f: &Frame10) -> (usize, usize, Vec<u16>) {
-        let n = f.w * f.h;
-        if n == 0 { return (0, 0, vec![]); }
+        self.render_with_dims_using_stats(f, f)
+    }
+
+    fn render_with_dims_using_stats(&self, f: &Frame10, rf: &Frame10) -> (usize, usize, Vec<u16>) {
+        let n_stats = f.w * f.h;
+        let n = rf.w * rf.h;
+        if n_stats == 0 || n == 0 { return (0, 0, vec![]); }
         let fp = self.frontier.clamped();
         let is_neg = !self.invert;
 
@@ -2139,9 +2149,9 @@ impl Renderer for SimplePositive {
         let lut_scale = (LUT_N - 1) as f32;
         for i in 0..n {
             let base = i * 3;
-            let r0 = (f.rgb[base] & 0x3ff) as f32;
-            let g0 = (f.rgb[base + 1] & 0x3ff) as f32;
-            let b0 = (f.rgb[base + 2] & 0x3ff) as f32;
+            let r0 = (rf.rgb[base] & 0x3ff) as f32;
+            let g0 = (rf.rgb[base + 1] & 0x3ff) as f32;
+            let b0 = (rf.rgb[base + 2] & 0x3ff) as f32;
             let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
 
             let tr = ((dp[0] + off[0] - lo[0]) * inv_span[0]).clamp(0.0, 1.0);
@@ -2161,7 +2171,7 @@ impl Renderer for SimplePositive {
         // Anti-aliased Frontier-style output resize (before Hyper-Tone & Hyper-Sharpness,
         // matching Frontier S2 `CZoomPage` -> `FdiaFilmResize` placement in `IceScript.ini`).
         const MAX_UPSCALE_RATIO: f64 = 1.20;
-        let (mut cur_w, mut cur_h) = (f.w, f.h);
+        let (mut cur_w, mut cur_h) = (rf.w, rf.h);
         if let Some(target) = self.output_target {
             match target {
                 OutputTarget::LongEdge(target_long) => {
