@@ -60,6 +60,8 @@ pub struct MockScanner {
     pub frame_decisions: usize,
     /// 0.2.16: WRT_MODE 0x3130 mode words received (0 before INITIALIZE, 1 before scan).
     pub wrt_modes: Vec<u32>,
+    /// Full raw `WRT_MODE 0x3130` payloads received (16 bytes each, including `+0x08` `FrmDtc135`).
+    pub wrt_mode_payloads: Vec<Vec<u8>>,
     /// 0.2.16: SK_B38A / NoticeMask2Gmb (0xb38a) indications received.
     pub sk_starts: usize,
     /// 1.1.0: Mask IDs received in `0xb38a NoticeMask2Gmb` (`1` = 135F, `2` = 135H).
@@ -185,7 +187,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, represcan_requests: vec![], finescan_shifts: vec![], film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
+               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -666,6 +668,7 @@ impl MockScanner {
             ec::WRT_MODE => {
                 let mode = u32::from_be_bytes(e.payload.get(4..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
                 self.wrt_modes.push(mode);
+                self.wrt_mode_payloads.push(e.payload.clone());
                 self.reply(&e, resp(e.ec), 8, |_| {});
             }
             ec::SK_START_IND => {

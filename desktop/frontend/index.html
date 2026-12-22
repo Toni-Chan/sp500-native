@@ -1244,6 +1244,25 @@
         </div>
       </div>
 
+      <div class="field-row" style="margin-top:8px;">
+        <div class="field">
+          <label for="inp-author-afc-full" data-i18n="lbl.afc_full">135F Feed Pitch (mm, 0x3440)</label>
+          <input type="number" id="inp-author-afc-full" class="mono" step="0.05" min="36.00" max="40.00" value="38.10" />
+        </div>
+        <div class="field">
+          <label for="inp-author-afc-half" data-i18n="lbl.afc_half">135H Feed Pitch (mm, 0x3440)</label>
+          <input type="number" id="inp-author-afc-half" class="mono" step="0.05" min="19.00" max="20.00" value="19.40" />
+        </div>
+        <div class="field">
+          <label for="sel-author-feed-mode" data-i18n="lbl.feed_mode">Frame Advance Mode</label>
+          <select id="sel-author-feed-mode">
+            <option value="auto" data-i18n="feed.auto">Auto Optical Detect</option>
+            <option value="fixed" data-i18n="feed.fixed">Fixed Pitch Feed</option>
+          </select>
+        </div>
+      </div>
+      <div class="field-hint" data-i18n="hint.afc_pitch">Standard 35mm 8-perf pitch is 37.92–38.00 mm (Frontier default 38.10 mm). Adjust slightly or choose Fixed Pitch if full-border / Bobach frames drift across a roll; sent live to the carrier while idle.</div>
+
       <div class="settings-divider"></div>
 
       <div class="settings-section-title" id="settings-formats-section" style="display:flex;justify-content:space-between;align-items:center;">

@@ -1031,3 +1031,39 @@ fn v140_force_cancel_ejects_film() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wrt_mode_fixed_feed_and_split_vertical_centering() {
+    let p_auto = payload::s2::wrt_mode_for_mask_and_feed(payload::ScanMask::Full135, 1, false);
+    assert_eq!(p_auto.len(), 16);
+    assert_eq!(u16::from_be_bytes([p_auto[8], p_auto[9]]), 0);
+    let p_fixed = payload::s2::wrt_mode_for_mask_and_feed(payload::ScanMask::Half135, 2, true);
+    assert_eq!(p_fixed.len(), 16);
+    assert_eq!(u16::from_be_bytes([p_fixed[4], p_fixed[5]]), 3);
+    assert_eq!(u16::from_be_bytes([p_fixed[6], p_fixed[7]]), 2);
+    assert_eq!(u16::from_be_bytes([p_fixed[8], p_fixed[9]]), 1);
+
+    // 100% (16base) absorbs ±48 CCD Y px completely in CCD ROI (motor shift = 0)
+    let mut cfg100 = scanflow::QuickScanConfig::default();
+    cfg100.mag_rate_pct = 100;
+    cfg100.auto_center_frame = true;
+    let (abs100, mot100) = cfg100.split_vertical_centering((0, 48));
+    assert_eq!(abs100, 48);
+    assert_eq!(mot100, 0);
+
+    // 85% (Bobach) has y0 pinned at 16..=16, so 100% of dy_ccd routes cleanly to motor shift
+    let mut cfg85 = scanflow::QuickScanConfig::default();
+    cfg85.mag_rate_pct = 85;
+    cfg85.auto_center_frame = true;
+    let (abs85, mot85) = cfg85.split_vertical_centering((0, 40));
+    assert_eq!(abs85, 0);
+    // 40 / 38.4 * 100 = 104 (1.04 mm)
+    assert_eq!(mot85, 104);
+    let (abs85_neg, mot85_neg) = cfg85.split_vertical_centering((0, -40));
+    assert_eq!(abs85_neg, 0);
+    assert_eq!(mot85_neg, -104);
+
+    // With auto_center_frame disabled, detected offset is ignored
+    cfg85.auto_center_frame = false;
+    assert_eq!(cfg85.split_vertical_centering((0, 40)), (0, 0));
+}

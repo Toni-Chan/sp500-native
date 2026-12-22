@@ -187,8 +187,12 @@ pub struct ConfigDto {
     pub frames: u32,
     pub eject_at_end: bool,
     pub out_dir: String,
+    #[serde(default = "default_afc_full")]
     pub afc_feed_full: u16,
+    #[serde(default = "default_afc_half")]
     pub afc_feed_half: u16,
+    #[serde(default)]
+    pub fixed_feed_mode: bool,
     pub payload_file: Option<String>,
     pub payload_count: usize,
     #[serde(default)]
@@ -258,6 +262,8 @@ pub struct ConfigDto {
 }
 
 fn default_true() -> bool { true }
+fn default_afc_full() -> u16 { 3810 }
+fn default_afc_half() -> u16 { 1940 }
 fn default_ir() -> String { "normal".into() }
 fn default_mask() -> String { "135f".into() }
 fn default_output_def() -> String { "16base".into() }
@@ -760,6 +766,12 @@ pub struct PersistentSettings {
     pub mask_offset_x_001mm: i32,
     #[serde(default)]
     pub mask_offset_y_001mm: i32,
+    #[serde(default = "default_afc_full")]
+    pub afc_feed_full: u16,
+    #[serde(default = "default_afc_half")]
+    pub afc_feed_half: u16,
+    #[serde(default)]
+    pub fixed_feed_mode: bool,
 }
 
 impl Default for PersistentSettings {
@@ -789,6 +801,9 @@ impl Default for PersistentSettings {
             format_presets: default_format_presets(),
             mask_offset_x_001mm: 0,
             mask_offset_y_001mm: 0,
+            afc_feed_full: default_afc_full(),
+            afc_feed_half: default_afc_half(),
+            fixed_feed_mode: false,
         }
     }
 }
@@ -1077,6 +1092,11 @@ impl AppState {
         cfg.focus_offset_001mm = saved.focus_offset_001mm.clamp(-200, 200);
         cfg.mask_offset_x_001mm = saved.mask_offset_x_001mm.clamp(-200, 200);
         cfg.mask_offset_y_001mm = saved.mask_offset_y_001mm.clamp(-200, 200);
+        cfg.afc_feed = (
+            saved.afc_feed_full.clamp(3600, 4000),
+            saved.afc_feed_half.clamp(1900, 2000),
+        );
+        cfg.fixed_feed_mode = saved.fixed_feed_mode;
         let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1208,6 +1228,9 @@ impl AppState {
             format_presets: g.format_presets.clone(),
             mask_offset_x_001mm: g.cfg.mask_offset_x_001mm,
             mask_offset_y_001mm: g.cfg.mask_offset_y_001mm,
+            afc_feed_full: g.cfg.afc_feed.0,
+            afc_feed_half: g.cfg.afc_feed.1,
+            fixed_feed_mode: g.cfg.fixed_feed_mode,
         };
         drop(g);
         s.save();
@@ -1261,6 +1284,7 @@ impl AppState {
             out_dir: g.cfg.out_dir.display().to_string(),
             afc_feed_full: g.cfg.afc_feed.0,
             afc_feed_half: g.cfg.afc_feed.1,
+            fixed_feed_mode: g.cfg.fixed_feed_mode,
             payload_file: g.payload_file.clone(),
             payload_count: g.cfg.payloads.len(),
             roll_id: order_id,
@@ -2028,13 +2052,18 @@ impl AppState {
                                     g.align_auto_failed = false;
                                     g.roll_stage = RollStageDto::Prescanning;
                                     let center_off = if g.cfg.auto_center_frame {
-                                        img.detect_frame_center_offset(g.cfg.mask)
+                                        img.detect_frame_center_offset_for_film(
+                                            g.cfg.mask,
+                                            g.cfg.film == FilmType::ColorPos,
+                                        )
                                     } else {
                                         (0, 0)
                                     };
+                                    let (_, auto_shift) = g.cfg.split_vertical_centering(center_off);
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.img = Some(img);
                                         slot.center_offset_ccd = center_off;
+                                        slot.frame_shift = auto_shift;
                                         slot.state = FrameState::Prescanned;
                                     } else {
                                         let default_fp = g.cfg.frontier;
@@ -2045,7 +2074,7 @@ impl AppState {
                                             fine_full_dims: None,
                                             adjust: Adjust::default(),
                                             frontier: default_fp,
-                                            frame_shift: 0,
+                                            frame_shift: auto_shift,
                                             center_offset_ccd: center_off,
                                             state: FrameState::Prescanned,
                                             outputs: vec![],
@@ -2429,6 +2458,16 @@ impl AppState {
                                 && allow
                             {
                                 let _ = s.apply_film_mode(cfg.mask, cfg.film);
+                            }
+                            if (s.active_afc_feed != cfg.afc_feed || s.active_fixed_feed != cfg.fixed_feed_mode)
+                                && s.film_present_now().is_none()
+                                && allow
+                            {
+                                let _ = s.apply_afc_feed(
+                                    cfg.afc_feed.0,
+                                    cfg.afc_feed.1,
+                                    cfg.fixed_feed_mode,
+                                );
                             }
                         }
                         if s.roll_stage != RollStage::FilmIn && s.roll_stage != RollStage::IntakePrescanned {
@@ -2827,6 +2866,75 @@ impl AppState {
                         log.err(format!("apply_film_mode failed: {e:?}"));
                         let mut g = inner.lock().unwrap();
                         g.status = format!("Film mode sync failed: {e}");
+                        g.status_kind = StatusKind::Error;
+                        drop(g);
+                        state_ref.emit_snapshot(&app);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Push updated `CY_AFC_FEED (0x3440)` and `WRT_MODE (0x3130 +0x08 FrmDtc135)` to the
+    /// carrier while idle so frame pitch / advance mode changes take effect immediately without
+    /// waiting for a cold reboot.
+    pub fn spawn_sync_afc_feed(
+        &self,
+        app: AppHandle,
+        full: u16,
+        half: u16,
+        fixed_feed: bool,
+    ) {
+        let allow = {
+            let g = self.inner.lock().unwrap();
+            if g.busy
+                || !g.connected
+                || !g.initialized
+                || matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
+                || g.film_detected.is_some()
+                || g.carrier_link_error
+            {
+                return;
+            }
+            g.allow_hw || g.backend == BackendKind::Mock
+        };
+        if !allow {
+            return;
+        }
+        let dev = self.dev.clone();
+        let log = self.log.clone();
+        let inner = self.inner.clone();
+        let state_ref = self.clone();
+        std::thread::spawn(move || {
+            let mut guard = dev.lock().unwrap();
+            if let Some(s) = guard.as_mut() {
+                let busy_now = {
+                    let g = inner.lock().unwrap();
+                    g.busy
+                        || !g.connected
+                        || !g.initialized
+                        || matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
+                };
+                if busy_now || s.film_present_now().is_some() {
+                    return;
+                }
+                s.arming.allow_hw = allow;
+                s.scanner.c.policy.allow_hw = allow;
+                let res = s.apply_afc_feed(full, half, fixed_feed);
+                s.scanner.c.policy.allow_hw = false;
+                s.arming.allow_hw = false;
+                match res {
+                    Ok(()) => {
+                        log.note(format!(
+                            "CY_AFC_FEED synced live: 135F={full} ({:.2}mm) 135H={half} ({:.2}mm) fixed_feed={fixed_feed}",
+                            full as f32 * 0.01,
+                            half as f32 * 0.01
+                        ));
+                    }
+                    Err(e) => {
+                        log.err(format!("apply_afc_feed failed: {e:?}"));
+                        let mut g = inner.lock().unwrap();
+                        g.status = format!("Carrier feed pitch sync failed: {e}");
                         g.status_kind = StatusKind::Error;
                         drop(g);
                         state_ref.emit_snapshot(&app);
@@ -3568,5 +3676,18 @@ mod tests {
         assert_eq!(back.mask_offset_y_001mm, -10);
         assert_eq!(back.active_format_id, "bobach_85");
         assert!(back.format_presets.iter().any(|p| p.id == "custom_1" && p.mag_rate_pct == 85));
+        assert_eq!(legacy.afc_feed_full, 3810);
+        assert_eq!(legacy.afc_feed_half, 1940);
+        assert!(!legacy.fixed_feed_mode);
+
+        let mut s_feed = PersistentSettings::default();
+        s_feed.afc_feed_full = 3795;
+        s_feed.afc_feed_half = 1900;
+        s_feed.fixed_feed_mode = true;
+        let json_feed = serde_json::to_string(&s_feed).expect("serialize feed");
+        let back_feed: PersistentSettings = serde_json::from_str(&json_feed).expect("deserialize feed");
+        assert_eq!(back_feed.afc_feed_full, 3795);
+        assert_eq!(back_feed.afc_feed_half, 1900);
+        assert!(back_feed.fixed_feed_mode);
     }
 }

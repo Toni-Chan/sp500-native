@@ -40,6 +40,9 @@ const ui = {
   inpAuthorFocusOffset: $("inp-author-focus-offset"),
   inpAuthorMaskX: $("inp-author-mask-x"),
   inpAuthorMaskY: $("inp-author-mask-y"),
+  inpAuthorAfcFull: $("inp-author-afc-full"),
+  inpAuthorAfcHalf: $("inp-author-afc-half"),
+  selAuthorFeedMode: $("sel-author-feed-mode"),
   settingsFormatsSection: $("settings-formats-section"),
   fmtManagerList: $("fmt-manager-list"),
   btnFmtAdd: $("btn-fmt-add"),
@@ -959,6 +962,7 @@ function readConfigFromDom() {
     out_dir: cur.out_dir,
     afc_feed_full: ui.inpAfcFull ? (Number(ui.inpAfcFull.value) || 3810) : (cur.afc_feed_full || 3810),
     afc_feed_half: ui.inpAfcHalf ? (Number(ui.inpAfcHalf.value) || 1940) : (cur.afc_feed_half || 1940),
+    fixed_feed_mode: Boolean(cur.fixed_feed_mode),
   };
 }
 
@@ -3750,6 +3754,9 @@ function bindEvents() {
       if (ui.inpAuthorFocusOffset) ui.inpAuthorFocusOffset.value = ((cfg?.focus_offset_001mm || 0) * 0.01).toFixed(2);
       if (ui.inpAuthorMaskX) ui.inpAuthorMaskX.value = ((cfg?.mask_offset_x_001mm || 0) * 0.01).toFixed(2);
       if (ui.inpAuthorMaskY) ui.inpAuthorMaskY.value = ((cfg?.mask_offset_y_001mm || 0) * 0.01).toFixed(2);
+      if (ui.inpAuthorAfcFull) ui.inpAuthorAfcFull.value = ((cfg?.afc_feed_full || 3810) * 0.01).toFixed(2);
+      if (ui.inpAuthorAfcHalf) ui.inpAuthorAfcHalf.value = ((cfg?.afc_feed_half || 1940) * 0.01).toFixed(2);
+      if (ui.selAuthorFeedMode) ui.selAuthorFeedMode.value = cfg?.fixed_feed_mode ? "fixed" : "auto";
       appState.draftFormatPresets = (cfg?.format_presets || []).map((p) => Object.assign({}, p));
       renderFormatManager();
       if (ui.chkCsEnabled) ui.chkCsEnabled.checked = cfg?.contact_sheet_enabled !== false;
@@ -3859,7 +3866,12 @@ function bindEvents() {
         focus_offset_001mm: Math.round((Number(ui.inpAuthorFocusOffset?.value) || 0) * 100),
         mask_offset_x_001mm: Math.round((Number(ui.inpAuthorMaskX?.value) || 0) * 100),
         mask_offset_y_001mm: Math.round((Number(ui.inpAuthorMaskY?.value) || 0) * 100),
+        afc_feed_full: Math.max(3600, Math.min(4000, Math.round((Number(ui.inpAuthorAfcFull?.value) || 38.10) * 100))),
+        afc_feed_half: Math.max(1900, Math.min(2000, Math.round((Number(ui.inpAuthorAfcHalf?.value) || 19.40) * 100))),
+        fixed_feed_mode: ui.selAuthorFeedMode?.value === "fixed",
       };
+      if (ui.inpAfcFull) ui.inpAfcFull.value = String(settings.afc_feed_full);
+      if (ui.inpAfcHalf) ui.inpAfcHalf.value = String(settings.afc_feed_half);
       if (hasTauri()) {
         let snap = await api.setUserSettings(settings);
         if (appState.draftFormatPresets.length > 0) {

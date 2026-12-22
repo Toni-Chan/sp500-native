@@ -625,8 +625,6 @@ fn per_frame_represcan_shifts_preview_and_finescan_concurrently() {
 
 #[test]
 fn deferred_frame_shift_sends_zero_represcans_and_applies_on_finescan() {
-    use sp500_core::{capture, safety, scanflow, session};
-
     let dir = std::env::temp_dir().join(format!("sp500_deferred_shift_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -643,10 +641,10 @@ fn deferred_frame_shift_sends_zero_represcans_and_applies_on_finescan() {
         ..Default::default()
     };
     let sh = scanflow::new_pipeline(3);
-    let mut s = scanflow::Scanner::new(session::EdbClient::with(
+    let mut s = scanflow::Scanner::new(EdbClient::with(
         m,
-        safety::Policy { allow_hw: true, ..safety::Policy::read_only() },
-        capture::CaptureLog::memory(),
+        Policy { allow_hw: true, ..Policy::read_only() },
+        CaptureLog::memory(),
     ));
     scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
 
@@ -667,6 +665,113 @@ fn deferred_frame_shift_sends_zero_represcans_and_applies_on_finescan() {
     assert_eq!(s.c.link.t.finescan_shifts, vec![(3, 0), (2, -150), (1, 200)]);
     assert_eq!(s.c.link.t.pending_blocks(), 0);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_afc_feed_and_resumed_startup_send_3440_and_fixed_feed_mode() {
+    let mut m = MockScanner::app_already_initialized();
+    m.film_on_init = false;
+    let mut c = ScannerController::from_transport(
+        m,
+        Policy::read_only(),
+        CaptureLog::memory(),
+        Arming { allow_hw: true, start_app: true },
+    );
+    let mut opts = StartupOptions::default();
+    opts.scan.afc_feed = (3795, 1900);
+    opts.scan.fixed_feed_mode = true;
+    opts.calibrate = false;
+    let rep = c.startup(&opts, &mut |_| {});
+    assert!(rep.initialized && rep.resumed);
+    assert_eq!(c.active_afc_feed, (3795, 1900));
+    assert!(c.active_fixed_feed);
+
+    // Verify 0x3440 was sent on resumed startup with 3795 / 1900
+    let feed_req = c
+        .scanner
+        .c
+        .link
+        .t
+        .carrier_requests
+        .iter()
+        .find(|(ec, _)| *ec == ec::CY_AFC_FEED)
+        .expect("resumed startup should send 0x3440 CY_AFC_FEED");
+    assert_eq!(u16::from_be_bytes([feed_req.1[4], feed_req.1[5]]), 3795);
+    assert_eq!(u16::from_be_bytes([feed_req.1[6], feed_req.1[7]]), 1900);
+
+    // Verify WRT_MODE +0x08 == 1 (fixed feed)
+    let wm = c
+        .scanner
+        .c
+        .link
+        .t
+        .wrt_mode_payloads
+        .last()
+        .expect("resumed startup should send WRT_MODE");
+    assert_eq!(u16::from_be_bytes([wm[8], wm[9]]), 1);
+
+    // Live idle update while initialized
+    c.scanner.c.policy.allow_hw = true;
+    c.apply_afc_feed(3800, 1905, false).unwrap();
+    assert_eq!(c.active_afc_feed, (3800, 1905));
+    assert!(!c.active_fixed_feed);
+    let feed_reqs: Vec<&Vec<u8>> = c
+        .scanner
+        .c
+        .link
+        .t
+        .carrier_requests
+        .iter()
+        .filter(|(ec, _)| *ec == ec::CY_AFC_FEED)
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(feed_reqs.len(), 2);
+    assert_eq!(u16::from_be_bytes([feed_reqs[1][4], feed_reqs[1][5]]), 3800);
+    assert_eq!(u16::from_be_bytes([feed_reqs[1][6], feed_reqs[1][7]]), 1905);
+    let wm2 = c.scanner.c.link.t.wrt_mode_payloads.last().unwrap();
+    assert_eq!(u16::from_be_bytes([wm2[8], wm2[9]]), 0);
+}
+
+#[test]
+fn bobach_85_auto_centers_residual_y_offset_via_finescan_motor_shift() {
+    let dir = std::env::temp_dir().join(format!("sp500_bobach_center_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut m = MockScanner::app().with_frames_on_strip(1);
+    m.real_wire_prescan = true;
+    m.real_wire_finescan = true;
+    m.real_wire_finescan_ccd = Some((72, 48));
+
+    let cfg = scanflow::QuickScanConfig {
+        out_dir: dir.clone(),
+        frames: 1,
+        mag_rate_pct: 85,
+        auto_center_frame: true,
+        settle_ms: 40,
+        film_wait_ms: 150,
+        ..Default::default()
+    };
+    let sh = scanflow::new_pipeline(1);
+    let mut s = scanflow::Scanner::new(EdbClient::with(
+        m,
+        Policy { allow_hw: true, ..Policy::read_only() },
+        CaptureLog::memory(),
+    ));
+    scanflow::prescan_roll(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+
+    // Simulate a prescan whose frame is shifted +40 CCD Y px (+1.04 mm) on Bobach 85%
+    {
+        let mut g = sh.0.lock().unwrap();
+        let (_, auto_shift) = cfg.split_vertical_centering((0, 40));
+        g.frames[0].center_offset_ccd = (0, 40);
+        g.frames[0].frame_shift = auto_shift;
+    }
+    assert_eq!(scanflow::confirm_all(&sh), 1);
+    let saved = scanflow::fine_worker(&mut s, &cfg, &sh, &mut |_| {}).unwrap();
+    assert_eq!(saved, 1);
+    // 40 / 38.4 * 100 = +104 (+1.04 mm) must reach 0x3110 +0x10!
+    assert_eq!(s.c.link.t.finescan_shifts, vec![(1, 104)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

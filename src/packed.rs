@@ -107,8 +107,13 @@ impl Frame10 {
 
     /// Detect residual frame centering offset `(dx_ccd, dy_ccd)` inside a raw SP500 135 prescan
     /// with film-polarity-aware luminance thresholds:
-    /// - Negative (`is_pos = false`): rejects opaque carrier mask (`> 900`) and deep rebate/sprocket gaps (`< 120`).
+    /// - Negative (`is_pos = false`): rejects opaque carrier mask (`> 900`) and deep rebate/sprocket gaps (`< 120`),
+    ///   with a real-prescan fallback walking outward from the frame center to locate clear unexposed
+    ///   inter-frame rebates (`~110..150`) and opaque metal carrier walls (`~560+`).
     /// - Positive/slide (`is_pos = true`): keeps bright slide highlights (`>= 20`) and rejects opaque black slide borders (`> 860`).
+    ///
+    /// Clamped to `±12 px` prescan on X (`±96` CCD X) and `±42 px` prescan on Y (`±168` CCD Y ≈ `±4.38 mm`).
+    /// Returns `(0, 0)` on non-raw frames or when borders are ambiguous / uniform / very dark.
     pub fn detect_frame_center_offset_for_film(&self, mask: crate::payload::ScanMask, is_pos: bool) -> (i32, i32) {
         let is_raw = match mask {
             crate::payload::ScanMask::Full135 => self.is_raw_135_full_prescan(),
@@ -192,19 +197,177 @@ impl Frame10 {
             Some((l, r))
         };
 
+        let nom_cx = ax0 as f64 + (aw.saturating_sub(1)) as f64 * 0.5;
+        let nom_cy = ay0 as f64 + (ah.saturating_sub(1)) as f64 * 0.5;
+
         let dx_ccd = if let Some((l, r)) = find_span(&col_mean) {
-            let nom_cx = ax0 as f64 + (aw.saturating_sub(1)) as f64 * 0.5;
             let det_cx = (l + r) as f64 * 0.5;
             ((det_cx - nom_cx).round() as i32).clamp(-12, 12) * 8
+        } else if !is_pos {
+            // Real-prescan X fallback: detect opaque metal mask walls along outer edges
+            // (+180 codes denser than the interior median luminance).
+            let mut interior: Vec<f64> = col_mean[x_in0..x_in1].to_vec();
+            interior.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let med = interior[interior.len() / 2];
+            let mask_thresh = med + 180.0;
+            let outer_masked = med >= 120.0
+                && (col_mean[..4.min(w)].iter().any(|&v| v >= mask_thresh)
+                    || col_mean[w.saturating_sub(4)..].iter().any(|&v| v >= mask_thresh));
+            if outer_masked {
+                let mid_x = w / 2;
+                let mut l = 0usize;
+                let mut run = 0usize;
+                for x in (0..mid_x).rev() {
+                    if col_mean[x] >= mask_thresh {
+                        run += 1;
+                        if run >= 2 {
+                            l = x + run;
+                            break;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+                let mut r = w - 1;
+                run = 0;
+                for x in mid_x..w {
+                    if col_mean[x] >= mask_thresh {
+                        run += 1;
+                        if run >= 2 {
+                            r = x - run;
+                            break;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+                let span = r.saturating_sub(l) + 1;
+                if r > l && span * 100 >= w * 60 && (l > 0 || r < w - 1) {
+                    let det_cx = (l + r) as f64 * 0.5;
+                    ((det_cx - nom_cx).round() as i32).clamp(-12, 12) * 8
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
         } else {
             0
         };
+
         let dy_ccd = if let Some((l, r)) = find_span(&row_mean) {
-            let nom_cy = ay0 as f64 + (ah.saturating_sub(1)) as f64 * 0.5;
             let det_cy = (l + r) as f64 * 0.5;
-            ((det_cy - nom_cy).round() as i32).clamp(-12, 12) * 4
+            ((det_cy - nom_cy).round() as i32).clamp(-42, 42) * 4
         } else {
-            0
+            // Real-prescan Y fallback: inspect the unobstructed central strip (38%..62% of width)
+            // to avoid carrier mask corner notches, and walk outward from the frame center so an
+            // adjacent frame peeking into the gate after drift is ignored.
+            let cx0 = w * 38 / 100;
+            let cx1 = (w * 62 / 100).max(cx0 + 1).min(w);
+            let cn = (cx1 - cx0) as f64;
+            let mut cy_mean = vec![0.0f64; h];
+            let mut cy_std = vec![0.0f64; h];
+            for y in 0..h {
+                let row = y * w;
+                let mut sum = 0.0f64;
+                let mut sum2 = 0.0f64;
+                for x in cx0..cx1 {
+                    let i = (row + x) * 3;
+                    let v = ((self.rgb[i] & 0x3ff) as f64
+                        + (self.rgb[i + 1] & 0x3ff) as f64
+                        + (self.rgb[i + 2] & 0x3ff) as f64)
+                        / 3.0;
+                    sum += v;
+                    sum2 += v * v;
+                }
+                let m = sum / cn;
+                let var = (sum2 / cn - m * m).max(0.0);
+                cy_mean[y] = m;
+                cy_std[y] = var.sqrt();
+            }
+            let mut sorted = cy_mean.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p05 = sorted[(sorted.len().saturating_sub(1)) * 5 / 100];
+            let p50 = sorted[sorted.len() / 2];
+            let has_rebate = !is_pos && (p50 - p05) >= 35.0;
+            let rebate_hi = (p05 + 35.0).min((p05 + p50) * 0.52);
+            let mask_hi = (p50 + 220.0).max(560.0);
+            let is_border_row = |y: usize| -> bool {
+                if is_pos {
+                    cy_mean[y] >= 700.0 && cy_std[y] <= 45.0
+                } else {
+                    (has_rebate && cy_mean[y] <= rebate_hi && cy_std[y] <= 30.0)
+                        || cy_mean[y] >= mask_hi
+                }
+            };
+            let c0 = h / 3;
+            let c1 = (h * 2 / 3).max(c0 + 1);
+            let center_len = c1 - c0;
+            let center_film = (c0..c1).filter(|&y| !is_border_row(y)).count();
+            if center_film * 100 < center_len * 60 {
+                0
+            } else {
+                let mid = h / 2;
+                let mut top_edge = 0usize;
+                let mut run = 0usize;
+                for y in (0..mid).rev() {
+                    if is_border_row(y) {
+                        run += 1;
+                        if run >= 3 {
+                            top_edge = y + run;
+                            break;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+                let mut bot_edge = h - 1;
+                run = 0;
+                for y in mid..h {
+                    if is_border_row(y) {
+                        run += 1;
+                        if run >= 3 {
+                            bot_edge = y - run;
+                            break;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+                let expected_h = match mask {
+                    crate::payload::ScanMask::Full135 => 342.0f64,
+                    crate::payload::ScanMask::Half135 => 166.0f64,
+                };
+                let det_cy = if top_edge > 2 && bot_edge < h - 3 {
+                    let span = (bot_edge - top_edge + 1) as f64;
+                    if span >= expected_h * 0.72 && span <= expected_h * 1.12 {
+                        Some((top_edge + bot_edge) as f64 * 0.5)
+                    } else {
+                        None
+                    }
+                } else if top_edge > 4 && top_edge < h * 35 / 100 && bot_edge >= h - 3 {
+                    let above_border = (0..top_edge).filter(|&y| is_border_row(y)).count();
+                    if above_border >= 4 {
+                        Some(top_edge as f64 + expected_h * 0.5)
+                    } else {
+                        None
+                    }
+                } else if bot_edge < h - 5 && bot_edge > h * 65 / 100 && top_edge <= 2 {
+                    let below_border = ((bot_edge + 1)..h).filter(|&y| is_border_row(y)).count();
+                    if below_border >= 4 {
+                        Some(bot_edge as f64 - expected_h * 0.5)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(cy) = det_cy {
+                    ((cy - nom_cy).round() as i32).clamp(-42, 42) * 4
+                } else {
+                    0
+                }
+            }
         };
         (dx_ccd, dy_ccd)
     }
@@ -1903,5 +2066,61 @@ mod tests {
         let (dx, dy) = slide.detect_frame_center_offset_for_film(crate::payload::ScanMask::Full135, true);
         assert_eq!(dx, 32, "expected +4px (+32 CCD X) shift for bright slide frame, got dx={dx}");
         assert_eq!(dy, 0);
+    }
+
+    #[test]
+    fn detect_frame_center_offset_real_prescan_rebate_and_mask() {
+        let (w, h) = (241usize, 384usize);
+        let make_real_neg = |top_end: usize, bot_start: usize, peek_prev: bool, dark: bool| -> Frame10 {
+            // Default fill: exposed negative (~260..340, orange mask B>G>R)
+            let mut rgb = vec![0u16; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    let texture = (((x * 13 + y * 7) % 97) as i32) - 48;
+                    let is_mask_x = x < 3 || x >= w - 3;
+                    let is_rebate_top = y < top_end && !(peek_prev && y < 10);
+                    let is_rebate_bot = y >= bot_start;
+                    let (r, g, b) = if is_mask_x {
+                        (650, 660, 675)
+                    } else if is_rebate_top || is_rebate_bot {
+                        (112, 128, 145)
+                    } else if dark {
+                        (115, 128, 142)
+                    } else {
+                        (
+                            (245 + texture).clamp(160, 420) as u16,
+                            (285 + texture).clamp(190, 460) as u16,
+                            (320 + texture).clamp(220, 500) as u16,
+                        )
+                    };
+                    rgb[i] = r;
+                    rgb[i + 1] = g;
+                    rgb[i + 2] = b;
+                }
+            }
+            Frame10 { w, h, rgb, ir: None }
+        };
+
+        // 1. Centered real negative (top rebate 0..20, exposed 20..363, bottom rebate 363..384)
+        // PRESCAN_135_ACTIVE_RECT=(11,28,218,326) -> nom_cx=119.5, nom_cy=190.5 (symmetric 0..241 -> cx=120.0 -> +0.5px -> +8 CCD X).
+        let centered = make_real_neg(20, 363, false, false);
+        let (dx0, dy0) = centered.detect_frame_center_offset_for_film(crate::payload::ScanMask::Full135, false);
+        assert!(dx0.abs() <= 8, "centered real prescan dx should be ~0, got {dx0}");
+        assert!(dy0.abs() <= 8, "centered real prescan dy should be ~0, got {dy0}");
+
+        // 2. Shifted +24 px downward (+2.50 mm) with previous frame peeking into y = 0..10
+        let shifted = make_real_neg(44, 384, true, false);
+        let (_, dy_shift) = shifted.detect_frame_center_offset_for_film(crate::payload::ScanMask::Full135, false);
+        // top_edge=44 -> expected det_cy = 44 + 171 = 215 -> dy = round(215 - 191.5) = +24 px -> +96 CCD Y
+        assert!(
+            (dy_shift - 96).abs() <= 8,
+            "expected ~+96 CCD Y (+24 px) ignoring peeking prev frame, got dy_shift={dy_shift}"
+        );
+
+        // 3. Very dark / blank frame should return (0, 0) instead of hallucinating a shift
+        let dark = make_real_neg(20, 363, false, true);
+        let (_, dy_dark) = dark.detect_frame_center_offset_for_film(crate::payload::ScanMask::Full135, false);
+        assert_eq!(dy_dark, 0, "dark/uniform negative must return dy=0, got {dy_dark}");
     }
 }

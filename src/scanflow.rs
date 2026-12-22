@@ -668,6 +668,9 @@ pub struct QuickScanConfig {
     pub mask_offset_x_001mm: i32,
     /// 1.4.0: Menu `0420` manual vertical mask center offset in `0.01 mm`.
     pub mask_offset_y_001mm: i32,
+    /// Carrier frame-advance mode (`WRT_MODE 0x3130 +0x08` `FrmDtc135`):
+    /// `false` = auto optical border detect (`0`), `true` = fixed-pitch feed using `afc_feed` (`1`).
+    pub fixed_feed_mode: bool,
     /// 1.4.0: Optional custom output resize target overriding `output_def.target_dims(mask)`.
     pub custom_target: Option<crate::render::OutputTarget>,
     /// 0.2.22: compute per-frame `FineKoryo` LED exposure (`LightexpR/G/B` in `0x3110 +0x28/+0x2c/+0x30`)
@@ -708,14 +711,52 @@ impl QuickScanConfig {
         self.custom_target.or_else(|| self.output_def.target_dims(self.mask))
     }
 
+    /// Split total desired vertical centering (Menu `0420` manual Y offset + optional auto-detected
+    /// prescan center offset) into `(absorbed_dy_ccd, residual_shift_001mm)`.
+    ///
+    /// At `100%` (`16base`), the CCD ROI has vertical slack inside `1536` lines and absorbs small
+    /// offsets directly (`residual_shift_001mm == 0`). At expanded/Bobach magnification (`85%`),
+    /// the CCD ROI is pinned (`y0 = 16..=16`, zero slack), so the unabsorbable residual routes cleanly
+    /// to the carrier motor (`FINESCAN_EXECUTION 0x3110 +0x10`) with zero double-counting.
+    ///
+    /// Sign check: `det_cy > nom_cy` (frame sits lower in raw prescan Y) -> positive `total_dy_ccd`
+    /// -> positive `residual_shift_001mm`, which shifts the frame up in both `imaging.rs` and `0x3110`.
+    pub fn split_vertical_centering(&self, slot_center_offset: (i32, i32)) -> (i32, i32) {
+        let auto_dy = if self.auto_center_frame { slot_center_offset.1 } else { 0 };
+        // At m = 0.584: 9.60 prescan px/mm * 4 CCD lines/prescan px = 38.4 CCD lines/mm.
+        let manual_dy = (self.mask_offset_y_001mm as f64 * 0.384).round() as i32;
+        let total_dy_ccd = manual_dy + auto_dy;
+        if total_dy_ccd == 0 {
+            return (0, 0);
+        }
+        let mag = if self.mag_rate_pct == 0 { 100 } else { self.mag_rate_pct.clamp(50, 200) };
+        let (y0_nom, y0_act) = if mag != 100 {
+            let (_, y0_n, _, _) = crate::payload::finescan::ccd_rect_for_mag(self.mask, mag, 0, 0);
+            let (_, y0_a, _, _) = crate::payload::finescan::ccd_rect_for_mag(self.mask, mag, 0, total_dy_ccd);
+            (y0_n, y0_a)
+        } else {
+            let (_, y0_n, _, h) = self.mask.finescan_ccd_rect_for(self.full_gate);
+            let max_y0 = (1536i32 - 16 - h as i32).max(16);
+            let y0_a = ((y0_n as i32 + total_dy_ccd).clamp(16, max_y0) as u32 & !1).max(16);
+            (y0_n, y0_a)
+        };
+        let absorbed_dy_ccd = y0_act as i32 - y0_nom as i32;
+        let residual_dy_ccd = total_dy_ccd - absorbed_dy_ccd;
+        if residual_dy_ccd == 0 {
+            return (absorbed_dy_ccd, 0);
+        }
+        let residual_shift_001mm = ((residual_dy_ccd as f64 / 38.4) * 100.0).round() as i32;
+        (absorbed_dy_ccd, residual_shift_001mm.clamp(-450, 450))
+    }
+
     /// Effective `0x3110` CCD ROI `(x0, y0, w, h)` for a frame, combining Menu `0241` magnification,
     /// `full_gate`, Menu `0420` manual X/Y offset (`0.01 mm`), and optional auto-detected center offset.
     pub fn effective_ccd_rect_for_frame(&self, slot_center_offset: (i32, i32)) -> (u32, u32, u32, u32) {
         let auto_dx = if self.auto_center_frame { slot_center_offset.0 } else { 0 };
         let auto_dy = if self.auto_center_frame { slot_center_offset.1 } else { 0 };
-        // At m = 0.584 on the 2:1 staggered honeycomb CCD, ~73 px/mm horizontally (X) and ~36.5 px/mm vertically (Y).
+        // At m = 0.584 on the 2:1 staggered honeycomb CCD, ~73 px/mm horizontally (X) and 38.4 px/mm vertically (Y).
         let off_x_ccd = (self.mask_offset_x_001mm as f64 * 0.73).round() as i32 + auto_dx;
-        let off_y_ccd = (self.mask_offset_y_001mm as f64 * 0.365).round() as i32 + auto_dy;
+        let off_y_ccd = (self.mask_offset_y_001mm as f64 * 0.384).round() as i32 + auto_dy;
         let mag = if self.mag_rate_pct == 0 { 100 } else { self.mag_rate_pct.clamp(50, 200) };
         if mag != 100 {
             return crate::payload::finescan::ccd_rect_for_mag(self.mask, mag, off_x_ccd, off_y_ccd);
@@ -749,7 +790,7 @@ impl Default for QuickScanConfig {
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
                exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true,
                af_mode: AfMode::EachFilm, focus_offset_001mm: 0, mag_rate_pct: 100, auto_center_frame: true,
-               mask_offset_x_001mm: 0, mask_offset_y_001mm: 0, custom_target: None,
+               mask_offset_x_001mm: 0, mask_offset_y_001mm: 0, fixed_feed_mode: false, custom_target: None,
                auto_lightexp: true, ir_scratch: packed::IrScratchStrength::Normal,
                frontier: crate::render::FrontierParams::default(),
                meta: RollMeta::default(),
@@ -1477,6 +1518,27 @@ impl<T: Transport> Scanner<T> {
         p
     }
 
+    /// Send `CY_AFC_FEED (0x3440)` live to update `135AfcFeedFull` (`3600..=4000`, `0.01 mm`) and
+    /// `135AfcFeedHalf` (`1900..=2000`, `0.01 mm`) while idle (`PPC25 zCyMan_0_m0_7e14s3p`).
+    /// Returns `Ok(true)` on `0x7440` reply, `Ok(false)` on 10 s timeout.
+    pub fn set_afc_feed(&mut self, full: u16, half: u16) -> Result<bool> {
+        let cf = full.clamp(0xe10, 4000);
+        let ch = half.clamp(0x76c, 2000);
+        let fp = Self::cy_afc_feed_payload(cf, ch);
+        self.c.log.note(format!(
+            "CY_AFC_FEED 0x3440: 135F={cf} ({:.2}mm) 135H={ch} ({:.2}mm)",
+            cf as f32 * 0.01, ch as f32 * 0.01
+        ));
+        match self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_AFC_FEED, fp, 10_000) {
+            Ok(_) => Ok(true),
+            Err(Error::Timeout) => {
+                self.c.log.note("no reply to CY_AFC_FEED 0x3440 within 10 s (not fatal)");
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// The ScanMain step between PWRON OK and INITIALIZE that powers the film carrier [CODE ScanMain
     /// CScnEvsSSStart: PWRON reply -> 0x3493 -> its reply -> 0x3440 -> its reply -> ... -> INITIALIZE].
     /// In the firmware, CyMain powers the carrier only when 0x3493 arrives and the carrier is seated and
@@ -1505,7 +1567,7 @@ impl<T: Transport> Scanner<T> {
             Err(e) => return Err(e),
         };
         if cfg.s2_mode_init {
-            let _ = self.wrt_mode(0)?;
+            let _ = self.wrt_mode_for_mask_and_feed(cfg.mask, 0, cfg.fixed_feed_mode)?;
         }
         Ok((cs, feed))
     }
@@ -1697,10 +1759,21 @@ impl<T: Transport> Scanner<T> {
     /// 1.1.0: WRT_MODE 0x3130 (16 bytes) with explicit [`ScanMask`] (`+0x04`: `0x0000` = 135F, `0x0003` = 135H)
     /// and film-type word (`+0x06`: `0` pre-init, `1` CN, `2` CR, `3` B&W) [CODE ScanMain 0x4483f5..0x4485a3].
     pub fn wrt_mode_for_mask(&mut self, mask: crate::payload::ScanMask, film_mode: u16) -> Result<Option<Edb>> {
-        let p = crate::payload::s2::wrt_mode_for_mask(mask, film_mode);
+        self.wrt_mode_for_mask_and_feed(mask, film_mode, false)
+    }
+
+    /// WRT_MODE 0x3130 (16 bytes) with explicit [`ScanMask`], film-type word, and `FrmDtc135`
+    /// (`+0x08`: `false` = auto optical border detect, `true` = fixed-pitch `FixPls` feed).
+    pub fn wrt_mode_for_mask_and_feed(
+        &mut self,
+        mask: crate::payload::ScanMask,
+        film_mode: u16,
+        fixed_feed: bool,
+    ) -> Result<Option<Edb>> {
+        let p = crate::payload::s2::wrt_mode_for_mask_and_feed(mask, film_mode, fixed_feed);
         self.c.log.note(format!(
-            "WRT_MODE 0x3130 mask={} ({:#06x}) film_mode={film_mode} (16 bytes) [CODE ScanMain]",
-            mask.code(), mask.wrt_mode_mask_word()
+            "WRT_MODE 0x3130 mask={} ({:#06x}) film_mode={film_mode} fixed_feed={} (16 bytes) [CODE ScanMain]",
+            mask.code(), mask.wrt_mode_mask_word(), if fixed_feed { 1 } else { 0 }
         ));
         match self.c.request_timeout(ids::oid::GMB_MAIN, ec::WRT_MODE, p, 2_000) {
             Ok(r) => {
@@ -1886,7 +1959,7 @@ impl<T: Transport> Scanner<T> {
     ) -> Result<()> {
         if cfg.s2_mode_init {
             let film_mode = cfg.film.wire_mode();
-            let _ = self.wrt_mode_for_mask(cfg.mask, film_mode)?;
+            let _ = self.wrt_mode_for_mask_and_feed(cfg.mask, film_mode, cfg.fixed_feed_mode)?;
             if self.last_notified_mask != Some(cfg.mask) {
                 let _ = self.sk_notice_mask(cfg.mask);
             }
@@ -2838,7 +2911,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     let mut warned_uncalibrated_prescan = false;
     let log_ref = s.c.log.clone();
     let found = s.prescan_whole_roll_streaming(cfg, fast, sh, emit, |frame, _ind, pre, emit_inner| {
-        let (sig, center_offset) = match pre.decode_frame() {
+        let (sig, center_offset, auto_shift) = match pre.decode_frame() {
             Some(img) => {
                 let sig = crate::expcorr::compute_fine_exposure(&img);
                 let center_off = if cfg.auto_center_frame {
@@ -2846,9 +2919,11 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 } else {
                     (0, 0)
                 };
+                let (_, auto_shift_001mm) = cfg.split_vertical_centering(center_off);
                 log_ref.note(format!(
-                    "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?}, center_off_ccd={:?})",
-                    sig.lightexp.r, sig.lightexp.g, sig.lightexp.b, sig.p_min, sig.p_ave, center_off
+                    "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?}, center_off_ccd={:?}, auto_shift={:+.2}mm)",
+                    sig.lightexp.r, sig.lightexp.g, sig.lightexp.b, sig.p_min, sig.p_ave, center_off,
+                    auto_shift_001mm as f32 * 0.01
                 ));
                 if !warned_uncalibrated_prescan
                     && sig.p_min[0] <= 12 && sig.p_min[1] <= 12 && sig.p_min[2] <= 12
@@ -2861,11 +2936,11 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 }
                 decoded_prescans.push(img.clone());
                 emit_inner(Event::Prescan { frame, img });
-                (Some(sig), center_off)
+                (Some(sig), center_off, auto_shift_001mm)
             }
             None => {
                 emit_inner(Event::Warn(format!("Frame {frame}: prescan geometry UNKNOWN ({} bytes); no thumbnail", pre.bytes.len())));
-                (None, (0, 0))
+                (None, (0, 0), 0)
             }
         };
         let (m, _) = &**sh;
@@ -2887,6 +2962,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         slot.state = FrameState::Prescanned;
         slot.prescan_sig = sig;
         slot.center_offset_ccd = center_offset;
+        slot.frame_shift = auto_shift;
     })?;
     {
         let (m, _) = &**sh;

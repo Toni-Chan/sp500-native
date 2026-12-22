@@ -673,18 +673,25 @@ pub mod s2 {
 
     /// WRT_MODE (0x3130, 16 bytes): six `u16` fields [CODE ScanMain 0x4483f5..0x4485a3]:
     /// `+0x04` overlap mask (`0x0000` = 135F, `0x0003` = 135H), `+0x06` film type (`0` pre-init, `1` CN, `2` CR, `3` B&W),
-    /// `+0x08` = 0, `+0x0a` = 1, `+0x0c` = 1, `+0x0e` = 0.
+    /// `+0x08` FrmDtc135 (`0` = auto optical border detect, `1` = fixed-pitch `FixPls` feed), `+0x0a` = 1, `+0x0c` = 1, `+0x0e` = 0.
     pub fn wrt_mode(mode: u32) -> Vec<u8> {
-        wrt_mode_for_mask(super::ScanMask::Full135, mode as u16)
+        wrt_mode_for_mask_and_feed(super::ScanMask::Full135, mode as u16, false)
     }
 
     /// WRT_MODE (0x3130, 16 bytes) with explicit [`ScanMask`] (`+0x04`) and film-type word (`+0x06`)
-    /// [CODE ScanMain 0x4483f5..0x4485a3].
+    /// [CODE ScanMain 0x4483f5..0x4485a3]. Uses auto optical border detection (`+0x08 = 0`).
     pub fn wrt_mode_for_mask(mask: super::ScanMask, film_mode: u16) -> Vec<u8> {
+        wrt_mode_for_mask_and_feed(mask, film_mode, false)
+    }
+
+    /// WRT_MODE (0x3130, 16 bytes) with explicit [`ScanMask`] (`+0x04`), film-type word (`+0x06`),
+    /// and `FrmDtc135` frame-advance mode (`+0x08`: `0` = auto optical border detect, `1` = fixed-pitch
+    /// feed using `CY_AFC_FEED 0x3440` -> `Cy_Z35ModeInf.FixPls`) [CODE ScanMain 0x4483f5..0x4485a3, CYA25 0x020ac2].
+    pub fn wrt_mode_for_mask_and_feed(mask: super::ScanMask, film_mode: u16, fixed_feed: bool) -> Vec<u8> {
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
         b.u16(mask.wrt_mode_mask_word())
          .u16(film_mode)
-         .u16(0)
+         .u16(if fixed_feed { 1 } else { 0 })
          .u16(1)
          .u16(1)
          .u16(0);

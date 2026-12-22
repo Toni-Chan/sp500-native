@@ -167,6 +167,12 @@ pub struct UserSettingsInput {
     pub mask_offset_x_001mm: Option<i32>,
     #[serde(default)]
     pub mask_offset_y_001mm: Option<i32>,
+    #[serde(default)]
+    pub afc_feed_full: Option<u16>,
+    #[serde(default)]
+    pub afc_feed_half: Option<u16>,
+    #[serde(default)]
+    pub fixed_feed_mode: Option<bool>,
 }
 
 #[tauri::command]
@@ -175,6 +181,7 @@ pub fn set_user_settings(
     state: State<'_, AppState>,
     settings: UserSettingsInput,
 ) -> SnapshotDto {
+    let mut afc_sync: Option<(u16, u16, bool)> = None;
     {
         let mut g = state.inner.lock().unwrap();
         g.cfg.meta.author = settings.author.trim().to_string();
@@ -225,8 +232,32 @@ pub fn set_user_settings(
         if let Some(my) = settings.mask_offset_y_001mm {
             g.cfg.mask_offset_y_001mm = my.clamp(-200, 200);
         }
+        let prev_feed = g.cfg.afc_feed;
+        let prev_fixed = g.cfg.fixed_feed_mode;
+        if let Some(full) = settings.afc_feed_full {
+            g.cfg.afc_feed.0 = full.clamp(3600, 4000);
+        }
+        if let Some(half) = settings.afc_feed_half {
+            g.cfg.afc_feed.1 = half.clamp(1900, 2000);
+        }
+        if let Some(fixed) = settings.fixed_feed_mode {
+            g.cfg.fixed_feed_mode = fixed;
+        }
+        if (g.cfg.afc_feed != prev_feed || g.cfg.fixed_feed_mode != prev_fixed)
+            && g.connected
+            && g.initialized
+            && !g.busy
+            && !matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
+            && g.film_detected.is_none()
+            && (g.allow_hw || g.backend == BackendKind::Mock)
+        {
+            afc_sync = Some((g.cfg.afc_feed.0, g.cfg.afc_feed.1, g.cfg.fixed_feed_mode));
+        }
     }
     state.save_persistent_settings();
+    if let Some((full, half, fixed)) = afc_sync {
+        state.spawn_sync_afc_feed(app.clone(), full, half, fixed);
+    }
     let snap = state.snapshot();
     state.emit_snapshot(&app);
     snap
@@ -258,6 +289,7 @@ pub fn update_config(
 ) -> Result<SnapshotDto, String> {
     let mut persist_changed = false;
     let mut film_sync: Option<(sp500_core::payload::ScanMask, sp500_core::scanflow::FilmType)> = None;
+    let mut afc_sync: Option<(u16, u16, bool)> = None;
     {
         let mut g = state.inner.lock().unwrap();
         let locked_job = g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting);
@@ -427,10 +459,23 @@ pub fn update_config(
                 g.apply_active_format();
                 persist_changed = true;
             }
-            g.cfg.afc_feed = (
-                cfg.afc_feed_full.clamp(3600, 4000),
-                cfg.afc_feed_half.clamp(1900, 2000),
-            );
+            let next_full = cfg.afc_feed_full.clamp(3600, 4000);
+            let next_half = cfg.afc_feed_half.clamp(1900, 2000);
+            let next_fixed = cfg.fixed_feed_mode;
+            if (next_full, next_half) != g.cfg.afc_feed || next_fixed != g.cfg.fixed_feed_mode {
+                g.cfg.afc_feed = (next_full, next_half);
+                g.cfg.fixed_feed_mode = next_fixed;
+                persist_changed = true;
+                if g.connected
+                    && g.initialized
+                    && !g.busy
+                    && !matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
+                    && g.film_detected.is_none()
+                    && (g.allow_hw || g.backend == BackendKind::Mock)
+                {
+                    afc_sync = Some((next_full, next_half, next_fixed));
+                }
+            }
         }
     }
     if persist_changed {
@@ -438,6 +483,9 @@ pub fn update_config(
     }
     if let Some((mask, film)) = film_sync {
         state.spawn_sync_film_mode(app.clone(), mask, film);
+    }
+    if let Some((full, half, fixed)) = afc_sync {
+        state.spawn_sync_afc_feed(app.clone(), full, half, fixed);
     }
     let snap = state.snapshot();
     state.emit_snapshot(&app);
