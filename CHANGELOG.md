@@ -2,6 +2,29 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.5.0] — 2026-12-22
+
+Delivers the **Frontier v4 clean-room color & tone pipeline** (fixing washed-out yellows, cyan-green shadows, and warm-scene AWB failures), authentic **E-6 slide rendering**, **Bobach 85% / fixed 100% framing alignment**, the **2-column no-scroll darkroom UI**, and **resumed-session reconnect reliability**.
+
+### New Features & Fixes
+- **Frontier v4 Clean-Room Color & Tone Pipeline (`src/render.rs`) & Reference Doc (`docs/FRONTIER_COLOR_SCIENCE.md`):**
+  - Replaced single-curve `STDTONE` with per-channel Richards asymmetric H&D curves (`R`, `G`, `B`) on `[0.242, 0.808]` matching Frontier S2 C-41 Mode 0 dye-gamma balance (`FilmChannel::Fuji | Kodak`; `FilmChannel::Standard` and monotone modes keep bit-independent per-channel C/M/Y adjustments).
+  - Added clean-room Stage 23 `COLOR3D` (`EZ2PD → EZ2PD`) and upgraded Stage 25 Crystal Archive `OUTPUT_3DLUT` (`EZ2PD → sRGB`) using a shared 5-term neutral + 31-feature opponent-polynomial & selective-color hue-lobe model (0 neutral monotonicity violations, eliminating saturated-yellow Blue overshoot).
+  - Aligned `DEFAULT_NEGA_COLOR_BOOST = 1.0` to `NegaInput_RD3.prf`, replaced power-law `t^γ` AE/AWB with `FdiaSetup`-style additive log-density `scene_shift` / `wb_shift[3]` plus color-failure suppression on yellow/red-dominant scenes, tightened per-channel `eff_span` divergence, and re-tuned `green_shift` to a crisp olive-green shadow toe + clean rosy highlight.
+  - Added `docs/FRONTIER_COLOR_SCIENCE.md` documenting the pipeline stages, physical film/paper dye model, empirical `00573` vs `0027` benchmarks, and clean-room parametric equations for physical film simulation.
+- **E-6 Color Positive (Slide) Protocol & Rendering:**
+  - Fixed `WRT_MODE (0x3130)` film-mode syncing (`ColorPos = 2`) and `FRAME_EXECUTION (0x711b)` `w2 = 0` manual first-frame alignment entry for slides.
+  - Added clean-room neutral-preserving `SP500_REV_MTX` and physical log-density transparency transmittance (`T = 10^{-0.78 ΔD}` + exact sRGB OETF) with opaque slide-border exclusion.
+- **Framing, Bobach 85% Motor Auto-Centering & Unified Format Management:**
+  - Restored fixed 100% Frontier framing and aligned prescan-to-finescan CCD geometry, fixed `KrmOffSet` wire shift sign inversion, eliminated shift carryover and the `18 mm` cap, and added motor auto-centering + live `0x3440` carrier pitch for Bobach 85% masks.
+  - Unified `0220`/`0241` Format Management in Settings (removed duplicate full-gate option, fixed Settings Format Manager flex collapse and Add Custom Format button).
+- **Darkroom UI Ergonomics:**
+  - Refactored to a 2-column no-scroll layout (hardware status moved to footer, Cancel/Eject moved to right panel, linear DCMY sliders with integer keyboard/button steps, RGB negative `-C/-M/-Y` indicator dots).
+  - Made filmstrip thumbnails square for full rotated-frame visibility and expanded 6-up Light Table tiles to 90% of cell width/height.
+- **Resumed-Session Reliability (Powered-On SP-500):**
+  - Syncs active mask (`0xb38a`) before first scan and automatically recovers stale `RTSCAN` (`0x310a`) on resumed sessions.
+  - Added 2-attempt `RUNNINGLOG (0x3104)` retry with route re-announcement in `ScannerController::startup` and automatic USB reopen + retry in `sp500-desktop` if initial startup times out on a stale host session.
+
 ## [1.4.0] — 2026-12-20
 
 Addresses 11 real-world Frontier SP500 workflow, optics, framing, and UI improvements verified against the official Fujifilm SP500 manuals (`0220`, `0241`, `0323`, `0420`, `0441`, and operator §10.10 / §6.1).
