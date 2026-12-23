@@ -12,9 +12,9 @@ Download the latest release (`v1.2.0`) from the **[GitHub Releases page](https:/
 
 | Platform | Download | How to Install |
 |---|---|---|
-| **Windows 10 / 11 (64-bit)** | `SP500-Native-v1.2.0-win64-setup.exe` | Run the Setup Wizard — everything (including USB support) is configured automatically. |
-| **macOS — Apple Silicon** *(M1 / M2 / M3 / M4)* | `SP500-Native-v1.2.0-macos-arm64.dmg` | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
-| **macOS — Intel 64-bit** *(macOS 11.0 Big Sur & newer)* | `SP500-Native-v1.2.0-macos-x64.dmg` | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
+| **Windows 10 / 11 (64-bit)** | `SP500-Native-v1.5.0-win64-setup.exe` | Run the Setup Wizard — everything (including USB support) is configured automatically. |
+| **macOS — Apple Silicon** *(M1 / M2 / M3 / M4)* | `SP500-Native-v1.5.0-macos-arm64.dmg` | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
+| **macOS — Intel 64-bit** *(macOS 11.0 Big Sur & newer)* | `SP500-Native-v1.5.0-macos-x64.dmg` | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
 
 > **macOS first launch:** No USB drivers are needed on macOS. Because open-source releases are not notarized with a paid Apple Developer account, clear Gatekeeper quarantine once in **Terminal** after copying the app to `/Applications`:
 > ```bash
