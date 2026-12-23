@@ -1894,7 +1894,7 @@ impl AppState {
                         s = ScannerController::new(Scanner::new(EdbClient::with(t2, pol2, log.clone())), arming);
                         let mut prior_steps = rep.steps.clone();
                         rep = s.startup(
-                            &StartupOptions { auto_start_app: false, ..startup_opts },
+                            &StartupOptions { auto_start_app: false, ..startup_opts.clone() },
                             &mut |r| {
                                 log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
                                 let mut g = inner.lock().unwrap();
@@ -1906,6 +1906,59 @@ impl AppState {
                         );
                         prior_steps.extend(rep.steps.clone());
                         rep.steps = prior_steps;
+                    }
+
+                    // If startup timed out on a stale powered-on USB session, reopen USB and retry once automatically.
+                    let timed_out_on_connect = rep.stage == Stage::Unknown
+                        || rep.summary.contains("Timeout")
+                        || rep.steps.iter().any(|st| st.outcome == Outcome::Failed && st.detail.contains("Timeout"));
+                    if backend == BackendKind::Usb && !rep.initialized && !rep.needs_reconnect && timed_out_on_connect {
+                        log.warn(format!(
+                            "Desktop GUI: startup timed out on first USB attempt ({}); reopening USB handle and retrying once…",
+                            rep.summary
+                        ));
+                        drop(s);
+                        {
+                            let mut g = inner.lock().unwrap();
+                            g.handshake_steps.clear();
+                            g.status = "Connection timed out on stale scanner session — reopening USB and retrying (2/2)…".into();
+                            g.status_kind = StatusKind::Warn;
+                        }
+                        state_for_auto.emit_snapshot(&app);
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                        match usb::UsbScanner::open(&usb::OpenOptions::default(), log.clone()) {
+                            Ok((t_retry, speed_retry)) => {
+                                {
+                                    let mut g = inner.lock().unwrap();
+                                    g.usb_speed = Some(format!("{}", speed_retry.speed));
+                                }
+                                let pol_retry = Policy { allow_hw, allow_boot: start_app, dry_run: false };
+                                s = ScannerController::new(
+                                    Scanner::new(EdbClient::with(Box::new(t_retry) as Box<dyn Transport + Send>, pol_retry, log.clone())),
+                                    arming,
+                                );
+                                rep = s.startup(&startup_opts, &mut |r| {
+                                    log.note(format!("{} {} {}", r.outcome.tag(), r.id, r.title));
+                                    let mut g = inner.lock().unwrap();
+                                    g.handshake_steps.push(StepResultDto::from(r));
+                                    g.status = format!("{} — {}", r.title, r.detail);
+                                    drop(g);
+                                    let _ = app.emit("sp500:step", StepResultDto::from(r));
+                                });
+                            }
+                            Err(reopen_err) => {
+                                log.err(format!("Desktop GUI: USB reopen retry failed: {reopen_err:?}"));
+                                let mut g = inner.lock().unwrap();
+                                g.busy = false;
+                                g.connected = false;
+                                g.roll_stage = RollStageDto::Idle;
+                                g.status = format!("Reconnect retry failed: {reopen_err:?}");
+                                g.status_kind = StatusKind::Error;
+                                drop(g);
+                                state_for_auto.emit_snapshot(&app);
+                                return;
+                            }
+                        }
                     }
 
                     // Keep hardware policy gated until user starts a roll / eject / calibrate

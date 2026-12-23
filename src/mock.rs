@@ -164,6 +164,8 @@ pub struct MockScanner {
     pub represcan_requests: Vec<(u32, i32)>,
     /// Recorded signed shifts `(frame, shift_001mm)` received in `FINESCAN_EXECUTION 0x3110 +0x10`.
     pub finescan_shifts: Vec<(u32, i32)>,
+    /// Test hook: drop the next `N` `RUNNINGLOG 0x3104` replies to simulate a stale-session timeout.
+    pub drop_runninglog_replies: u32,
 }
 
 impl Default for MockScanner { fn default() -> Self { Self::new() } }
@@ -189,7 +191,7 @@ impl MockScanner {
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
-               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], film_on_init: true,
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, film_on_init: true,
                carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
@@ -580,6 +582,10 @@ impl MockScanner {
         match e.ec {
             ec::POFFCHK => self.reply(&e, resp(e.ec), 8, |_| {}),
             ec::RUNNINGLOG => {
+                if self.drop_runninglog_replies > 0 {
+                    self.drop_runninglog_replies -= 1;
+                    return;
+                }
                 // Real firmware [CODE Gsgb_SendSpRes_RUNNINGLOG]: returns status 1 (error-responder)
                 // in root state 0 (before INITIALIZE) and status 0 (normal) in root state >= 1.
                 let st: u32 = if self.init_at.is_some() { 0 } else { 1 };

@@ -442,7 +442,7 @@ impl<T: Transport> EdbClient<T> {
 
     /// Send a request and wait up to `timeout_ms` for `req|0x4000`; other EDBs go to `inbox`.
     pub fn request_timeout(&mut self, did: u16, ec_: u16, payload: Vec<u8>, timeout_ms: u32) -> Result<Edb> {
-        let benign_timeout = matches!(ec_, ec::LDR_1090 | ec::LDR_1077 | ec::WRT_MODE | ec::CY_AFC_FEED);
+        let benign_timeout = matches!(ec_, ec::LDR_1090 | ec::LDR_1077 | ec::RUNNINGLOG | ec::WRT_MODE | ec::CY_AFC_FEED);
         if let Err(e) = self.send(did, ec_, payload) {
             if e == Error::Timeout {
                 let msg = format!(

@@ -877,6 +877,37 @@ fn startup_resumed_syncs_mask_before_first_scan_and_recovers_stale_rtscan() {
     );
 }
 
+#[test]
+fn startup_retries_runninglog_once_on_timeout_and_resumes_session() {
+    let mut m = MockScanner::app_already_initialized().with_upload_demo();
+    m.drop_runninglog_replies = 1;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    c.scanner.c.link.msg_timeout_ms = 200;
+
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "expected retry to recover session: {}", rep.summary);
+    assert!(rep.resumed, "expected resumed session after RUNNINGLOG retry");
+    assert!(rep.ready_for_prescan);
+    let v = sent(&c);
+    assert_eq!(count(&v, ec::RUNNINGLOG), 2, "expected 2 RUNNINGLOG attempts: {v:?}");
+    assert_eq!(count(&v, ec::PWRON), 0, "resumed session must not send PWRON: {v:?}");
+
+    // Two dropped replies -> cleanly fails after exactly 2 attempts.
+    let mut m2 = MockScanner::app_already_initialized().with_upload_demo();
+    m2.drop_runninglog_replies = 2;
+    let mut c2 = ctl(m2, Arming { allow_hw: true, start_app: true });
+    c2.scanner.c.link.msg_timeout_ms = 200;
+    let rep2 = c2.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(!rep2.initialized, "expected failure when both RUNNINGLOG attempts time out");
+    assert_eq!(count(&sent(&c2), ec::RUNNINGLOG), 2, "expected exactly 2 RUNNINGLOG attempts");
+}
+
 
 
 

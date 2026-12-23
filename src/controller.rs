@@ -535,11 +535,52 @@ impl<T: Transport> ScannerController<T> {
         self.stage = Stage::Application;
         self.phase = Phase::Connected;
 
-        // 3. Query RUNNINGLOG 0x3104 (read-only) to distinguish cold boot (status 1) vs already initialized (status 0)
+        // 3. Query RUNNINGLOG 0x3104 (read-only) to distinguish cold boot (status 1) vs already initialized (status 0).
+        // When restarting the host app while the SP500 stayed powered on, the first RUNNINGLOG can time out
+        // while the scanner's USB gateway / nn router resynchronizes from the dropped session; re-announce
+        // host routes and retry once automatically.
         self.log().note("STARTUP 3/4: checking live scanner state (RUNNINGLOG 0x3104)");
-        let runlog_p = crate::payload::Builder::new(me, gmb).finish();
-        let runlog_status = match self.scanner.c.request_timeout(gmb, ec::RUNNINGLOG, runlog_p, 6000) {
-            Ok(resp) => {
+        let to1 = self.scanner.c.link.msg_timeout_ms.clamp(200, 4500);
+        let to2 = self.scanner.c.link.msg_timeout_ms.saturating_add(1000).clamp(250, 6000);
+        let mut runlog_res = None;
+        let mut runlog_err = None;
+        for attempt in 0..2 {
+            if attempt == 1 {
+                self.log().warn(
+                    "STARTUP 3/4: RUNNINGLOG 0x3104 timed out on attempt 1 (stale session on powered SP500); re-announcing routes and retrying once",
+                );
+                let _ = self.scanner.c.listen(250);
+                if let Some(i) = self.scanner.c.inbox.iter().position(|e| e.ec == crate::edb::response_ec(ec::RUNNINGLOG)) {
+                    runlog_res = Some(self.scanner.c.inbox.remove(i).unwrap());
+                    break;
+                }
+                let _ = self.scanner.c.notify_route(me);
+                let _ = self.scanner.c.notify_route(crate::nn::pc::RTCSRV);
+                let _ = self.scanner.c.resolve_route(gmb);
+                let _ = self.scanner.c.listen(350);
+                if let Some(i) = self.scanner.c.inbox.iter().position(|e| e.ec == crate::edb::response_ec(ec::RUNNINGLOG)) {
+                    runlog_res = Some(self.scanner.c.inbox.remove(i).unwrap());
+                    break;
+                }
+            }
+            let runlog_p = crate::payload::Builder::new(me, gmb).finish();
+            let timeout_ms = if attempt == 0 { to1 } else { to2 };
+            match self.scanner.c.request_timeout(gmb, ec::RUNNINGLOG, runlog_p, timeout_ms) {
+                Ok(resp) => {
+                    runlog_res = Some(resp);
+                    break;
+                }
+                Err(e @ (Error::Timeout | Error::Undeliverable { .. })) if attempt == 0 => {
+                    runlog_err = Some(e);
+                }
+                Err(e) => {
+                    runlog_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let runlog_status = match runlog_res {
+            Some(resp) => {
                 let st_val = crate::status::RespHead::decode(&resp.payload).map(|h| h.status);
                 let _ = self.scanner.c.listen(400);
                 push_step(
@@ -559,7 +600,13 @@ impl<T: Transport> ScannerController<T> {
                 );
                 st_val
             }
-            Err(e) => {
+            None => {
+                let e = runlog_err.unwrap_or(Error::Timeout);
+                self.log().err(format!(
+                    "STARTUP 3/4: RUNNINGLOG 0x3104 failed after 2 attempts: {e:?} (inbox={}, state_history={})",
+                    self.scanner.c.inbox.len(),
+                    self.scanner.c.state_history.len()
+                ));
                 push_step(
                     on_step,
                     &mut steps,
