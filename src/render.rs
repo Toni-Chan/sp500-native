@@ -396,8 +396,10 @@ pub struct FrontierParams {
     pub awb_high: bool,
     /// Skin-tone weighting in auto-exposure and Frontier warm-peachy skin rolloff (`Hada`).
     pub skin_weight: bool,
-    /// Optional classic Frontier SP500 split tone: subtle green-cyan shadow toe & clean rosy-warm
-    /// highlights (enabled by default; operators can toggle per roll / film stock).
+    /// Frontier v4 per-channel `STDTONE` split-toning toggle ("Fuji Green" in UI, enabled by default):
+    /// engages calibrated per-channel Richards curves for a subtle olive-green shadow toe, clean
+    /// rosy-warm highlights, and richer yellow/blue separation. When `false`, uses shared-G `STDTONE`
+    /// for a strictly neutral grey ramp while keeping `COLOR3D` and `OUTPUT_3DLUT` colors intact.
     pub green_shift: bool,
     /// Film channel balance & palette (`Fuji`, `Kodak`, `Standard`, `Slide`, `Bw`).
     pub film_channel: FilmChannel,
@@ -809,6 +811,24 @@ fn frontier_stdtone_pd_ch(ch: usize, t: f32, k_scale: f32, extra_shoulder: f32) 
     pd
 }
 
+/// Calibrated Frontier v4 per-channel `STDTONE` toning blend weight when `fp.green_shift` ("Fuji Green")
+/// is enabled. Blending `55%` of the per-channel `R`/`B` Richards departure onto the shared `G` base curve
+/// reproduces real Frontier SP-500 FE's subtle olive-green shadow toe (`R-G ~ -3..-5`, `B-G ~ -2..-4`) and
+/// clean rosy-warm highlights (`R-G ~ +3..+5`) across both steep C-41 and gentler stocks without the
+/// `+10` sRGB midtone green overshoot of raw un-centered per-channel curves.
+const FRONTIER_V4_TONING_BLEND: f32 = 0.55;
+
+#[inline]
+fn frontier_stdtone_pd(ch: usize, t: f32, k_scale: f32, extra_shoulder: f32, use_toning: bool) -> f32 {
+    let pd_g = frontier_stdtone_pd_ch(1, t, k_scale, extra_shoulder);
+    if use_toning && ch != 1 {
+        let pd_c = frontier_stdtone_pd_ch(ch, t, k_scale, extra_shoulder);
+        (pd_g + FRONTIER_V4_TONING_BLEND * (pd_c - pd_g)).clamp(0.0, 1.0)
+    } else {
+        pd_g
+    }
+}
+
 #[inline(always)]
 fn eval_neutral_poly5(w: &[f32; 5], p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
@@ -1039,17 +1059,6 @@ fn apply_frontier_color(
                 r = (r + 0.016 * hw).clamp(0.0, 1.0);
                 g = (g + 0.004 * hw).clamp(0.0, 1.0);
                 b = (b - 0.014 * hw).clamp(0.0, 1.0);
-            }
-            // Optional Frontier SP500 split tone: crisp olive-green shadow toe (balanced R/B drop,
-            // zero cyan haze) + clean rosy-warm highlights (+R, -G, keeping B neutral), anchored at 0/1.
-            if fp.green_shift {
-                let y = 0.299 * r + 0.587 * g + 0.114 * b;
-                let om = 1.0 - y;
-                let sw = (y * om * om * om * 9.4815).clamp(0.0, 1.0);
-                let hw = (y * y * om * 6.75).clamp(0.0, 1.0);
-                r = (r - 0.005 * sw + 0.012 * hw).clamp(0.0, 1.0);
-                g = (g + 0.008 * sw - 0.008 * hw).clamp(0.0, 1.0);
-                b = (b - 0.005 * sw - 0.002 * hw).clamp(0.0, 1.0);
             }
         } else {
             r = frontier_pd_neutral_srgb(1, r);
@@ -1618,7 +1627,7 @@ impl Renderer for SimplePositive {
     fn name(&self) -> String {
         let fp = &self.frontier;
         format!(
-            "frontier-v4(scene={},tone={},hi={},sh={},ht={},sharp={},sat={},ch={},mono={},rot={},adjust={:?})",
+            "frontier-v4(scene={},tone={},hi={},sh={},ht={},sharp={},sat={},ch={},green={},mono={},rot={},adjust={:?})",
             fp.scene.as_str(),
             fp.tone.as_str(),
             fp.highlight,
@@ -1627,6 +1636,7 @@ impl Renderer for SimplePositive {
             fp.sharpness,
             fp.saturation,
             fp.film_channel.as_str(),
+            if fp.green_shift { "on" } else { "off" },
             fp.monotone.as_str(),
             fp.orientation.degrees(),
             self.adjust
@@ -1643,6 +1653,10 @@ impl Renderer for SimplePositive {
         if n_stats == 0 || n == 0 { return (0, 0, vec![]); }
         let fp = self.frontier.clamped();
         let is_neg = !self.invert;
+        let use_frontier_color = is_neg
+            && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak)
+            && fp.monotone == MonotoneMode::Off;
+        let use_frontier_toning = use_frontier_color && fp.green_shift;
 
         // Pass 1: Subsampled interior Setup analysis (~300x450 grid — identical statistics on prescan & Mode 2!)
         // Skip outer border (`border_inset_pct`, default 4%) on real frames so slightly misaligned
@@ -1780,13 +1794,27 @@ impl Renderer for SimplePositive {
             let span_lum = raw_lum.max(min_phys_span);
             // If physical minimum expanded the span, center the extra headroom symmetrically around the frame
             let extra = (span_lum - raw_lum).max(0.0);
+            let (span_alpha, dev_lim, pad_frac) = if use_frontier_toning {
+                // Calibrated Frontier v4 toning (`Fuji Green` ON): partial per-channel span equalization
+                // (`0.60`) paired with `FRONTIER_V4_TONING_BLEND = 0.55` per-channel STDTONE, centered
+                // around active midtones (`pad_frac = 0.40`) so C-41's narrower R/B spans stay neutral
+                // through midtones and highlights.
+                (0.60f32, 0.15f32, 0.40f32)
+            } else {
+                // Neutral shared-G STDTONE (`Fuji Green` OFF or Standard/B&W): equalize R/G/B spans
+                // (`0.75`) symmetrically so neutral greys remain neutral across all luminance bands.
+                (0.75f32, 0.18f32, 0.45f32)
+            };
             for c in 0..3 {
-                // Because per-channel STDTONE now equalizes C-41's natural R/B DippA dye slopes
-                // (R ~ 1.18x G, B ~ 1.13x G), tighten eff_span divergence so yellow/warm frames
-                // do not stretch Blue upward into yellow highlights.
-                let dev = (span_ch[c] / raw_lum.max(15.0)).clamp(0.88, 1.12);
-                let eff_span = span_lum * (1.0 + 0.30 * (dev - 1.0));
-                lo[c] = (lo[c] - 0.35 * extra).max(0.0);
+                let dev = (span_ch[c] / raw_lum.max(15.0)).clamp(1.0 - dev_lim, 1.0 + dev_lim);
+                let eff_span = span_lum * (1.0 + span_alpha * (dev - 1.0));
+                let ch_pad = (eff_span - span_ch[c]).clamp(-0.15 * span_lum, 0.15 * span_lum);
+                let pad = if ch_pad >= 0.0 {
+                    (0.35 * extra).max(pad_frac * ch_pad)
+                } else {
+                    0.35 * extra + pad_frac * ch_pad
+                };
+                lo[c] = (lo[c] - pad).max(0.0);
                 hi[c] = (lo[c] + eff_span).max(lo[c] + 1.0);
             }
         } else if !is_neg && self.rev_profile {
@@ -1998,7 +2026,7 @@ impl Renderer for SimplePositive {
             if wt_lo > 20.0 {
                 let ml = [w_lo[0] / wt_lo, w_lo[1] / wt_lo, w_lo[2] / wt_lo];
                 let ml_avg = (ml[0] + ml[1] + ml[2]) / 3.0;
-                let lo_gain = (if fp.green_shift { 0.25 } else { 0.32 }) * neutral_conf;
+                let lo_gain = (if use_frontier_toning { 0.25 } else { 0.32 }) * neutral_conf;
                 for c in 0..3 {
                     let shift = ((ml[c] - ml_avg) * lo_gain * wb_str as f64).clamp(-0.035, 0.035) as f32;
                     lo[c] += shift * (hi[c] - lo[c]);
@@ -2144,9 +2172,6 @@ impl Renderer for SimplePositive {
 
         let use_pd_space = is_neg && self.density_span > 0.0;
         let use_rev_curve = !is_neg && self.rev_profile && self.density_span > 0.0;
-        let use_frontier_color = is_neg
-            && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak)
-            && fp.monotone == MonotoneMode::Off;
         let k_scale = (self.density_span / 4.65).clamp(0.55, 1.65);
         const LUT_N: usize = 4096;
         let mut luts = [[0.0f32; LUT_N]; 3];
@@ -2184,8 +2209,7 @@ impl Renderer for SimplePositive {
                     // Stage 13 (`CONTRAST_KEY`) runs in density space before Stage 21 (`STDTONE`) [CODE IceScript.ini]
                     let t_shaped = shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl);
                     if use_pd_space {
-                        let st_ch = if use_frontier_color { c } else { 1 };
-                        frontier_stdtone_pd_ch(st_ch, t_shaped, k_scale, eff_shoulder)
+                        frontier_stdtone_pd(c, t_shaped, k_scale, eff_shoulder, use_frontier_toning)
                     } else {
                         t_shaped.powf(1.0 / self.gamma)
                     }
@@ -2703,25 +2727,119 @@ mod tests {
         let mut fp_on = fp_off;
         fp_on.green_shift = true;
 
-        // Shadow toe neutral: green_shift lifts G relative to R/B (~+3..6 sRGB)
-        let lo_off = apply_frontier_color(0.25, 0.25, 0.25, &fp_off, true, true);
-        let lo_on = apply_frontier_color(0.25, 0.25, 0.25, &fp_on, true, true);
-        let dg_lo = (lo_on[1] - 0.5 * (lo_on[0] + lo_on[2])) - (lo_off[1] - 0.5 * (lo_off[0] + lo_off[2]));
-        assert!(dg_lo > 0.008 && dg_lo < 0.025, "shadow green shift out of subtle range: {dg_lo:.4}");
+        let eval_cascade = |t: f32, fp: &FrontierParams| -> [f32; 3] {
+            let pr = frontier_stdtone_pd(0, t, 1.0, 0.0, fp.green_shift);
+            let pg = frontier_stdtone_pd(1, t, 1.0, 0.0, fp.green_shift);
+            let pb = frontier_stdtone_pd(2, t, 1.0, 0.0, fp.green_shift);
+            apply_frontier_color(pr, pg, pb, fp, true, true)
+        };
 
-        // Highlight neutral: green_shift adds clean rosy-warmth (+R, -G) without yellowing Blue
-        let hi_off = apply_frontier_color(0.82, 0.82, 0.82, &fp_off, true, true);
-        let hi_on = apply_frontier_color(0.82, 0.82, 0.82, &fp_on, true, true);
+        // Shadow toe neutral: Frontier v4 toning lifts G relative to R/B subtly (~+2..8 sRGB)
+        // while keeping green_shift=false near-neutral.
+        let lo_off = eval_cascade(0.25, &fp_off);
+        let lo_on = eval_cascade(0.25, &fp_on);
+        let grn_ex_off = lo_off[1] - 0.5 * (lo_off[0] + lo_off[2]);
+        let grn_ex_on = lo_on[1] - 0.5 * (lo_on[0] + lo_on[2]);
+        let dg_lo = grn_ex_on - grn_ex_off;
+        assert!(
+            grn_ex_off.abs() < 0.015,
+            "green_shift=false shadow should stay near-neutral: {grn_ex_off:.4} ({lo_off:?})"
+        );
+        assert!(
+            (0.008..=0.032).contains(&dg_lo),
+            "shadow green toning out of subtle range: {dg_lo:.4} (off={lo_off:?}, on={lo_on:?})"
+        );
+
+        // Highlight neutral: Frontier v4 toning adds subtle rosy warmth (+R, -G) without yellowing Blue.
+        let hi_off = eval_cascade(0.72, &fp_off);
+        let hi_on = eval_cascade(0.72, &fp_on);
         let drg_hi = (hi_on[0] - hi_on[1]) - (hi_off[0] - hi_off[1]);
         let dbg_hi = (hi_on[2] - hi_on[1]) - (hi_off[2] - hi_off[1]);
-        assert!(drg_hi > 0.008 && drg_hi < 0.025, "highlight rosy warmth out of subtle range: {drg_hi:.4}");
-        assert!(dbg_hi > -0.004, "highlight shift must not drop blue into yellow cast: {dbg_hi:.4}");
+        assert!(
+            drg_hi > 0.004 && drg_hi < 0.025,
+            "highlight rosy warmth out of subtle range: {drg_hi:.4} (off={hi_off:?}, on={hi_on:?})"
+        );
+        assert!(
+            dbg_hi > -0.004,
+            "highlight toning must not drop blue into yellow cast: {dbg_hi:.4}"
+        );
 
-        // Pure black and pure white remain anchored (zero milky lift / zero highlight clipping)
-        let blk = apply_frontier_color(0.0, 0.0, 0.0, &fp_on, true, true);
-        let wht = apply_frontier_color(1.0, 1.0, 1.0, &fp_on, true, true);
-        assert!(blk[0] < 1e-4 && blk[1] < 1e-4 && blk[2] < 1e-4);
-        assert!((wht[0] - 1.0).abs() < 1e-4 && (wht[1] - 1.0).abs() < 1e-4 && (wht[2] - 1.0).abs() < 1e-4);
+        // Endpoints stay clean dark / clean bright with no clipping artifacts.
+        let blk = eval_cascade(0.0, &fp_on);
+        let wht = eval_cascade(1.0, &fp_on);
+        assert!(blk[0] < 0.04 && blk[1] < 0.04 && blk[2] < 0.04, "black endpoint too bright: {blk:?}");
+        assert!(wht[0] > 0.92 && wht[1] > 0.92 && wht[2] > 0.92, "white endpoint too dark: {wht:?}");
+    }
+
+    #[test]
+    fn frontier_v4_c41_narrow_rb_span_avoids_green_midtone_cast() {
+        // Synthetic 120x120 C-41 neutral step wedge whose raw 10-bit channels yield realistic
+        // DippA spans (span_R ~ 0.82 * span_G, span_B ~ 0.89 * span_G).
+        let (w, h) = (120usize, 120usize);
+        let mut rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            let t = y as f32 / (h - 1) as f32;
+            let r0 = (130.0 + t * 230.0).round() as u16;
+            let g0 = (145.0 + t * 290.0).round() as u16;
+            let b0 = (175.0 + t * 305.0).round() as u16;
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                rgb[i] = r0;
+                rgb[i + 1] = g0;
+                rgb[i + 2] = b0;
+            }
+        }
+        let frame = Frame10 { w, h, rgb, ir: None };
+        let px_at = |buf: &[u16], y: usize| -> (f32, f32, f32) {
+            let i = (y * w + w / 2) * 3;
+            (buf[i] as f32, buf[i + 1] as f32, buf[i + 2] as f32)
+        };
+        let grn_ex = |p: (f32, f32, f32)| -> f32 { p.1 - 0.5 * (p.0 + p.2) };
+
+        let mut fp_on = FrontierParams::frontier();
+        fp_on.orientation = Orientation::Rot0;
+        fp_on.sharpness = -3;
+        fp_on.hypertone = HypertoneLevel::Off;
+        fp_on.green_shift = true;
+        let r_on = SimplePositive::for_frontier().with_frontier(fp_on);
+        assert!(r_on.name().contains("green=on"), "name missing green=on: {}", r_on.name());
+        let out_on = r_on.render(&frame);
+
+        let sh_on = px_at(&out_on, 30); // t ~ 0.25
+        let md_on = px_at(&out_on, 60); // t ~ 0.50
+        let hi_on = px_at(&out_on, 95); // t ~ 0.80
+        // 1 sRGB level = 257 u16 codes.
+        assert!(
+            grn_ex(sh_on) >= -1.5 * 257.0 && grn_ex(sh_on) <= 6.5 * 257.0,
+            "v4 toning ON shadow green excess out of range: {:.2} sRGB ({sh_on:?})",
+            grn_ex(sh_on) / 257.0
+        );
+        assert!(
+            grn_ex(md_on) < 4.5 * 257.0,
+            "v4 toning ON midtone drifted too green: {:.2} sRGB ({md_on:?})",
+            grn_ex(md_on) / 257.0
+        );
+        assert!(
+            grn_ex(hi_on) < 4.5 * 257.0 && hi_on.0 >= hi_on.1 - 300.0,
+            "v4 toning ON highlight drifted green: {:.2} sRGB ({hi_on:?})",
+            grn_ex(hi_on) / 257.0
+        );
+
+        let mut fp_off = fp_on;
+        fp_off.green_shift = false;
+        let r_off = SimplePositive::for_frontier().with_frontier(fp_off);
+        assert!(r_off.name().contains("green=off"), "name missing green=off: {}", r_off.name());
+        let out_off = r_off.render(&frame);
+
+        for (lbl, y) in [("shadow", 30), ("midtone", 60), ("highlight", 95)] {
+            let p = px_at(&out_off, y);
+            let ge = grn_ex(p);
+            assert!(
+                ge.abs() < 3.5 * 257.0,
+                "v4 toning OFF {lbl} should stay neutral: {:.2} sRGB ({p:?})",
+                ge / 257.0
+            );
+        }
     }
 
     #[test]

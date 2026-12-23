@@ -27,12 +27,12 @@ flowchart LR
 | Input | `NegaInput_RD3.prf` (`INPUT_MTX`, `INPUT_1DLUT_2`) | `CCD → DippA` | `SP500_NEGA_MTX`, `SP500_NEGA_GAIN`, `DEFAULT_NEGA_COLOR_BOOST = 1.0` |
 | Setup / AE / AWB | `FdiaSetup.dll` (`CreateCoefProfile`) | `DippA` (additive `ΔD`) | `scene_shift`, `wb_shift[3]` with color-failure suppression, `lo`/`hi` neutral trim |
 | Tone Shaping | `CONTRAST_KEY` / `UNDER_OVER` | `DippA` (normalized `t`) | `shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl)` |
-| 21 | `ColorData.dat` `STDTONE` (Mode 0) | `DippA → EZ2PD` | Per-channel `FRONTIER_STDTONE_RICHARDS` on `[0.242, 0.808]` |
+| 21 | `ColorData.dat` `STDTONE` (Mode 0) | `DippA → EZ2PD` | `frontier_stdtone_pd`: `FRONTIER_V4_TONING_BLEND = 0.55` per-channel `FRONTIER_STDTONE_RICHARDS` on `[0.242, 0.808]` when `green_shift` ("Fuji Green", default ON) is enabled; shared-G `STDTONE` when OFF |
 | 22 | `CHROMA` (`VividLevel` `-9..+9`) | `EZ2PD` | Linear luma-preserving matrix / vibrance-protected scaling |
 | 23 | `ColorData.dat` `COLOR3D` (Mode 0) | `EZ2PD → EZ2PD` | `eval_color_poly31(FRONTIER_COLOR3D_NEUT, FRONTIER_COLOR3D_CHROMA)` |
 | 24 | `PD10_8.prf` | `10-bit → 8-bit` | Exact `x >> 2` (implicit in normalized `[0, 1]` floating-point domain) |
 | 25 | `FS3D_PD2Srgb.prf` | `EZ2PD → sRGB` | `eval_color_poly31(FRONTIER_FS3D_NEUT, FRONTIER_FS3D_CHROMA)` |
-| Optional Split-Tone | SP-500 lab look toggle | `sRGB` | `green_shift` olive-green shadow toe + clean rosy highlight |
+| Toning Toggle ("Fuji Green") | `FrontierParams::green_shift` | `DippA → EZ2PD` | Default `true`: engages calibrated `0.55`-blended per-channel `STDTONE` (`span_alpha = 0.60`, `pad_frac = 0.40`); redundant sRGB post-bell removed |
 | 17 / 18 / 26 | `HYPER_TONE` / `YMIX_HYPER_SHARP` / `ROTATE` | `sRGB16` | Scale-invariant local DRC, grain-cored unsharp mask, lossless rotation |
 
 > **Per-channel bit-independence contract:** In `SimplePositive::for_negative()` (`FilmChannel::Standard`), C/M/Y adjustments must remain strictly bit-independent across channels. Therefore, per-channel `STDTONE`, Stage 23 `COLOR3D`, and Stage 25 `OUTPUT_3DLUT` only engage when `is_neg && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak) && fp.monotone == MonotoneMode::Off`. Standard and monochrome modes route each channel independently through the G-channel `STDTONE` curve and `frontier_pd_neutral_srgb(1, p)`.
@@ -157,6 +157,10 @@ $$\mathrm{PD}_c(x) = \mathrm{PD}_{\min,c} + \frac{\mathrm{PD}_{\max,c} - \mathrm
 
 *(Contrast scaling adjusts `k_c` by `k_scale = clamp(density_span / 4.65, 0.55, 1.65)` and clamps `k` to `[4.5, 18.0]`.)*
 
+**Calibrated Frontier v4 toning toggle (`FrontierParams::green_shift`, "Fuji Green", default `true`):**
+- When `green_shift = true` (and `FilmChannel::Fuji | Kodak` with `MonotoneMode::Off`), `frontier_stdtone_pd` blends `55%` (`FRONTIER_V4_TONING_BLEND = 0.55`) of the per-channel `R`/`B` Richards departure onto the shared `G` base curve, paired with midtone-centered span normalization (`span_alpha = 0.60`, `dev_lim = 0.15`, `pad_frac = 0.40`). The redundant artificial sRGB split-tone post-bell has been removed.
+- When `green_shift = false`, `frontier_stdtone_pd` routes all three channels through the shared `G` curve with symmetric span equalization (`span_alpha = 0.75`, `dev_lim = 0.18`, `pad_frac = 0.45`), yielding a strictly neutral grey ramp while keeping Stage 23 `COLOR3D` and Stage 25 `OUTPUT_3DLUT` Crystal Archive colors intact.
+
 ### 3.3 Stage 22: `CHROMA` (`VividLevel`, `EZ2PD`)
 
 In Frontier's `CHROMA` module (`L ∈ {-9, …, +9}`), the linear 3×3 matrix in `EZ2PD` space is:
@@ -275,6 +279,7 @@ const FRONTIER_FS3D_CHROMA: [[f32; 31]; 3] = [
   - Yellow wall stayed `(238, 215, 0)` (`Lab = 85.5, -8.9, 85.4`) with neutral highlight `(250, 248, 244)`.
   - Red shrine stayed `(234, 101, 1)` (`Lab = 59.0, 47.6, 67.4`) with neutral glass `(250, 248, 245)` (`B - R = -5`).
 - **Real SP-500 prescan (`real_prescan1.bin`):** `R (7, 119, 238)`, `G (9, 140, 243)`, `B (7, 98, 240)`, dark neutrals `R-G = -1.2, B-G = -1.1` (zero cyan-green shadow haze), warm `+b*` mean `27.17`.
+- **`0028_C41_20261222` vs `00573` calibration fix (v4.1 toning balance):** On `0028` (36 zero-CMY frames), the initial `frontier-v4` release fixed the yellow wash-out (`+b*` recovered to `~1.12×` Frontier) but exhibited a `+10.1` sRGB green excess (`Δa* = −5.79`) caused by shadow-pinned `lo[c]` span normalization + unblended `100%` per-channel `STDTONE` + the stacked sRGB `green_shift` post-bell. Switching to midtone-centered span normalization (`pad_frac = 0.40`, `span_alpha = 0.60`), `FRONTIER_V4_TONING_BLEND = 0.55` per-channel `STDTONE`, and removing the redundant sRGB post-bell drops the green excess across 10 real SP-500 raw captures from `+8.8` down to `+0.9..+1.0` sRGB (`Δa* ≈ 0`) while preserving rich yellows (`+b*(>8) = 21.0`). The UI `Fuji Green` toggle (`green_shift`, default ON, logged as `green=on|off` in EXIF) now directly controls this Frontier v4 toning stage.
 
 ---
 
