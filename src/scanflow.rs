@@ -3073,7 +3073,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     // 0.3.3: Estimate roll-level clear film-base density & channel gamma balance (`CalculateBaseDensity`)
     if cfg.film == FilmType::ColorNeg && !decoded_prescans.is_empty() {
         let refs: Vec<&Frame10> = decoded_prescans.iter().collect();
-        if let Some(rb) = crate::render::RollBaseDensity::estimate_from_prescans(&refs, true, 1.08) {
+        if let Some(rb) = crate::render::RollBaseDensity::estimate_from_prescans(&refs, true, crate::render::DEFAULT_NEGA_COLOR_BOOST) {
             s.c.log.note(format!(
                 "Roll BaseDensity (CalculateBaseDensity, {} frame(s)): base_dippa=[{:.1}, {:.1}, {:.1}] slope_ratio=[{:.3}, {:.3}, {:.3}]",
                 refs.len(), rb.base_dippa[0], rb.base_dippa[1], rb.base_dippa[2],

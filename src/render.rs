@@ -682,6 +682,11 @@ const SP500_NEGA_MTX: [[f32; 3]; 3] = [
 ];
 const SP500_NEGA_GAIN: [f32; 3] = [1.108_398, 1.052_734, 0.892_578];
 
+/// Default density-space chroma separation for C-41 negatives (`1.0` = exact `NegaInput_RD3.prf`
+/// `DippA` space; Frontier's signature chroma sculpting is performed downstream by per-channel
+/// `STDTONE`, Stage 23 `COLOR3D`, and Stage 25 `OUTPUT_3DLUT`).
+pub const DEFAULT_NEGA_COLOR_BOOST: f32 = 1.0;
+
 /// Clean-room neutral-preserving reversal (E-6 slide) dye-crosstalk separation matrix
 /// (row sums = 1.000 so pure grey remains bit-neutral; derived parametrically from SP500
 /// reversal channel separation characteristics without copying proprietary LUT tables).
@@ -711,7 +716,7 @@ impl SimplePositive {
             wb_strength: 0.55,
             nega_profile: true,
             rev_profile: false,
-            color_boost: 1.08,
+            color_boost: DEFAULT_NEGA_COLOR_BOOST,
             roll_base: None,
             frontier: FrontierParams::neutral(),
             output_target: None,
@@ -776,32 +781,24 @@ impl SimplePositive {
     }
 }
 
-/// Authentic Frontier `STDTONE` (`ColorData.dat`) Richards asymmetric Hurter–Driffield S-curve:
-/// Maps normalized negative exposure `t in [0, 1]` into Fujicolor Crystal Archive Paper Density
-/// `EZ2PD in [0, 1]`. Fitted cleanly to Frontier S2's `ColorData.dat` standard curve (0.71% RMS):
-/// `PD(x) = 0.015 + 0.950 / (1 + exp(-k * (x - 0.430)))^1.50`.
-///
-/// Crucially, `ColorData.dat` covers the full 10-bit `DippA` domain (`0..1023`, ~4.0 D), whereas a
-/// real negative frame spans `~1.0–1.5 D` centered around `x = 0.50` (`x in [0.22, 0.78]`, width `0.56`).
-/// Evaluating `ColorData.dat` directly on its physical window (WITHOUT renormalizing endpoints to
-/// `0..1`, which previously over-stretched contrast by ~2x and crushed shadow/highlight dynamic range)
-/// preserves generous open shadows (`sRGB ~10..32`), luminous midtones (`~121`), and silky highlight
-/// rolloff (`~212..242`) matching real Frontier SP500 scans.
+/// Per-channel Richards asymmetric Hurter-Driffield `STDTONE` parameters (`[pd_min, pd_max, k, x0, nu]`)
+/// for C-41 negatives (`DippA` -> `EZ2PD`). Steeper R (`~1.18x G`) and B (`~1.13x G` + deeper toe)
+/// curves equalize C-41 dye gammas after `SP500_NEGA_GAIN` and produce Frontier's olive-green shadow toe
+/// and rosy-warm highlight rolloff naturally.
+const FRONTIER_STDTONE_RICHARDS: [[f32; 5]; 3] = [
+    [0.00000, 0.95461, 11.3375, 0.51855, 0.8131], // R (Cyan dye)
+    [0.00000, 0.96828,  8.2813, 0.43016, 1.4281], // G (Magenta dye)
+    [0.01586, 0.95656,  9.3281, 0.37977, 2.3863], // B (Yellow dye)
+];
+
 #[inline]
-fn frontier_stdtone_pd(t: f32, k: f32, extra_shoulder: f32) -> f32 {
-    const PD_MIN: f32 = 0.012;
-    const PD_MAX: f32 = 0.985;
-    const X0: f32 = 0.430;
-    const NU: f32 = 1.50;
-    // Physical active negative density window inside Frontier's 10-bit DippA domain,
-    // calibrated directly against paired Frontier S2 standard-contrast outputs:
-    // t=0.0 -> x=0.228 (crisp filmic toe sRGB ~13), t=0.5 -> x=0.542 (luminous midtones ~144),
-    // t=1.0 -> x=0.855 (clean peak ~244).
-    const X_LO: f32 = 0.228;
-    const X_HI: f32 = 0.855;
-    let k = k.clamp(4.5, 13.0);
+fn frontier_stdtone_pd_ch(ch: usize, t: f32, k_scale: f32, extra_shoulder: f32) -> f32 {
+    const X_LO: f32 = 0.242;
+    const X_HI: f32 = 0.808;
+    let p = FRONTIER_STDTONE_RICHARDS[ch.min(2)];
+    let k = (p[2] * k_scale.clamp(0.55, 1.65)).clamp(4.5, 18.0);
     let x = X_LO + (X_HI - X_LO) * t.clamp(0.0, 1.0);
-    let mut pd = (PD_MIN + (PD_MAX - PD_MIN) / (1.0 + (-k * (x - X0)).exp()).powf(NU)).clamp(0.0, 1.0);
+    let mut pd = (p[0] + (p[1] - p[0]) / (1.0 + (-k * (x - p[3])).exp()).powf(p[4])).clamp(0.0, 1.0);
     if extra_shoulder > 1e-4 && pd > 0.48 {
         let u = (pd - 0.48) / 0.52;
         let k_s = (1.0 / extra_shoulder.clamp(0.01, 2.0)).max(0.5);
@@ -812,34 +809,16 @@ fn frontier_stdtone_pd(t: f32, k: f32, extra_shoulder: f32) -> f32 {
     pd
 }
 
-/// Clean-room Fujicolor Crystal Archive Paper Density (`EZ2PD`) -> `sRGB` neutral 1D transfer curve,
-/// fitted to `FS3D_PD2Srgb.prf`'s neutral diagonal (< 1.0 sRGB level error; preserves subtle paper-base
-/// highlight warmth `(234, 232, 230)` at `PD = 0.875`).
 #[inline(always)]
-fn frontier_pd_neutral_srgb(c: usize, p: f32) -> f32 {
-    const W: [[f32; 4]; 3] = [
-        [-0.52596, 1.53451, -2.50635, 2.24198],
-        [-0.58839, 1.86742, -3.13647, 2.50443],
-        [-0.57334, 1.64966, -2.41581, 1.82124],
-    ];
+fn eval_neutral_poly5(w: &[f32; 5], p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
     let q = p * (1.0 - p);
-    let w = &W[c];
-    (p + q * (w[0] + p * (w[1] + p * (w[2] + p * w[3])))).clamp(0.0, 1.0)
+    (p + q * (w[0] + p * (w[1] + p * (w[2] + p * (w[3] + p * w[4]))))).clamp(0.0, 1.0)
 }
 
-/// Clean-room Fujicolor Crystal Archive subtractive paper gamut transform (`EZ2PD` -> `sRGB`),
-/// fitted to `FS3D_PD2Srgb.prf` (RMS 4.65 / 255 across the entire 33x33x33 photographic gamut,
-/// mathematically zero-on-neutral so grey stays neutral). Captures physical silver-halide paper dye
-/// side-absorptions: emerald-jade greens, warm terracotta reds, airy azure skies, and luminous
-/// golden-peach skin tones.
+/// Shared 31-feature zero-on-neutral opponent-polynomial + 6 selective-color hue-lobe basis.
 #[inline(always)]
-fn frontier_pd_to_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
-    const WC: [[f32; 16]; 3] = [
-        [-0.13156,  0.17430, 1.02310, -0.78283, -1.16558,  0.72619, -0.15316,  0.10542, -0.28692, -0.15341, -0.08427,  0.77042, -0.16071,  0.10860,  0.09609, -0.21022],
-        [-0.02716,  0.12950, 0.58140, -0.17917, -0.30464,  0.16576,  0.32896, -0.30214, -0.37507, -0.61806,  0.50854,  0.32328, -0.17484, -0.09036,  0.02064,  0.05985],
-        [-0.10709, -0.02222, 0.00492, -0.06656,  0.26745, -0.17811,  0.24482, -0.29817,  0.20196, -0.31584, -0.06274,  0.15466, -0.04569, -0.04538, -0.20168,  0.22613],
-    ];
+fn eval_color_poly31(nw: &[[f32; 5]; 3], cw: &[[f32; 31]; 3], r: f32, g: f32, b: f32) -> [f32; 3] {
     let r = r.clamp(0.0, 1.0);
     let g = g.clamp(0.0, 1.0);
     let b = b.clamp(0.0, 1.0);
@@ -847,38 +826,89 @@ fn frontier_pd_to_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
     let v = b - g;
     let y = (r + g + b) * (1.0 / 3.0);
     let y2 = y * y;
+    let y3 = y2 * y;
     let u2 = u * u;
     let v2 = v * v;
     let uv = u * v;
-    let feats = [
-        u, v,
-        u * y, v * y,
-        u * y2, v * y2,
-        u2, v2, uv,
-        u2 * y, v2 * y, uv * y,
-        u2 * u, v2 * v, u2 * v, u * v2,
+    let u3 = u2 * u;
+    let v3 = v2 * v;
+    let u2v = u2 * v;
+    let uv2 = u * v2;
+    let h_r = (r - g.max(b)).max(0.0);
+    let h_y = (r.min(g) - b).max(0.0);
+    let h_g = (g - r.max(b)).max(0.0);
+    let h_c = (g.min(b) - r).max(0.0);
+    let h_b = (b - r.max(g)).max(0.0);
+    let h_m = (r.min(b) - g).max(0.0);
+    let feats: [f32; 31] = [
+        u, v, u * y, v * y, u * y2, v * y2, u * y3, v * y3,
+        u2, v2, uv, u2 * y, v2 * y, uv * y, u2 * y2, v2 * y2, uv * y2,
+        u3, v3, u2v, uv2, u3 * y, v3 * y, u2v * y, uv2 * y,
+        h_r, h_y, h_g, h_c, h_b, h_m,
     ];
-    let base = [
-        frontier_pd_neutral_srgb(0, r),
-        frontier_pd_neutral_srgb(1, g),
-        frontier_pd_neutral_srgb(2, b),
-    ];
+    let inp = [r, g, b];
     let mut out = [0.0f32; 3];
     for c in 0..3 {
-        let mut d = 0.0f32;
-        for k in 0..16 {
-            d += WC[c][k] * feats[k];
+        let mut val = eval_neutral_poly5(&nw[c], inp[c]);
+        let wc = &cw[c];
+        for k in 0..31 {
+            val += wc[k] * feats[k];
         }
-        out[c] = (base[c] + d).clamp(0.0, 1.0);
+        out[c] = val.clamp(0.0, 1.0);
     }
     out
+}
+
+/// Clean-room Stage 23 `COLOR3D` (`EZ2PD -> EZ2PD`) neutral + 31-feature opponent-polynomial
+/// & selective-color hue-lobe model fitted to Frontier S2's C-41 Mode 0 look.
+/// Deepens shadows, lifts warm midtones, suppresses Blue on yellow/orange/skin hues, and
+/// separates chroma across the full photographic gamut while remaining strictly neutral on grey.
+const FRONTIER_COLOR3D_NEUT: [[f32; 5]; 3] = [
+    [-1.06817, 2.71085, 3.69205, -12.54301, 7.97117],
+    [-0.77535, 1.01108, 6.63796, -14.36216, 8.27649],
+    [-0.71556, 2.54620, -1.32229, -3.10893, 3.53638],
+];
+const FRONTIER_COLOR3D_CHROMA: [[f32; 31]; 3] = [
+    [0.13815, 0.01248, -1.04533, 0.54327, 1.87465, -1.36851, -1.00507, 0.92526, -0.11055, 0.30871, -0.47250, 1.13307, -0.67484, 0.69985, -1.18881, 0.37792, -0.43621, -0.31214, -0.00309, 0.30580, -0.29085, 0.25094, 0.13103, -0.23974, 0.32548, -0.00100, -0.03172, 0.04181, -0.13050, -0.02789, 0.05046],
+    [-0.20675, -0.05689, 2.20896, 0.10559, -5.65194, -0.15909, 3.94912, 0.20586, -0.70585, -0.65606, 0.37684, 2.26226, 1.81468, -0.55699, -2.38520, -1.80539, 0.28685, 0.25138, 0.28199, -0.76946, -0.62122, -0.35499, -0.56284, 1.50331, 1.32654, 0.07625, 0.16255, 0.23992, 0.20546, 0.18320, 0.16238],
+    [0.09157, -0.11015, -1.54814, 0.74961, 2.18289, -0.38759, -0.77544, -0.37811, 0.23120, -0.10917, -0.22678, -0.85823, 1.03124, -0.38555, 0.24724, -1.53739, 1.32687, 0.15825, -0.12377, -0.05368, -0.16088, -0.17225, -0.23562, 0.21777, 0.95119, 0.14238, 0.04238, 0.21286, -0.15585, 0.13889, 0.00620],
+];
+
+#[inline(always)]
+fn frontier_color3d_pd(r: f32, g: f32, b: f32) -> [f32; 3] {
+    eval_color_poly31(&FRONTIER_COLOR3D_NEUT, &FRONTIER_COLOR3D_CHROMA, r, g, b)
+}
+
+/// Clean-room Stage 25 `OUTPUT_3DLUT` (`EZ2PD -> sRGB`) neutral + 31-feature subtractive paper
+/// gamut transform fitted to Fujicolor Crystal Archive characteristics (`FS3D_PD2Srgb.prf`).
+/// Eliminates saturated-yellow Blue overshoot while preserving emerald-jade greens, terracotta reds,
+/// airy azure skies, and subtle paper-base highlight warmth `(234, 232, 230)` at `PD = 0.875`.
+const FRONTIER_FS3D_NEUT: [[f32; 5]; 3] = [
+    [-0.41250, 0.13684, 2.84106, -5.72591, 4.03523],
+    [-0.48096, 0.55210, 1.87375, -4.93629, 3.75853],
+    [-0.50964, 0.87681, 0.50877, -2.50055, 2.17461],
+];
+const FRONTIER_FS3D_CHROMA: [[f32; 31]; 3] = [
+    [-0.22579, 0.08851, 2.22630, -0.89672, -3.68876, 1.21485, 1.69071, -0.36849, 0.69540, 0.54033, -0.69506, -2.49812, -1.16198, 1.90944, 2.25658, 1.04891, -1.08411, -0.52945, 0.01835, 0.30205, 0.51164, 0.66875, 0.12751, -0.30142, -1.36424, -0.20522, -0.15418, -0.14268, -0.05114, 0.00604, -0.21439],
+    [0.10914, 0.17175, -0.39360, -0.80998, 1.80986, 1.57419, -1.45680, -0.94704, 0.42219, -0.33682, 0.15617, -0.81400, 0.95538, -1.91784, 0.19776, -0.47451, 2.29053, -0.32282, -0.09922, -0.18222, 0.63564, 0.37974, 0.10258, 0.29679, -1.29528, -0.02703, -0.04655, -0.13950, -0.00003, -0.01093, -0.00337],
+    [0.01373, -0.19275, -0.84612, 1.30022, 1.93908, -2.89313, -1.16356, 1.84213, 0.49413, 0.23855, -0.22247, -1.01179, -1.90131, 1.60850, 0.67610, 1.80012, -1.40375, -0.44407, -0.17122, 0.19739, 0.59345, 0.79451, 0.24359, -0.77896, -0.74405, 0.00232, 0.03262, -0.02554, -0.06788, -0.10366, -0.08200],
+];
+
+#[inline(always)]
+fn frontier_pd_neutral_srgb(c: usize, p: f32) -> f32 {
+    eval_neutral_poly5(&FRONTIER_FS3D_NEUT[c.min(2)], p)
+}
+
+#[inline(always)]
+fn frontier_pd_to_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    eval_color_poly31(&FRONTIER_FS3D_NEUT, &FRONTIER_FS3D_CHROMA, r, g, b)
 }
 
 /// Per-channel Hurter–Driffield photographic paper S-curve (used by unit tests for endpoint/slope checks).
 #[cfg(test)]
 #[inline]
 fn frontier_hd_paper_srgb(t: f32, k: f32, extra_shoulder: f32) -> f32 {
-    let pd = frontier_stdtone_pd(t, k * 1.6346, extra_shoulder);
+    let pd = frontier_stdtone_pd_ch(1, t, k / 4.65, extra_shoulder);
     frontier_pd_neutral_srgb(1, pd)
 }
 
@@ -994,10 +1024,11 @@ fn apply_frontier_color(
         b = (y + (b - y) * eff).clamp(0.0, 1.0);
     }
 
-    // 2. OUTPUT_3DLUT (`FS3D_PD2Srgb` clean-room subtractive paper gamut transform)
+    // 2. Stage 23 (`COLOR3D`: EZ2PD -> EZ2PD) + Stage 25 (`OUTPUT_3DLUT`: EZ2PD -> sRGB)
     if input_is_pd {
         if is_neg && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak) && fp.monotone == MonotoneMode::Off {
-            let srgb = frontier_pd_to_srgb(r, g, b);
+            let c3 = frontier_color3d_pd(r, g, b);
+            let srgb = frontier_pd_to_srgb(c3[0], c3[1], c3[2]);
             r = srgb[0];
             g = srgb[1];
             b = srgb[2];
@@ -1009,17 +1040,16 @@ fn apply_frontier_color(
                 g = (g + 0.004 * hw).clamp(0.0, 1.0);
                 b = (b - 0.014 * hw).clamp(0.0, 1.0);
             }
-            // Optional Frontier SP500 split tone: subtle shadow-confined green-cyan toe (peaking at
-            // y = 0.25 and vanishing cleanly before highlights) + clean rosy-warm highlights (+R, -G,
-            // keeping B neutral instead of yellowing whites), anchored at pure black and pure white.
+            // Optional Frontier SP500 split tone: crisp olive-green shadow toe (balanced R/B drop,
+            // zero cyan haze) + clean rosy-warm highlights (+R, -G, keeping B neutral), anchored at 0/1.
             if fp.green_shift {
                 let y = 0.299 * r + 0.587 * g + 0.114 * b;
                 let om = 1.0 - y;
                 let sw = (y * om * om * om * 9.4815).clamp(0.0, 1.0);
                 let hw = (y * y * om * 6.75).clamp(0.0, 1.0);
-                r = (r - 0.007 * sw + 0.011 * hw).clamp(0.0, 1.0);
-                g = (g + 0.011 * sw - 0.006 * hw).clamp(0.0, 1.0);
-                b = (b - 0.002 * sw - 0.002 * hw).clamp(0.0, 1.0);
+                r = (r - 0.005 * sw + 0.012 * hw).clamp(0.0, 1.0);
+                g = (g + 0.008 * sw - 0.008 * hw).clamp(0.0, 1.0);
+                b = (b - 0.005 * sw - 0.002 * hw).clamp(0.0, 1.0);
             }
         } else {
             r = frontier_pd_neutral_srgb(1, r);
@@ -1588,7 +1618,7 @@ impl Renderer for SimplePositive {
     fn name(&self) -> String {
         let fp = &self.frontier;
         format!(
-            "frontier-v3(scene={},tone={},hi={},sh={},ht={},sharp={},sat={},ch={},mono={},rot={},adjust={:?})",
+            "frontier-v4(scene={},tone={},hi={},sh={},ht={},sharp={},sat={},ch={},mono={},rot={},adjust={:?})",
             fp.scene.as_str(),
             fp.tone.as_str(),
             fp.highlight,
@@ -1751,10 +1781,11 @@ impl Renderer for SimplePositive {
             // If physical minimum expanded the span, center the extra headroom symmetrically around the frame
             let extra = (span_lum - raw_lum).max(0.0);
             for c in 0..3 {
-                // Track each channel's own physical dye-gamma span within +/-20% (C-41/ECN-2 cyan dye
-                // typically spans ~0.83..0.88 of luminance) so Red highlights aren't systematically starved.
-                let dev = (span_ch[c] / raw_lum.max(15.0)).clamp(0.80, 1.20);
-                let eff_span = span_lum * (1.0 + 0.85 * (dev - 1.0));
+                // Because per-channel STDTONE now equalizes C-41's natural R/B DippA dye slopes
+                // (R ~ 1.18x G, B ~ 1.13x G), tighten eff_span divergence so yellow/warm frames
+                // do not stretch Blue upward into yellow highlights.
+                let dev = (span_ch[c] / raw_lum.max(15.0)).clamp(0.88, 1.12);
+                let eff_span = span_lum * (1.0 + 0.30 * (dev - 1.0));
                 lo[c] = (lo[c] - 0.35 * extra).max(0.0);
                 hi[c] = (lo[c] + eff_span).max(lo[c] + 1.0);
             }
@@ -1814,6 +1845,7 @@ impl Renderer for SimplePositive {
             0.0
         };
         let mut mid_gamma = [1.0f32; 3];
+        let mut wb_shift = [0.0f32; 3];
         let mut dark_frac = 0.0f64;
         let mut bright_frac = 0.0f64;
         let mut subj_lum_sum = 0.0f64;
@@ -1821,14 +1853,18 @@ impl Renderer for SimplePositive {
         let mut skin_lum_sum = 0.0f64;
         let mut skin_lum_w = 0.0f64;
         let mut total_s2 = 0.0f64;
+        let mut raw_mean = [0.0f64; 3];
 
         let mut w_mid = [0.0f64; 3];
         let mut wt_mid = 0.0f64;
+        let mut wt_strict = 0.0f64;
         let mut mid_cnt = 0.0f64;
         let mut w_lo = [0.0f64; 3];
         let mut wt_lo = 0.0f64;
         let mut w_hi = [0.0f64; 3];
         let mut wt_hi = 0.0f64;
+        let mut wt_hi_strict = 0.0f64;
+        let mut hi_cnt = 0.0f64;
 
         for y in (by..f.h - by).step_by(step) {
             let dy = (y as f64 - cy_f) * inv_ry;
@@ -1865,6 +1901,9 @@ impl Renderer for SimplePositive {
                 let tm = (tr + tg + tb) * (1.0 / 3.0);
 
                 total_s2 += 1.0;
+                raw_mean[0] += tr;
+                raw_mean[1] += tg;
+                raw_mean[2] += tb;
                 if tm < 0.22 { dark_frac += 1.0; }
                 if tm > 0.78 { bright_frac += 1.0; }
 
@@ -1882,13 +1921,14 @@ impl Renderer for SimplePositive {
 
                 if wb_str > 0.0 {
                     let chroma = tr.max(tg).max(tb) - tr.min(tg).min(tb);
-                    let w = 1.0 / (1.0 + 65.0 * chroma * chroma);
+                    let w = 1.0 / (1.0 + 140.0 * chroma * chroma);
                     if (0.14..=0.94).contains(&tm) {
                         w_mid[0] += w * tr;
                         w_mid[1] += w * tg;
                         w_mid[2] += w * tb;
                         wt_mid += w;
                         mid_cnt += 1.0;
+                        if chroma < 0.10 { wt_strict += 1.0; }
                     }
                     // Lower-shadow neutrality check to suppress green/magenta shadow crossover
                     if (0.04..=0.26).contains(&tm) {
@@ -1898,13 +1938,15 @@ impl Renderer for SimplePositive {
                         wt_lo += w;
                     }
                     // Near-neutral highlight check (`0.68..=0.97`) with strict chroma rejection so
-                    // blue skies stay blue while white shirts/walls/blossoms stay neutral (not blue!).
+                    // warm/yellow scenes and blue skies stay vivid while white highlights stay neutral.
                     if (0.68..=0.97).contains(&tm) {
-                        let wh = 1.0 / (1.0 + 72.0 * chroma * chroma);
+                        let wh = 1.0 / (1.0 + 160.0 * chroma * chroma);
                         w_hi[0] += wh * tr;
                         w_hi[1] += wh * tg;
                         w_hi[2] += wh * tb;
                         wt_hi += wh;
+                        hi_cnt += 1.0;
+                        if chroma < 0.10 { wt_hi_strict += 1.0; }
                     }
                 }
             }
@@ -1921,43 +1963,66 @@ impl Renderer for SimplePositive {
         if wb_str > 0.0 && wt_mid > 0.0 {
             let m = [w_mid[0] / wt_mid, w_mid[1] / wt_mid, w_mid[2] / wt_mid];
             let m_avg = (m[0] + m[1] + m[2]) / 3.0;
-            let neutral_conf = ((wt_mid / mid_cnt.max(1.0)) / 0.28).clamp(0.20, 1.0);
-            let wb_mid_eff = wb_str as f64 * neutral_conf;
-            for c in 0..3 {
-                let target = m[c] + (m_avg - m[c]) * wb_mid_eff;
-                if m[c] > 0.05 && m[c] < 0.95 && target > 0.05 && target < 0.95 {
-                    let (g_lo, g_hi) = if fp.awb_high { (0.76, 1.32) } else { (0.86, 1.16) };
-                    mid_gamma[c] = (target.ln() / m[c].ln()).clamp(g_lo, g_hi) as f32;
+            let strict_frac = wt_strict / mid_cnt.max(1.0);
+            let wt_frac = wt_mid / mid_cnt.max(1.0);
+            let neutral_conf = (wt_frac / 0.32).clamp(0.06, 1.0)
+                * ((strict_frac + 0.03) / 0.18).clamp(0.15, 1.0);
+            let fm = [
+                raw_mean[0] / total_s2.max(1.0),
+                raw_mean[1] / total_s2.max(1.0),
+                raw_mean[2] / total_s2.max(1.0),
+            ];
+            let frame_chroma = fm[0].max(fm[1]).max(fm[2]) - fm[0].min(fm[1]).min(fm[2]);
+            let cf_guard = if frame_chroma > 0.10 {
+                (1.0 - (frame_chroma - 0.10) * 3.5).clamp(0.25, 1.0)
+            } else {
+                1.0
+            };
+            let wb_mid_eff = wb_str as f64 * neutral_conf * cf_guard;
+            if is_neg {
+                // FdiaSetup-style additive log-density GRAY_BALANCE shift (`CreateCoefProfile`)
+                let lim = if fp.awb_high { 0.085 } else { 0.055 };
+                for c in 0..3 {
+                    wb_shift[c] = ((m_avg - m[c]) * wb_mid_eff).clamp(-lim, lim) as f32;
+                }
+            } else {
+                for c in 0..3 {
+                    let target = m[c] + (m_avg - m[c]) * wb_mid_eff;
+                    if m[c] > 0.05 && m[c] < 0.95 && target > 0.05 && target < 0.95 {
+                        let (g_lo, g_hi) = if fp.awb_high { (0.76, 1.32) } else { (0.86, 1.16) };
+                        mid_gamma[c] = (target.ln() / m[c].ln()).clamp(g_lo, g_hi) as f32;
+                    }
                 }
             }
-            // Gentle shadow-crossover anchor trim on `lo[c]`
+            // Gentle shadow-crossover anchor trim on `lo[c]` gated by neutral confidence
             if wt_lo > 20.0 {
                 let ml = [w_lo[0] / wt_lo, w_lo[1] / wt_lo, w_lo[2] / wt_lo];
                 let ml_avg = (ml[0] + ml[1] + ml[2]) / 3.0;
-                let lo_gain = if fp.green_shift { 0.32 } else { 0.42 };
+                let lo_gain = (if fp.green_shift { 0.25 } else { 0.32 }) * neutral_conf;
                 for c in 0..3 {
-                    let shift = ((ml[c] - ml_avg) * lo_gain * wb_str as f64).clamp(-0.045, 0.045) as f32;
+                    let shift = ((ml[c] - ml_avg) * lo_gain * wb_str as f64).clamp(-0.035, 0.035) as f32;
                     lo[c] += shift * (hi[c] - lo[c]);
                 }
             }
-            // Neutral-highlight white-point trim on `hi[c]` (fixes blue/cyan highlight casts that
-            // midtone gamma cannot correct because `t^gamma` is pinned at `t = 1`).
+            // Neutral-highlight white-point trim on `hi[c]` gated by highlight neutrality confidence
             if wt_hi > 16.0 {
+                let hi_conf = ((wt_hi / hi_cnt.max(1.0)) / 0.35).clamp(0.05, 1.0)
+                    * (((wt_hi_strict / hi_cnt.max(1.0)) + 0.02) / 0.20).clamp(0.15, 1.0);
                 let mh = [w_hi[0] / wt_hi, w_hi[1] / wt_hi, w_hi[2] / wt_hi];
                 let mh_avg = (mh[0] + mh[1] + mh[2]) / 3.0;
-                let hi_gain = if fp.awb_high { 0.85 } else { 0.72 };
+                let hi_gain = (if fp.awb_high { 0.80 } else { 0.65 }) * hi_conf;
                 for c in 0..3 {
-                    let shift = ((mh[c] - mh_avg) * hi_gain * wb_str as f64).clamp(-0.085, 0.085) as f32;
+                    let shift = ((mh[c] - mh_avg) * hi_gain * wb_str as f64).clamp(-0.065, 0.065) as f32;
                     hi[c] = (hi[c] + shift * (hi[c] - lo[c])).max(lo[c] + 10.0);
                 }
             }
         }
 
         // Scene light-weighting & Frontier `NegaAe` (`DENSITY` Stage 11) auto-exposure baseline.
-        // Real negatives have a right-skewed density distribution (bright highlights stretch 3+ stops
-        // above mid-grey while shadows sit closer to clear base), so raw `[lo, hi]` stretching leaves
-        // typical scenes ~0.5-0.7 stops dark (`p50 ~ 75..85` vs Frontier S2's `p50 ~ 121..122`).
+        // Uses additive log-density `scene_shift` for negatives (matching `FdiaSetup.dll`
+        // `CreateCoefProfile`) so midtone slope and chromatic separation remain invariant.
         let mut scene_gamma = 1.0f32;
+        let mut scene_shift = 0.0f32;
         let mut scene_ch_bias = [0.0f32; 3]; // density-normalized per-channel warmth
         let mut scene_sh_ctrl = 0.0f32;
         let mut scene_mid_ctrl = 0.0f32;
@@ -1977,7 +2042,7 @@ impl Renderer for SimplePositive {
                         meter_key = 0.72 * meter_key + 0.28 * sk;
                     }
                 }
-                const TARGET_KEY: f32 = 0.49;
+                const TARGET_KEY: f32 = 0.47;
                 if meter_key > 0.08 && meter_key < 0.85 {
                     // Protect genuinely low-key / night scenes (`meter_key < 0.24` with mostly dark frame)
                     // so night scenes remain dark while shaded daylight/indoor frames lift to Frontier key.
@@ -1992,17 +2057,10 @@ impl Renderer for SimplePositive {
                     } else if bf_est > 0.28 && df_est > 0.08 {
                         0.0
                     } else {
-                        0.16
+                        0.18
                     };
-                    let target_eff = (meter_key + strength * (TARGET_KEY - meter_key)).clamp(0.10, 0.80);
-                    scene_gamma = (target_eff.ln() / meter_key.ln()).clamp(0.72, 1.03);
+                    scene_shift = (strength * (TARGET_KEY - meter_key)).clamp(-0.04, 0.13);
                 }
-            }
-
-            // Subtle Fujicolor Crystal Archive rosy-warm highlight paper balance (clean neutral-warm
-            // whites with B ≈ G instead of cool/blue or yellowed highlights).
-            if matches!(fp.film_channel, FilmChannel::Fuji) && fp.monotone == MonotoneMode::Off {
-                scene_ch_bias = [0.005, -0.002, 0.001];
             }
 
             match fp.scene {
@@ -2010,8 +2068,7 @@ impl Renderer for SimplePositive {
                     // Subtle extra skin-tone key stabilization if skin dominates the central frame
                     if let Some(sk) = skin_key {
                         if skin_lum_w > subj_lum_w * 0.12 && sk < 0.48 {
-                            let skin_g = (1.0 - (0.48 - sk) * 0.25).clamp(0.90, 1.0);
-                            scene_gamma = (scene_gamma * skin_g).clamp(0.68, 1.08);
+                            scene_shift = (scene_shift + (0.48 - sk) * 0.20).clamp(-0.04, 0.15);
                         }
                     }
                 }
@@ -2026,7 +2083,7 @@ impl Renderer for SimplePositive {
                     // Lift dark central/skin subject strongly (~+0.5..+0.9 stop) while rolling off bright sky
                     let target_key = skin_key.unwrap_or(subj_key);
                     let lift = (0.62 - target_key).clamp(0.16, 0.36);
-                    scene_gamma = (scene_gamma * (1.0 - lift * 0.65)).clamp(0.60, 0.86);
+                    scene_shift = (scene_shift + lift * 0.42).clamp(0.05, 0.24);
                     scene_sh_ctrl = -0.32;
                     scene_hi_ctrl = -0.25;
                     scene_shoulder_add = 0.16;
@@ -2087,6 +2144,10 @@ impl Renderer for SimplePositive {
 
         let use_pd_space = is_neg && self.density_span > 0.0;
         let use_rev_curve = !is_neg && self.rev_profile && self.density_span > 0.0;
+        let use_frontier_color = is_neg
+            && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak)
+            && fp.monotone == MonotoneMode::Off;
+        let k_scale = (self.density_span / 4.65).clamp(0.55, 1.65);
         const LUT_N: usize = 4096;
         let mut luts = [[0.0f32; LUT_N]; 3];
         for c in 0..3 {
@@ -2112,14 +2173,19 @@ impl Renderer for SimplePositive {
                     ys
                 } else {
                     let mut t = if self.invert { 1.0 - norm } else { norm };
-                    t = (t + scene_ch_bias[c]).clamp(0.0, 1.0);
-                    if t > 0.0 && t < 1.0 && (mg - 1.0).abs() > 1e-4 {
-                        t = t.powf(mg);
+                    if is_neg {
+                        t = (t + scene_shift + wb_shift[c] + scene_ch_bias[c]).clamp(0.0, 1.0);
+                    } else {
+                        t = (t + scene_ch_bias[c]).clamp(0.0, 1.0);
+                        if t > 0.0 && t < 1.0 && (mg - 1.0).abs() > 1e-4 {
+                            t = t.powf(mg);
+                        }
                     }
                     // Stage 13 (`CONTRAST_KEY`) runs in density space before Stage 21 (`STDTONE`) [CODE IceScript.ini]
                     let t_shaped = shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl);
                     if use_pd_space {
-                        frontier_stdtone_pd(t_shaped, self.density_span * 1.6346, eff_shoulder)
+                        let st_ch = if use_frontier_color { c } else { 1 };
+                        frontier_stdtone_pd_ch(st_ch, t_shaped, k_scale, eff_shoulder)
                     } else {
                         t_shaped.powf(1.0 / self.gamma)
                     }
@@ -2417,6 +2483,106 @@ mod tests {
         // Brick red shifts warm terracotta (+G relative to 1D neutral)
         let brk = frontier_pd_to_srgb(22.0 / 32.0, 10.0 / 32.0, 8.0 / 32.0);
         assert!((brk[0] * 255.0 - 174.0).abs() < 8.0 && (brk[1] * 255.0 - 81.0).abs() < 6.0, "brick={brk:?}");
+        // Saturated yellow stays clean without Blue overshoot
+        let yel = frontier_pd_to_srgb(28.0 / 32.0, 28.0 / 32.0, 8.0 / 32.0);
+        assert!(
+            yel[0] > 0.88 && yel[1] > 0.84 && yel[2] * 255.0 < 55.0,
+            "saturated yellow Blue overshoot: {yel:?}"
+        );
+    }
+
+    #[test]
+    fn frontier_color3d_boosts_yellow_and_preserves_neutral_monotonicity() {
+        // Neutral diagonal must be monotonically non-decreasing across all 3 channels
+        let mut prev = [0.0f32; 3];
+        for i in 0..=1000 {
+            let p = i as f32 / 1000.0;
+            let cur = frontier_color3d_pd(p, p, p);
+            if i > 0 {
+                for c in 0..3 {
+                    assert!(
+                        cur[c] + 1e-6 >= prev[c],
+                        "COLOR3D neutral non-monotonic at p={p:.3} ch={c}: {} -> {}",
+                        prev[c],
+                        cur[c]
+                    );
+                }
+            }
+            prev = cur;
+        }
+        // Shadow deepening at p=0.25 and warm golden midtone lift at p=0.50
+        let sh = frontier_color3d_pd(0.25, 0.25, 0.25);
+        assert!(sh[0] < 0.25 && sh[1] < 0.25 && sh[2] < 0.25, "shadow not deepened: {sh:?}");
+        let mid = frontier_color3d_pd(0.50, 0.50, 0.50);
+        assert!(mid[0] > 0.50 && mid[0] > mid[2], "warm midtone lift missing: {mid:?}");
+        // Yellow patch suppresses Blue and lifts R/G luminance (exact ColorData.dat ~ [0.771, 0.811, 0.325])
+        let yel = frontier_color3d_pd(0.75, 0.72, 0.35);
+        assert!(
+            yel[0] > 0.76 && yel[1] > 0.79 && yel[2] < 0.33 && (yel[0].min(yel[1]) - yel[2]) > 0.44,
+            "COLOR3D yellow sculpting off: {yel:?}"
+        );
+    }
+
+    #[test]
+    fn warm_yellow_and_red_dominant_scenes_resist_awb_color_failure() {
+        let (w, h) = (120usize, 120usize);
+        let mut rgb_yel = vec![0u16; w * h * 3];
+        let mut rgb_red = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let (yr, yg, yb) = if y < 72 {
+                    (390, 440, 385) // vivid golden-yellow wall (60%)
+                } else if y < 102 {
+                    (190, 260, 330) // neutral shadow road (25%)
+                } else {
+                    (440, 525, 605) // neutral white highlight (15%)
+                };
+                rgb_yel[i] = yr; rgb_yel[i + 1] = yg; rgb_yel[i + 2] = yb;
+
+                let (rr, rg, rb) = if y < 78 {
+                    (420, 330, 355) // rich red lacquer (65%)
+                } else if y < 102 {
+                    (170, 240, 310) // dark neutral shadow (20%)
+                } else {
+                    (420, 505, 585) // neutral white glass reflection (15%)
+                };
+                rgb_red[i] = rr; rgb_red[i + 1] = rg; rgb_red[i + 2] = rb;
+            }
+        }
+        let mut fp = FrontierParams::frontier();
+        fp.orientation = Orientation::Rot0;
+        fp.sharpness = -3;
+        fp.hypertone = HypertoneLevel::Off;
+        let renderer = SimplePositive::for_frontier().with_frontier(fp);
+
+        let out_yel = renderer.render(&Frame10 { w, h, rgb: rgb_yel, ir: None });
+        let out_red = renderer.render(&Frame10 { w, h, rgb: rgb_red, ir: None });
+
+        let py = (36 * w + 60) * 3;
+        let pw = (110 * w + 60) * 3;
+        assert!(
+            out_yel[py] > 52000 && out_yel[py + 1] > 46000 && out_yel[py + 2] < 10000,
+            "yellow wall washed out: {:?}",
+            &out_yel[py..py + 3]
+        );
+        assert!(
+            (out_yel[pw + 2] as i32 - out_yel[pw] as i32).abs() < 4500,
+            "yellow scene neutral highlight skewed: {:?}",
+            &out_yel[pw..pw + 3]
+        );
+        assert!(
+            out_red[py] > 50000
+                && (out_red[py] as i32 - out_red[py + 1] as i32) > 20000
+                && out_red[py + 2] < 8000,
+            "red shrine washed out: {:?}",
+            &out_red[py..py + 3]
+        );
+        assert!(
+            (out_red[pw + 2] as i32 - out_red[pw] as i32).abs() < 4500,
+            "red scene neutral glass skewed cyan-blue: {:?}",
+            &out_red[pw..pw + 3]
+        );
     }
 
     #[test]
@@ -2447,7 +2613,7 @@ mod tests {
             }
         }
         let raw = Frame10 { w, h, rgb, ir: None };
-        let rb = RollBaseDensity::estimate_from_prescans(&[&raw], true, 1.08)
+        let rb = RollBaseDensity::estimate_from_prescans(&[&raw], true, DEFAULT_NEGA_COLOR_BOOST)
             .expect("roll base density must be estimated");
         assert!(rb.anchor_prescan_base);
         for c in 0..3 {
@@ -2468,7 +2634,7 @@ mod tests {
         // Uncalibrated cold-boot prescan floored at hardware minimum 0x000a = 10 must be rejected
         let (w, h) = (241usize, 384usize);
         let floored = Frame10 { w, h, rgb: vec![10u16; w * h * 3], ir: None };
-        assert!(RollBaseDensity::estimate_from_prescans(&[&floored], true, 1.08).is_none());
+        assert!(RollBaseDensity::estimate_from_prescans(&[&floored], true, DEFAULT_NEGA_COLOR_BOOST).is_none());
 
         // Valid calibrated prescan must always keep slope_ratio = [1.0, 1.0, 1.0] so fine scans
         // never inherit prescan-derived per-channel highlight skew (blue whites).
@@ -2483,7 +2649,7 @@ mod tests {
             }
         }
         let valid = Frame10 { w, h, rgb, ir: None };
-        let rb = RollBaseDensity::estimate_from_prescans(&[&valid], true, 1.08).unwrap();
+        let rb = RollBaseDensity::estimate_from_prescans(&[&valid], true, DEFAULT_NEGA_COLOR_BOOST).unwrap();
         assert_eq!(rb.slope_ratio, [1.0, 1.0, 1.0]);
     }
 

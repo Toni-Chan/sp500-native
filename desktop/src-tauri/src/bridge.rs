@@ -2179,7 +2179,7 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, 1.08);
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
                                     }
                                     g.status = format!(
                                         "Frame F{frame:02} positioned to {:+.2} mm",
@@ -2207,7 +2207,7 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, 1.08);
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
                                     }
                                     let found = if g.frames.is_empty() {
                                         frames as usize
