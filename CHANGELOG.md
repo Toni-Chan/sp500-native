@@ -2,6 +2,20 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.5.1] — 2026-12-23
+
+Balances the **Frontier v4 toning pipeline** (removing the midtone green overshoot measured on `0028` vs Frontier SP-500 FE `00573`) and wires the **Fuji Green** toggle directly to Frontier v4's per-channel `STDTONE` split-toning.
+
+### Fixes & Improvements
+- **Balanced Frontier v4 Toning (`src/render.rs`):**
+  - Switched negative span normalization to midtone-centered padding (`span_alpha = 0.60`, `dev_lim = 0.15`, `pad_frac = 0.40` with `green_shift` on) and calibrated per-channel `STDTONE` with `FRONTIER_V4_TONING_BLEND = 0.55`, eliminating the `+8..+12` sRGB midtone green overshoot while keeping `frontier-v4` yellow richness and Crystal Archive paper gamut intact.
+  - Removed the redundant artificial sRGB `green_shift` post-bell from `apply_frontier_color`.
+- **Fuji Green Toggle Controls Frontier v4 `STDTONE` Toning:**
+  - The **Fuji Green** checkbox (`FrontierParams::green_shift`, default **ON**) now directly toggles the calibrated per-channel `STDTONE` split-toning (subtle olive-green shadow toe and rosy-warm highlights when ON; shared-G `STDTONE` with symmetric span equalization `span_alpha = 0.75, pad_frac = 0.45` for a strictly neutral grey ramp when OFF, keeping `COLOR3D` and `OUTPUT_3DLUT` intact).
+  - Updated the **Fuji Green** UI tooltip (`desktop/frontend/index.html`) and shadow-crossover trim gating (`Standard` / `B&W` / `Slide` always use `0.32` neutral trim).
+  - `Renderer::name()` and EXIF `UserComment` / sidecars now record `green=on|off`.
+  - Updated `docs/FRONTIER_COLOR_SCIENCE.md` with the v4.1 toning balance calibration notes.
+
 ## [1.5.0] — 2026-12-22
 
 Delivers the **Frontier v4 clean-room color & tone pipeline** (fixing washed-out yellows, cyan-green shadows, and warm-scene AWB failures), authentic **E-6 slide rendering**, **Bobach 85% / fixed 100% framing alignment**, the **2-column no-scroll darkroom UI**, and **resumed-session reconnect reliability**.
