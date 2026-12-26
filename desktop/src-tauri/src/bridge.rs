@@ -613,6 +613,10 @@ impl BridgeInner {
                 sp500_core::payload::ScanMask::Half135 => {
                     sp500_core::render::OutputTarget::LongEdge(p.target_long)
                 }
+                sp500_core::payload::ScanMask::XPan135 => {
+                    let xpan_long = ((p.target_short as f64 * 65.0 / 24.0).round() as usize).max(p.target_long);
+                    sp500_core::render::OutputTarget::LongEdge(xpan_long)
+                }
             });
         } else {
             self.cfg.output_def = parse_output_def(&p.output_def);
@@ -2184,7 +2188,7 @@ impl AppState {
                                     g.align_prompt = None;
                                     g.align_auto_failed = false;
                                     g.roll_stage = RollStageDto::Prescanning;
-                                    let center_off = if g.cfg.auto_center_frame {
+                                    let center_off = if g.cfg.auto_center_frame && !g.cfg.mask.is_xpan() {
                                         img.detect_frame_center_offset_for_film(
                                             g.cfg.mask,
                                             g.cfg.film == FilmType::ColorPos,
@@ -2389,7 +2393,7 @@ impl AppState {
                                                 let active = raw.crop_135_prescan_active();
                                                 let mut fp = s.frontier;
                                                 fp.orientation = match cfg.mask {
-                                                    sp500_core::payload::ScanMask::Full135 => sp500_core::render::Orientation::Rot90Cw,
+                                                    sp500_core::payload::ScanMask::Full135 | sp500_core::payload::ScanMask::XPan135 => sp500_core::render::Orientation::Rot90Cw,
                                                     sp500_core::payload::ScanMask::Half135 => sp500_core::render::Orientation::Rot0,
                                                 };
                                                 let rend = sp500_core::export::renderer_for_with_base(cfg.film, s.adjust, fp, g.roll_base);
@@ -2607,14 +2611,22 @@ impl AppState {
                                     )));
                                 }
                             }
-                            if (s.active_afc_feed != cfg.afc_feed || s.active_fixed_feed != cfg.fixed_feed_mode)
+                            let (desired_feed, desired_fixed_feed) = if cfg.mask.is_xpan() {
+                                (
+                                    (sp500_core::stitch::XPAN_SURVEY_FEED_001MM, cfg.afc_feed.1),
+                                    true,
+                                )
+                            } else {
+                                (cfg.afc_feed, cfg.fixed_feed_mode)
+                            };
+                            if (s.active_afc_feed != desired_feed || s.active_fixed_feed != desired_fixed_feed)
                                 && s.film_present_now().is_none()
                                 && allow
                             {
                                 let _ = s.apply_afc_feed(
-                                    cfg.afc_feed.0,
-                                    cfg.afc_feed.1,
-                                    cfg.fixed_feed_mode,
+                                    desired_feed.0,
+                                    desired_feed.1,
+                                    desired_fixed_feed,
                                 );
                             }
                         }
@@ -3159,9 +3171,18 @@ impl AppState {
         std::thread::spawn(move || {
             let mut guard = dev.lock().unwrap();
             if let Some(s) = guard.as_mut() {
+                let (user_feed, user_fixed) = {
+                    let g = inner.lock().unwrap();
+                    (g.cfg.afc_feed, g.cfg.fixed_feed_mode)
+                };
                 s.arming.allow_hw = allow;
                 s.scanner.c.policy.allow_hw = allow;
                 let r = s.apply_mask_and_calibrate(mask, calibrate);
+                if r.is_ok() && !mask.is_xpan() && s.film_present_now().is_none()
+                    && (s.active_afc_feed != user_feed || s.active_fixed_feed != user_fixed)
+                {
+                    let _ = s.apply_afc_feed(user_feed.0, user_feed.1, user_fixed);
+                }
                 s.scanner.c.policy.allow_hw = false;
                 s.arming.allow_hw = false;
                 let mut g = inner.lock().unwrap();

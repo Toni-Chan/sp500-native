@@ -317,6 +317,7 @@
                   <div class="segmented" role="radiogroup" aria-label="Init 135 Mask Selector">
                     <button type="button" class="seg-btn" data-init-mask="135f" aria-checked="true" data-i18n="mask.full_long">135 Full (24×36)</button>
                     <button type="button" class="seg-btn" data-init-mask="135h" aria-checked="false" data-i18n="mask.half_long">135 Half (24×18)</button>
+                    <button type="button" class="seg-btn" data-init-mask="135xpan" aria-checked="false" data-i18n="mask.xpan_long">135 XPan (24×65)</button>
                   </div>
                 </div>
 
@@ -387,7 +388,7 @@
                     <label class="setup-label" data-i18n="stage2.s1_mask">1. 135 Scanning Mask</label>
                     <span id="setup-mask-active-pill" class="pill pill-muted mono">Scanner: 135 Full</span>
                   </div>
-                  <div class="option-grid option-grid-2" id="setup-mask-grid" role="radiogroup" aria-label="135 scanning mask">
+                  <div class="option-grid option-grid-3" id="setup-mask-grid" role="radiogroup" aria-label="135 scanning mask">
                     <button type="button" class="opt-tile" data-setup-mask="135f" aria-checked="true">
                       <strong data-i18n="mask.full_card">135 Full Frame (24×36)</strong>
                       <small id="lbl-mask-full-dims">Prescan 241×384 · Fine 5198×3502</small>
@@ -395,6 +396,10 @@
                     <button type="button" class="opt-tile" data-setup-mask="135h" aria-checked="false">
                       <strong data-i18n="mask.half_card">135 Half Frame (24×18)</strong>
                       <small id="lbl-mask-half-dims">Prescan 241×212 · Fine 3406×2446</small>
+                    </button>
+                    <button type="button" class="opt-tile" data-setup-mask="135xpan" aria-checked="false">
+                      <strong data-i18n="mask.xpan_card">135 XPan (24×65)</strong>
+                      <small id="lbl-mask-xpan-dims">2× 135F stitched · Fine 10079×3502</small>
                     </button>
                   </div>
                   <div class="mask-action-bar">

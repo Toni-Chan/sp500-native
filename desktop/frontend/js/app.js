@@ -181,6 +181,7 @@ const ui = {
   setupMaskNote: $("setup-mask-note"),
   lblMaskFullDims: $("lbl-mask-full-dims"),
   lblMaskHalfDims: $("lbl-mask-half-dims"),
+  lblMaskXpanDims: $("lbl-mask-xpan-dims"),
   btnApplyMask: $("btn-apply-mask"),
   setupDefGrid: $("setup-def-grid"),
   btnSetupManageFormats: $("btn-setup-manage-formats"),
@@ -485,25 +486,51 @@ function resolutionLabel(res) {
   return map[res] || res;
 }
 
-function nativeSensorDims(res, isHalf, magPct = 100) {
+function physicalMask(m) {
+  return m === "135xpan" ? "135f" : m;
+}
+
+function maskShortLabel(m) {
+  if (m === "135h") return "135 Half";
+  if (m === "135xpan") return "135 XPan";
+  return "135 Full";
+}
+
+function nativeSensorDims(res, maskOrIsHalf, magPct = 100) {
+  const isXpan = maskOrIsHalf === "135xpan";
+  const isHalf = maskOrIsHalf === true || maskOrIsHalf === "135h";
   const mag = Math.max(50, Math.min(200, Number(magPct) || 100));
   const bw = isHalf ? 1704 : 1752;
-  const bh = isHalf ? 612 : 1300;
+  const bh = isHalf ? 612 : isXpan ? 1368 : 1300;
   const cw = Math.max(240, Math.min(2016, Math.floor((Math.round((bw * 100) / mag) + 12) / 24) * 24));
   const ch = Math.max(120, Math.min(1504, Math.floor((Math.round((bh * 100) / mag) + 2) / 4) * 4));
   const ow = res === "Mode2" ? cw * 2 - 2 : cw - 1;
-  const oh = res === "Mode0" ? ch * 2 - 1 : res === "Mode2" ? ch * 4 - 2 : ch * 2;
+  let oh = res === "Mode0" ? ch * 2 - 1 : res === "Mode2" ? ch * 4 - 2 : ch * 2;
+  if (isXpan) {
+    const yPxPerMm = 0.584 * 16.442016202236797 * (res === "Mode2" ? 16 : 8);
+    oh = Math.round(oh + 30.0 * yPxPerMm);
+  }
   const longSide = Math.max(ow, oh);
   const shortSide = Math.min(ow, oh);
   return `${longSide}×${shortSide} · ${res}`;
 }
 
-function outputDefLabel(def, res, isHalf, magPct = 100) {
-  if (def === "1base") return isHalf ? "1-Base (600 px AA)" : "1-Base (600×400 AA)";
-  if (def === "4base") return isHalf ? "4-Base (1840 px)" : "4-Base (1840×1232 AA)";
-  if (def === "16base" || def === "8base") return isHalf ? "16-Base (3360 px AA)" : "16-Base (3360×2240 AA)";
-  if (def === "10x15") return isHalf ? "10×15\" (native 135H)" : "10×15\" (4500×3000 AA)";
-  if (def === "12x18") return isHalf ? "12×18\" (native 135H)" : "Max 12×18\" (5400×3600)";
+function outputDefLabel(def, res, maskOrIsHalf, magPct = 100) {
+  const isXpan = maskOrIsHalf === "135xpan";
+  const isHalf = maskOrIsHalf === true || maskOrIsHalf === "135h";
+  if (isXpan) {
+    if (def === "1base") return "1-Base (1083 px XPan)";
+    if (def === "4base") return "4-Base (3337 px XPan)";
+    if (def === "16base" || def === "8base") return "16-Base (6067 px XPan)";
+    if (def === "10x15") return "10×15\" (8125 px XPan)";
+    if (def === "12x18") return "Max 12×18\" (9750 px XPan)";
+  } else {
+    if (def === "1base") return isHalf ? "1-Base (600 px AA)" : "1-Base (600×400 AA)";
+    if (def === "4base") return isHalf ? "4-Base (1840 px)" : "4-Base (1840×1232 AA)";
+    if (def === "16base" || def === "8base") return isHalf ? "16-Base (3360 px AA)" : "16-Base (3360×2240 AA)";
+    if (def === "10x15") return isHalf ? "10×15\" (native 135H)" : "10×15\" (4500×3000 AA)";
+    if (def === "12x18") return isHalf ? "12×18\" (native 135H)" : "Max 12×18\" (5400×3600)";
+  }
   const magSuffix = magPct && magPct !== 100 ? ` · ${magPct}%` : "";
   return `Native 1:1 (${resolutionLabel(res)}${magSuffix})`;
 }
@@ -2108,7 +2135,7 @@ function updateRollSetupStage(snap) {
         ui.carrierRecoveryCode.textContent = "0xb105 READY";
         ui.carrierRecoveryTitle.textContent = t("carrier.ready_title");
         ui.carrierRecoveryAction.textContent = t("carrier.ready_action", {
-          mask: cfg.mask === "135h" ? t("mask.half_card") : t("mask.full_card"),
+          mask: cfg.mask === "135h" ? t("mask.half_card") : cfg.mask === "135xpan" ? t("mask.xpan_card") : t("mask.full_card"),
         });
       } else if (topErr) {
         ui.carrierRecoveryCard.classList.add("state-error");
@@ -2131,37 +2158,43 @@ function updateRollSetupStage(snap) {
   const selMask = cfg.mask || "135f";
   const activeMask = snap.active_mask || "135f";
   const isHalf = selMask === "135h";
-  const maskNeedsApply = selMask !== activeMask;
+  const isXpan = selMask === "135xpan";
+  const maskNeedsApply = physicalMask(selMask) !== physicalMask(activeMask);
   document.querySelectorAll("[data-setup-mask]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.setupMask === selMask));
     b.disabled = locked;
   });
   if (ui.setupMaskActivePill) {
-    ui.setupMaskActivePill.textContent = `Scanner: ${activeMask === "135h" ? "135 Half" : "135 Full"}`;
+    ui.setupMaskActivePill.textContent = `Scanner: ${maskShortLabel(activeMask)}`;
     ui.setupMaskActivePill.className = maskNeedsApply ? "pill pill-amber mono" : "pill pill-emerald mono";
   }
   if (ui.setupMaskNote) {
     ui.setupMaskNote.textContent = maskNeedsApply
-      ? `Selected ${isHalf ? "135 Half" : "135 Full"} differs from calibrated scanner mask (${activeMask === "135h" ? "135 Half" : "135 Full"}). Ensure physical mask is installed (carrier empty) and click Apply Mask & Calibrate.`
-      : `Active mask: ${isHalf ? "135 Half (241×212 pre · 0x311a mode 3)" : "135 Full (241×384 pre · 0x311a mode 1)"}. Cannot be swapped mid-roll.`;
+      ? `Selected ${maskShortLabel(selMask)} requires physical ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} mask (scanner calibrated for ${maskShortLabel(activeMask)}). Keep carrier empty and click Apply Mask & Calibrate.`
+      : isXpan
+        ? "Active mode: 135 XPan (65×24 mm, 2× 135F stitched) using calibrated 135F physical mask."
+        : `Active mask: ${isHalf ? "135 Half (241×212 pre · 0x311a mode 3)" : "135 Full (241×384 pre · 0x311a mode 1)"}. Cannot be swapped mid-roll.`;
   }
   if (ui.btnApplyMask) {
     ui.btnApplyMask.disabled = locked || snap.busy || Boolean(snap.film_detected) || snap.carrier_link_error;
     ui.btnApplyMask.classList.toggle("btn-primary", maskNeedsApply);
     ui.btnApplyMask.classList.toggle("btn-subtle", !maskNeedsApply);
     ui.btnApplyMask.textContent = maskNeedsApply
-      ? `Apply ${isHalf ? "135 Half" : "135 Full"} & Calibrate`
+      ? `Apply ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} & Calibrate`
       : "Calibrate Active Mask";
   }
   const selDef = cfg.output_def || "16base";
   const nativeRes = cfg.resolution || "Mode1";
   const activeMag = cfg.mag_rate_pct || 100;
-  const nativeDimsText = nativeSensorDims(nativeRes, isHalf, activeMag);
+  const nativeDimsText = nativeSensorDims(nativeRes, selMask, activeMag);
   if (ui.lblMaskFullDims) {
-    ui.lblMaskFullDims.textContent = `Prescan 241×384 · Fine ${nativeSensorDims("Mode2", false, activeMag).split(" · ")[0]}`;
+    ui.lblMaskFullDims.textContent = `Prescan 241×384 · Fine ${nativeSensorDims("Mode2", "135f", activeMag).split(" · ")[0]}`;
   }
   if (ui.lblMaskHalfDims) {
-    ui.lblMaskHalfDims.textContent = `Prescan 241×212 · Fine ${nativeSensorDims("Mode2", true, activeMag).split(" · ")[0]}`;
+    ui.lblMaskHalfDims.textContent = `Prescan 241×212 · Fine ${nativeSensorDims("Mode2", "135h", activeMag).split(" · ")[0]}`;
+  }
+  if (ui.lblMaskXpanDims) {
+    ui.lblMaskXpanDims.textContent = `2× 135F stitched · Fine ${nativeSensorDims("Mode2", "135xpan", activeMag).split(" · ")[0]}`;
   }
   if (ui.lblSetupSlideHint) {
     ui.lblSetupSlideHint.classList.toggle("hidden", cfg.film !== "ColorPos");
@@ -2176,8 +2209,10 @@ const FALLBACK_FORMAT_PRESETS = [
   { id: "native", label: "Native 1:1", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
 ];
 
-function renderSetupDefGrid(cfg, locked, isHalf) {
+function renderSetupDefGrid(cfg, locked, mask) {
   if (!ui.setupDefGrid) return;
+  const isXpan = mask === "135xpan";
+  const isHalf = mask === true || mask === "135h";
   const presets = Array.isArray(cfg.format_presets) && cfg.format_presets.length > 0
     ? cfg.format_presets
     : FALLBACK_FORMAT_PRESETS;
@@ -2195,8 +2230,12 @@ function renderSetupDefGrid(cfg, locked, isHalf) {
     title.textContent = p.label;
     const sub = document.createElement("small");
     const dimTxt = p.target_long > 0 && p.target_short > 0
-      ? (isHalf ? `${p.target_long} px` : `${p.target_long}×${p.target_short}`)
-      : nativeSensorDims(p.scan_mode || cfg.resolution || "Mode1", isHalf, p.mag_rate_pct || 100).split(" · ")[0];
+      ? (isXpan
+          ? `${Math.max(p.target_long, Math.round((p.target_short * 65) / 24))} px`
+          : isHalf
+            ? `${p.target_long} px`
+            : `${p.target_long}×${p.target_short}`)
+      : nativeSensorDims(p.scan_mode || cfg.resolution || "Mode1", mask, p.mag_rate_pct || 100).split(" · ")[0];
     const magTxt = (p.mag_rate_pct && p.mag_rate_pct !== 100) ? ` · ${p.mag_rate_pct}%` : "";
     sub.textContent = `${dimTxt} · ${p.scan_mode || "Mode2"}${magTxt}`;
     btn.append(title, sub);
@@ -2214,7 +2253,7 @@ function renderSetupDefGrid(cfg, locked, isHalf) {
 }
 
   // Sync setup output definition, native scan mode & film tiles + inputs
-  renderSetupDefGrid(cfg, locked, isHalf);
+  renderSetupDefGrid(cfg, locked, selMask);
   const activePreset = (cfg.format_presets || []).find((p) => p.id === cfg.active_format_id);
   if (ui.setupNativeModeRow) {
     ui.setupNativeModeRow.classList.toggle("hidden", (activePreset ? activePreset.output_def : selDef) !== "native");
@@ -2310,9 +2349,9 @@ function renderSetupDefGrid(cfg, locked, isHalf) {
     : "Film detected in carrier. Pulling low-resolution prescan frames as they are detected…";
 
   ui.insertSummaryPills.innerHTML = "";
-  const isHalfInsert = cfg.mask === "135h";
+  const maskInsert = cfg.mask || "135f";
   const pills = [
-    outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, isHalfInsert, cfg.mag_rate_pct || 100),
+    outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, maskInsert, cfg.mag_rate_pct || 100),
     filmLabel(cfg.film),
     cfg.format,
     cfg.roll || "roll",

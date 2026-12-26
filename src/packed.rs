@@ -116,14 +116,14 @@ impl Frame10 {
     /// Returns `(0, 0)` on non-raw frames or when borders are ambiguous / uniform / very dark.
     pub fn detect_frame_center_offset_for_film(&self, mask: crate::payload::ScanMask, is_pos: bool) -> (i32, i32) {
         let is_raw = match mask {
-            crate::payload::ScanMask::Full135 => self.is_raw_135_full_prescan(),
+            crate::payload::ScanMask::Full135 | crate::payload::ScanMask::XPan135 => self.is_raw_135_full_prescan(),
             crate::payload::ScanMask::Half135 => self.is_raw_135_half_prescan(),
         };
         if !is_raw {
             return (0, 0);
         }
         let (ax0, ay0, aw, ah) = match mask {
-            crate::payload::ScanMask::Full135 => Self::PRESCAN_135_ACTIVE_RECT,
+            crate::payload::ScanMask::Full135 | crate::payload::ScanMask::XPan135 => Self::PRESCAN_135_ACTIVE_RECT,
             crate::payload::ScanMask::Half135 => Self::PRESCAN_135H_ACTIVE_RECT,
         };
         let (w, h) = (self.w, self.h);
@@ -198,11 +198,11 @@ impl Frame10 {
         };
 
         let nom_cx = match mask {
-            crate::payload::ScanMask::Full135 => 120.0,
+            crate::payload::ScanMask::Full135 | crate::payload::ScanMask::XPan135 => 120.0,
             crate::payload::ScanMask::Half135 => 120.0,
         };
         let nom_cy = match mask {
-            crate::payload::ScanMask::Full135 => 192.0,
+            crate::payload::ScanMask::Full135 | crate::payload::ScanMask::XPan135 => 192.0,
             crate::payload::ScanMask::Half135 => 106.0,
         };
         let _ = (ax0, ay0, aw, ah);
@@ -362,7 +362,7 @@ impl Frame10 {
                     (f_mean - b_mean).abs() >= 25.0
                 };
                 let expected_h = match mask {
-                    crate::payload::ScanMask::Full135 => 342.0f64,
+                    crate::payload::ScanMask::Full135 | crate::payload::ScanMask::XPan135 => 342.0f64,
                     crate::payload::ScanMask::Half135 => 166.0f64,
                 };
                 let det_cy = if has_top_step && has_bot_step {
@@ -468,7 +468,7 @@ impl Frame10 {
         offset_y_ccd: i32,
     ) -> Frame10 {
         let is_raw = match mask {
-            crate::payload::ScanMask::Full135 => self.is_raw_135_full_prescan(),
+            crate::payload::ScanMask::Full135 | crate::payload::ScanMask::XPan135 => self.is_raw_135_full_prescan(),
             crate::payload::ScanMask::Half135 => self.is_raw_135_half_prescan(),
         };
         if !is_raw {
@@ -477,6 +477,28 @@ impl Frame10 {
         let ccd_rect =
             crate::payload::finescan::ccd_rect_for_mag(mask, mag_rate_pct, offset_x_ccd, offset_y_ccd);
         let (px0, py0, pw, ph) = Self::prescan_rect_for_ccd_rect(mask, ccd_rect, self.w, self.h);
+        self.crop(px0, py0, pw, ph)
+    }
+
+    /// Crop a raw `241 x 384` SP500 135F prescan into one XPan half matching `ccd_rect` along Y
+    /// (preserving the full `342`-row overlap span) while clamping X to `11..229` when
+    /// `ccd_rect.2 <= 1752` so the opaque metal carrier rails are excluded.
+    pub fn crop_xpan_prescan_half(&self, ccd_rect: (u32, u32, u32, u32)) -> Frame10 {
+        if !self.is_raw_135_full_prescan() {
+            return self.clone();
+        }
+        let (mut px0, py0, mut pw, ph) =
+            Self::prescan_rect_for_ccd_rect(crate::payload::ScanMask::XPan135, ccd_rect, self.w, self.h);
+        if ccd_rect.2 <= 1752 {
+            let mut px1 = px0 + pw;
+            if px0 < 11 {
+                px0 = 11;
+            }
+            if px1 > 229 {
+                px1 = 229;
+            }
+            pw = px1.saturating_sub(px0).max(16);
+        }
         self.crop(px0, py0, pw, ph)
     }
 }

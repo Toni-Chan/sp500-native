@@ -253,6 +253,7 @@ pub fn render_binary_with_ccd_rect(
     let is_raw = match mask {
         sp500_core::payload::ScanMask::Full135 => frame.is_raw_135_full_prescan(),
         sp500_core::payload::ScanMask::Half135 => frame.is_raw_135_half_prescan(),
+        sp500_core::payload::ScanMask::XPan135 => false,
     };
     let (eff_adj, eff_fp) = if neutral {
         let mut base = FrontierParams::default();
@@ -312,7 +313,11 @@ pub fn render_binary_with_ccd_rect(
         unrot_fp.orientation = Orientation::Rot0;
         let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct);
         let (sw, sh, base_px) = r.render_with_dims(frame);
-        let px_per_mm = sh as f64 / 36.0;
+        let px_per_mm = if mask.is_xpan() {
+            eff_opt_mag * sp500_core::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG
+        } else {
+            sh as f64 / 36.0
+        };
         let dy_px = (shift_001mm as f64 * 0.01 * px_per_mm).round() as i32;
         let shifted = if dy_px == 0 {
             base_px

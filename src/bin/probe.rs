@@ -98,7 +98,7 @@ OPTIONS:
  scan options:
   --out <dir> (default ./scans)  --roll <name>  --frames <n> (default 6)
   --format jpg|tif|png (default jpg)  --quality <1-100> (default 92)  --raw
-  --mode 0|1|2|3 (FINESCAN mode bit, default 1; used when --def native)  --def native|1base|4base|16base|10x15|12x18 (default native)  --film neg|pos|bw  --mask 135f|135h (default 135f)  --eject
+  --mode 0|1|2|3 (FINESCAN mode bit, default 1; used when --def native)  --def native|1base|4base|16base|10x15|12x18 (default native)  --film neg|pos|bw  --mask 135f|135h|135xpan (default 135f)  --eject
   --ir off|low|normal|high   IR dust & scratch removal strength (default normal; auto-off for bw)
   --no-auto-exp              disable per-frame FineKoryo LED exposure in 0x3110 & PreFine LUT reconciliation
   --scene normal|cloudy|backlight|strobe   Frontier light-weighting / subject metering preset (default normal)
@@ -245,7 +245,7 @@ fn parse() -> Result<Args, String> {
             }
             "--film" => a.film = match val("--film")?.as_str() { "neg" => FilmType::ColorNeg, "pos" => FilmType::ColorPos, "bw" => FilmType::BwNeg, f => return Err(format!("unknown film {f}")) },
             "--mask" => a.mask = sp500_core::payload::ScanMask::parse(&val("--mask")?)
-                .ok_or_else(|| "unknown --mask (use 135f or 135h)".to_string())?,
+                .ok_or_else(|| "unknown --mask (use 135f, 135h, or 135xpan)".to_string())?,
             "--eject" => a.eject = true,
             "--prescan-kind" => a.pk = match val("--prescan-kind")?.as_str() { "first-then-normal" => scanflow::PrescanKind::FirstThenNormal, "normal" => scanflow::PrescanKind::AllNormal, "fast" => scanflow::PrescanKind::AllFast, f => return Err(format!("unknown prescan kind {f}")) },
             "--geom" => { let v: Vec<usize> = val("--geom")?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
@@ -757,7 +757,7 @@ fn main() {
                         scan_cfg.film.label(), scan_cfg.mask.label(), scan_cfg.resolution.label(), scan_cfg.format.label(),
                         scan_cfg.ir_scratch.label(), scan_cfg.frontier.scene.as_str(),
                         scan_cfg.frontier.orientation.degrees(), scan_cfg.also_raw);
-                    print!("Press Enter to start roll R{:03}, or edit (camera=... lens=... stock=... folder=... mask=135f|135h mode=0..3 film=neg|pos|bw format=jpg|tif|png scene=... rotate=0|90|180|270 ir=... raw=on|off, or 'q' to stop): ", scan_cfg.meta.roll_id);
+                    print!("Press Enter to start roll R{:03}, or edit (camera=... lens=... stock=... folder=... mask=135f|135h|135xpan mode=0..3 film=neg|pos|bw format=jpg|tif|png scene=... rotate=0|90|180|270 ir=... raw=on|off, or 'q' to stop): ", scan_cfg.meta.roll_id);
                     let _ = std::io::stdout().flush();
                     let Ok(line) = line_rx.recv() else { quit_loop = true; break; };
                     let t = line.trim();
@@ -787,7 +787,7 @@ fn main() {
                                         Err(e) => println!("  mask switch failed: {e:?}"),
                                     }
                                 }
-                                None => println!("  use mask=135f|135h"),
+                                None => println!("  use mask=135f|135h|135xpan"),
                             },
                             "format" => match val.to_ascii_lowercase().as_str() {
                                 "jpg" | "jpeg" => scan_cfg.format = Format::Jpeg,

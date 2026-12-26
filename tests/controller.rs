@@ -908,6 +908,104 @@ fn startup_retries_runninglog_once_on_timeout_and_resumes_session() {
     assert_eq!(count(&sent(&c2), ec::RUNNINGLOG), 2, "expected exactly 2 RUNNINGLOG attempts");
 }
 
+#[test]
+fn xpan_end_to_end_survey_prescan_and_finescan_stitch() {
+    use sp500_core::payload::{finescan, ScanMask};
+    use sp500_core::scanflow::{Event, Format, Resolution};
+
+    let out_dir = std::env::temp_dir().join(format!("sp500-xpan-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let mut m = MockScanner::app().with_upload_demo();
+    m.real_wire_prescan = true;
+    m.real_wire_finescan = true;
+    m.mock_xpan_strip = true;
+    m.mock_xpan_frames = 3;
+
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: false });
+    assert!(connect(&mut c));
+
+    let mut scfg = cfg();
+    scfg.mask = ScanMask::XPan135;
+    scfg.resolution = Resolution::Mode0; // Fast 1-shot fine scan (`1751×2735` per half -> stitched `~5040×1751`)
+    scfg.format = Format::Jpeg;
+    scfg.out_dir = out_dir.clone();
+    scfg.eject_at_end = true;
+    scfg.ir_scratch = sp500_core::packed::IrScratchStrength::Off;
+    scfg.auto_lightexp = true;
+
+    let rep = c.prepare(&ProbeOptions { listen_ms: 50, stage_wait_ms: 200, query_timeout_ms: 500, app_wait_ms: 300, followup_ms: 50, scan: scfg.clone(), watch_ms: 0, ..Default::default() }, &mut |_| {});
+    assert!(rep.initialized, "prepare failed: {:?}", rep.steps);
+
+    // Verify CY_AFC_FEED (3600) and WRT_MODE (135F = 0x0000, fixed_feed = 1)
+    let (_, afc_payload) = c.scanner.c.link.t.carrier_requests
+        .iter()
+        .find(|(code, _)| *code == ec::CY_AFC_FEED)
+        .expect("expected CY_AFC_FEED 0x3440");
+    let full_feed = u16::from_be_bytes([afc_payload[4], afc_payload[5]]);
+    assert_eq!(full_feed, sp500_core::stitch::XPAN_SURVEY_FEED_001MM);
+
+    let last_wrt = c.scanner.c.link.t.wrt_mode_payloads.last().expect("expected WRT_MODE 0x3130");
+    assert_eq!(u16::from_be_bytes([last_wrt[4], last_wrt[5]]), 0x0000, "XPan must use 135F physical mask word");
+    assert_eq!(u16::from_be_bytes([last_wrt[8], last_wrt[9]]), 1, "XPan must enable fixed_feed=1");
+
+    // Prescan survey + paired stitch
+    let sh = scanflow::new_pipeline(scfg.frames);
+    let mut prescan_dims = Vec::new();
+    c.prescan_roll(&scfg, &sh, &mut |ev| {
+        if let Event::Prescan { frame, img } = ev {
+            prescan_dims.push((frame, img.w, img.h));
+        }
+    }).expect("XPan prescan_roll failed");
+    assert_eq!(prescan_dims.len(), 3, "expected 3 detected XPan frames, got {prescan_dims:?}");
+    for &(f, w, h) in &prescan_dims {
+        let aspect = (h.max(w) as f64) / (h.min(w) as f64);
+        assert!((2.4..=2.98).contains(&aspect), "prescan frame {f} ({w}x{h}) aspect={aspect:.2} out of range");
+    }
+
+    // Confirm all 3 frames & run reverse-order paired fine scan + stitch
+    assert_eq!(scanflow::confirm_all(&sh), 3);
+    let mut saved_paths = Vec::new();
+    let saved = scanflow::fine_worker(&mut c.scanner, &scfg, &sh, &mut |ev| {
+        if let Event::Saved { path, .. } = ev {
+            saved_paths.push(path);
+        }
+    }).expect("XPan fine_worker failed");
+    assert_eq!(saved, 3, "expected 3 saved XPan frames");
+
+    // Verify 3 exported JPEGs with panoramic aspect ratio
+    let jpgs: Vec<_> = saved_paths.iter().filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jpg")).collect();
+    assert_eq!(jpgs.len(), 3, "expected 3 JPEGs, got {jpgs:?}");
+    for p in &jpgs {
+        let img = image::open(p).expect("decode stitched JPEG");
+        let (w, h) = (img.width(), img.height());
+        let aspect = (w.max(h) as f64) / (w.min(h) as f64);
+        assert!((2.4..=2.98).contains(&aspect), "fine JPEG {} ({w}x{h}) aspect={aspect:.2} out of range", p.display());
+    }
+
+    // Verify 6 fine-scan payloads (2 per frame) and identical Lightexp across both halves of each frame
+    let fs_payloads = &c.scanner.c.link.t.finescan_payloads;
+    assert_eq!(fs_payloads.len(), 6, "expected 6 0x3110 payloads (3 XPan × 2 halves)");
+    for pair in fs_payloads.chunks_exact(2) {
+        let exp_of = |p: &[u8]| [
+            u32::from_be_bytes(p[finescan::LIGHTEXP_R..finescan::LIGHTEXP_R + 4].try_into().unwrap()),
+            u32::from_be_bytes(p[finescan::LIGHTEXP_G..finescan::LIGHTEXP_G + 4].try_into().unwrap()),
+            u32::from_be_bytes(p[finescan::LIGHTEXP_B..finescan::LIGHTEXP_B + 4].try_into().unwrap()),
+        ];
+        assert_eq!(exp_of(&pair[0]), exp_of(&pair[1]), "both halves of an XPan frame must share identical Lightexp");
+    }
+
+    // Verify AF slot was within valid survey slot range (1..=survey_slots) and clean eject occurred
+    let survey_slots = sh.0.lock().unwrap().frames[0].xpan_geom.unwrap().survey_slots;
+    for &af_f in &c.scanner.c.link.t.af_executions {
+        assert!((1..=survey_slots).contains(&af_f), "AF frame {af_f} outside survey slot range 1..={survey_slots}");
+    }
+    assert!(sent(&c).contains(&ec::FILMEJECT), "expected FILMEJECT at end of roll");
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+
 
 
 

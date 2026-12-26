@@ -23,6 +23,10 @@ pub enum ScanMask {
     Full135,
     /// 135 Half Frame overlap mask (24×18 mm; prescan 241×212, RTSCAN 121×97, fine CCD 1704×612).
     Half135,
+    /// 135 XPan panoramic frame (24×65 mm, 14-sprocket-hole / 66.50 mm pitch) captured as two
+    /// overlapping standard `135F` frames (`±15.00 mm`) and stitched into one panoramic image.
+    /// Uses the physical `135F` carrier mask (`WRT_MODE +0x04 = 0x0000`, `NoticeMask2Gmb = 0x0001`).
+    XPan135,
 }
 
 impl ScanMask {
@@ -30,6 +34,7 @@ impl ScanMask {
         match self {
             Self::Full135 => "135f",
             Self::Half135 => "135h",
+            Self::XPan135 => "135xpan",
         }
     }
 
@@ -37,6 +42,7 @@ impl ScanMask {
         match self {
             Self::Full135 => "135 Full (24×36)",
             Self::Half135 => "135 Half (24×18)",
+            Self::XPan135 => "135 XPan (24×65)",
         }
     }
 
@@ -44,14 +50,28 @@ impl ScanMask {
         match s.trim().to_ascii_lowercase().as_str() {
             "135f" | "full" | "full135" | "135-f" | "135_f" | "135full" => Some(Self::Full135),
             "135h" | "half" | "half135" | "135-h" | "135_h" | "135half" | "135-half" => Some(Self::Half135),
+            "135xpan" | "xpan" | "xpan135" | "135-xpan" | "135_xpan" | "pano" | "135p" => Some(Self::XPan135),
             _ => None,
+        }
+    }
+
+    /// True when capturing panoramic 24×65 mm XPan frames via two-half `135F` stitching.
+    pub fn is_xpan(&self) -> bool {
+        matches!(self, Self::XPan135)
+    }
+
+    /// Physical carrier mask installed in the NC100AY/AR 135 AFC (`XPan135` uses `Full135`).
+    pub fn physical_mask(&self) -> Self {
+        match self {
+            Self::XPan135 => Self::Full135,
+            other => *other,
         }
     }
 
     /// `WRT_MODE (0x3130)` `+0x04` u16 overlap-mask selector [CODE ScanMain 0x448414..0x44841f].
     pub fn wrt_mode_mask_word(&self) -> u16 {
         match self {
-            Self::Full135 => 0x0000,
+            Self::Full135 | Self::XPan135 => 0x0000,
             Self::Half135 => 0x0003,
         }
     }
@@ -59,7 +79,7 @@ impl ScanMask {
     /// `NoticeMask2Gmb (0xb38a)` `+0x04` u16 mask ID sent to `sk0` [CODE ScanMain 0x44cc4f + 0x45ece0].
     pub fn gmb_mask_id(&self) -> u16 {
         match self {
-            Self::Full135 => 0x0001,
+            Self::Full135 | Self::XPan135 => 0x0001,
             Self::Half135 => 0x0002,
         }
     }
@@ -67,7 +87,7 @@ impl ScanMask {
     /// `SCANNERCORRECT (0x311a)` `+0x04` u16 calibration mode [CODE ScanMain 0x442b79..0x442b8b].
     pub fn calibrate_mode(&self) -> u16 {
         match self {
-            Self::Full135 => 0x0001,
+            Self::Full135 | Self::XPan135 => 0x0001,
             Self::Half135 => 0x0003,
         }
     }
@@ -75,7 +95,7 @@ impl ScanMask {
     /// Prescan (`0x310c`) output `(width, height)` in pixels [CODE ScanMain 0x457d15 + PARAM-NC100AY-135-{F,Half}.ini].
     pub fn prescan_dims(&self) -> (usize, usize) {
         match self {
-            Self::Full135 => (prescan::DEFAULT_WIDTH, prescan::DEFAULT_HEIGHT),
+            Self::Full135 | Self::XPan135 => (prescan::DEFAULT_WIDTH, prescan::DEFAULT_HEIGHT),
             Self::Half135 => (prescan::HALF_WIDTH, prescan::HALF_HEIGHT),
         }
     }
@@ -83,7 +103,7 @@ impl ScanMask {
     /// Prescan (`0x310c`) `(cond_x0, cond_y0)` origin inside `256 x 384` [CODE ScanMain 0x457d93..0x457dab].
     pub fn prescan_cond_origin(&self) -> (u32, u32) {
         match self {
-            Self::Full135 => (8, 0),
+            Self::Full135 | Self::XPan135 => (8, 0),
             Self::Half135 => (8, 86),
         }
     }
@@ -91,7 +111,7 @@ impl ScanMask {
     /// Prescan (`0x310c`) primary `STD_SCAN_RANGE` rect `[x0, y0, w, h]` [CODE ScanMain 0x457e26..0x457edd].
     pub fn prescan_rect_a(&self) -> [u32; 4] {
         match self {
-            Self::Full135 => [148, 30, 1752, 325],
+            Self::Full135 | Self::XPan135 => [148, 30, 1752, 325],
             Self::Half135 => [169, 116, 1711, 153],
         }
     }
@@ -99,7 +119,7 @@ impl ScanMask {
     /// Real-time strip scan (`0x3107`) `(x0, y0, w, h)` [CODE ScanMain 0x457aa4..0x457b3e].
     pub fn rtscan_rect(&self) -> (u32, u32, usize, usize) {
         match self {
-            Self::Full135 => (4, 6, 121, 181),
+            Self::Full135 | Self::XPan135 => (4, 6, 121, 181),
             Self::Half135 => (4, 48, 121, 97),
         }
     }
@@ -138,6 +158,18 @@ impl ScanMask {
                 finescan::HALF_FULL_GATE_CCD_Y0,
                 finescan::HALF_FULL_GATE_CCD_W,
                 finescan::HALF_FULL_GATE_CCD_H,
+            ),
+            (Self::XPan135, false) => (
+                finescan::XPAN_CCD_X0,
+                finescan::XPAN_CCD_Y0,
+                finescan::XPAN_CCD_W,
+                finescan::XPAN_CCD_H,
+            ),
+            (Self::XPan135, true) => (
+                finescan::FULL_GATE_CCD_X0,
+                finescan::FULL_GATE_CCD_Y0,
+                finescan::FULL_GATE_CCD_W,
+                finescan::FULL_GATE_CCD_H,
             ),
         }
     }
@@ -276,6 +308,13 @@ pub mod finescan {
     pub const HALF_FULL_GATE_CCD_Y0: u32 = 446;
     pub const HALF_FULL_GATE_CCD_W: u32 = 1776;
     pub const HALF_FULL_GATE_CCD_H: u32 = 644;
+    /// Per-half CCD ROI for `ScanMask::XPan135` (`22.81 × 35.62 mm`, `±15.00 mm` step gives `5.62 mm`
+    /// central overlap inside the `65.62 mm` span). Satisfies `x0+w <= 2048`, `y0+h <= 1536`,
+    /// `w % 24 == 0`, `h % 4 == 0`, even `y0`.
+    pub const XPAN_CCD_X0: u32 = 148;
+    pub const XPAN_CCD_Y0: u32 = 84;
+    pub const XPAN_CCD_W: u32 = 1752;
+    pub const XPAN_CCD_H: u32 = 1368;
     pub const DEFAULT_MAGNI: u32 = 58; // 0x3a = (0.584 * 100)
     /// Default SP500 optical magnification `m = 0.584` (overridden per-scanner from UnitId `opt_mag`).
     pub const DEFAULT_OPT_MAG: f64 = 0.584;
@@ -782,7 +821,7 @@ mod tests {
 
     #[test]
     fn full_gate_and_standard_ccd_rects_respect_ppc25_bounds_and_alignment() {
-        for mask in [ScanMask::Full135, ScanMask::Half135] {
+        for mask in [ScanMask::Full135, ScanMask::Half135, ScanMask::XPan135] {
             for full_gate in [false, true] {
                 let (x0, y0, w, h) = mask.finescan_ccd_rect_for(full_gate);
                 assert!(x0 + w <= 2048, "{mask:?} full_gate={full_gate}: x0+w={} > 2048", x0 + w);
@@ -793,8 +832,10 @@ mod tests {
         }
         assert_eq!(ScanMask::Full135.finescan_output_dims_for(2, true), (3646, 5470));
         assert_eq!(ScanMask::Half135.finescan_output_dims_for(2, true), (3550, 2574));
+        assert_eq!(ScanMask::XPan135.finescan_output_dims_for(2, true), (3646, 5470));
         assert_eq!(ScanMask::Full135.finescan_output_dims(2), (3502, 5198));
         assert_eq!(ScanMask::Half135.finescan_output_dims(2), (3406, 2446));
+        assert_eq!(ScanMask::XPan135.finescan_output_dims(2), (3502, 5470));
 
         let p = finescan::s2_with_mask_exp_shift_and_gate(
             ScanMask::Full135,

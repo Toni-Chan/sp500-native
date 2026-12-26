@@ -742,15 +742,28 @@ impl<T: Transport> ScannerController<T> {
         // 4. Sync carrier feed pitch (0x3440), non-default mask/film/feed mode (0x3130), & optional startup White Calibration (0x311a)
         let mut calibrated = false;
         let film_mode = opts.scan.film.wire_mode();
-        let clamped_feed = (
-            opts.scan.afc_feed.0.clamp(3600, 4000),
-            opts.scan.afc_feed.1.clamp(1900, 2000),
-        );
+        let (target_feed, target_fixed_feed) = if opts.scan.mask.is_xpan() {
+            (
+                (
+                    crate::stitch::XPAN_SURVEY_FEED_001MM,
+                    opts.scan.afc_feed.1.clamp(1900, 2000),
+                ),
+                true,
+            )
+        } else {
+            (
+                (
+                    opts.scan.afc_feed.0.clamp(3600, 4000),
+                    opts.scan.afc_feed.1.clamp(1900, 2000),
+                ),
+                opts.scan.fixed_feed_mode,
+            )
+        };
         if initialized && !link_err && self.arming.allow_hw {
-            if self.film_present_now().is_none() && (resumed || self.active_afc_feed != clamped_feed) {
+            if self.film_present_now().is_none() && (resumed || self.active_afc_feed != target_feed) {
                 self.scanner.c.policy.allow_hw = true;
-                let _ = self.scanner.set_afc_feed(clamped_feed.0, clamped_feed.1);
-                self.active_afc_feed = clamped_feed;
+                let _ = self.scanner.set_afc_feed(target_feed.0, target_feed.1);
+                self.active_afc_feed = target_feed;
             }
             // Always send WRT_MODE (0x3130) with the active film_mode (1=ColorNeg, 2=ColorPos, 3=BwNeg)
             // immediately after INITIALIZE / resume so CYA25 latches FlmKnd before LOD_FLM [DATA vmware.log L3613].
@@ -758,12 +771,12 @@ impl<T: Transport> ScannerController<T> {
             match self.scanner.wrt_mode_for_mask_and_feed(
                 opts.scan.mask,
                 film_mode,
-                opts.scan.fixed_feed_mode,
+                target_fixed_feed,
             ) {
                 Ok(_) => {
                     self.active_mask = opts.scan.mask;
                     self.active_film = opts.scan.film;
-                    self.active_fixed_feed = opts.scan.fixed_feed_mode;
+                    self.active_fixed_feed = target_fixed_feed;
                     self.film_mode_synced = true;
                 }
                 Err(e) => {
@@ -819,10 +832,10 @@ impl<T: Transport> ScannerController<T> {
                         let _ = self.scanner.wrt_mode_for_mask_and_feed(
                             opts.scan.mask,
                             film_mode,
-                            opts.scan.fixed_feed_mode,
+                            target_fixed_feed,
                         );
                         self.active_film = opts.scan.film;
-                        self.active_fixed_feed = opts.scan.fixed_feed_mode;
+                        self.active_fixed_feed = target_fixed_feed;
                         push_step(
                             on_step,
                             &mut steps,
@@ -942,13 +955,21 @@ impl<T: Transport> ScannerController<T> {
             return Err(Error::Refused("film mode switch: carrier link error active — reinstall carrier first".into()));
         }
         let mode = film.wire_mode();
+        let target_fixed_feed = if mask.is_xpan() { true } else { self.active_fixed_feed };
+        if mask.is_xpan() && self.active_afc_feed.0 != crate::stitch::XPAN_SURVEY_FEED_001MM {
+            let cf = crate::stitch::XPAN_SURVEY_FEED_001MM;
+            let ch = self.active_afc_feed.1;
+            let _ = self.scanner.set_afc_feed(cf, ch)?;
+            self.active_afc_feed = (cf, ch);
+        }
         self.log().note(format!(
             "CONTROLLER apply_film_mode: mask={} film={} fixed_feed={} (WRT_MODE 0x3130 film_mode={mode})",
-            mask.code(), film.label(), self.active_fixed_feed
+            mask.code(), film.label(), target_fixed_feed
         ));
-        let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, mode, self.active_fixed_feed)?;
+        let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, mode, target_fixed_feed)?;
         self.active_mask = mask;
         self.active_film = film;
+        self.active_fixed_feed = target_fixed_feed;
         self.film_mode_synced = true;
         Ok(())
     }
@@ -1011,20 +1032,28 @@ impl<T: Transport> ScannerController<T> {
             }
         }
         let film_mode = self.active_film.wire_mode();
+        let target_fixed_feed = if mask.is_xpan() { true } else { self.active_fixed_feed };
+        if mask.is_xpan() && self.active_afc_feed.0 != crate::stitch::XPAN_SURVEY_FEED_001MM {
+            let cf = crate::stitch::XPAN_SURVEY_FEED_001MM;
+            let ch = self.active_afc_feed.1;
+            let _ = self.scanner.set_afc_feed(cf, ch)?;
+            self.active_afc_feed = (cf, ch);
+        }
         self.log().note(format!(
             "CONTROLLER apply_mask_and_calibrate: mask={} film_mode={film_mode} fixed_feed={} calibrate={calibrate} (0x3130 -> 0xb38a{})",
             mask.code(),
-            self.active_fixed_feed,
+            target_fixed_feed,
             if calibrate { format!(" -> 0x311a mode {}", mask.calibrate_mode()) } else { String::new() }
         ));
-        let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, film_mode, self.active_fixed_feed)?;
+        let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, film_mode, target_fixed_feed)?;
         self.scanner.sk_notice_mask(mask)?;
         if calibrate {
             self.calibrate_for_mask(mask)?;
             // Re-affirm WRT_MODE after calibration, matching recovery trace L2348 [DATA]
-            let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, film_mode, self.active_fixed_feed)?;
+            let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, film_mode, target_fixed_feed)?;
         }
         self.active_mask = mask;
+        self.active_fixed_feed = target_fixed_feed;
         Ok(())
     }
 

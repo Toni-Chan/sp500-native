@@ -28,6 +28,10 @@ pub const FULL_MAX_FRAMES: usize = SHEET_COLS * FULL_ROWS;
 /// Maximum rows / frames per sheet for 135 Half Frame (6 x 14 = 84).
 pub const HALF_ROWS: usize = 14;
 pub const HALF_MAX_FRAMES: usize = SHEET_COLS * HALF_ROWS;
+/// Maximum rows / frames per sheet for 135 XPan panoramic (3 x 8 = 24).
+pub const XPAN_COLS: usize = 3;
+pub const XPAN_ROWS: usize = 8;
+pub const XPAN_MAX_FRAMES: usize = XPAN_COLS * XPAN_ROWS;
 
 /// Persistent lab/operator contact-sheet template configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +104,7 @@ pub fn max_frames_per_sheet(mask: ScanMask) -> usize {
     match mask {
         ScanMask::Full135 => FULL_MAX_FRAMES,
         ScanMask::Half135 => HALF_MAX_FRAMES,
+        ScanMask::XPan135 => XPAN_MAX_FRAMES,
     }
 }
 
@@ -177,7 +182,7 @@ pub fn rotate_rgb8_cw(w: usize, h: usize, src: &[u8], deg_cw: u16) -> (usize, us
 pub fn normalize_horizontal(frame: &ContactFrame, mask: ScanMask) -> (usize, usize, Vec<u8>) {
     let (mut w, mut h, mut buf) = if let Some(cur) = frame.current_orientation {
         let target = match mask {
-            ScanMask::Full135 => Orientation::Rot90Cw,
+            ScanMask::Full135 | ScanMask::XPan135 => Orientation::Rot90Cw,
             ScanMask::Half135 => Orientation::Rot0,
         };
         let delta_cw = (target.degrees() + 360 - cur.degrees()) % 360;
@@ -547,7 +552,15 @@ pub fn render_contact_sheet_page(
     }
 
     let is_half = mask == ScanMask::Half135;
-    let rows = if is_half { HALF_ROWS } else { FULL_ROWS };
+    let is_xpan = mask == ScanMask::XPan135;
+    let cols = if is_xpan { XPAN_COLS } else { SHEET_COLS };
+    let rows = if is_half {
+        HALF_ROWS
+    } else if is_xpan {
+        XPAN_ROWS
+    } else {
+        FULL_ROWS
+    };
     let header_h: usize = if is_half { 228 } else { 296 };
     let margin_x: usize = 48;
 
@@ -641,7 +654,11 @@ pub fn render_contact_sheet_page(
         if !meta.request_user.trim().is_empty() {
             parts.push(format!("CLIENT: {}", meta.request_user.trim()));
         }
-        let mask_tag = if is_half { "135 HALF (24X18)" } else { "135 FULL (24X36)" };
+        let mask_tag = match mask {
+            ScanMask::Half135 => "135 HALF (24X18)",
+            ScanMask::XPan135 => "135 XPAN (24X65)",
+            ScanMask::Full135 => "135 FULL (24X36)",
+        };
         parts.push(mask_tag.to_string());
         if !meta.film_type.trim().is_empty() {
             parts.push(meta.film_type.trim().to_string());
@@ -684,11 +701,11 @@ pub fn render_contact_sheet_page(
         canvas.fill_rect(margin_x, header_h - 4, SHEET_W - margin_x * 2, 2, rule_col);
     }
 
-    // Compute 6-column thumbnail grid (7 rows = 42 full-frame, 14 rows = 84 half-frame)
+    // Compute thumbnail grid (6x7 = 42 full, 6x14 = 84 half, 3x8 = 24 XPan panoramic)
     let grid_x = margin_x;
     let grid_w = SHEET_W - margin_x * 2;
-    let gap_x: usize = 16;
-    let cell_w = (grid_w - gap_x * (SHEET_COLS - 1)) / SHEET_COLS; // 270 px
+    let gap_x: usize = if is_xpan { 24 } else { 16 };
+    let cell_w = (grid_w - gap_x * (cols - 1)) / cols;
 
     let footer_h: usize = 68;
     let grid_top = header_h + if is_half { 20 } else { 36 };
@@ -702,6 +719,12 @@ pub fn render_contact_sheet_page(
         let th = pitch.saturating_sub(lh + 12).min(136);
         let tw = ((th * 3) / 2).min(cell_w - 8);
         (tw, th, 2usize, 6usize, pitch)
+    } else if is_xpan {
+        // 8 rows x 3 columns -> wide panoramic 65:24 thumbs inside cards
+        let pitch = grid_h / rows;
+        let tw = cell_w.saturating_sub(16);
+        let th = ((tw * 24) / 65).min(pitch.saturating_sub(56));
+        (tw, th, 3usize, 14usize, pitch)
     } else {
         // 7 rows across ~2280 px -> row_pitch = 325 px; crisp horizontal 3:2 thumb (262x175) inside card
         let pitch = grid_h / rows;
@@ -710,9 +733,9 @@ pub fn render_contact_sheet_page(
         (tw, th, 3usize, 14usize, pitch)
     };
 
-    for (idx, cf) in frames.iter().take(SHEET_COLS * rows).enumerate() {
-        let r = idx / SHEET_COLS;
-        let c = idx % SHEET_COLS;
+    for (idx, cf) in frames.iter().take(cols * rows).enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
         let cx = grid_x + c * (cell_w + gap_x);
         let cy = grid_top + r * row_pitch;
 
@@ -845,9 +868,10 @@ mod tests {
     }
 
     #[test]
-    fn capacities_match_42_full_and_84_half() {
+    fn capacities_match_42_full_84_half_and_24_xpan() {
         assert_eq!(max_frames_per_sheet(ScanMask::Full135), 42);
         assert_eq!(max_frames_per_sheet(ScanMask::Half135), 84);
+        assert_eq!(max_frames_per_sheet(ScanMask::XPan135), 24);
         assert_eq!(SHEET_W * 3, SHEET_H * 2, "must be exact 2:3 vertical frame");
     }
 
@@ -908,6 +932,14 @@ mod tests {
         let h84: Vec<_> = (1..=84).map(|n| sample_frame(n, 120, 160, Some(Orientation::Rot90Cw))).collect();
         let out84 = write_contact_sheets(&dir, "0084", &h84, ScanMask::Half135, &cfg, &meta, None).unwrap();
         assert_eq!(out84.len(), 1);
+
+        // 24 XPan panoramic pictures -> 1 sheet; 25 -> 2 sheets
+        let x24: Vec<_> = (1..=24).map(|n| sample_frame(n, 325, 120, Some(Orientation::Rot90Cw))).collect();
+        let out24 = write_contact_sheets(&dir, "0024x", &x24, ScanMask::XPan135, &cfg, &meta, None).unwrap();
+        assert_eq!(out24.len(), 1);
+        let x25: Vec<_> = (1..=25).map(|n| sample_frame(n, 325, 120, Some(Orientation::Rot90Cw))).collect();
+        let out25 = write_contact_sheets(&dir, "0025x", &x25, ScanMask::XPan135, &cfg, &meta, None).unwrap();
+        assert_eq!(out25.len(), 2);
 
         // Disabled config writes nothing
         let mut off_cfg = cfg.clone();

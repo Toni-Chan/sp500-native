@@ -34,6 +34,7 @@ pub mod status;
 pub mod upload;
 pub mod idfile;
 pub mod prescan;
+pub mod stitch;
 pub mod controller;
 pub mod pcapimport;
 #[cfg(feature = "usb")]
