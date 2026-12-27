@@ -474,6 +474,14 @@ fn error_scn_table_decodes_carrier_jam_mask_and_sync_codes() {
     assert_eq!(lookup_error(0x1452).unwrap().category, ErrorCategory::MaskMismatch);
     assert_eq!(lookup_error(0x15ee).unwrap().category, ErrorCategory::CarrierSyncing);
     assert_eq!(lookup_error(0x3205).unwrap().category, ErrorCategory::Memory);
+
+    // Firmware PPC25_vxworks.bin Cy_Cmn_ErrMsgView film-stuck classification
+    for stuck in [0x13ee, 0x153a, 0x1567, 0x15e4, 0x15f0, 0x1408, 0x1406] {
+        assert!(lookup_error(stuck).unwrap().is_film_stuck(), "expected {stuck:#06x} to be film stuck");
+    }
+    for not_stuck in [0x1536, 0x1388, 0x15ee] {
+        assert!(!lookup_error(not_stuck).unwrap().is_film_stuck(), "expected {not_stuck:#06x} NOT to be film stuck");
+    }
 }
 
 #[test]
@@ -1007,6 +1015,80 @@ fn xpan_end_to_end_survey_prescan_and_finescan_stitch() {
     assert!(sent(&c).contains(&ec::FILMEJECT), "expected FILMEJECT at end of roll");
 
     let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn film_stuck_mid_roll_blocks_next_roll_until_carrier_removed_cleared_and_reidentified() {
+    use sp500_core::edb::Edb;
+    use sp500_core::Error;
+    use sp500_core::ids;
+    use sp500_core::payload::ScanMask;
+
+    let mut m = MockScanner::app();
+    m.film_on_init = false;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let rep = c.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 80 },
+        &mut |_| {},
+    );
+    assert!(rep.initialized);
+
+    // 1. Simulate a seated film jam (carrier_link_error == false, c.ready() == true, 0xb129 0x13ee)
+    c.scanner.c.link.t.simulate_film_jam(0x13ee);
+    assert!(!c.scanner.c.link.t.carrier_link_error);
+    let (_film, rd) = c.poll_idle_film(150);
+    let rd = rd.expect("readiness after film jam");
+    assert!(rd.film_jam_active, "expected film_jam_active after seated 0x13ee");
+    assert!(!rd.carrier_removed_since_jam, "carrier has not been removed yet");
+    assert!(rd.needs_carrier_recovery(), "expected needs_carrier_recovery");
+    assert!(c.carrier_recovery_required, "controller must latch carrier_recovery_required");
+
+    // 2. An extra seated 0xb105 (ready + film inside) must NOT wipe film_jam_active
+    let mut st = vec![0x32, 0x01, 0x31, 0x01];
+    st.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x00, 0x12, 0x01, 0x20, 0x14,
+        0x52, 0x10, 0x00, 0x00, 0xff, 0xff, 0x00, 0x0e,
+        0x10, 0x60, 0x50, 0x06, 0x00, 0x52, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ]);
+    st.resize(0x44, 0);
+    st[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+    c.scanner.c.inbox.push_back(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, st));
+    let (_film2, rd2) = c.poll_idle_film(120);
+    let rd2 = rd2.expect("readiness after extra seated b105");
+    assert!(rd2.film_jam_active, "seated ready b105 must NOT clear film_jam_active");
+    assert!(rd2.needs_carrier_recovery());
+
+    // 3. Starting next roll, preflight, and calibrating must all hard-refuse
+    assert!(matches!(c.accept_present_film(), Err(Error::Refused(_))));
+    let mut pcfg = cfg();
+    pcfg.prescan_force = true;
+    assert!(matches!(c.scanner.prescan_preflight(&pcfg), Err(Error::Refused(_))));
+    assert!(matches!(c.calibrate(), Err(Error::Refused(_))));
+
+    // 4. Attempting to re-identify while carrier has NOT been removed must refuse/timeout
+    let res_premature = c.reidentify_carrier(ScanMask::Full135, false, 300, &mut |_| {});
+    assert!(res_premature.is_err(), "reidentify must not succeed before carrier removal");
+    assert!(c.carrier_recovery_required);
+
+    // 5. Physically remove carrier (0x1388) -> poll records carrier_removed_since_jam
+    c.scanner.c.link.t.simulate_carrier_error(0x1388);
+    let (_film3, rd3) = c.poll_idle_film(150);
+    let rd3 = rd3.expect("readiness after carrier removal");
+    assert!(rd3.carrier_removed_since_jam, "removing carrier must set carrier_removed_since_jam");
+    assert!(rd3.needs_carrier_recovery(), "still needs recovery until reinstalled empty");
+
+    // 6. Reinstall empty carrier -> services both 0x3128 uploads, clears recovery lock, ready for next roll
+    c.scanner.c.link.t.simulate_carrier_reinstall();
+    let final_rd = c
+        .reidentify_carrier(ScanMask::Full135, false, 5_000, &mut |_| {})
+        .expect("reidentify after empty reinstall should succeed");
+    assert!(!c.carrier_recovery_required, "recovery lock must clear after confirmed empty reinstall");
+    assert!(final_rd.is_normal_for_next_roll(), "expected normal for next roll: {final_rd:?}");
+    assert!(final_rd.carrier_empty_and_ready(), "expected carrier empty and ready: {final_rd:?}");
+    assert!(!final_rd.film_jam_active);
+    let uploads = c.scanner.c.link.t.log.iter().filter(|l| l.contains("UPLOAD")).count();
+    assert!(uploads >= 2, "expected both 0x3128 carrier uploads to be serviced, log count={uploads}");
 }
 
 

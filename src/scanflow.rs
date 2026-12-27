@@ -1450,18 +1450,41 @@ pub struct Readiness {
     pub active_errors: Vec<crate::status::ErrorInfo>,
     /// True while carrier data download/upload (`0x15ed`/`0x15ee`) is in progress after reseating.
     pub carrier_syncing: bool,
+    /// Latched when a film-stuck / jam / film-remains / middle-lane `0xb129` arrives.
+    /// Clears only after the carrier is actually removed (`carrier_removed_since_jam`) and
+    /// reinstalled empty and ready (`c.ready() && !c.film_in_carrier() && c.film_state_nibble() == 0`).
+    pub film_jam_active: bool,
+    /// True once carrier removal / link drop / unready status was seen after `film_jam_active` latched.
+    pub carrier_removed_since_jam: bool,
 }
 impl Readiness {
-    /// Film indication, or a carrier that is identified, initialised and has no link error.
+    /// Carrier is online, not syncing, has no link error, and reports no film inside.
+    pub fn carrier_empty_and_ready(&self) -> bool {
+        !self.carrier_link_error
+            && !self.carrier_syncing
+            && self.carrier.map_or(false, |c| {
+                c.ready() && !c.film_in_carrier() && c.film_state_nibble() == 0
+            })
+    }
+    /// True when no carrier fault, sync, or latched film jam blocks starting the next roll.
+    pub fn is_normal_for_next_roll(&self) -> bool {
+        !self.carrier_link_error
+            && !self.carrier_syncing
+            && !self.film_jam_active
+            && !self.active_errors.iter().any(|e| e.requires_carrier_reseat)
+    }
+    /// Film indication, or a carrier that is identified, initialised and has no link error or jam.
     /// (0.2.5 accepted any non-zero carrier block; the 0.2.5 hardware run showed a block that only
     /// carried the link-error bits, so that is no longer enough.)
     pub fn ready_for_prescan(&self) -> bool {
-        !self.carrier_link_error && (self.film.is_some() || self.carrier.map_or(false, |c| c.ready()))
+        self.is_normal_for_next_roll()
+            && (self.film.is_some() || self.carrier.map_or(false, |c| c.ready()))
     }
     /// True if any active error requires physically removing & reinstalling the carrier tray
     /// (e.g. carrier removed, serial link error, film jam, or missing half-frame mask).
     pub fn needs_carrier_recovery(&self) -> bool {
         self.carrier_link_error
+            || self.film_jam_active
             || self.active_errors.iter().any(|e| e.requires_carrier_reseat)
     }
     /// Most recent active error (if any).
@@ -1801,6 +1824,9 @@ impl<T: Transport> Scanner<T> {
         let st = rd32(&r.payload, 4);
         if st != 0 {
             self.c.log.note(format!("FRAME_EXECUTION 0x711b status {st}: the film was not loaded into the frame-search state"));
+            if let Some(info) = self.drain_carrier_fault(250) {
+                return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+            }
             return Err(Error::Device(st));
         }
         self.c.log.note(format!("FRAME_EXECUTION reply 0x711b OK ({} bytes)", r.payload.len()));
@@ -2423,7 +2449,9 @@ impl<T: Transport> Scanner<T> {
                 return Ok(received);
             }
             // messages already queued first
-            let e = if let Some(i) = self.c.inbox.iter().position(|e| e.ec == ind || e.ec == resp_ || e.ec == ec::IND_STATE) {
+            let e = if let Some(i) = self.c.inbox.iter().position(|e| {
+                e.ec == ind || e.ec == resp_ || e.ec == ec::IND_STATE || e.ec == ec::IND_MSG_DISPLAY
+            }) {
                 self.c.inbox.remove(i).unwrap()
             } else {
                 match self.c.recv_timeout(250) {
@@ -2441,10 +2469,39 @@ impl<T: Transport> Scanner<T> {
                 }
             };
             if e.ec == ec::IND_STATE { self.note_calibration(&e, emit); continue; }
+            if e.ec == ec::IND_MSG_DISPLAY {
+                if let Some(m) = crate::status::MsgDisplay::decode(&e.payload) {
+                    if let Some(info) = m.info() {
+                        if info.is_film_stuck() || info.category == crate::status::ErrorCategory::CarrierRemoved {
+                            self.c.log.err(format!("prescan aborted by carrier fault: [{}] {} (0x{:04x}) — {}", info.error_id, info.title, info.code, info.action));
+                            let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                            while !reply_seen && std::time::Instant::now() < drain_until {
+                                match self.c.recv_timeout(150) {
+                                    Ok(m2) if m2.ec == resp_ => { reply_seen = true; }
+                                    Ok(m2) if m2.ec == ind => {}
+                                    Ok(m2) => self.others.push_back(m2),
+                                    Err(Error::Timeout) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            while let Some(o) = self.others.pop_front() { self.c.inbox.push_back(o); }
+                            return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                        }
+                    }
+                }
+                self.c.log.note(format!("during the whole-roll prescan: {}", crate::status::describe_ec(e.ec, &e.payload)
+                    .unwrap_or_else(|| format!("{} {:04x}->{:04x} len {}", ec::name(e.ec), e.sid, e.did, e.payload.len()))));
+                self.others.push_back(e);
+                continue;
+            }
             if e.ec == resp_ {
                 let st = rd32(&e.payload, 4);
                 self.c.log.note(format!("{} reply {:#06x} status {st} after {received} frame(s)", ec::name(req), e.ec));
                 if st != 0 {
+                    if let Some(info) = self.drain_carrier_fault(250) {
+                        while let Some(o) = self.others.pop_front() { self.c.inbox.push_back(o); }
+                        return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                    }
                     if received == 0 {
                         self.c.log.note(format!("{} refused with status {st}: no prescan was started (nothing to cancel)", ec::name(req)));
                         let why = self.diagnose_prescan_refusal(req);
@@ -2564,24 +2621,89 @@ impl<T: Transport> Scanner<T> {
         if rd.film.is_some() { self.film_seen = rd.film; }
         Ok(rd)
     }
-    pub(crate) fn note_readiness(rd: &mut Readiness, e: &Edb) {
+    /// Most recent active carrier fault requiring tray removal/reinstall, if any.
+    pub fn active_carrier_fault(&self) -> Option<crate::status::ErrorInfo> {
+        let mut rd = Readiness::default();
+        let mut last_jam: Option<crate::status::ErrorInfo> = None;
+        for e in &self.c.state_history {
+            Self::note_readiness(&mut rd, e);
+            if e.ec == ec::IND_MSG_DISPLAY {
+                if let Some(info) = crate::status::MsgDisplay::decode(&e.payload).and_then(|m| m.info()) {
+                    if info.is_film_stuck() {
+                        last_jam = Some(info);
+                    }
+                }
+            }
+        }
+        if let Some(info) = rd.active_errors.iter().rev().find(|e| e.requires_carrier_reseat).copied() {
+            return Some(info);
+        }
+        if rd.film_jam_active {
+            return last_jam.or_else(|| crate::status::lookup_error(0x13ee));
+        }
+        if rd.carrier_link_error {
+            return crate::status::lookup_error(0x14b4);
+        }
+        None
+    }
+
+    fn drain_carrier_fault(&mut self, wait_ms: u32) -> Option<crate::status::ErrorInfo> {
+        if let Some(info) = self.active_carrier_fault() {
+            return Some(info);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms as u64);
+        while std::time::Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+            match self.c.recv_timeout(left.clamp(1, 120)) {
+                Ok(e) => {
+                    self.c.inbox.push_back(e);
+                    if let Some(info) = self.active_carrier_fault() {
+                        return Some(info);
+                    }
+                }
+                Err(Error::Timeout) => break,
+                Err(_) => break,
+            }
+        }
+        self.active_carrier_fault()
+    }
+
+    pub fn note_readiness(rd: &mut Readiness, e: &Edb) {
         match e.ec {
             ec::IND_STATE if e.payload.len() >= 0x44 => {
                 rd.gmb_state = Some(rd32(&e.payload, 0x38));
                 rd.startup_word = Some(rd32(&e.payload, 0x3c));
                 rd.carrier_reported = e.payload[4..0x20].iter().any(|&b| b != 0);
                 rd.carrier = crate::status::CarrierStatus::decode(&e.payload[4..0x20]);
-                if rd.carrier.map_or(false, |c| c.comm_error()) { rd.carrier_link_error = true; }
-                if rd.carrier.map_or(false, |c| c.ready()) {
-                    rd.carrier_link_error = false;
-                    rd.carrier_syncing = false;
-                    rd.active_errors.retain(|err| !matches!(
-                        err.category,
-                        crate::status::ErrorCategory::CarrierRemoved
-                            | crate::status::ErrorCategory::CarrierSyncing
-                            | crate::status::ErrorCategory::CarrierCoverOrLock
-                            | crate::status::ErrorCategory::FilmJam
-                    ));
+                if let Some(c) = rd.carrier {
+                    if c.comm_error() {
+                        rd.carrier_link_error = true;
+                    }
+                    if (c.comm_error() || !c.ready()) && rd.film_jam_active {
+                        rd.carrier_removed_since_jam = true;
+                    }
+                    if c.ready() {
+                        rd.carrier_link_error = false;
+                        rd.carrier_syncing = false;
+                        rd.active_errors.retain(|err| !matches!(
+                            err.category,
+                            crate::status::ErrorCategory::CarrierRemoved
+                                | crate::status::ErrorCategory::CarrierSyncing
+                                | crate::status::ErrorCategory::CarrierCoverOrLock
+                        ));
+                        if rd.film_jam_active {
+                            if rd.carrier_removed_since_jam && !c.film_in_carrier() && c.film_state_nibble() == 0 {
+                                rd.film_jam_active = false;
+                                rd.carrier_removed_since_jam = false;
+                                rd.active_errors.retain(|err| err.category != crate::status::ErrorCategory::FilmJam);
+                            } else if rd.carrier_removed_since_jam && (c.film_in_carrier() || c.film_state_nibble() != 0) {
+                                // Carrier was put back WITH film still inside: operator must remove it again.
+                                rd.carrier_removed_since_jam = false;
+                            }
+                        } else {
+                            rd.active_errors.retain(|err| err.category != crate::status::ErrorCategory::FilmJam);
+                        }
+                    }
                 }
                 rd.notes.push(crate::status::ind_state(&e.payload).unwrap_or_default());
                 if let Some(c) = crate::status::CalibrationStatus::from_ind_state(&e.payload) {
@@ -2597,6 +2719,13 @@ impl<T: Transport> Scanner<T> {
                         if let Some(info) = msg.info() {
                             if info.category == crate::status::ErrorCategory::CarrierRemoved {
                                 rd.carrier_link_error = true;
+                                if rd.film_jam_active {
+                                    rd.carrier_removed_since_jam = true;
+                                }
+                            }
+                            if info.is_film_stuck() {
+                                rd.film_jam_active = true;
+                                rd.carrier_removed_since_jam = rd.carrier_link_error;
                             }
                             if info.category == crate::status::ErrorCategory::CarrierSyncing {
                                 rd.carrier_syncing = true;
@@ -2610,9 +2739,13 @@ impl<T: Transport> Scanner<T> {
                             }
                         } else if msg.msg == 0x14b4 {
                             rd.carrier_link_error = true;
+                            if rd.film_jam_active {
+                                rd.carrier_removed_since_jam = true;
+                            }
                         }
                     } else {
-                        // IND_MSG_CLEAR 0xb12a
+                        // IND_MSG_CLEAR 0xb12a: clear message text only; never clear `film_jam_active`
+                        // until `0xb105` reports carrier removed and reinstalled empty + ready.
                         rd.active_errors.retain(|x| x.code != msg.msg);
                         if matches!(msg.msg, 0x15ed | 0x15ee) {
                             rd.carrier_syncing = false;
@@ -2630,14 +2763,17 @@ impl<T: Transport> Scanner<T> {
     }
 
     /// The conservative gate before the first prescan: settle, then wait for film / carrier, and refuse
-    /// unless `cfg.prescan_force`. Nothing is sent.
+    /// unless `cfg.prescan_force`. Carrier link errors and film jams are NEVER overridden. Nothing is sent.
     pub fn prescan_preflight(&mut self, cfg: &QuickScanConfig) -> Result<Readiness> {
         let rd = self.observe_readiness(cfg)?;
-        if rd.carrier_link_error || (!rd.ready_for_prescan() && !cfg.prescan_force) {
-            if rd.carrier_link_error {
-                return Err(Error::Refused(format!("not prescanning: {}. The scanner reported that it cannot talk to the film carrier. \
-                    Switch the scanner off, remove and re-seat the carrier until it latches, switch on and start again (README_HARDWARE_TEST S8)", rd.summary())));
-            }
+        if rd.needs_carrier_recovery() {
+            let detail = match rd.latest_error() {
+                Some(info) => format!("[{}] {} — {}", info.error_id, info.title, info.action),
+                None => format!("{}. Remove and firmly reinstall the empty film carrier until it latches.", rd.summary()),
+            };
+            return Err(Error::Refused(format!("not prescanning: {detail}")));
+        }
+        if !rd.ready_for_prescan() && !cfg.prescan_force {
             return Err(Error::Refused(format!("not prescanning: {}. Check that the film carrier is attached and film is loaded (see README_HARDWARE_TEST S8); \
                 override with --prescan-force only if the carrier is known to be ready", rd.summary())));
         }
@@ -2749,6 +2885,9 @@ impl<T: Transport> Scanner<T> {
         let r = self.req(ec::FINESCAN_EXECUTION, p, 300_000)?;
         let st = rd32(&r.payload, 4);
         if st != 0 {
+            if let Some(info) = self.drain_carrier_fault(250) {
+                return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+            }
             return Err(Error::Device(st));
         }
         Ok(r)
@@ -2767,6 +2906,9 @@ impl<T: Transport> Scanner<T> {
         let st = rd32(&r.payload, 4);
         if st != 0 {
             self.c.log.note(format!("REPRESCAN_EXECUTION reply 0x710f frame {frame} status {st}"));
+            if let Some(info) = self.drain_carrier_fault(250) {
+                return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+            }
             return Err(Error::Device(st));
         }
         self.fetch_with_dims(&r, cfg, Some(cfg.mask.prescan_dims()), 60_000)
@@ -2778,7 +2920,12 @@ impl<T: Transport> Scanner<T> {
         let r = self.req(ec::FILMEJECT, p, 60_000)?;
         let st = rd32(&r.payload, 4);
         self.c.log.note(format!("FILMEJECT reply 0x7119 status {st}"));
-        if st != 0 { return Err(Error::Device(st)); }
+        if st != 0 {
+            if let Some(info) = self.drain_carrier_fault(250) {
+                return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+            }
+            return Err(Error::Device(st));
+        }
         let d = self.prescan_state_diag("after FILMEJECT 0x3119");
         self.c.log.note(d);
         Ok(r)
@@ -3527,8 +3674,19 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                         g.scanning = None;
                         g.finished = true;
                         drop(g);
+                        if let Some(info) = s.active_carrier_fault() {
+                            emit(Event::Warn("Cancelled — film carrier fault active; remove carrier tray to extract film.".into()));
+                            return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                        }
+                        if s.carrier_link_error_seen() {
+                            emit(Event::Warn("Cancelled — film carrier link lost; remove carrier tray to extract film.".into()));
+                            return Err(Error::Refused("Cancelled — carrier link error active; remove and reinstall the empty carrier tray.".into()));
+                        }
                         emit(Event::Step("Cancelling — ejecting remaining film (FILMEJECT 0x3119)…".into()));
                         if let Err(e) = s.eject() {
+                            if s.active_carrier_fault().is_some() {
+                                return Err(e);
+                            }
                             emit(Event::Warn(format!("Cancel eject warning: {e:?}")));
                         }
                         emit(Event::Warn("Cancelled — remaining film ejected".into()));

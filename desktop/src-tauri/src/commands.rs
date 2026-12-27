@@ -513,6 +513,12 @@ pub fn disconnect_scanner(app: AppHandle, state: State<'_, AppState>) -> Result<
         g.roll_stage = RollStageDto::Idle;
         g.insert_prompt = None;
         g.last_roll_summary = None;
+        g.film_jam_locked = false;
+        g.carrier_removed_seen = false;
+        g.carrier_needs_reidentify = false;
+        g.carrier_link_error = false;
+        g.carrier_syncing = false;
+        g.active_errors.clear();
         g.stage = sp500_core::nn::Stage::Unknown;
         g.usb_speed = None;
         g.status = "Disconnected".into();
@@ -695,14 +701,16 @@ pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot
         g.represcan_frame = None;
         g.frames.clear();
         g.saved_files.clear();
-        g.status = if g.initialized {
-            "Scanner ready — choose resolution & film type for next roll".into()
-        } else if g.connected {
-            "Connected — initialize scanner to begin".into()
-        } else {
-            "Ready to connect".into()
-        };
-        g.status_kind = StatusKind::Info;
+        if crate::bridge::compute_carrier_recovery_stage(&g) == crate::bridge::CarrierRecoveryStage::None {
+            g.status = if g.initialized {
+                "Scanner ready — choose resolution & film type for next roll".into()
+            } else if g.connected {
+                "Connected — initialize scanner to begin".into()
+            } else {
+                "Ready to connect".into()
+            };
+            g.status_kind = StatusKind::Info;
+        }
     }
     let snap = state.snapshot();
     state.emit_snapshot(&app);

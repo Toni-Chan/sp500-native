@@ -170,9 +170,11 @@ const ui = {
   carrierRecoveryLed: $("carrier-recovery-led"),
   carrierRecoveryTitle: $("carrier-recovery-title"),
   carrierRecoveryCode: $("carrier-recovery-code"),
+  carrierRecoverySteps: $("carrier-recovery-steps"),
   carrierRecoveryAction: $("carrier-recovery-action"),
   btnReidentifyCalib: $("btn-reidentify-calib"),
   btnReidentifyOnly: $("btn-reidentify-only"),
+  btnRecoveryMockRemove: $("btn-recovery-mock-remove"),
   btnRecoveryMockReinstall: $("btn-recovery-mock-reinstall"),
   btnMockCarrierRemove: $("btn-mock-carrier-remove"),
   btnMockCarrierJam: $("btn-mock-carrier-jam"),
@@ -575,6 +577,17 @@ function stopAutoStartCountdown() {
   appState.autoStartPaused = false;
 }
 
+function isCarrierLocked(snap) {
+  if (!snap) return false;
+  const st = snap.carrier_recovery_stage || "none";
+  return Boolean(snap.carrier_locked_for_next_roll || snap.carrier_link_error || st !== "none");
+}
+
+function isCarrierHardBlocked(snap) {
+  const st = snap?.carrier_recovery_stage || "none";
+  return Boolean(snap?.carrier_link_error || st === "film_stuck" || st === "carrier_removed" || st === "syncing");
+}
+
 function startAutoStartCountdown(seconds = 10) {
   stopAutoStartCountdown();
   appState.autoStartSec = seconds;
@@ -588,7 +601,7 @@ function startAutoStartCountdown(seconds = 10) {
       !snap.busy &&
       snap.frames.length === 0 &&
       snap.roll_stage === "idle" &&
-      !snap.carrier_link_error &&
+      !isCarrierLocked(snap) &&
       (snap.config.backend === "mock" || snap.config.allow_hw) &&
       snap.film_detected
     );
@@ -635,7 +648,7 @@ function startNextRollCountdown(seconds = NEXT_ROLL_AUTO_SECONDS) {
   appState.nextRollPaused = false;
   appState.nextRollTimer = window.setInterval(() => {
     const snap = appState.snap;
-    if (!snap || snap.roll_stage !== "complete" || snap.busy || !snap.connected || !snap.initialized) {
+    if (!snap || snap.roll_stage !== "complete" || snap.busy || !snap.connected || !snap.initialized || isCarrierLocked(snap)) {
       stopNextRollCountdown();
       if (snap) {
         updateWorkerBanner(snap);
@@ -856,13 +869,14 @@ function updateAlignAutoUi(snap) {
 function updateAutoStartUi(snap) {
   const cfg = snap.config;
   const hasFilm = Boolean(snap.film_detected);
+  const carrierLocked = isCarrierLocked(snap);
   const onSetupIdle =
     snap.connected &&
     snap.initialized &&
     !snap.busy &&
     snap.frames.length === 0 &&
     snap.roll_stage === "idle" &&
-    !snap.carrier_link_error;
+    !carrierLocked;
   const hwReady = cfg.backend === "mock" || cfg.allow_hw;
   const canStartNow = onSetupIdle && hwReady && hasFilm;
 
@@ -870,7 +884,9 @@ function updateAutoStartUi(snap) {
     ui.btnSetupStart.disabled = !canStartNow;
   }
   if (ui.btnSetupStartLabel) {
-    if (!hasFilm) {
+    if (carrierLocked) {
+      ui.btnSetupStartLabel.textContent = t("stage2.btn_insert_to_scan");
+    } else if (!hasFilm) {
       ui.btnSetupStartLabel.textContent = t("stage2.btn_insert_to_scan");
     } else if (appState.autoStartSec !== null && !appState.autoStartPaused) {
       ui.btnSetupStartLabel.textContent = t("stage2.btn_start_now", { sec: appState.autoStartSec });
@@ -879,19 +895,25 @@ function updateAutoStartUi(snap) {
     }
   }
   if (ui.setupFilmBar && ui.setupFilmLed && ui.setupFilmText) {
-    ui.setupFilmBar.classList.toggle("film-in", hasFilm);
-    ui.setupFilmLed.className = hasFilm ? "led led-ok led-pulse" : "led led-off";
-    if (hasFilm) {
-      ui.setupFilmText.textContent =
-        appState.autoStartSec !== null && !appState.autoStartPaused
-          ? t("stage2.film_detected", { film: snap.film_detected, sec: appState.autoStartSec })
-          : t("stage2.film_detected_paused", { film: snap.film_detected });
+    if (carrierLocked) {
+      ui.setupFilmBar.classList.remove("film-in");
+      ui.setupFilmLed.className = "led led-warn led-pulse";
+      ui.setupFilmText.textContent = t("carrier.locked_bar");
     } else {
-      ui.setupFilmText.textContent = t("stage2.film_waiting");
+      ui.setupFilmBar.classList.toggle("film-in", hasFilm);
+      ui.setupFilmLed.className = hasFilm ? "led led-ok led-pulse" : "led led-off";
+      if (hasFilm) {
+        ui.setupFilmText.textContent =
+          appState.autoStartSec !== null && !appState.autoStartPaused
+            ? t("stage2.film_detected", { film: snap.film_detected, sec: appState.autoStartSec })
+            : t("stage2.film_detected_paused", { film: snap.film_detected });
+      } else {
+        ui.setupFilmText.textContent = t("stage2.film_waiting");
+      }
     }
   }
   if (ui.btnCountdownPause) {
-    const showPause = canStartNow && appState.autoStartSec !== null;
+    const showPause = !carrierLocked && canStartNow && appState.autoStartSec !== null;
     ui.btnCountdownPause.classList.toggle("hidden", !showPause);
     ui.btnCountdownPause.textContent = appState.autoStartPaused ? t("stage2.btn_resume") : t("stage2.btn_pause");
   }
@@ -2134,7 +2156,7 @@ function updateRollSetupStage(snap) {
   }
 
   // Error callout if a previous attempt timed out / refused
-  if (!snap.busy && snap.status_kind === "error" && snap.roll_stage === "idle" && !snap.carrier_link_error) {
+  if (!snap.busy && snap.status_kind === "error" && snap.roll_stage === "idle" && !isCarrierLocked(snap)) {
     ui.setupErrorCallout.textContent = snap.status;
     ui.setupErrorCallout.classList.remove("hidden");
   } else {
@@ -2144,38 +2166,60 @@ function updateRollSetupStage(snap) {
   // Live Carrier Health & Jam Recovery Card
   const activeErrors = snap.active_errors || [];
   const topErr = activeErrors.length > 0 ? activeErrors[activeErrors.length - 1] : null;
-  const showRecovery =
-    Boolean(snap.carrier_link_error) ||
-    Boolean(snap.carrier_syncing) ||
-    Boolean(snap.carrier_needs_reidentify) ||
-    Boolean(topErr);
+  const recStage = snap.carrier_recovery_stage || "none";
+  const hardBlocked = isCarrierHardBlocked(snap);
+  const showRecovery = recStage !== "none" || Boolean(topErr);
   if (ui.carrierRecoveryCard) {
     ui.carrierRecoveryCard.classList.toggle("hidden", !showRecovery);
     if (showRecovery) {
       ui.carrierRecoveryCard.classList.remove("state-error", "state-sync", "state-ready");
-      if (snap.carrier_syncing) {
+      if (ui.carrierRecoverySteps) {
+        ui.carrierRecoverySteps.classList.toggle("hidden", recStage === "none");
+        const activeStep =
+          recStage === "film_stuck"
+            ? 1
+            : recStage === "carrier_removed"
+              ? 2
+              : recStage === "syncing"
+                ? 3
+                : recStage === "ready_to_confirm"
+                  ? 4
+                  : 0;
+        ui.carrierRecoverySteps.querySelectorAll("[data-rec-step]").forEach((el) => {
+          const n = Number(el.dataset.recStep || 0);
+          el.classList.toggle("done", activeStep > 0 && n < activeStep);
+          el.classList.toggle("active", activeStep > 0 && n === activeStep);
+        });
+      }
+      const maskLabel = cfg.mask === "135h" ? t("mask.half_card") : cfg.mask === "135xpan" ? t("mask.xpan_card") : t("mask.full_card");
+      if (recStage === "syncing") {
         ui.carrierRecoveryCard.classList.add("state-sync");
         ui.carrierRecoveryLed.className = "led led-info led-pulse";
         ui.carrierRecoveryCode.className = "pill pill-sky mono";
         ui.carrierRecoveryCode.textContent = topErr ? topErr.error_id : "I-SP-7214";
         ui.carrierRecoveryTitle.textContent = t("carrier.syncing_title");
         ui.carrierRecoveryAction.textContent = t("carrier.syncing_action");
-      } else if (snap.carrier_link_error || (topErr && topErr.requires_carrier_reseat && !snap.carrier?.ready)) {
+      } else if (recStage === "film_stuck") {
+        ui.carrierRecoveryCard.classList.add("state-error");
+        ui.carrierRecoveryLed.className = "led led-error led-pulse";
+        ui.carrierRecoveryCode.className = "pill pill-crimson mono";
+        ui.carrierRecoveryCode.textContent = topErr ? `${topErr.error_id} (${topErr.code_hex})` : "W-SP-7040 (0x13ee)";
+        ui.carrierRecoveryTitle.textContent = t("carrier.stuck_title");
+        ui.carrierRecoveryAction.textContent = topErr ? `${topErr.title} — ${t("carrier.stuck_action")}` : t("carrier.stuck_action");
+      } else if (recStage === "carrier_removed") {
         ui.carrierRecoveryCard.classList.add("state-error");
         ui.carrierRecoveryLed.className = "led led-error led-pulse";
         ui.carrierRecoveryCode.className = "pill pill-crimson mono";
         ui.carrierRecoveryCode.textContent = topErr ? `${topErr.error_id} (${topErr.code_hex})` : "E-SP-7074 (0x14b4)";
         ui.carrierRecoveryTitle.textContent = topErr ? topErr.title : t("carrier.removed_title");
         ui.carrierRecoveryAction.textContent = topErr ? topErr.action : t("carrier.removed_action");
-      } else if (snap.carrier_needs_reidentify) {
+      } else if (recStage === "ready_to_confirm") {
         ui.carrierRecoveryCard.classList.add("state-ready");
         ui.carrierRecoveryLed.className = "led led-ok";
         ui.carrierRecoveryCode.className = "pill pill-emerald mono";
         ui.carrierRecoveryCode.textContent = "0xb105 READY";
         ui.carrierRecoveryTitle.textContent = t("carrier.ready_title");
-        ui.carrierRecoveryAction.textContent = t("carrier.ready_action", {
-          mask: cfg.mask === "135h" ? t("mask.half_card") : cfg.mask === "135xpan" ? t("mask.xpan_card") : t("mask.full_card"),
-        });
+        ui.carrierRecoveryAction.textContent = t("carrier.ready_action", { mask: maskLabel });
       } else if (topErr) {
         ui.carrierRecoveryCard.classList.add("state-error");
         ui.carrierRecoveryLed.className = "led led-warn";
@@ -2184,10 +2228,20 @@ function updateRollSetupStage(snap) {
         ui.carrierRecoveryTitle.textContent = topErr.title;
         ui.carrierRecoveryAction.textContent = topErr.action;
       }
-      if (ui.btnReidentifyCalib) ui.btnReidentifyCalib.disabled = snap.busy || Boolean(snap.film_detected);
-      if (ui.btnReidentifyOnly) ui.btnReidentifyOnly.disabled = snap.busy;
+      if (ui.btnReidentifyCalib) {
+        ui.btnReidentifyCalib.disabled = snap.busy || Boolean(snap.film_detected) || hardBlocked;
+      }
+      if (ui.btnReidentifyOnly) {
+        ui.btnReidentifyOnly.textContent = recStage !== "none" ? t("carrier.confirm_normal") : t("carrier.reidentify_only");
+        ui.btnReidentifyOnly.disabled = snap.busy || Boolean(snap.film_detected) || hardBlocked;
+      }
+      const mockDebug = cfg.backend === "mock" && Boolean(cfg.debug_mode);
+      if (ui.btnRecoveryMockRemove) {
+        ui.btnRecoveryMockRemove.classList.toggle("hidden", !mockDebug || recStage !== "film_stuck");
+        ui.btnRecoveryMockRemove.disabled = snap.busy;
+      }
       if (ui.btnRecoveryMockReinstall) {
-        ui.btnRecoveryMockReinstall.classList.toggle("hidden", cfg.backend !== "mock" || !snap.carrier_link_error);
+        ui.btnRecoveryMockReinstall.classList.toggle("hidden", !mockDebug || recStage !== "carrier_removed");
         ui.btnRecoveryMockReinstall.disabled = snap.busy;
       }
     }
@@ -2212,15 +2266,15 @@ function updateRollSetupStage(snap) {
       ? `Selected ${maskShortLabel(selMask)} requires physical ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} mask (scanner calibrated for ${maskShortLabel(activeMask)}). Keep carrier empty and click Apply Mask & Calibrate.`
       : isXpan
         ? "Active mode: 135 XPan (65×24 mm, 2× 135F stitched) using calibrated 135F physical mask."
-        : `Active mask: ${isHalf ? "135 Half (241×212 pre · 0x311a mode 3)" : "135 Full (241×384 pre · 0x311a mode 1)"}. Cannot be swapped mid-roll.`;
+        : `Active mask: ${isHalf ? "135 Half" : "135 Full"}`;
   }
   if (ui.btnApplyMask) {
-    ui.btnApplyMask.disabled = locked || snap.busy || Boolean(snap.film_detected) || snap.carrier_link_error;
+    ui.btnApplyMask.disabled = locked || snap.busy || Boolean(snap.film_detected) || isCarrierHardBlocked(snap);
     ui.btnApplyMask.classList.toggle("btn-primary", maskNeedsApply);
     ui.btnApplyMask.classList.toggle("btn-subtle", !maskNeedsApply);
     ui.btnApplyMask.textContent = maskNeedsApply
       ? `Apply ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} & Calibrate`
-      : "Calibrate Active Mask";
+      : "Calibrate";
   }
   const selDef = cfg.output_def || "16base";
   const nativeRes = cfg.resolution || "Mode1";
@@ -2239,57 +2293,57 @@ function updateRollSetupStage(snap) {
     ui.lblSetupSlideHint.classList.toggle("hidden", cfg.film !== "ColorPos");
   }
 
-const FALLBACK_FORMAT_PRESETS = [
-  { id: "16base", label: "16-Base", output_def: "16base", scan_mode: "Mode2", target_short: 2240, target_long: 3360, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
-  { id: "4base", label: "4-Base", output_def: "4base", scan_mode: "Mode1", target_short: 1232, target_long: 1840, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
-  { id: "10x15", label: "10×15\"", output_def: "10x15", scan_mode: "Mode2", target_short: 3000, target_long: 4500, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
-  { id: "12x18", label: "Max 12×18\"", output_def: "12x18", scan_mode: "Mode2", target_short: 3600, target_long: 5400, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
-  { id: "bobach_85", label: "Full Border / Bobach (85%)", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 85, auto_center: true, visible: true, builtin: true },
-  { id: "native", label: "Native 1:1", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
-];
+  const FALLBACK_FORMAT_PRESETS = [
+    { id: "16base", label: "16-Base", output_def: "16base", scan_mode: "Mode2", target_short: 2240, target_long: 3360, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+    { id: "4base", label: "4-Base", output_def: "4base", scan_mode: "Mode1", target_short: 1232, target_long: 1840, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+    { id: "10x15", label: "10×15\"", output_def: "10x15", scan_mode: "Mode2", target_short: 3000, target_long: 4500, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+    { id: "12x18", label: "Max 12×18\"", output_def: "12x18", scan_mode: "Mode2", target_short: 3600, target_long: 5400, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+    { id: "bobach_85", label: "Full Border / Bobach (85%)", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 85, auto_center: true, visible: true, builtin: true },
+    { id: "native", label: "Native 1:1", output_def: "native", scan_mode: "Mode2", target_short: 0, target_long: 0, mag_rate_pct: 100, auto_center: false, visible: true, builtin: true },
+  ];
 
-function renderSetupDefGrid(cfg, locked, mask) {
-  if (!ui.setupDefGrid) return;
-  const isXpan = mask === "135xpan";
-  const isHalf = mask === true || mask === "135h";
-  const presets = Array.isArray(cfg.format_presets) && cfg.format_presets.length > 0
-    ? cfg.format_presets
-    : FALLBACK_FORMAT_PRESETS;
-  const visible = presets.filter((p) => p.visible !== false);
-  const activeId = cfg.active_format_id || cfg.output_def || "16base";
-  ui.setupDefGrid.innerHTML = "";
-  for (const p of visible) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "opt-tile";
-    btn.dataset.setupFormatId = p.id;
-    btn.setAttribute("aria-checked", String(p.id === activeId));
-    btn.disabled = locked;
-    const title = document.createElement("strong");
-    title.textContent = p.label;
-    const sub = document.createElement("small");
-    const dimTxt = p.target_long > 0 && p.target_short > 0
-      ? (isXpan
+  function renderSetupDefGrid(cfg, locked, mask) {
+    if (!ui.setupDefGrid) return;
+    const isXpan = mask === "135xpan";
+    const isHalf = mask === true || mask === "135h";
+    const presets = Array.isArray(cfg.format_presets) && cfg.format_presets.length > 0
+      ? cfg.format_presets
+      : FALLBACK_FORMAT_PRESETS;
+    const visible = presets.filter((p) => p.visible !== false);
+    const activeId = cfg.active_format_id || cfg.output_def || "16base";
+    ui.setupDefGrid.innerHTML = "";
+    for (const p of visible) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "opt-tile";
+      btn.dataset.setupFormatId = p.id;
+      btn.setAttribute("aria-checked", String(p.id === activeId));
+      btn.disabled = locked;
+      const title = document.createElement("strong");
+      title.textContent = p.label;
+      const sub = document.createElement("small");
+      const dimTxt = p.target_long > 0 && p.target_short > 0
+        ? (isXpan
           ? `${Math.max(p.target_long, Math.round((p.target_short * 65) / 24))} px`
           : isHalf
             ? `${p.target_long} px`
             : `${p.target_long}×${p.target_short}`)
-      : nativeSensorDims(p.scan_mode || cfg.resolution || "Mode1", mask, p.mag_rate_pct || 100).split(" · ")[0];
-    const magTxt = (p.mag_rate_pct && p.mag_rate_pct !== 100) ? ` · ${p.mag_rate_pct}%` : "";
-    sub.textContent = `${dimTxt} · ${p.scan_mode || "Mode2"}${magTxt}`;
-    btn.append(title, sub);
-    btn.addEventListener("click", async () => {
-      if (locked || !hasTauri()) return;
-      try {
-        const snap = await api.selectFormatPreset(p.id);
-        applySnapshot(snap);
-      } catch (err) {
-        console.error("select_format_preset failed:", err);
-      }
-    });
-    ui.setupDefGrid.appendChild(btn);
+        : nativeSensorDims(p.scan_mode || cfg.resolution || "Mode1", mask, p.mag_rate_pct || 100).split(" · ")[0];
+      const magTxt = (p.mag_rate_pct && p.mag_rate_pct !== 100) ? ` · ${p.mag_rate_pct}%` : "";
+      sub.textContent = `${dimTxt} · ${p.scan_mode || "Mode2"}${magTxt}`;
+      btn.append(title, sub);
+      btn.addEventListener("click", async () => {
+        if (locked || !hasTauri()) return;
+        try {
+          const snap = await api.selectFormatPreset(p.id);
+          applySnapshot(snap);
+        } catch (err) {
+          console.error("select_format_preset failed:", err);
+        }
+      });
+      ui.setupDefGrid.appendChild(btn);
+    }
   }
-}
 
   // Sync setup output definition, native scan mode & film tiles + inputs
   renderSetupDefGrid(cfg, locked, selMask);
@@ -2384,7 +2438,7 @@ function renderSetupDefGrid(cfg, locked, mask) {
   ui.insertTitle.textContent = isWaiting ? "Insert Film Now" : "Intake Prescan Starting…";
   ui.insertPromptText.textContent = isWaiting
     ? snap.insert_prompt ||
-      "Insert the film strip into the carrier now. Low-resolution intake prescan starts automatically when film is detected."
+    "Insert the film strip into the carrier now. Low-resolution intake prescan starts automatically when film is detected."
     : "Film detected in carrier. Pulling low-resolution prescan frames as they are detected…";
 
   ui.insertSummaryPills.innerHTML = "";
@@ -2487,28 +2541,69 @@ function updateWorkerBanner(snap) {
     return;
   }
 
-  if (snap.carrier_link_error) {
+  const recStage = snap.carrier_recovery_stage || "none";
+  if (recStage === "film_stuck") {
     b.classList.add("error");
     ui.workerBannerDot.className = "led led-error led-pulse";
     const err = (snap.active_errors || []).slice(-1)[0];
-    ui.workerBannerText.textContent = err
-      ? `[${err.error_id}] ${err.title} — ${err.action}`
-      : "Carrier removed or serial-link error (0x14b4): remove carrier, clear film/swap mask, and reinstall firmly.";
-    if (snap.initialized && !snap.busy) {
+    const code = err ? `${err.error_id} (${err.code_hex})` : "W-SP-7040 (0x13ee)";
+    ui.workerBannerText.textContent = `[${code}] ${t("carrier.stuck_title")} — ${t("carrier.stuck_action")}`;
+    if (snap.config.backend === "mock" && snap.config.debug_mode && !snap.busy) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-subtle btn-xs";
-      btn.textContent = "Re-identify Carrier";
-      btn.addEventListener("click", () => api.reidentifyCarrier(snap.config.mask || "135f", true));
+      btn.textContent = t("carrier.mock_remove");
+      btn.addEventListener("click", () => api.simulateMockCarrierEvent("remove"));
       ui.workerBannerActions.appendChild(btn);
     }
     return;
   }
 
-  if (snap.carrier_syncing) {
+  if (recStage === "carrier_removed") {
+    b.classList.add("error");
+    ui.workerBannerDot.className = "led led-error led-pulse";
+    const err = (snap.active_errors || []).slice(-1)[0];
+    const code = err ? `${err.error_id} (${err.code_hex})` : "E-SP-7074 (0x14b4)";
+    ui.workerBannerText.textContent = err
+      ? `[${code}] ${err.title} — ${t("carrier.removed_action")}`
+      : `[${code}] ${t("carrier.removed_title")} — ${t("carrier.removed_action")}`;
+    if (snap.config.backend === "mock" && snap.config.debug_mode && !snap.busy) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-subtle btn-xs";
+      btn.textContent = t("carrier.mock_reinstall");
+      btn.addEventListener("click", () => api.simulateMockCarrierEvent("reinstall"));
+      ui.workerBannerActions.appendChild(btn);
+    }
+    return;
+  }
+
+  if (recStage === "syncing") {
     b.classList.add("waiting");
     ui.workerBannerDot.className = "led led-info led-pulse";
-    ui.workerBannerText.textContent = "Carrier reinstalled — servicing carrier calibration upload (0x3128)…";
+    ui.workerBannerText.textContent = `${t("carrier.syncing_title")} ${t("carrier.syncing_action")}`;
+    return;
+  }
+
+  if (recStage === "ready_to_confirm") {
+    b.classList.add("waiting");
+    ui.workerBannerDot.className = "led led-ok";
+    const maskLabel = snap.config.mask === "135h" ? t("mask.half_card") : snap.config.mask === "135xpan" ? t("mask.xpan_card") : t("mask.full_card");
+    ui.workerBannerText.textContent = `${t("carrier.ready_title")} — ${t("carrier.ready_action", { mask: maskLabel })}`;
+    if (snap.initialized && !snap.busy) {
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "btn btn-subtle btn-xs";
+      confirmBtn.textContent = t("carrier.confirm_normal");
+      confirmBtn.addEventListener("click", () => api.reidentifyCarrier(snap.config.mask || "135f", false));
+      ui.workerBannerActions.appendChild(confirmBtn);
+      const calibBtn = document.createElement("button");
+      calibBtn.type = "button";
+      calibBtn.className = "btn btn-primary btn-xs";
+      calibBtn.textContent = t("carrier.reidentify_calib");
+      calibBtn.addEventListener("click", () => api.reidentifyCarrier(snap.config.mask || "135f", true));
+      ui.workerBannerActions.appendChild(calibBtn);
+    }
     return;
   }
 
@@ -2630,7 +2725,7 @@ function updateHardwareTelemetry(snap) {
   const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
   if (ui.btnCalibrate) {
     ui.btnCalibrate.disabled =
-      !snap.connected || !snap.initialized || snap.busy || !hwAllowed || snap.carrier_link_error || Boolean(snap.film_detected);
+      !snap.connected || !snap.initialized || snap.busy || !hwAllowed || isCarrierHardBlocked(snap) || Boolean(snap.film_detected);
     ui.btnCalibrate.textContent = snap.calibrated_this_session
       ? `${t("btn.calibrate")} ✓`
       : snap.calib_requested
@@ -2638,7 +2733,7 @@ function updateHardwareTelemetry(snap) {
         : t("btn.calibrate");
   }
   if (ui.btnEjectFilm) {
-    ui.btnEjectFilm.disabled = !snap.connected || !snap.initialized || snap.busy || !hwAllowed || snap.carrier_link_error;
+    ui.btnEjectFilm.disabled = !snap.connected || !snap.initialized || snap.busy || !hwAllowed || isCarrierHardBlocked(snap);
   }
   if (ui.btnWatch) ui.btnWatch.disabled = !snap.connected || snap.busy;
 
@@ -2954,7 +3049,7 @@ function applySnapshot(snap) {
     snap.connected &&
     snap.initialized &&
     !snap.busy &&
-    !snap.carrier_link_error;
+    !isCarrierLocked(snap);
   if (isCompleteNow) {
     if (!appState.prevCompleteStage && appState.nextRollTimer === null) {
       startNextRollCountdown(NEXT_ROLL_AUTO_SECONDS);
@@ -2971,7 +3066,7 @@ function applySnapshot(snap) {
     !snap.busy &&
     snap.frames.length === 0 &&
     snap.roll_stage === "idle" &&
-    !snap.carrier_link_error &&
+    !isCarrierLocked(snap) &&
     (snap.config.backend === "mock" || snap.config.allow_hw);
   const hasFilmNow = Boolean(snap.film_detected);
   if (onSetupIdle && hasFilmNow) {
@@ -3013,7 +3108,7 @@ function applySnapshot(snap) {
     ui.btnCancelRoll.disabled = !snap.busy;
   }
   if (ui.btnNewRoll) {
-    ui.btnNewRoll.classList.toggle("hidden", snap.phase !== "finished" || snap.busy);
+    ui.btnNewRoll.classList.toggle("hidden", snap.phase !== "finished" || snap.busy || isCarrierLocked(snap));
   }
 
   // Bottom status bar
@@ -3306,6 +3401,9 @@ function bindEvents() {
   }
   if (ui.btnReidentifyOnly) {
     ui.btnReidentifyOnly.addEventListener("click", () => api.reidentifyCarrier(activeMaskVal(), false));
+  }
+  if (ui.btnRecoveryMockRemove) {
+    ui.btnRecoveryMockRemove.addEventListener("click", () => api.simulateMockCarrierEvent("remove"));
   }
   if (ui.btnRecoveryMockReinstall) {
     ui.btnRecoveryMockReinstall.addEventListener("click", () => api.simulateMockCarrierEvent("reinstall"));
@@ -4235,7 +4333,7 @@ function bindEvents() {
     triggerWinDriverInstall(force);
   });
   ui.btnSafetyRepairDriver?.addEventListener("click", () => {
-    try { ui.safetyPopover?.hidePopover?.(); } catch (_) {}
+    try { ui.safetyPopover?.hidePopover?.(); } catch (_) { }
     triggerWinDriverInstall(true);
   });
   ui.btnRefreshWinDriver?.addEventListener("click", async () => {

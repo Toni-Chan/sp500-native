@@ -366,8 +366,14 @@
                     <span id="carrier-recovery-code" class="pill pill-crimson mono">0x1388</span>
                   </div>
                 </div>
+                <div id="carrier-recovery-steps" class="carrier-recovery-steps">
+                  <span class="rec-step" data-rec-step="1" data-i18n="carrier.step1">1. Remove Carrier &amp; Film</span>
+                  <span class="rec-step" data-rec-step="2" data-i18n="carrier.step2">2. Reinstall Empty</span>
+                  <span class="rec-step" data-rec-step="3" data-i18n="carrier.step3">3. Sync</span>
+                  <span class="rec-step" data-rec-step="4" data-i18n="carrier.step4">4. Confirm Normal</span>
+                </div>
                 <p id="carrier-recovery-action" class="carrier-recovery-action" data-i18n="carrier.removed_action">
-                  Remove the film carrier tray, clear any film or exchange the mask, and reinstall it firmly.
+                  Remove the film carrier tray, clear any film or swap mask, and reinstall it firmly.
                 </p>
                 <div class="carrier-recovery-actions">
                   <button type="button" id="btn-reidentify-calib" class="btn btn-primary btn-sm" data-i18n="carrier.reidentify_calib">
@@ -375,6 +381,9 @@
                   </button>
                   <button type="button" id="btn-reidentify-only" class="btn btn-subtle btn-sm" data-i18n="carrier.reidentify_only" title="Re-identify carrier without running 45 s white calibration">
                     Re-identify Only
+                  </button>
+                  <button type="button" id="btn-recovery-mock-remove" class="btn btn-subtle btn-xs hidden debug-only" data-i18n="carrier.mock_remove">
+                    Mock: Remove Carrier
                   </button>
                   <button type="button" id="btn-recovery-mock-reinstall" class="btn btn-subtle btn-xs hidden debug-only" data-i18n="carrier.mock_reinstall">
                     Mock: Reinstall Carrier

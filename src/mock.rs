@@ -25,6 +25,9 @@ pub struct MockScanner {
     /// MOCK of the 0.2.5 hardware run: CyMain's serial link to the carrier fails at PWRON, so the
     /// scanner sends 0xb12a x2, 0xb105 with the link-error carrier block and 0xb129 0x14b4 [DATA 0.2.5 order].
     pub carrier_link_error: bool,
+    /// Realistic seated film jam: carrier stays linked and ready (`carrier_link_error == false`),
+    /// `0xb105` reports film loaded inside, and motion commands fail with status 1 + `0xb129 0x13ee`.
+    pub film_jammed: bool,
     /// Carrier status block reported in 0xb105 (+4, 0x1c bytes). Zero until the host sends 0x3493.
     pub carrier_block: Vec<u8>,
     /// 0x3493 / 0x3440 requests received (for tests).
@@ -205,7 +208,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, mock_xpan_strip: false, mock_xpan_frames: 3, mock_xpan_optical: true, mock_slot_positions_mm: vec![], mock_afc_feed_full: 3810, xpan_half_counter: 0, film_on_init: true,
-               carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
+               carrier_link_error: false, film_jammed: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -290,10 +293,34 @@ impl MockScanner {
         }
     }
 
+    /// Simulate a realistic seated film jam: carrier remains physically attached and linked
+    /// (`carrier_link_error == false`, `c.ready() == true`) with film still loaded inside,
+    /// matching real `CyMain` behavior when a film strip jams before the operator pulls the tray out.
+    pub fn simulate_film_jam(&mut self, msg_code: u16) {
+        self.film_jammed = true;
+        self.film_inserted = true;
+        self.frame_loaded = false;
+        self.carrier_block = vec![
+            0x00, 0x00, 0x00, 0x00, 0x12, 0x01, 0x20, 0x14,
+            0x52, 0x10, 0x00, 0x00, 0xff, 0xff, 0x00, 0x0e,
+            0x10, 0x60, 0x50, 0x06, 0x00, 0x52, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut st = vec![0x32, 0x01, 0x31, 0x01];
+        st.extend_from_slice(&self.carrier_block);
+        st.resize(0x44, 0);
+        st[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+        self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, st));
+        let mut m = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x01];
+        m.extend_from_slice(&msg_code.to_be_bytes());
+        self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, m));
+    }
+
     /// Simulate physically removing the film carrier (emits `0xb105` uninitialized + `0xb129` `code`,
     /// e.g. `0x1388` carrier removed or `0x13ee` film jam) [DATA vmware_recovery.log].
     pub fn simulate_carrier_error(&mut self, msg_code: u16) {
         self.carrier_link_error = true;
+        self.film_jammed = false;
         self.film_inserted = false;
         self.frame_loaded = false;
         // Carrier block matching vmware_recovery.log L2112 (kind=0, not_initialised, comm_error)
@@ -318,8 +345,10 @@ impl MockScanner {
     /// and once both `0x7128` replies arrive, emits `0xb105` ready (`kind=1`, `ver=0x1060/0x5006`)
     /// matching `vmware_recovery.log` L2147-L2305 [DATA].
     pub fn simulate_carrier_reinstall(&mut self) {
+        self.film_jammed = false;
+        self.film_inserted = false;
         // Clear any prior carrier-removed / jam / sync prompt
-        for code in [0x15eeu16, 0x1388, 0x14b4, 0x13ee] {
+        for code in [0x15eeu16, 0x1388, 0x14b4, 0x13ee, 0x1526, 0x15e4, 0x15f0] {
             let mut m = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x00];
             m.extend_from_slice(&code.to_be_bytes());
             self.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_CLEAR, m));
@@ -374,7 +403,7 @@ impl MockScanner {
         if self.listen_manual_insert {
             match MOCK_CARRIER_EVENT.swap(0, std::sync::atomic::Ordering::SeqCst) {
                 1 => { self.simulate_carrier_error(0x1388); return; }
-                2 => { self.simulate_carrier_error(0x13ee); return; }
+                2 => { self.simulate_film_jam(0x13ee); return; }
                 3 => { self.simulate_carrier_reinstall(); return; }
                 _ => {}
             }
@@ -833,6 +862,10 @@ impl MockScanner {
                 self.rtscan_stops += 1;
                 self.reply(&e, resp(e.ec), 8, |_| {});
             }
+            ec::FRAME_EXECUTION if self.film_jammed => {
+                self.reply(&e, resp(e.ec), 0x1c, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[0..2].copy_from_slice(&0x3401u16.to_be_bytes()); p[2..4].copy_from_slice(&0x3101u16.to_be_bytes()); p[4..6].copy_from_slice(&0x3401u16.to_be_bytes()); p[6..8].copy_from_slice(&0x13eeu16.to_be_bytes()); });
+            }
             ec::FRAME_EXECUTION => {
                 self.frame_executions += 1;
                 // root state 2 (m0_3e0s0p) loads the film into frame-search state [CODE]
@@ -860,6 +893,10 @@ impl MockScanner {
                         p[12..16].copy_from_slice(&1u32.to_be_bytes());
                     }
                 });
+            }
+            ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if self.film_jammed => {
+                self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[0..2].copy_from_slice(&0x3401u16.to_be_bytes()); p[2..4].copy_from_slice(&0x3101u16.to_be_bytes()); p[4..6].copy_from_slice(&0x3401u16.to_be_bytes()); p[6..8].copy_from_slice(&0x13eeu16.to_be_bytes()); });
             }
             ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if !self.frame_loaded || self.rtscan_active => {
                 self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
@@ -1000,6 +1037,10 @@ impl MockScanner {
             ec::SK_STOP_IND => {
                 self.sk_stops += 1;
             }
+            ec::REPRESCAN_EXECUTION if self.film_jammed => {
+                self.reply(&e, resp(e.ec), 0x16c, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[0..2].copy_from_slice(&0x3401u16.to_be_bytes()); p[2..4].copy_from_slice(&0x3101u16.to_be_bytes()); p[4..6].copy_from_slice(&0x3401u16.to_be_bytes()); p[6..8].copy_from_slice(&0x13eeu16.to_be_bytes()); });
+            }
             ec::REPRESCAN_EXECUTION => {
                 let rd = |o: usize| u32::from_be_bytes(e.payload.get(o..o + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
                 let job_id = rd(crate::payload::represcan::JOB_ID);
@@ -1045,6 +1086,10 @@ impl MockScanner {
                         Self::put_prescan_area(p, pi, tag, size, frame);
                     });
                 }
+            }
+            ec::FINESCAN_EXECUTION if self.film_jammed => {
+                self.reply(&e, resp(e.ec), 0x4c, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[0..2].copy_from_slice(&0x3401u16.to_be_bytes()); p[2..4].copy_from_slice(&0x3101u16.to_be_bytes()); p[4..6].copy_from_slice(&0x3401u16.to_be_bytes()); p[6..8].copy_from_slice(&0x13eeu16.to_be_bytes()); });
             }
             ec::FINESCAN_EXECUTION => {
                 self.finescan_payloads.push(e.payload.clone());
@@ -1109,6 +1154,10 @@ impl MockScanner {
                     let tag = self.stage_block_shifted(pi, frame, shift_001mm);
                     self.reply(&e, resp(e.ec), 0x4c, |p| Self::put_geom(p, pi, tag, frame));
                 }
+            }
+            ec::FILMEJECT if self.film_jammed => {
+                self.reply(&e, resp(e.ec), 8, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[0..2].copy_from_slice(&0x3401u16.to_be_bytes()); p[2..4].copy_from_slice(&0x3101u16.to_be_bytes()); p[4..6].copy_from_slice(&0x3401u16.to_be_bytes()); p[6..8].copy_from_slice(&0x13eeu16.to_be_bytes()); });
             }
             ec::FILMEJECT => {
                 self.frame_loaded = false; self.root_fast = false;

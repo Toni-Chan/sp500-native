@@ -88,6 +88,14 @@ pub struct ErrorInfo {
     pub requires_carrier_reseat: bool,
 }
 
+impl ErrorInfo {
+    /// True when film is mechanically jammed/stuck or remains in the carrier feeding lane
+    /// and requires removing the entire carrier tray to extract the film before continuing.
+    pub fn is_film_stuck(&self) -> bool {
+        self.requires_carrier_reseat && matches!(self.category, ErrorCategory::FilmJam)
+    }
+}
+
 /// Look up an SP500 `0xb129` / `0xb12a` message code against the reverse-engineered `ErrorScn.tbl`
 /// carrier, jam, mask, calibration, and memory tables [CODE].
 pub fn lookup_error(id: u16) -> Option<ErrorInfo> {
@@ -124,13 +132,15 @@ pub fn lookup_error(id: u16) -> Option<ErrorInfo> {
         0x15ea..=0x15ec => mk("W-SP-7210", ErrorCategory::Fatal, "Feeding lane position sensor error", "Remove and reinstall the carrier; if persistent, restart scanner.", true),
 
         // Film jams, feed failures & film-remains errors
-        0x13ee..=0x13ff | 0x152c..=0x152f | 0x154f..=0x1566 => mk("W-SP-7040", ErrorCategory::FilmJam, "Film feeding failed (film jammed in carrier)", "Remove the entire film carrier tray, gently extract the jammed film strip, and reinstall the carrier.", true),
-        0x1526..=0x1529 | 0x15e2 | 0x15e4..=0x15e6 => mk("W-SP-7185", ErrorCategory::FilmJam, "Film remains in feeding lane", "Remove the film carrier tray, remove the remaining film strip, and reinstall the carrier.", true),
+        0x13ee..=0x13ff | 0x1402 | 0x1411 | 0x1415 | 0x152c..=0x152f | 0x153a..=0x153b | 0x154f..=0x1568 => mk("W-SP-7040", ErrorCategory::FilmJam, "Film feeding failed (film jammed in carrier)", "Remove the entire film carrier tray, gently extract the jammed film strip, and firmly reinstall the empty carrier.", true),
+        0x13ed | 0x1408 | 0x140b..=0x140c | 0x1526..=0x1529 | 0x15e2 | 0x15e4..=0x15e6 => mk("W-SP-7185", ErrorCategory::FilmJam, "Film remains in feeding lane", "Remove the entire film carrier tray, extract any remaining film strip, and firmly reinstall the empty carrier.", true),
+        0x14d2 | 0x15f0 => mk("W-SP-7218", ErrorCategory::FilmJam, "Carrier lane shifted to middle position (film stuck)", "Remove the entire film carrier tray, extract the film strip, and firmly reinstall the empty carrier.", true),
         0x152a => mk("W-SP-7106", ErrorCategory::FilmJam, "Film inserted too early", "Remove the film and wait until the scanner is ready before inserting.", false),
-        0x1536 => mk("W-SP-7118", ErrorCategory::FilmJam, "Film strip is too long", "Remove the film strip.", false),
+        0x151a | 0x1536 => mk("W-SP-7118", ErrorCategory::FilmJam, "Film strip is too long", "Remove the film strip.", false),
+        0x151c => mk("W-SP-7118", ErrorCategory::FilmJam, "Too many frames on film strip", "Remove the film strip.", false),
         0x1537 => mk("W-SP-7119", ErrorCategory::FilmJam, "Film strip is too short", "Remove the film strip (minimum 2 frames).", false),
-        0x1538 | 0x1539 => mk("W-SP-7120", ErrorCategory::FilmJam, "Inserting film into carrier failed", "Remove the film, check the leading edge, and reinsert cleanly.", false),
-        0x1540..=0x154a => mk("W-SP-7128", ErrorCategory::FilmJam, "Film perforation rupture detected", "Remove the carrier and extract the damaged film strip.", true),
+        0x1409 | 0x1538 | 0x1539 => mk("W-SP-7120", ErrorCategory::FilmJam, "Inserting film into carrier failed", "Remove the film, check the leading edge, and reinsert cleanly.", false),
+        0x1406..=0x1407 | 0x1540..=0x154a => mk("W-SP-7128", ErrorCategory::FilmJam, "Film perforation rupture detected", "Remove the entire film carrier tray, gently extract the damaged film strip, and firmly reinstall the empty carrier.", true),
 
         // Carrier data sync progress (non-button prompts cleared on completion)
         0x15ed => mk("I-SP-7213", ErrorCategory::CarrierSyncing, "Downloading calibration data to carrier", "Please wait (~40 s) while the carrier syncs.", false),

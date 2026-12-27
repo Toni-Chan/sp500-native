@@ -154,6 +154,9 @@ pub struct ScannerController<T: Transport> {
     pub active_fixed_feed: bool,
     /// True after `WRT_MODE (0x3130)` has been sent post-`INITIALIZE` with a non-zero `film_mode` (`1..=3`).
     pub film_mode_synced: bool,
+    /// Latched when a film jam / carrier removal / recovery fault is observed; cleared only after
+    /// `reidentify_carrier` confirms the carrier was removed (if jammed), reinstalled empty, synced, and ready.
+    pub carrier_recovery_required: bool,
 }
 
 /// Shared flag the operator sets when the film is in but the scanner has not reported it. 0.2.12.
@@ -222,7 +225,8 @@ impl<T: Transport> ScannerController<T> {
                active_film: crate::scanflow::FilmType::ColorNeg,
                active_afc_feed: (3810, 1940),
                active_fixed_feed: false,
-               film_mode_synced: false }
+               film_mode_synced: false,
+               carrier_recovery_required: false }
     }
     pub fn from_transport(t: T, policy: Policy, log: CaptureLog, arming: Arming) -> Self {
         Self::new(Scanner::new(EdbClient::with(t, policy, log)), arming)
@@ -893,6 +897,26 @@ impl<T: Transport> ScannerController<T> {
         self.calibrate_for_mask(self.active_mask)
     }
 
+    /// Refuse scanning/carrier actions until any film-stuck jam or carrier removal fault is cleared
+    /// by removing the carrier tray, extracting stuck film, reinstalling empty, and confirming normal state.
+    fn check_carrier_normal(&self, what: &str) -> Result<()> {
+        if let Some(rd) = self.readiness_now() {
+            if rd.needs_carrier_recovery() {
+                let msg = match rd.latest_error() {
+                    Some(info) => format!("[{}] {} — {}", info.error_id, info.title, info.action),
+                    None => "Carrier recovery required — remove/reinstall the empty film carrier and confirm normal state before starting the next roll.".into(),
+                };
+                return Err(Error::Refused(format!("{what}: {msg}")));
+            }
+        }
+        if self.carrier_recovery_required {
+            return Err(Error::Refused(format!(
+                "{what}: Carrier recovery required — remove/reinstall the empty film carrier and confirm normal state before starting the next roll."
+            )));
+        }
+        Ok(())
+    }
+
     /// Run optical white calibration (`SCANNERCORRECT 0x311a`) for a specific [`ScanMask`]
     /// (`mode = 1` for 135F, `mode = 3` for 135H). Checks for `0xb129 0x0fb8` ("Half-frame mask
     /// is not installed in the carrier") if calibration fails [CODE ScanMain 0x442b79].
@@ -901,9 +925,7 @@ impl<T: Transport> ScannerController<T> {
         if self.phase != Phase::Initialized {
             return Err(Error::Refused("calibrate: connect and initialize the scanner first".into()));
         }
-        if self.readiness_now().map_or(false, |r| r.carrier_link_error) {
-            return Err(Error::Refused("calibrate: carrier link error (0x14b4)".into()));
-        }
+        self.check_carrier_normal("calibrate")?;
         let mode = mask.calibrate_mode();
         let before_errs = self.scanner.c.state_history.len();
         self.log().note(format!("CONTROLLER calibrate: SCANNERCORRECT 0x311a mode {mode} (mask={})", mask.code()));
@@ -943,9 +965,7 @@ impl<T: Transport> ScannerController<T> {
         if matches!(self.roll_stage, RollStage::WaitingForFilm | RollStage::FilmIn | RollStage::IntakePrescanned) {
             return Err(Error::Refused("film mode switch: cannot change film mode while a roll is active".into()));
         }
-        if self.readiness_now().map_or(false, |r| r.carrier_link_error) {
-            return Err(Error::Refused("film mode switch: carrier link error active — reinstall carrier first".into()));
-        }
+        self.check_carrier_normal("film mode switch")?;
         let mode = film.wire_mode();
         let target_fixed_feed = if mask.is_xpan() { false } else { self.active_fixed_feed };
         self.log().note(format!(
@@ -971,9 +991,7 @@ impl<T: Transport> ScannerController<T> {
         if matches!(self.roll_stage, RollStage::WaitingForFilm | RollStage::FilmIn | RollStage::IntakePrescanned) {
             return Err(Error::Refused("carrier feed pitch: cannot change feed pitch while a roll is active".into()));
         }
-        if self.readiness_now().map_or(false, |r| r.carrier_link_error) {
-            return Err(Error::Refused("carrier feed pitch: carrier link error active — reinstall carrier first".into()));
-        }
+        self.check_carrier_normal("carrier feed pitch")?;
         let cf = full.clamp(3600, 4000);
         let ch = half.clamp(1900, 2000);
         self.log().note(format!(
@@ -1007,9 +1025,7 @@ impl<T: Transport> ScannerController<T> {
         if matches!(self.roll_stage, RollStage::WaitingForFilm | RollStage::FilmIn | RollStage::IntakePrescanned) {
             return Err(Error::Refused("mask switch: cannot change scanning mask while a roll is active".into()));
         }
-        if self.readiness_now().map_or(false, |r| r.carrier_link_error) {
-            return Err(Error::Refused("mask switch: carrier link error active — reinstall carrier first".into()));
-        }
+        self.check_carrier_normal("mask switch")?;
         if calibrate {
             if let Some(film) = self.film_present_now() {
                 return Err(Error::Refused(format!(
@@ -1055,6 +1071,7 @@ impl<T: Transport> ScannerController<T> {
             return Err(Error::Refused("reidentify_carrier: scanner must be initialized first".into()));
         }
         let rd = self.await_carrier_ready(timeout_ms, false, prompt)?;
+        self.carrier_recovery_required = false;
         self.roll_stage = RollStage::Idle;
         self.apply_mask_and_calibrate(mask, calibrate)?;
         let final_rd = self.readiness_now().unwrap_or(rd);
@@ -1116,6 +1133,7 @@ impl<T: Transport> ScannerController<T> {
     /// initialised the scanner, it does **not** power on again: it re-checks readiness and prescans.
     pub fn prescan_roll(&mut self, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<()> {
         self.require_hw("prescan")?;
+        self.check_carrier_normal("prescan")?;
         if self.phase == Phase::Initialized {
             self.log().note("CONTROLLER prescan_roll: already initialised; skipping PWRON / carrier power-on / INITIALIZE");
             let mut eff = cfg.clone();
@@ -1124,7 +1142,12 @@ impl<T: Transport> ScannerController<T> {
                 // in this process's state_history. prescan_preflight still hard-refuses any 0x14b4 link error.
                 eff.prescan_force = true;
             }
-            return crate::scanflow::prescan_roll_after_init(&mut self.scanner, &eff, sh, emit);
+            let r = crate::scanflow::prescan_roll_after_init(&mut self.scanner, &eff, sh, emit);
+            if r.is_err() && self.readiness_now().map_or(false, |rd| rd.needs_carrier_recovery()) {
+                self.carrier_recovery_required = true;
+                self.roll_stage = RollStage::Idle;
+            }
+            return r;
         }
         if self.powered() {
             return Err(Error::Refused("prescan: PWRON was sent but INITIALIZE did not succeed in this session; power-cycle the scanner and connect again".into()));
@@ -1135,6 +1158,10 @@ impl<T: Transport> ScannerController<T> {
         self.phase = Phase::Powered;
         let r = crate::scanflow::prescan_roll(&mut self.scanner, cfg, sh, emit);
         if r.is_ok() { self.phase = Phase::Initialized; }
+        else if self.readiness_now().map_or(false, |rd| rd.needs_carrier_recovery()) {
+            self.carrier_recovery_required = true;
+            self.roll_stage = RollStage::Idle;
+        }
         self.readiness = self.readiness_now();
         r
     }
@@ -1146,6 +1173,10 @@ impl<T: Transport> ScannerController<T> {
         self.require_hw("fine scan")?;
         let r = crate::scanflow::fine_worker(&mut self.scanner, cfg, sh, emit);
         if r.is_ok() { self.roll_stage = RollStage::Idle; }
+        else if self.readiness_now().map_or(false, |rd| rd.needs_carrier_recovery()) {
+            self.carrier_recovery_required = true;
+            self.roll_stage = RollStage::Idle;
+        }
         r
     }
 
@@ -1227,6 +1258,9 @@ impl<T: Transport> ScannerController<T> {
                 .then(|| "carrier block film-in nibble (block+8 -> 3)".to_string())
         });
         let rd = self.readiness_now();
+        if rd.as_ref().map_or(false, |r| r.needs_carrier_recovery()) {
+            self.carrier_recovery_required = true;
+        }
         self.readiness = rd.clone();
         (film, rd)
     }
@@ -1238,11 +1272,7 @@ impl<T: Transport> ScannerController<T> {
         if self.roll_stage != RollStage::Configured {
             return Err(Error::Refused("accept_present_film: configure the roll first".into()));
         }
-        if let Some(rd) = self.readiness_now() {
-            if rd.carrier_link_error {
-                return Err(Error::Refused(format!("carrier link error: {}", rd.summary())));
-            }
-        }
+        self.check_carrier_normal("accept_present_film")?;
         let detected = self.film_present_now().or_else(|| {
             self.carrier_film_in_nibble()
                 .then(|| "carrier block film-in nibble (block+8 -> 3)".to_string())
@@ -1279,11 +1309,7 @@ impl<T: Transport> ScannerController<T> {
         if self.roll_stage != RollStage::Configured {
             return Err(Error::Refused("waiting for film: configure the roll first (prepare -> configure -> INSERT FILM)".into()));
         }
-        if let Some(rd) = self.readiness_now() {
-            if rd.carrier_link_error {
-                return Err(Error::Refused(format!("waiting for film: {}. Switch the scanner off, re-seat the carrier, switch on and start again", rd.summary())));
-            }
-        }
+        self.check_carrier_normal("waiting for film")?;
         if let Some(f) = self.film_present_now() { self.film_before_insert = true; let _ = f; }
         if self.film_before_insert {
             self.log().note("CONTROLLER insert slot refused: film was already reported before INSERT FILM");
@@ -1366,6 +1392,7 @@ impl<T: Transport> ScannerController<T> {
         emit: &mut dyn FnMut(Event),
     ) -> Result<()> {
         self.require_hw("intake prescan")?;
+        self.check_carrier_normal("intake prescan")?;
         if self.roll_stage != RollStage::FilmIn {
             return Err(Error::Refused(format!("intake prescan: no film was detected in the insert slot (roll stage {:?}); the prescan runs when the film is taken in, after INSERT FILM", self.roll_stage)));
         }
@@ -1377,6 +1404,10 @@ impl<T: Transport> ScannerController<T> {
         }
         let r = crate::scanflow::prescan_roll_after_init_with_align(&mut self.scanner, &eff, sh, align, emit);
         if r.is_ok() { self.roll_stage = RollStage::IntakePrescanned; }
+        else if self.readiness_now().map_or(false, |rd| rd.needs_carrier_recovery()) {
+            self.carrier_recovery_required = true;
+            self.roll_stage = RollStage::Idle;
+        }
         self.readiness = self.readiness_now();
         r
     }
@@ -1399,19 +1430,39 @@ impl<T: Transport> ScannerController<T> {
         if self.phase != Phase::Initialized {
             return Err(Error::Refused("await_carrier_ready: scanner must be initialised first".into()));
         }
+        let recovery_prompt = |rd: &Readiness| -> &'static str {
+            if rd.film_jam_active && !rd.carrier_removed_since_jam {
+                "FILM STUCK IN CARRIER: remove the entire film carrier tray, gently extract the stuck film strip, and firmly reinstall the empty carrier..."
+            } else if rd.carrier_link_error {
+                "CARRIER REMOVED: clear any film from the carrier and firmly reinstall the empty carrier until it latches..."
+            } else if rd.carrier_syncing {
+                "CARRIER SYNCING: keep connected while carrier uploads calibration data (0x3128)..."
+            } else if rd.carrier.map_or(false, |c| c.film_in_carrier() || c.film_state_nibble() != 0) {
+                "FILM STILL IN CARRIER: remove the carrier tray and remove all film before reinstalling..."
+            } else {
+                "CARRIER NOT READY: remove and firmly reinstall the empty film carrier until it latches..."
+            }
+        };
+        let mut last_prompt: Option<&'static str>;
         if let Some(rd) = self.readiness_now() {
-            if !rd.carrier_link_error && rd.carrier.map_or(false, |c| c.ready()) {
+            if rd.is_normal_for_next_roll() && rd.carrier_empty_and_ready() {
                 self.readiness = Some(rd.clone());
                 return Ok(rd);
             }
+            let p = recovery_prompt(&rd);
+            prompt(p);
+            last_prompt = Some(p);
+        } else {
+            let p = "CARRIER LINK ERROR (0x14b4): remove and firmly re-seat the film carrier (staying connected to service carrier uploads)...";
+            prompt(p);
+            last_prompt = Some(p);
         }
-        prompt("CARRIER LINK ERROR (0x14b4): remove and firmly re-seat the film carrier (staying connected to service carrier uploads)...");
         self.log().note(format!("CONTROLLER awaiting carrier re-seat recovery (up to {timeout_ms} ms; servicing 0x3128 uploads)"));
         let t0 = std::time::Instant::now();
         loop {
             let _ = self.scanner.settle(200);
             if let Some(rd) = self.readiness_now() {
-                if !rd.carrier_link_error && rd.carrier.map_or(false, |c| c.ready()) {
+                if rd.is_normal_for_next_roll() && rd.carrier_empty_and_ready() {
                     self.log().note(format!("CONTROLLER carrier recovered after {} ms: {}", t0.elapsed().as_millis(), rd.summary()));
                     if s2_mode_init {
                         let _ = self.scanner.sk_notice_mask(self.active_mask);
@@ -1419,10 +1470,15 @@ impl<T: Transport> ScannerController<T> {
                     self.readiness = Some(rd.clone());
                     return Ok(rd);
                 }
+                let p = recovery_prompt(&rd);
+                if last_prompt != Some(p) {
+                    prompt(p);
+                    last_prompt = Some(p);
+                }
             }
             if t0.elapsed().as_millis() as u64 >= timeout_ms as u64 {
                 let summary = self.readiness_now().map(|r| r.summary()).unwrap_or_default();
-                return Err(Error::Refused(format!("carrier did not recover within {} s ({summary}). Power-cycle the scanner, re-seat the carrier, and try again", timeout_ms / 1000)));
+                return Err(Error::Refused(format!("carrier did not recover within {} s ({summary}). Remove the carrier tray, clear any film, firmly reinstall empty, and try again", timeout_ms / 1000)));
             }
         }
     }
@@ -1449,7 +1505,7 @@ impl<T: Transport> ScannerController<T> {
     pub fn eject(&mut self) -> Result<Edb> {
         self.require_hw("eject")?;
         if self.phase != Phase::Initialized { return Err(Error::Refused("eject: the scanner is not initialised".into())); }
-        if self.readiness_now().map_or(false, |r| r.carrier_link_error) { return Err(Error::Refused("eject: carrier link error (0x14b4)".into())); }
+        self.check_carrier_normal("eject")?;
         self.log().note("CONTROLLER eject FILMEJECT 0x3119");
         let r = self.scanner.eject()?;
         self.roll_stage = RollStage::Idle;

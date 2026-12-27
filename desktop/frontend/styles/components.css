@@ -2648,6 +2648,49 @@ kbd {
   gap: 8px;
   flex-wrap: wrap;
 }
+.carrier-recovery-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rec-step {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.03);
+}
+.rec-step.active {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.14);
+  font-weight: 600;
+}
+.carrier-recovery-card.state-error .rec-step.active {
+  color: #fecaca;
+  border-color: rgba(239, 68, 68, 0.65);
+  background: rgba(239, 68, 68, 0.16);
+}
+.carrier-recovery-card.state-sync .rec-step.active {
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.16);
+}
+.carrier-recovery-card.state-ready .rec-step.active {
+  color: #a7f3d0;
+  border-color: rgba(16, 201, 126, 0.65);
+  background: rgba(16, 201, 126, 0.16);
+}
+.rec-step.done {
+  color: #a7f3d0;
+  border-color: rgba(16, 201, 126, 0.45);
+  background: rgba(16, 201, 126, 0.12);
+}
+.rec-step.done::before {
+  content: "✓ ";
+}
 
 /* Debug Mode gating & compact bottom-right toggle */
 body[data-debug="false"] .debug-only {
