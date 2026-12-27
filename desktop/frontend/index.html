@@ -42,6 +42,11 @@
           <span id="btn-connect-label" data-i18n="btn.connect">Connect</span>
         </button>
 
+        <button type="button" id="btn-topbar-calibrate" class="btn btn-calib-prominent btn-sm hidden" disabled title="Run full optical white &amp; IR debris calibration (SCANNERCORRECT 0x311a — keep carrier empty)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <span id="btn-topbar-calibrate-label" class="topbar-calib-label" data-i18n="btn.recalibrate_short">Recalibrate</span>
+        </button>
+
         <button type="button" id="btn-safety" class="btn btn-safety debug-only" popovertarget="safety-popover" title="Hardware safety gates and boot options">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           <span id="safety-badge-text" data-i18n="safety.readonly">Read-Only</span>
@@ -352,7 +357,13 @@
                   <span class="workflow-eyebrow" data-i18n="stage2.eyebrow">STAGE 2 • NEW ROLL CONFIGURATION</span>
                   <h2 data-i18n="stage2.title">Select Resolution &amp; Film Type</h2>
                 </div>
-                <span id="setup-ready-pill" class="pill pill-emerald" data-i18n="status.backend_ready">Backend Ready</span>
+                <div class="workflow-head-right">
+                  <button type="button" id="btn-setup-calibrate" class="btn btn-calib-prominent btn-sm" disabled title="Run full optical white &amp; IR debris calibration (SCANNERCORRECT 0x311a — keep carrier empty)">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                    <span id="btn-setup-calibrate-label" data-i18n="btn.recalibrate_debris">Recalibrate (Debris / White)</span>
+                  </button>
+                  <span id="setup-ready-pill" class="pill pill-emerald" data-i18n="status.backend_ready">Backend Ready</span>
+                </div>
               </div>
 
               <div id="setup-error-callout" class="callout-error hidden"></div>
@@ -1019,7 +1030,10 @@
             <span class="hw-chip-k" data-i18n="hw.film">Film</span>
             <strong id="hw-film" class="hw-chip-v">—</strong>
           </span>
-          <button type="button" id="btn-calibrate" class="btn btn-subtle btn-2xs" disabled data-i18n="btn.calibrate" title="Run optical white calibration (SCANNERCORRECT 0x311a, keep carrier empty)">Calibrate</button>
+          <button type="button" id="btn-calibrate" class="btn btn-calib-bar btn-2xs" disabled title="Run full optical white &amp; IR debris calibration (SCANNERCORRECT 0x311a — keep carrier empty)">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <span id="btn-calibrate-label" data-i18n="btn.calibrate">Calibrate</span>
+          </button>
         </div>
         <div class="drawer-tabs" role="tablist">
           <button type="button" class="drawer-tab" role="tab" data-tab="log" aria-selected="true">

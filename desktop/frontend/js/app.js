@@ -115,6 +115,11 @@ const ui = {
   hwSerial: $("hw-serial"),
   hwFilm: $("hw-film"),
   btnCalibrate: $("btn-calibrate"),
+  btnCalibrateLabel: $("btn-calibrate-label"),
+  btnTopbarCalibrate: $("btn-topbar-calibrate"),
+  btnTopbarCalibrateLabel: $("btn-topbar-calibrate-label"),
+  btnSetupCalibrate: $("btn-setup-calibrate"),
+  btnSetupCalibrateLabel: $("btn-setup-calibrate-label"),
   btnWatch: $("btn-watch"),
 
   // Right-Panel Roll & Hardware Actions
@@ -2274,7 +2279,7 @@ function updateRollSetupStage(snap) {
     ui.btnApplyMask.classList.toggle("btn-subtle", !maskNeedsApply);
     ui.btnApplyMask.textContent = maskNeedsApply
       ? `Apply ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} & Calibrate`
-      : "Calibrate";
+      : t("btn.calibrate");
   }
   const selDef = cfg.output_def || "16base";
   const nativeRes = cfg.resolution || "Mode1";
@@ -2700,6 +2705,49 @@ function updateWorkerBanner(snap) {
   b.classList.add("idle");
 }
 
+function updateCalibrateButtons(snap) {
+  const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
+  const hardBlocked = isCarrierHardBlocked(snap);
+  const hasFilm = Boolean(snap.film_detected);
+  const calibDisabled =
+    !snap.connected || !snap.initialized || snap.busy || !hwAllowed || hardBlocked || hasFilm;
+  const recStage = snap.carrier_recovery_stage || "none";
+  const calibAttention =
+    !calibDisabled && (Boolean(snap.calib_requested) || recStage === "ready_to_confirm");
+  const calibTip = hardBlocked
+    ? t("btn.calibrate_tip_locked")
+    : hasFilm
+      ? t("btn.calibrate_tip_film")
+      : t("btn.calibrate_tip_ready");
+  const suffix = snap.calibrated_this_session ? " ✓" : snap.calib_requested ? " *" : "";
+
+  if (ui.btnTopbarCalibrate) {
+    ui.btnTopbarCalibrate.classList.toggle("hidden", !snap.connected || !snap.initialized);
+    ui.btnTopbarCalibrate.disabled = calibDisabled;
+    ui.btnTopbarCalibrate.classList.toggle("calib-requested", calibAttention);
+    ui.btnTopbarCalibrate.title = calibTip;
+  }
+  if (ui.btnTopbarCalibrateLabel) {
+    ui.btnTopbarCalibrateLabel.textContent = `${t("btn.recalibrate_short")}${suffix}`;
+  }
+  if (ui.btnSetupCalibrate) {
+    ui.btnSetupCalibrate.disabled = calibDisabled;
+    ui.btnSetupCalibrate.classList.toggle("calib-requested", calibAttention);
+    ui.btnSetupCalibrate.title = calibTip;
+  }
+  if (ui.btnSetupCalibrateLabel) {
+    ui.btnSetupCalibrateLabel.textContent = `${t("btn.recalibrate_debris")}${suffix}`;
+  }
+  if (ui.btnCalibrate) {
+    ui.btnCalibrate.disabled = calibDisabled;
+    ui.btnCalibrate.classList.toggle("calib-requested", calibAttention);
+    ui.btnCalibrate.title = calibTip;
+  }
+  if (ui.btnCalibrateLabel) {
+    ui.btnCalibrateLabel.textContent = `${t("btn.calibrate")}${suffix}`;
+  }
+}
+
 function updateHardwareTelemetry(snap) {
   if (ui.hwStage) ui.hwStage.textContent = snap.stage || "Unknown";
   if (ui.hwBar) ui.hwBar.classList.toggle("fault", Boolean(snap.carrier_link_error));
@@ -2723,15 +2771,7 @@ function updateHardwareTelemetry(snap) {
   if (ui.hwSerial) ui.hwSerial.textContent = snap.unit_id ? String(snap.unit_id.serial) : "—";
   if (ui.hwFilm) ui.hwFilm.textContent = snap.film_detected || "—";
   const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
-  if (ui.btnCalibrate) {
-    ui.btnCalibrate.disabled =
-      !snap.connected || !snap.initialized || snap.busy || !hwAllowed || isCarrierHardBlocked(snap) || Boolean(snap.film_detected);
-    ui.btnCalibrate.textContent = snap.calibrated_this_session
-      ? `${t("btn.calibrate")} ✓`
-      : snap.calib_requested
-        ? `${t("btn.calibrate")} *`
-        : t("btn.calibrate");
-  }
+  updateCalibrateButtons(snap);
   if (ui.btnEjectFilm) {
     ui.btnEjectFilm.disabled = !snap.connected || !snap.initialized || snap.busy || !hwAllowed || isCarrierHardBlocked(snap);
   }
@@ -3717,10 +3757,25 @@ function bindEvents() {
   if (ui.btnNewRoll) ui.btnNewRoll.addEventListener("click", () => startNextRoll());
 
   // Folder / Payload / Calibrate / Eject / Watch
+  const triggerOpticalCalibrate = () => {
+    const snap = appState.snap;
+    if (!snap || snap.busy) return;
+    if ((snap.carrier_recovery_stage || "none") === "ready_to_confirm") {
+      api.reidentifyCarrier(activeMaskVal(), true);
+    } else {
+      api.calibrateScanner();
+    }
+  };
+  if (ui.btnTopbarCalibrate) {
+    ui.btnTopbarCalibrate.addEventListener("click", triggerOpticalCalibrate);
+  }
+  if (ui.btnSetupCalibrate) {
+    ui.btnSetupCalibrate.addEventListener("click", triggerOpticalCalibrate);
+  }
   if (ui.btnCalibrate) {
     ui.btnCalibrate.addEventListener("click", (e) => {
       e.stopPropagation();
-      api.calibrateScanner();
+      triggerOpticalCalibrate();
     });
   }
   if (ui.btnEjectFilm) ui.btnEjectFilm.addEventListener("click", () => api.ejectFilm());
