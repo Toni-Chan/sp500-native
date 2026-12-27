@@ -173,6 +173,8 @@ pub struct UserSettingsInput {
     pub afc_feed_half: Option<u16>,
     #[serde(default)]
     pub fixed_feed_mode: Option<bool>,
+    #[serde(default)]
+    pub order_id_digits: Option<u8>,
 }
 
 #[tauri::command]
@@ -242,6 +244,17 @@ pub fn set_user_settings(
         }
         if let Some(fixed) = settings.fixed_feed_mode {
             g.cfg.fixed_feed_mode = fixed;
+        }
+        if let Some(d) = settings.order_id_digits {
+            let prev_digits = scanflow::clamp_order_id_digits(g.cfg.meta.order_id_digits);
+            let prev_id_str = scanflow::format_order_id_digits(g.cfg.meta.roll_id, prev_digits);
+            let next_digits = scanflow::clamp_order_id_digits(d);
+            g.cfg.meta.order_id_digits = next_digits;
+            g.cfg.meta.roll_id %= scanflow::order_id_modulus(next_digits);
+            let next_id_str = scanflow::format_order_id_digits(g.cfg.meta.roll_id, next_digits);
+            if g.cfg.roll.trim().is_empty() || g.cfg.roll.trim() == prev_id_str {
+                g.cfg.roll = next_id_str;
+            }
         }
         if (g.cfg.afc_feed != prev_feed || g.cfg.fixed_feed_mode != prev_fixed)
             && g.connected
@@ -318,6 +331,13 @@ pub fn update_config(
                 .folder_template
                 .as_deref()
                 .unwrap_or(scanflow::DEFAULT_FOLDER_TEMPLATE);
+            let cfg_digits = scanflow::clamp_order_id_digits(if cfg.order_id_digits > 0 {
+                cfg.order_id_digits
+            } else {
+                g.cfg.meta.order_id_digits
+            });
+            let cfg_mod = scanflow::order_id_modulus(cfg_digits);
+            let cur_mod = scanflow::order_id_modulus(g.cfg.meta.order_id_digits);
             let job_changed = parse_carrier(&cfg.carrier) != g.cfg.carrier
                 || sp500_core::payload::ScanMask::parse(&cfg.mask).unwrap_or(g.cfg.mask) != g.cfg.mask
                 || parse_film(&cfg.film) != g.cfg.film
@@ -326,7 +346,8 @@ pub fn update_config(
                 || parse_format(&cfg.format) != g.cfg.format
                 || cfg.also_raw != g.cfg.also_raw
                 || cfg.roll != g.cfg.roll
-                || (cfg.roll_id % 10_000) != (g.cfg.meta.roll_id % 10_000)
+                || cfg_digits != scanflow::clamp_order_id_digits(g.cfg.meta.order_id_digits)
+                || (cfg.roll_id % cfg_mod) != (g.cfg.meta.roll_id % cur_mod)
                 || cfg.request_user.trim() != g.cfg.meta.request_user
                 || (!cfg.folder_template.trim().is_empty() && cfg.folder_template.trim() != cur_tpl)
                 || cfg.camera != g.cfg.meta.camera
@@ -374,16 +395,29 @@ pub fn update_config(
                     persist_changed = true;
                 }
             }
-            let prev_id = g.cfg.meta.roll_id % 10_000;
-            let prev_id_str = scanflow::format_order_id(prev_id);
-            let next_id = cfg.roll_id % 10_000;
-            let id_changed = next_id != prev_id;
+            let prev_digits = scanflow::clamp_order_id_digits(g.cfg.meta.order_id_digits);
+            let next_digits = scanflow::clamp_order_id_digits(if cfg.order_id_digits > 0 {
+                cfg.order_id_digits
+            } else {
+                prev_digits
+            });
+            let digits_changed = next_digits != prev_digits;
+            if digits_changed {
+                g.cfg.meta.order_id_digits = next_digits;
+                persist_changed = true;
+            }
+            let prev_mod = scanflow::order_id_modulus(prev_digits);
+            let next_mod = scanflow::order_id_modulus(next_digits);
+            let prev_id = g.cfg.meta.roll_id % prev_mod;
+            let prev_id_str = scanflow::format_order_id_digits(prev_id, prev_digits);
+            let next_id = cfg.roll_id % next_mod;
+            let id_changed = next_id != prev_id || digits_changed;
             if id_changed {
                 g.cfg.meta.roll_id = next_id;
                 persist_changed = true;
             }
-            let next_id_str = scanflow::format_order_id(next_id);
-            // Keep roll prefix synced with the 4-digit Order ID when Order ID changes or prefix is blank
+            let next_id_str = scanflow::format_order_id_digits(next_id, next_digits);
+            // Keep roll prefix synced with the Order ID when Order ID changes or prefix is blank
             let next_roll = if cfg.roll.trim().is_empty()
                 || (id_changed && (cfg.roll.trim() == g.cfg.roll || cfg.roll.trim() == prev_id_str))
             {

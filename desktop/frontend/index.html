@@ -471,8 +471,8 @@
 
               <div class="setup-grid-4">
                 <div class="field">
-                  <label for="inp-setup-order-id" data-i18n="lbl.order_id">Order ID (0000–9999)</label>
-                  <input type="text" id="inp-setup-order-id" class="mono" value="0001" maxlength="4" inputmode="numeric" placeholder="0001" spellcheck="false" />
+                  <label id="lbl-setup-order-id" for="inp-setup-order-id" data-i18n="lbl.order_id">Order ID (0000–9999)</label>
+                  <input type="text" id="inp-setup-order-id" class="mono" value="0001" inputmode="numeric" placeholder="0001" spellcheck="false" autocomplete="off" />
                 </div>
                 <div class="field">
                   <label for="inp-setup-request-user" data-i18n="lbl.request_user">Requested User</label>
@@ -1219,6 +1219,16 @@
           <input type="text" id="inp-author-outdir" class="mono" spellcheck="false" />
           <button type="button" id="btn-author-browse-outdir" class="btn btn-subtle btn-sm" data-i18n="btn.browse_dots">Browse…</button>
         </div>
+      </div>
+      <div class="field">
+        <label for="sel-author-order-digits" data-i18n="lbl.order_id_digits">Order ID Digits (3–6)</label>
+        <select id="sel-author-order-digits">
+          <option value="3">3 digits (000–999)</option>
+          <option value="4" selected>4 digits (0000–9999)</option>
+          <option value="5">5 digits (00000–99999)</option>
+          <option value="6">6 digits (000000–999999)</option>
+        </select>
+        <div class="field-hint" data-i18n="hint.order_id_digits">New digits shift in from the right (pushing out old leading digits) — no Backspace needed when typing or scanning USB barcodes.</div>
       </div>
       <div class="field folder-template-box">
         <div class="field-head">

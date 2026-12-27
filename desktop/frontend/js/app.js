@@ -33,6 +33,7 @@ const ui = {
   inpAuthorCopyright: $("inp-author-copyright"),
   inpAuthorOutdir: $("inp-author-outdir"),
   btnAuthorBrowseOutdir: $("btn-author-browse-outdir"),
+  selAuthorOrderDigits: $("sel-author-order-digits"),
   inpAuthorFolderTemplate: $("inp-author-folder-template"),
   btnAuthorResetFolderTemplate: $("btn-author-reset-folder-template"),
   lblAuthorFolderPreview: $("lbl-author-folder-preview"),
@@ -195,6 +196,7 @@ const ui = {
   btnSetupOpenSettings: $("btn-setup-open-settings"),
   lblSetupStorageSummary: $("lbl-setup-storage-summary"),
   setupNativeModeRow: $("setup-native-mode-row"),
+  lblSetupOrderId: $("lbl-setup-order-id"),
   inpSetupOrderId: $("inp-setup-order-id"),
   inpSetupRequestUser: $("inp-setup-request-user"),
   inpSetupRoll: $("inp-setup-roll"),
@@ -564,9 +566,9 @@ async function startNextRoll() {
   const prevName = appState.snap?.config?.roll || "roll";
   const snap = await api.resetRoll();
   applySnapshot(snap);
-  // Keep 4-digit Order ID prefix intact if bridge.rs already advanced it on Event::Done
+  // Keep Order ID prefix intact if bridge.rs already advanced it on Event::Done
   const curRoll = snap?.config?.roll || "";
-  if (!/^\d{4}$/.test(curRoll)) {
+  if (!/^\d{3,6}$/.test(curRoll)) {
     const bumped = nextRollName(prevName);
     if (ui.inpSetupRoll) ui.inpSetupRoll.value = bumped;
     pushConfigUpdate(true);
@@ -949,15 +951,29 @@ let configPatchTimer = null;
 
 const DEFAULT_FOLDER_TEMPLATE = "{ID}_{RequestUser}_{FilmType}_{Date}";
 
-function formatOrderId(n) {
-  const v = Number.isFinite(n) ? ((Math.trunc(n) % 10000) + 10000) % 10000 : 1;
-  return String(v).padStart(4, "0");
+function clampOrderIdDigits(d) {
+  const n = Math.trunc(Number(d));
+  if (!Number.isFinite(n) || n <= 0) return 4;
+  return Math.max(3, Math.min(6, n));
 }
 
-function parseOrderIdInput(val, fallback) {
-  const digits = String(val ?? "").replace(/\D/g, "");
-  if (!digits) return fallback;
-  return Number.parseInt(digits, 10) % 10000;
+function getActiveOrderIdDigits(cfg = appState.snap?.config) {
+  return clampOrderIdDigits(cfg?.order_id_digits ?? 4);
+}
+
+function formatOrderId(n, digits = getActiveOrderIdDigits()) {
+  const d = clampOrderIdDigits(digits);
+  const mod = 10 ** d;
+  const v = Number.isFinite(n) ? ((Math.trunc(n) % mod) + mod) % mod : 1;
+  return String(v).padStart(d, "0");
+}
+
+function parseOrderIdInput(val, fallback, digits = getActiveOrderIdDigits()) {
+  const d = clampOrderIdDigits(digits);
+  const mod = 10 ** d;
+  const raw = String(val ?? "").replace(/\D/g, "");
+  if (!raw) return fallback;
+  return Number.parseInt(raw.slice(-d), 10) % mod;
 }
 
 function insertTemplateToken(inputEl, token) {
@@ -979,8 +995,9 @@ function insertTemplateToken(inputEl, token) {
 function readConfigFromDom() {
   const cur = appState.snap?.config;
   if (!cur) return null;
+  const orderDigits = getActiveOrderIdDigits(cur);
   const parsedOrderId = ui.inpSetupOrderId
-    ? parseOrderIdInput(ui.inpSetupOrderId.value, cur.roll_id ?? 1)
+    ? parseOrderIdInput(ui.inpSetupOrderId.value, cur.roll_id ?? 1, orderDigits)
     : (cur.roll_id ?? 1);
   const activeMask =
     document.querySelector('[data-setup-mask][aria-checked="true"]')?.dataset.setupMask ||
@@ -1029,7 +1046,8 @@ function readConfigFromDom() {
     jpeg_quality: ui.rngSetupJpegQuality ? Number(ui.rngSetupJpegQuality.value) : (cur.jpeg_quality ?? 92),
     also_raw: ui.chkSetupAlsoRaw ? ui.chkSetupAlsoRaw.checked : Boolean(cur.also_raw),
     roll_id: parsedOrderId,
-    order_id_str: formatOrderId(parsedOrderId),
+    order_id_str: formatOrderId(parsedOrderId, orderDigits),
+    order_id_digits: orderDigits,
     roll: ui.inpSetupRoll ? ui.inpSetupRoll.value : cur.roll,
     request_user: ui.inpSetupRequestUser ? ui.inpSetupRequestUser.value : (cur.request_user || ""),
     camera: ui.inpSetupCamera ? ui.inpSetupCamera.value : (cur.camera || ""),
@@ -2368,8 +2386,16 @@ function updateRollSetupStage(snap) {
     b.setAttribute("aria-checked", String(b.dataset.setupAf === (cfg.af_mode || "each-film")));
     b.disabled = locked;
   });
-  const orderIdStr = cfg.order_id_str || formatOrderId(cfg.roll_id ?? 1);
+  const orderDigits = getActiveOrderIdDigits(cfg);
+  const orderIdStr = cfg.order_id_str || formatOrderId(cfg.roll_id ?? 1, orderDigits);
+  if (ui.lblSetupOrderId) {
+    ui.lblSetupOrderId.textContent = t("lbl.order_id_range", {
+      min: "0".repeat(orderDigits),
+      max: "9".repeat(orderDigits),
+    });
+  }
   if (ui.inpSetupOrderId) {
+    ui.inpSetupOrderId.placeholder = formatOrderId(1, orderDigits);
     if (document.activeElement !== ui.inpSetupOrderId) ui.inpSetupOrderId.value = orderIdStr;
     ui.inpSetupOrderId.disabled = locked;
   }
@@ -3494,34 +3520,98 @@ function bindEvents() {
     .filter(Boolean)
     .forEach((el) => el.addEventListener("input", () => pushConfigUpdate(false)));
 
-  const handleOrderIdInput = (srcEl) => {
-    const cleaned = srcEl.value.replace(/\D/g, "").slice(0, 4);
-    if (srcEl.value !== cleaned) srcEl.value = cleaned;
-    if (cleaned.length > 0) {
-      const nextIdStr = formatOrderId(Number.parseInt(cleaned, 10));
-      const curCfg = appState.snap?.config;
-      const curIdStr = curCfg ? (curCfg.order_id_str || formatOrderId(curCfg.roll_id ?? 1)) : "";
-      if (
-        ui.inpSetupRoll &&
-        (!ui.inpSetupRoll.value.trim() ||
-          ui.inpSetupRoll.value.trim() === curIdStr ||
-          /^\d{4}$/.test(ui.inpSetupRoll.value.trim()))
-      ) {
-        ui.inpSetupRoll.value = nextIdStr;
+  const applyShiftedOrderId = (rawDigits, commit = false) => {
+    const d = getActiveOrderIdDigits();
+    const curCfg = appState.snap?.config;
+    const prevIdStr = curCfg
+      ? (curCfg.order_id_str || formatOrderId(curCfg.roll_id ?? 1, d))
+      : "";
+    const nextIdStr = String(rawDigits ?? "").replace(/\D/g, "").padStart(d, "0").slice(-d);
+    if (ui.inpSetupOrderId) {
+      ui.inpSetupOrderId.value = nextIdStr;
+      if (document.activeElement === ui.inpSetupOrderId) {
+        try {
+          ui.inpSetupOrderId.setSelectionRange(d, d);
+        } catch (_) {}
       }
-      pushConfigUpdate(false);
     }
-  };
-  const handleOrderIdBlur = () => {
-    const fallback = appState.snap?.config?.roll_id ?? 1;
-    const id = parseOrderIdInput(ui.inpSetupOrderId?.value, fallback);
-    const idStr = formatOrderId(id);
-    if (ui.inpSetupOrderId) ui.inpSetupOrderId.value = idStr;
-    pushConfigUpdate(true);
+    if (
+      ui.inpSetupRoll &&
+      (!ui.inpSetupRoll.value.trim() ||
+        ui.inpSetupRoll.value.trim() === prevIdStr ||
+        /^\d{3,6}$/.test(ui.inpSetupRoll.value.trim()))
+    ) {
+      ui.inpSetupRoll.value = nextIdStr;
+    }
+    pushConfigUpdate(commit);
   };
   if (ui.inpSetupOrderId) {
-    ui.inpSetupOrderId.addEventListener("input", () => handleOrderIdInput(ui.inpSetupOrderId));
-    ui.inpSetupOrderId.addEventListener("blur", handleOrderIdBlur);
+    const el = ui.inpSetupOrderId;
+    el.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (["Tab", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Escape"].includes(e.key)) {
+        return;
+      }
+      const d = getActiveOrderIdDigits();
+      const val = el.value || "";
+      const curDigits = val.replace(/\D/g, "");
+      const hasFullSel =
+        typeof el.selectionStart === "number" &&
+        typeof el.selectionEnd === "number" &&
+        el.selectionStart === 0 &&
+        el.selectionEnd === val.length &&
+        val.length > 0;
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        const next = hasFullSel
+          ? "0".repeat(d - 1) + e.key
+          : (curDigits.padStart(d, "0") + e.key).slice(-d);
+        applyShiftedOrderId(next, false);
+        return;
+      }
+      if (e.key === "Backspace") {
+        e.preventDefault();
+        const next = hasFullSel
+          ? "0".repeat(d)
+          : ("0" + curDigits.padStart(d, "0")).slice(0, d);
+        applyShiftedOrderId(next, false);
+        return;
+      }
+      if (e.key === "Delete") {
+        e.preventDefault();
+        applyShiftedOrderId("0".repeat(d), false);
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyShiftedOrderId(curDigits, true);
+        return;
+      }
+      if (e.key.length === 1) {
+        e.preventDefault();
+      }
+    });
+    el.addEventListener("paste", (e) => {
+      e.preventDefault();
+      const pasted = e.clipboardData?.getData("text") || "";
+      const digitsOnly = pasted.replace(/\D/g, "");
+      if (!digitsOnly) return;
+      const d = getActiveOrderIdDigits();
+      const val = el.value || "";
+      const curDigits = val.replace(/\D/g, "");
+      const hasFullSel =
+        typeof el.selectionStart === "number" &&
+        typeof el.selectionEnd === "number" &&
+        el.selectionStart === 0 &&
+        el.selectionEnd === val.length &&
+        val.length > 0;
+      const next = hasFullSel
+        ? digitsOnly.padStart(d, "0").slice(-d)
+        : (curDigits.padStart(d, "0") + digitsOnly).slice(-d);
+      applyShiftedOrderId(next, true);
+    });
+    el.addEventListener("input", () => applyShiftedOrderId(el.value, false));
+    el.addEventListener("blur", () => applyShiftedOrderId(el.value, true));
   }
 
   if (ui.btnAuthorResetFolderTemplate) {
@@ -3993,6 +4083,7 @@ function bindEvents() {
       if (ui.inpAuthorName) ui.inpAuthorName.value = cfg?.author || "";
       if (ui.inpAuthorCopyright) ui.inpAuthorCopyright.value = cfg?.copyright || "";
       if (ui.inpAuthorOutdir) ui.inpAuthorOutdir.value = cfg?.out_dir || "";
+      if (ui.selAuthorOrderDigits) ui.selAuthorOrderDigits.value = String(getActiveOrderIdDigits(cfg));
       if (ui.inpAuthorFolderTemplate) ui.inpAuthorFolderTemplate.value = cfg?.folder_template || DEFAULT_FOLDER_TEMPLATE;
       if (ui.lblAuthorFolderPreview) ui.lblAuthorFolderPreview.textContent = cfg?.folder_template || DEFAULT_FOLDER_TEMPLATE;
       if (ui.selAuthorAfMode) ui.selAuthorAfMode.value = cfg?.af_mode || "each-film";
@@ -4118,6 +4209,7 @@ function bindEvents() {
         contact_sheet_bg_path: ui.inpCsBg?.value || "",
         contact_sheet_footer: ui.inpCsFooter?.value || "",
         out_dir: ui.inpAuthorOutdir?.value || null,
+        order_id_digits: clampOrderIdDigits(ui.selAuthorOrderDigits?.value),
         folder_template: ui.inpAuthorFolderTemplate?.value || null,
         af_mode: ui.selAuthorAfMode?.value || null,
         focus_offset_001mm: Math.round((Number(ui.inpAuthorFocusOffset?.value) || 0) * 100),

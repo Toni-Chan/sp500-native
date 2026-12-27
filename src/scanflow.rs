@@ -222,22 +222,52 @@ impl Format {
 /// Default lab-style roll folder naming template using collected roll fields.
 pub const DEFAULT_FOLDER_TEMPLATE: &str = "{ID}_{RequestUser}_{FilmType}_{Date}";
 
+/// Minimum, maximum, and default zero-padded Order ID digit width.
+pub const MIN_ORDER_ID_DIGITS: u8 = 3;
+pub const MAX_ORDER_ID_DIGITS: u8 = 6;
+pub const DEFAULT_ORDER_ID_DIGITS: u8 = 4;
+
+/// Clamp Order ID digit width into `3..=6`.
+pub fn clamp_order_id_digits(digits: u8) -> u8 {
+    digits.clamp(MIN_ORDER_ID_DIGITS, MAX_ORDER_ID_DIGITS)
+}
+
+/// Wrapping modulus `10^digits` for the configured Order ID width (`3..=6`).
+pub fn order_id_modulus(digits: u8) -> u32 {
+    10u32.pow(clamp_order_id_digits(digits) as u32)
+}
+
+/// Format a zero-padded Order ID using `digits` (`3..=6`).
+pub fn format_order_id_digits(id: u32, digits: u8) -> String {
+    let d = clamp_order_id_digits(digits) as usize;
+    let m = order_id_modulus(digits);
+    format!("{:0width$}", id % m, width = d)
+}
+
+/// Increment an Order ID using `digits` (`3..=6`), wrapping `(10^digits - 1) -> 0`.
+pub fn next_order_id_wrapped_digits(id: u32, digits: u8) -> u32 {
+    let m = order_id_modulus(digits);
+    (id % m + 1) % m
+}
+
 /// Format a 4-digit zero-padded Order ID (`0000`..`9999`).
 pub fn format_order_id(id: u32) -> String {
-    format!("{:04}", id % 10_000)
+    format_order_id_digits(id, DEFAULT_ORDER_ID_DIGITS)
 }
 
 /// Increment a 4-digit Order ID (`0000`..`9999`), wrapping `9999 -> 0000`.
 pub fn next_order_id_wrapped(id: u32) -> u32 {
-    (id % 10_000 + 1) % 10_000
+    next_order_id_wrapped_digits(id, DEFAULT_ORDER_ID_DIGITS)
 }
 
-/// Per-roll photographic & folder metadata (4-digit order ID, requested user, camera, lens,
-/// film stock, author, and customizable folder template). Embedded into EXIF + JSON sidecars.
+/// Per-roll photographic & folder metadata (configurable 3–6 digit order ID, requested user,
+/// camera, lens, film stock, author, and customizable folder template). Embedded into EXIF + JSON sidecars.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollMeta {
-    /// 4-digit incrementing order / roll ID (`0000`..`9999`, wraps `9999 -> 0000`).
+    /// Incrementing order / roll ID (`0`..`10^order_id_digits - 1`, wraps to `0`).
     pub roll_id: u32,
+    /// Zero-padded Order ID digit count (`3..=6`, default `4`).
+    pub order_id_digits: u8,
     /// Persistent requested user / customer name for this roll (kept across rolls unless changed).
     pub request_user: String,
     /// Camera body used to shoot this roll (e.g. `"Contax G2"`, `"Nikon FM2"`).
@@ -263,6 +293,7 @@ impl Default for RollMeta {
     fn default() -> Self {
         Self {
             roll_id: 1,
+            order_id_digits: DEFAULT_ORDER_ID_DIGITS,
             request_user: String::new(),
             camera: String::new(),
             lens: String::new(),
@@ -348,7 +379,7 @@ impl RollMeta {
         film: FilmType,
         mask: crate::payload::ScanMask,
     ) -> String {
-        let id_str = format_order_id(self.roll_id);
+        let id_str = format_order_id_digits(self.roll_id, self.order_id_digits);
         let film_short = match film {
             FilmType::ColorNeg => "C41",
             FilmType::ColorPos => "Slide",
@@ -456,6 +487,7 @@ mod roll_meta_tests {
     fn default_folder_includes_roll_id_camera_and_lens_and_increments() {
         let m = RollMeta {
             roll_id: 1,
+            order_id_digits: DEFAULT_ORDER_ID_DIGITS,
             request_user: String::new(),
             camera: "Contax G2".into(),
             lens: "Planar 45mm f/2".into(),
@@ -540,6 +572,7 @@ mod roll_meta_tests {
 
         let m = RollMeta {
             roll_id: 42,
+            order_id_digits: DEFAULT_ORDER_ID_DIGITS,
             request_user: "Alice Chen".into(),
             camera: "Contax G2".into(),
             lens: "Planar 45mm f/2".into(),
@@ -569,6 +602,42 @@ mod roll_meta_tests {
         assert_eq!(
             m2.resolved_folder_name_full("20261217", "0000", FilmType::BwNeg, crate::payload::ScanMask::Full135),
             "0000_BW_20261217"
+        );
+    }
+
+    #[test]
+    fn order_id_supports_3_to_6_digits_and_wraps_per_width() {
+        assert_eq!(clamp_order_id_digits(0), 3);
+        assert_eq!(clamp_order_id_digits(2), 3);
+        assert_eq!(clamp_order_id_digits(5), 5);
+        assert_eq!(clamp_order_id_digits(9), 6);
+
+        assert_eq!(format_order_id_digits(999, 3), "999");
+        assert_eq!(next_order_id_wrapped_digits(999, 3), 0);
+        assert_eq!(format_order_id_digits(0, 3), "000");
+
+        assert_eq!(format_order_id_digits(9999, 4), "9999");
+        assert_eq!(next_order_id_wrapped_digits(9999, 4), 0);
+        assert_eq!(format_order_id_digits(0, 4), "0000");
+
+        assert_eq!(format_order_id_digits(99999, 5), "99999");
+        assert_eq!(next_order_id_wrapped_digits(99999, 5), 0);
+        assert_eq!(format_order_id_digits(42, 5), "00042");
+
+        assert_eq!(format_order_id_digits(999999, 6), "999999");
+        assert_eq!(next_order_id_wrapped_digits(999999, 6), 0);
+        assert_eq!(format_order_id_digits(0, 6), "000000");
+
+        let m = RollMeta {
+            roll_id: 42,
+            order_id_digits: 5,
+            request_user: "Bob".into(),
+            folder_template: Some("{ID}_{RequestUser}_{FilmType}_{Date}".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            m.resolved_folder_name_full("20261227", "00042", FilmType::ColorNeg, crate::payload::ScanMask::Full135),
+            "00042_Bob_C41_20261227"
         );
     }
 

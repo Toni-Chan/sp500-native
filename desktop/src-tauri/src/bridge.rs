@@ -239,6 +239,8 @@ pub struct ConfigDto {
     pub roll_id: u32,
     #[serde(default)]
     pub order_id_str: String,
+    #[serde(default = "default_order_id_digits")]
+    pub order_id_digits: u8,
     #[serde(default)]
     pub request_user: String,
     #[serde(default = "default_folder_template")]
@@ -807,6 +809,10 @@ pub fn log_dir() -> PathBuf {
 /// - Linux: `$XDG_CONFIG_HOME/sp500-native/settings.json` (or `~/.config/sp500-native/settings.json`)
 pub const CURRENT_SETTINGS_VERSION: u32 = 2;
 
+fn default_order_id_digits() -> u8 {
+    scanflow::DEFAULT_ORDER_ID_DIGITS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistentSettings {
     #[serde(default)]
@@ -821,6 +827,8 @@ pub struct PersistentSettings {
     pub resolution: Option<String>,
     #[serde(default)]
     pub order_id: Option<u32>,
+    #[serde(default = "default_order_id_digits")]
+    pub order_id_digits: u8,
     #[serde(default)]
     pub request_user: String,
     #[serde(default)]
@@ -874,6 +882,7 @@ impl Default for PersistentSettings {
             output_def: None,
             resolution: None,
             order_id: None,
+            order_id_digits: default_order_id_digits(),
             request_user: String::new(),
             folder_template: None,
             author: String::new(),
@@ -1135,7 +1144,10 @@ impl AppState {
                 cfg.resolution = parse_resolution(res);
             }
         }
-        let order_id = saved.order_id.map(|v| v % 10_000).unwrap_or(1);
+        let order_digits = scanflow::clamp_order_id_digits(saved.order_id_digits);
+        let order_mod = scanflow::order_id_modulus(order_digits);
+        let order_id = saved.order_id.map(|v| v % order_mod).unwrap_or(1);
+        cfg.meta.order_id_digits = order_digits;
         cfg.meta.roll_id = order_id;
         cfg.roll = if saved.order_id.is_some() {
             saved
@@ -1144,9 +1156,9 @@ impl AppState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from)
-                .unwrap_or_else(|| scanflow::format_order_id(order_id))
+                .unwrap_or_else(|| scanflow::format_order_id_digits(order_id, order_digits))
         } else {
-            scanflow::format_order_id(order_id)
+            scanflow::format_order_id_digits(order_id, order_digits)
         };
         cfg.meta.request_user = saved.request_user;
         cfg.meta.folder_template = Some(
@@ -1317,13 +1329,16 @@ impl AppState {
             return;
         }
         let g = self.inner.lock().unwrap();
+        let order_digits = scanflow::clamp_order_id_digits(g.cfg.meta.order_id_digits);
+        let order_mod = scanflow::order_id_modulus(order_digits);
         let s = PersistentSettings {
             settings_version: CURRENT_SETTINGS_VERSION,
             out_dir: Some(g.cfg.out_dir.display().to_string()),
             roll_prefix: Some(g.cfg.roll.clone()),
             output_def: Some(output_def_code(g.cfg.output_def).into()),
             resolution: Some(resolution_code(g.cfg.resolution).into()),
-            order_id: Some(g.cfg.meta.roll_id % 10_000),
+            order_id: Some(g.cfg.meta.roll_id % order_mod),
+            order_id_digits: order_digits,
             request_user: g.cfg.meta.request_user.clone(),
             folder_template: g.cfg.meta.folder_template.clone(),
             author: g.cfg.meta.author.clone(),
@@ -1368,8 +1383,10 @@ impl AppState {
             .expand_folder_template(&folder_template, &date, &g.cfg.roll, g.cfg.film, g.cfg.mask);
         let roll_folder = g.cfg.resolved_folder_name(&date);
         let effective_out_dir = g.cfg.effective_out_dir(&date).display().to_string();
-        let order_id = g.cfg.meta.roll_id % 10_000;
-        let order_id_str = scanflow::format_order_id(order_id);
+        let order_digits = scanflow::clamp_order_id_digits(g.cfg.meta.order_id_digits);
+        let order_mod = scanflow::order_id_modulus(order_digits);
+        let order_id = g.cfg.meta.roll_id % order_mod;
+        let order_id_str = scanflow::format_order_id_digits(order_id, order_digits);
         let roll_settings_locked = g.busy || matches!(g.phase, Phase::Prescanning | Phase::Adjusting);
         let config = ConfigDto {
             backend: g.backend,
@@ -1402,6 +1419,7 @@ impl AppState {
             payload_count: g.cfg.payloads.len(),
             roll_id: order_id,
             order_id_str,
+            order_id_digits: order_digits,
             request_user: g.cfg.meta.request_user.clone(),
             folder_template,
             camera: g.cfg.meta.camera.clone(),
@@ -2487,7 +2505,7 @@ impl AppState {
                                             FilmType::BwNeg => "B&W",
                                         };
                                         let cs_meta = sp500_core::contact_sheet::ContactSheetMeta {
-                                            order_id: scanflow::format_order_id(cfg.meta.roll_id),
+                                            order_id: scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits),
                                             roll_name: cfg.resolved_folder_name(&done_date),
                                             request_user: cfg.meta.request_user.clone(),
                                             date: done_date.clone(),
@@ -2554,8 +2572,8 @@ impl AppState {
                                     // Roll fully output: advance 4-digit wrapping Order ID (9999 -> 0000),
                                     // sync roll prefix to the new Order ID, clear any one-off override,
                                     // and keep `request_user` + `folder_template` persistent across rolls.
-                                    let next_id = scanflow::next_order_id_wrapped(cfg.meta.roll_id);
-                                    let next_id_str = scanflow::format_order_id(next_id);
+                                    let next_id = scanflow::next_order_id_wrapped_digits(cfg.meta.roll_id, cfg.meta.order_id_digits);
+                                    let next_id_str = scanflow::format_order_id_digits(next_id, cfg.meta.order_id_digits);
                                     g.cfg.meta.roll_id = next_id;
                                     g.cfg.roll = next_id_str.clone();
                                     g.cfg.meta.folder_override = None;
@@ -3877,6 +3895,30 @@ mod tests {
         assert_eq!(scanflow::next_order_id_wrapped(loaded.order_id.unwrap()), 0);
         assert_eq!(scanflow::format_order_id(0), "0000");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn persistent_settings_order_id_digits_roundtrip_and_legacy_default() {
+        let p = std::env::temp_dir().join(format!("sp500-order-digits-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let s = PersistentSettings {
+            order_id: Some(99999),
+            order_id_digits: 5,
+            ..Default::default()
+        };
+        s.save_to(&p).expect("save_to");
+        let loaded = PersistentSettings::load_from(&p);
+        assert_eq!(loaded.order_id_digits, 5);
+        assert_eq!(loaded.order_id, Some(99999));
+        let wrapped = scanflow::next_order_id_wrapped_digits(loaded.order_id.unwrap(), loaded.order_id_digits);
+        assert_eq!(wrapped, 0);
+        assert_eq!(scanflow::format_order_id_digits(wrapped, loaded.order_id_digits), "00000");
+        let _ = std::fs::remove_file(&p);
+
+        // Legacy JSON missing order_id_digits defaults to 4
+        let legacy: PersistentSettings = serde_json::from_str(r#"{"order_id": 42}"#).expect("legacy parse");
+        assert_eq!(legacy.order_id_digits, 4);
+        assert_eq!(legacy.order_id, Some(42));
     }
 
     #[test]

@@ -275,7 +275,7 @@ pub fn write_frame_with_base_and_preview(
             exif.lens_make.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
             exif.lens_model.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
             json_esc(cfg.meta.camera.trim()), json_esc(cfg.meta.lens.trim()), json_esc(cfg.meta.film_stock.trim()),
-            cfg.meta.roll_id % 10_000, crate::scanflow::format_order_id(cfg.meta.roll_id), json_esc(cfg.meta.request_user.trim()), json_esc(&roll_folder), json_esc(&exif.datetime),
+            cfg.meta.roll_id % crate::scanflow::order_id_modulus(cfg.meta.order_id_digits), crate::scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits), json_esc(cfg.meta.request_user.trim()), json_esc(&roll_folder), json_esc(&exif.datetime),
             adjust.c, adjust.m, adjust.y, adjust.d, ku[0], ku[1], ku[2], ho[0], ho[1], ho[2], dd[0], dd[1], dd[2],
             fp.scene.as_str(), fp.tone.as_str(), fp.highlight, fp.shadow, fp.hypertone.as_str(), fp.sharpness, fp.grain_suppress, fp.saturation, fp.awb_high, fp.skin_weight, fp.green_shift, fp.film_channel.as_str(), fp.monotone.as_str(), fp.orientation.degrees(),
             r.name().replace('"', "'"), cfg.output_def.code(), cfg.mag_rate_pct, cfg.effective_resolution(), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
