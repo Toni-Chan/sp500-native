@@ -2,6 +2,25 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.6.0] — 2026-12-27
+
+Adds **135 XPan panoramic dual-scan stitching (`65×24 mm`)**, **4-step film-stuck / carrier-jam firmware recovery lockout**, **prominent optical / debris recalibration buttons**, and **configurable 3–6 digit Order IDs with shift-register / USB barcode input**.
+
+### New Features & Fixes
+- **135 XPan Panoramic Mode (`65×24 mm`, Dual-Scan `135F` Stitching):**
+  - Added `135 XPan (24×65)` scanning mode using the standard `135F` physical mask with dual left/right capture and seamless panoramic stitching (`src/stitch.rs`) for both prescan previews and high-res fine scans, sharing identical per-frame LED `Lightexp` across both halves and supporting 24-frame panoramic contact sheets.
+  - Switched XPan framing to native optical detection with exact `FrmPos` anchoring, `+32.5 mm` phase probe, half-reuse, metal-mask-free `65:24` aspect cropping (eliminating height drift and right-border intrusion), and gradient-correlation sub-pixel seam alignment.
+  - Added **Shift All** (`Apply Shift to All`) for bulk prescan framing shifts across remaining editable frames.
+- **Film-Stuck / Carrier Jam Firmware Recovery & 4-Step Lockout:**
+  - Expanded `ErrorScn.tbl` / `PPC25_vxworks.bin` `Cy_Cmn_ErrMsgView` decoding (`W-SP-7040`, `W-SP-7185`, `W-SP-7218`, `W-SP-7128`) and added `ErrorInfo::is_film_stuck()`.
+  - Latched film-stuck / carrier-jam state (`film_jam_active`, `carrier_removed_since_jam`) so seated `0xb105` ready ticks or `0xb12a` clears cannot mask an active jam; locks next-roll start, 10 s auto-start, 30 s auto-next, motor eject, calibration, and mask changes until the carrier tray is physically removed, cleared of film, reinstalled empty, synced (`0x3128`), and explicitly confirmed normal.
+  - Added the live 4-step Carrier Recovery guidance strip (`1. Remove Carrier & Film` → `2. Reinstall Empty` → `3. Sync` → `4. Confirm Normal`) on Stage 2 and Stage 3 across all 4 locales (`en`, `zh-CN`, `ja`, `es`).
+- **Prominent Optical / Debris Recalibration (`SCANNERCORRECT 0x311a`) Entry Points:**
+  - Surfaced optical white + IR debris recalibration buttons in the Stage 2 Roll Setup header (*Recalibrate (Debris / White)*), the top command bar, and an upgraded icon-badged bottom hardware bar button with 4-locale tooltips, amber attention highlight on calibration request / carrier reseat, and automatic routing through carrier re-identification right after reseat.
+- **Configurable 3–6 Digit Order IDs & Shift-Register / USB Barcode Input:**
+  - Added **Order ID Digits (3–6)** (`000–999` through `000000–999999`, default `4`) in User & Lab Settings, persisted across restarts and synced across folder templates, file prefixes, EXIF/sidecars, contact sheets, and automatic wrap-around.
+  - Implemented Frontier firmware-style shift-register entry on the Order ID input: new digits push in from the right displacing old leading digits without needing Backspace, non-digit barcode prefixes (`ORD-`, `#`, etc.) are ignored cleanly, and trailing `Enter` from USB HID barcode readers commits immediately.
+
 ## [1.5.1] — 2026-12-23
 
 Balances the **Frontier v4 toning pipeline** (removing the midtone green overshoot measured on `0028` vs Frontier SP-500 FE `00573`) and wires the **Fuji Green** toggle directly to Frontier v4's per-channel `STDTONE` split-toning.
