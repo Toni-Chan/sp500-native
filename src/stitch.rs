@@ -2,14 +2,15 @@
 //! two-half overlapping image stitching using the standard physical `135F` carrier mask.
 //!
 //! Each XPan frame spans `65.0 mm` across a `66.50 mm` pitch (`1.50 mm` inter-frame rebate).
-//! Because the `135F` gate captures `35.62 mm` along the film strip (`1368` CCD lines at
-//! `m = 0.584`), capturing two halves at `±15.00 mm` around the XPan center covers `65.62 mm`
-//! with a `5.62 mm` central overlap (~54 prescan rows, ~432 Mode 0/1 rows, ~863 Mode 2 rows).
+//! Because the metal-mask-free `135F` gate captures `33.79 mm` along the film strip (`1300` CCD lines
+//! at `m = 0.585`), capturing two halves at `±14.50 mm` around the XPan center covers `62.79 mm`
+//! with a `4.79 mm` central overlap (~46 prescan rows, ~368 Mode 0/1 rows, ~736 Mode 2 rows),
+//! symmetrically trimmed to exact `65:24`.
 //!
 //! Sign convention (verified on Roll 0024 wire data, `src/payload.rs`):
 //! - `+shift_001mm` advances film toward Frame `N+1` (higher strip position `pos_mm`).
-//! - Half A sits at `pos_A = center - 15.00 mm` (smaller `pos_mm`).
-//! - Half B sits at `pos_B = center + 15.00 mm` (larger `pos_mm`).
+//! - Half A sits at `pos_A = center - 14.50 mm` (smaller `pos_mm`).
+//! - Half B sits at `pos_B = center + 14.50 mm` (larger `pos_mm`).
 //! - A point at `y_A` in Half A appears at `y_B = y_A - dy_step` in Half B (`dy_step = h_A - ov_y > 0`),
 //!   so Half A occupies `0..h_A` and Half B occupies `dy_step..dy_step + h_B` in stitched `Y`.
 
@@ -22,20 +23,22 @@ pub const XPAN_FRAME_WIDTH_MM: f64 = 65.0;
 pub const XPAN_PITCH_MM: f64 = 66.50;
 /// Standard XPan frame pitch in `0.01 mm` units (`14 × 475 = 6650`).
 pub const XPAN_PITCH_001MM: i32 = 6650;
-/// Half-offset from XPan center to each `135F` capture (`±15.00 mm` -> `30.00 mm` step).
-pub const XPAN_HALF_OFFSET_001MM: i32 = 1500;
+/// Half-offset from XPan center to each metal-mask-free `135F` capture (`±14.50 mm` -> `29.00 mm` step).
+pub const XPAN_HALF_OFFSET_001MM: i32 = 1450;
 /// Fixed-pitch `CY_AFC_FEED 0x3440` full-frame feed used during legacy fixed-pitch XPan survey (`36.00 mm`).
 pub const XPAN_SURVEY_FEED_001MM: u16 = 3600;
 /// Exact physical carrier pulse pitch (`38.10 mm / 346 pulses = 0.1101156 mm/pulse`, matching `CYA25` `pitch = 1101`).
 pub const CARRIER_MM_PER_PULSE: f64 = 38.10 / 346.0;
-/// Tolerance within which an existing `0x310c` prescan slot is reused directly as Half A or Half B without a `0x310f` call (`±1.80 mm`).
-pub const XPAN_HALF_REUSE_TOL_001MM: i32 = 180;
+/// Tolerance within which an existing `0x310c` prescan slot is reused directly as Half A or Half B without a `0x310f` call (`±1.20 mm`).
+pub const XPAN_HALF_REUSE_TOL_001MM: i32 = 120;
 
-/// Minimum ZNCC score required to accept a measured overlap registration; below this threshold
-/// [`stitch_xpan_pair`] falls back to nominal geometry with zero color bias correction.
-const MIN_ZNCC_CONFIDENCE: f64 = 0.38;
+/// Minimum combined Sobel gradient NCC score required to accept a measured overlap registration;
+/// below this threshold [`stitch_xpan_pair`] falls back to nominal geometry with zero color bias correction.
+const MIN_ZNCC_CONFIDENCE: f64 = 0.34;
+/// Minimum vertical-gradient (`gy`) NCC required so horizontal-only sky/ocean horizons never lock onto bogus `ov_y` shifts.
+const MIN_NCC_Y_CONFIDENCE: f64 = 0.24;
 /// Maximum absolute per-channel additive bias correction (in 10-bit code units).
-const MAX_BIAS_10BIT: f64 = 35.0;
+const MAX_BIAS_10BIT: f64 = 20.0;
 
 /// One `0x310c` / `0x3112` prescan slot annotated with exact carrier metadata decoded from `0xb10e` / `0xb115`.
 #[derive(Debug, Clone)]
@@ -378,7 +381,10 @@ pub fn find_xpan_optical_phase_probe(
     }
 
     let slot = &slots[best_idx];
-    let probe_shift_001mm = 3000;
+    // +32.50 mm places the trailing 1.5 mm rebate cleanly inside the metal-mask-free interior
+    // (y ≈ 325..348 inside rows 26..356) for Half A (+12.5..+16.0 mm), Half B (-16.0..-12.5 mm),
+    // and Center (0 mm) optical locks.
+    let probe_shift_001mm = 3250;
     Some(XPanOpticalPhaseProbe {
         probe_slot: slot.slot_index,
         probe_shift_001mm,
@@ -758,11 +764,20 @@ pub fn detect_xpan_frames_from_slots(
                     .map(|s| s.pos_001mm as f64 / 100.0)
                     .unwrap_or(probe_c_mm - probe.probe_shift_001mm as f64 / 100.0);
 
-                // Search clean interior of probe image (y_rel in [-15.0 .. +15.0 mm]) for a narrow 1.5 mm rebate.
+                // Search strictly inside the clean metal-mask-free interior of the probe image
+                // (rows 26..h-28 on raw 241×384 prescans) for a narrow 1.5 mm inter-frame rebate.
                 let x0 = (pimg.w * 22 / 100).min(pimg.w.saturating_sub(1));
                 let x1 = (pimg.w * 78 / 100).max(x0 + 1).min(pimg.w);
                 let row_n = (x1 - x0).max(1) as f64;
                 let y_mid = (pimg.h as f64 - 1.0) * 0.5;
+                let (y_clean_lo, y_clean_hi) = if pimg.h == crate::payload::prescan::DEFAULT_HEIGHT {
+                    (26usize, pimg.h.saturating_sub(28))
+                } else {
+                    let m = (pimg.h / 16).min(4);
+                    (m, pimg.h.saturating_sub(m).max(m + 1))
+                };
+                let (probe_med, _) = slot_interior_stats(pimg);
+                let probe_mask_cut = probe_med + 170.0;
                 let mut pr_luma = Vec::with_capacity(pimg.h);
                 let mut pr_std = Vec::with_capacity(pimg.h);
                 for y in 0..pimg.h {
@@ -779,29 +794,36 @@ pub fn detect_xpan_frames_from_slots(
                     pr_luma.push(rm);
                     pr_std.push((rss / row_n - rm * rm).max(0.0).sqrt());
                 }
+                let is_masked_row = |yy: usize| !is_pos && pr_luma[yy] > probe_mask_cut && pr_luma[yy] > 680.0;
+                let mut reb_scores = vec![0.0f64; pimg.h];
                 let mut best_reb_score = 0.0f64;
-                let mut best_reb_mm = probe_c_mm;
-                let nb_lo = (3.0 * px_per_mm).round() as isize;
-                let nb_hi = (6.0 * px_per_mm).round() as isize;
-                for y in 0..pimg.h {
-                    let y_rel_mm = (y as f64 - y_mid) / px_per_mm;
-                    if !(-15.0..=15.0).contains(&y_rel_mm) {
+                let mut best_reb_y = pimg.h / 2;
+                let nb_lo = (2.0 * px_per_mm).round() as isize;
+                let nb_hi = (5.0 * px_per_mm).round() as isize;
+                for y in y_clean_lo..y_clean_hi {
+                    if is_masked_row(y) {
                         continue;
                     }
                     let mut nb_s = 0.0f64;
                     let mut nb_c = 0.0f64;
                     for d in -nb_hi..=-nb_lo {
                         let yy = y as isize + d;
-                        if yy >= 0 && (yy as usize) < pimg.h {
-                            nb_s += pr_luma[yy as usize];
-                            nb_c += 1.0;
+                        if yy >= y_clean_lo as isize && yy < y_clean_hi as isize {
+                            let yu = yy as usize;
+                            if !is_masked_row(yu) {
+                                nb_s += pr_luma[yu];
+                                nb_c += 1.0;
+                            }
                         }
                     }
                     for d in nb_lo..=nb_hi {
                         let yy = y as isize + d;
-                        if yy >= 0 && (yy as usize) < pimg.h {
-                            nb_s += pr_luma[yy as usize];
-                            nb_c += 1.0;
+                        if yy >= y_clean_lo as isize && yy < y_clean_hi as isize {
+                            let yu = yy as usize;
+                            if !is_masked_row(yu) {
+                                nb_s += pr_luma[yu];
+                                nb_c += 1.0;
+                            }
                         }
                     }
                     if nb_c < 4.0 {
@@ -813,6 +835,14 @@ pub fn detect_xpan_frames_from_slots(
                     } else {
                         (nb_mean - pr_luma[y]).max(0.0) / norm
                     };
+                    let base_ok = if is_pos {
+                        pr_luma[y] > p50
+                    } else {
+                        pr_luma[y] < p50 || contrast > 0.75
+                    };
+                    if !base_ok {
+                        continue;
+                    }
                     // Rebate must be relatively uniform across its row (low texture).
                     let flat_factor = if pr_std[y] < 28.0 {
                         1.0
@@ -822,50 +852,79 @@ pub fn detect_xpan_frames_from_slots(
                         0.25
                     };
                     let sc = contrast * flat_factor;
+                    reb_scores[y] = sc;
                     if sc > best_reb_score {
                         best_reb_score = sc;
-                        best_reb_mm = probe_c_mm + y_rel_mm;
+                        best_reb_y = y;
                     }
                 }
-                if best_reb_score >= 0.45 {
+                if best_reb_score >= 0.40 {
+                    // Centroid over the contiguous flat rebate band (within ±1.5 mm of peak) so we
+                    // locate the rebate center rather than its leading edge (~0.75 mm bias).
+                    let rad = (1.5 * px_per_mm).round() as usize;
+                    let c_lo = best_reb_y.saturating_sub(rad).max(y_clean_lo);
+                    let c_hi = (best_reb_y + rad + 1).min(y_clean_hi);
+                    let thr = best_reb_score * 0.85;
+                    let mut wy = 0.0f64;
+                    let mut wsum = 0.0f64;
+                    for y in c_lo..c_hi {
+                        if reb_scores[y] >= thr {
+                            wy += y as f64 * reb_scores[y];
+                            wsum += reb_scores[y];
+                        }
+                    }
+                    let peak_y = if wsum > 0.0 { wy / wsum } else { best_reb_y as f64 };
+                    let best_reb_mm = probe_c_mm + (peak_y - y_mid) / px_per_mm;
                     let dc = wrap_half_period((best_reb_mm - half_p) - slot_mid_pos_mm, lock_period);
                     resolved_delta = Some(dc);
                 } else if let Some(mid_slot) = slots.get(probe.probe_slot.saturating_sub(1) as usize) {
-                    // No rebate inside [P + 15 .. P + 45]: check overlap continuity via ZNCC.
+                    // No rebate inside clean probe interior: check overlap continuity via gradient NCC.
                     let ha = mid_slot.image.crop_135_prescan_active();
                     let hb = pimg.crop_135_prescan_active();
                     let step_mm = probe.probe_shift_001mm as f64 / 100.0;
                     let exp_ov = (ha.h as f64 - step_mm * px_per_mm)
                         .clamp(4.0, (ha.h.min(hb.h).saturating_sub(2)).max(4) as f64);
-                    let sdy = (3.0 * px_per_mm).round().clamp(8.0, 48.0) as i32;
-                    let st = stitch_xpan_pair(&ha, &hb, exp_ov, 0.0, 5, sdy);
+                    let sdy = (2.5 * px_per_mm).round().clamp(8.0, 32.0) as i32;
+                    let st = stitch_xpan_pair(&ha, &hb, exp_ov, 0.0, 4, sdy);
                     if st.zncc >= MIN_ZNCC_CONFIDENCE {
-                        // Continuous exposed panorama confirms Half A (+15.0 mm); refine against any top-edge rebate.
-                        let mut best_dc = 15.0;
+                        // Continuous exposed panorama confirms Half A lock; refine against stacked
+                        // rebates across ALL optically locked slots (never just k = 0 leader!).
+                        let mut best_dc = 14.0;
                         let mut best_sc = -1.0f64;
-                        let mut d = -2.5f64;
-                        while d <= 2.51 {
-                            let dc = 15.0 + d;
-                            let sl = mean_score(lock_phi + dc - half_p, 1.0).unwrap_or(0.0);
-                            let sr = mean_score(lock_phi + dc + half_p, 1.0).unwrap_or(0.0);
-                            let sc = (sl + sr) * (-0.5 * (d / 1.8).powi(2)).exp();
+                        let mut dc = 11.5f64;
+                        while dc <= 17.01 {
+                            let mut tot = 0.0f64;
+                            let mut hits = 0.0f64;
+                            for &si in &locked_indices {
+                                let s_mm = slots[si].pos_001mm as f64 / 100.0;
+                                if let Some(sl) = mean_score(s_mm + dc - half_p, 1.0) {
+                                    tot += sl;
+                                    hits += 1.0;
+                                }
+                                if let Some(sr) = mean_score(s_mm + dc + half_p, 1.0) {
+                                    tot += sr;
+                                    hits += 1.0;
+                                }
+                            }
+                            let avg = if hits > 0.0 { tot / hits } else { 0.0 };
+                            let sc = avg * (-0.5 * ((dc - 14.0) / 2.0).powi(2)).exp();
                             if sc > best_sc {
                                 best_sc = sc;
                                 best_dc = dc;
                             }
-                            d += 0.25;
+                            dc += 0.25;
                         }
-                        resolved_delta = Some(if best_sc > 0.55 { best_dc } else { 15.0 });
+                        resolved_delta = Some(if best_sc > 0.30 { best_dc } else { 14.0 });
                     }
                 }
             }
 
             // Secondary phase resolution (no probe, or low-texture probe): check stacked edge rebates
-            // and real-coordinate border_score comb restricted to {+15.0, -15.0, 0.0} ± 3.5 mm.
+            // and real-coordinate border_score comb restricted to {+14.0, -14.0, 0.0} ± 3.5 mm.
             let delta_center = resolved_delta.unwrap_or_else(|| {
-                let mut best_dc = 15.0f64;
+                let mut best_dc = 14.0f64;
                 let mut best_s = -1.0f64;
-                for &base_dc in &[15.0f64, -15.0, 0.0] {
+                for &base_dc in &[14.0f64, -14.0, 0.0] {
                     let mut off = -3.5f64;
                     while off <= 3.51 {
                         let dc = base_dc + off;
@@ -900,7 +959,7 @@ pub fn detect_xpan_frames_from_slots(
                         off += 0.25;
                     }
                 }
-                if best_s <= 0.05 { 15.0 } else { best_dc }
+                if best_s <= 0.05 { 14.0 } else { best_dc }
             });
 
             let phi = (lock_phi + delta_center).rem_euclid(lock_period);
@@ -958,10 +1017,11 @@ pub fn detect_xpan_frames_from_slots(
     // Enumerate candidates along the winning lattice, rejecting leader & blank frames strictly,
     // and snapping each optically locked frame directly to its carrier `FrmPos`.
     let half_p = best_period * 0.5;
-    // Allow centers up to ±XPAN_HALF_OFFSET beyond the first/last carrier anchor (e.g. when CYA25
-    // locks onto Half A, the final frame center sits +15.00 mm beyond the last anchor slot).
-    let strip_lo_001 = anchors.first().copied().unwrap_or(0).saturating_sub(XPAN_HALF_OFFSET_001MM);
-    let strip_hi_001 = anchors.last().copied().unwrap_or(0).saturating_add(XPAN_HALF_OFFSET_001MM);
+    // Allow centers up to ±(XPAN_HALF_OFFSET + 2.50 mm) = ±17.00 mm beyond the first/last carrier
+    // anchor so frames optically locked at ±15.0..15.5 mm are never clamped.
+    let outer_pad = XPAN_HALF_OFFSET_001MM + 250;
+    let strip_lo_001 = anchors.first().copied().unwrap_or(0).saturating_sub(outer_pad);
+    let strip_hi_001 = anchors.last().copied().unwrap_or(0).saturating_add(outer_pad);
     let mut centers = Vec::new();
     let mut k = ((min_mm - best_phi) / best_period).floor() as i32;
     loop {
@@ -1110,84 +1170,236 @@ fn box_downsample(src: &[f32], w: usize, h: usize, factor: usize) -> (Vec<f32>, 
     (out, dw, dh)
 }
 
-/// Evaluate 2D ZNCC between the bottom overlap region of `a` (`wa×ha`) and the top overlap
-/// region of `b` (`wb×hb`) for integer shift `(dx, ov_y)` where `a[y_b + (ha - ov_y), x_b + dx]`
-/// corresponds to `b[y_b, x_b]`.
-fn overlap_zncc(
-    a: &[f32],
+/// Symmetrically center-crop a stitched XPan frame to exact `aspect_long_over_short` (e.g. `65.0 / 24.0`).
+/// Leaves tiny frames (`< 16 px`) or invalid aspect ratios unchanged.
+pub fn crop_xpan_to_aspect(f: &Frame10, aspect_long_over_short: f64) -> Frame10 {
+    if f.w < 16 || f.h < 16 || !aspect_long_over_short.is_finite() || aspect_long_over_short <= 0.1 {
+        return f.clone();
+    }
+    if f.h >= f.w {
+        let target_h = (f.w as f64 * aspect_long_over_short).round() as usize;
+        if target_h < f.h {
+            let th = target_h.max(1);
+            let y0 = (f.h - th) / 2;
+            return f.crop(0, y0, f.w, th);
+        } else if target_h > f.h {
+            let target_w = ((f.h as f64 / aspect_long_over_short).round() as usize).max(1).min(f.w);
+            let x0 = (f.w - target_w) / 2;
+            return f.crop(x0, 0, target_w, f.h);
+        }
+    } else {
+        let target_w = (f.h as f64 * aspect_long_over_short).round() as usize;
+        if target_w < f.w {
+            let tw = target_w.max(1);
+            let x0 = (f.w - tw) / 2;
+            return f.crop(x0, 0, tw, f.h);
+        } else if target_w > f.w {
+            let target_h = ((f.w as f64 / aspect_long_over_short).round() as usize).max(1).min(f.h);
+            let y0 = (f.h - target_h) / 2;
+            return f.crop(0, y0, f.w, target_h);
+        }
+    }
+    f.clone()
+}
+
+/// Extract `target_h` rows centered at `center_y_px`, clamped cleanly to `0..=f.h - target_h`.
+pub fn crop_xpan_centered_y(f: &Frame10, center_y_px: f64, target_h: usize) -> Frame10 {
+    if f.w == 0 || f.h == 0 || target_h == 0 || target_h >= f.h {
+        return f.clone();
+    }
+    let y0 = (center_y_px - target_h as f64 * 0.5)
+        .round()
+        .clamp(0.0, (f.h - target_h) as f64) as usize;
+    f.crop(0, y0, f.w, target_h)
+}
+
+/// Compute 3×3 Sobel gradients `(gx, gy)` for a single-channel luminance buffer (zero on 1-px border).
+fn sobel_gradients(luma: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut gx = vec![0.0f32; w * h];
+    let mut gy = vec![0.0f32; w * h];
+    if w < 3 || h < 3 {
+        return (gx, gy);
+    }
+    for y in 1..(h - 1) {
+        let rm = (y - 1) * w;
+        let r0 = y * w;
+        let rp = (y + 1) * w;
+        for x in 1..(w - 1) {
+            let tl = luma[rm + x - 1];
+            let tc = luma[rm + x];
+            let tr = luma[rm + x + 1];
+            let ml = luma[r0 + x - 1];
+            let mr = luma[r0 + x + 1];
+            let bl = luma[rp + x - 1];
+            let bc = luma[rp + x];
+            let br = luma[rp + x + 1];
+            gx[r0 + x] = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+            gy[r0 + x] = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+        }
+    }
+    (gx, gy)
+}
+
+/// Evaluate fixed-window 2D Sobel gradient `(gx, gy)` zero-mean NCC between the bottom overlap strip
+/// of `a` (`wa × ha_s`) and top overlap strip of `b` (`wb × hb_s`) at shift `(dx, ov_y)`.
+///
+/// Every `(dx, ov_y)` candidate scores the EXACT same `(win_h, xb_end - xb_start)` template window,
+/// preventing variable-height overlap bias and sky/ground 1D intensity dominance. Returns
+/// `(combined, ncc_x, ncc_y)` where `combined = 0.55 * ncc_y + 0.45 * ncc_x`.
+#[allow(clippy::too_many_arguments)]
+fn fixed_window_grad_ncc(
+    gxa: &[f32],
+    gya: &[f32],
     wa: usize,
-    ha: usize,
-    b: &[f32],
+    ha_s: usize,
+    gxb: &[f32],
+    gyb: &[f32],
     wb: usize,
-    hb: usize,
+    hb_s: usize,
     dx: i32,
     ov_y: i32,
+    win_h: usize,
+    edge_margin: usize,
+    xb_start: usize,
+    xb_end: usize,
     step: usize,
-) -> f64 {
-    if ov_y < 4 || ov_y as usize > ha || ov_y as usize > hb {
-        return -1.0;
+) -> (f64, f64, f64) {
+    if win_h < 2 || xb_end <= xb_start + 4 {
+        return (-1.0, -1.0, -1.0);
     }
-    let ov_u = ov_y as usize;
-    let x0_b = (-dx).max(0) as usize;
-    let x1_b = ((wa as i32 - dx).min(wb as i32)).max(0) as usize;
-    if x1_b <= x0_b + 8 {
-        return -1.0;
+    let ya0_i = ha_s as i32 - edge_margin as i32 - win_h as i32;
+    let yb0_i = ov_y - edge_margin as i32 - win_h as i32;
+    if ya0_i < 0 || yb0_i < 0 {
+        return (-1.0, -1.0, -1.0);
     }
-    // Slight horizontal inset (4%) avoids potential edge rail noise while keeping 92% of overlap.
-    let span_x = x1_b - x0_b;
-    let pad_x = (span_x / 25).min(8);
-    let xb_start = x0_b + pad_x;
-    let xb_end = x1_b - pad_x;
-    let ya_base = ha - ov_u;
+    let ya0 = ya0_i as usize;
+    let yb0 = yb0_i as usize;
+    if ya0 + win_h > ha_s || yb0 + win_h > hb_s {
+        return (-1.0, -1.0, -1.0);
+    }
     let stride = step.max(1);
-
-    let mut sa = 0.0f64;
-    let mut sb = 0.0f64;
-    let mut saa = 0.0f64;
-    let mut sbb = 0.0f64;
-    let mut sab = 0.0f64;
+    let mut sxa = 0.0f64;
+    let mut sxb = 0.0f64;
+    let mut sxxa = 0.0f64;
+    let mut sxxb = 0.0f64;
+    let mut sxab = 0.0f64;
+    let mut sya = 0.0f64;
+    let mut syb = 0.0f64;
+    let mut syya = 0.0f64;
+    let mut syyb = 0.0f64;
+    let mut syab = 0.0f64;
     let mut n = 0.0f64;
 
-    let mut yb = 0usize;
-    while yb < ov_u {
-        let ra = (ya_base + yb) * wa;
-        let rb = yb * wb;
+    let mut dy = 0usize;
+    while dy < win_h {
+        let ra = (ya0 + dy) * wa;
+        let rb = (yb0 + dy) * wb;
         let mut xb = xb_start;
         while xb < xb_end {
-            let xa = (xb as i32 + dx) as usize;
-            let va = a[ra + xa] as f64;
-            let vb = b[rb + xb] as f64;
-            sa += va;
-            sb += vb;
-            saa += va * va;
-            sbb += vb * vb;
-            sab += va * vb;
+            let xa_i = xb as i32 + dx;
+            if xa_i < 0 || xa_i >= wa as i32 {
+                xb += stride;
+                continue;
+            }
+            let ia = ra + xa_i as usize;
+            let ib = rb + xb;
+            let xa_g = gxa[ia] as f64;
+            let xb_g = gxb[ib] as f64;
+            let ya_g = gya[ia] as f64;
+            let yb_g = gyb[ib] as f64;
+            sxa += xa_g;
+            sxb += xb_g;
+            sxxa += xa_g * xa_g;
+            sxxb += xb_g * xb_g;
+            sxab += xa_g * xb_g;
+            sya += ya_g;
+            syb += yb_g;
+            syya += ya_g * ya_g;
+            syyb += yb_g * yb_g;
+            syab += ya_g * yb_g;
             n += 1.0;
             xb += stride;
         }
-        yb += stride;
+        dy += stride;
     }
     if n < 16.0 {
-        return -1.0;
+        return (-1.0, -1.0, -1.0);
     }
-    let cov = sab - sa * sb / n;
-    let va = (saa - sa * sa / n).max(0.0);
-    let vb = (sbb - sb * sb / n).max(0.0);
-    let denom = (va * vb).sqrt();
-    if denom < 1e-6 {
-        return -1.0;
+    let var_xa = (sxxa - sxa * sxa / n).max(0.0);
+    let var_xb = (sxxb - sxb * sxb / n).max(0.0);
+    let var_ya = (syya - sya * sya / n).max(0.0);
+    let var_yb = (syyb - syb * syb / n).max(0.0);
+    // Require meaningful vertical gradient energy so pure X-only sky/ocean bands never lock bogus ov_y.
+    let min_var_sq = (1.0 * n) * (1.0 * n);
+    if var_ya * var_yb < min_var_sq {
+        let nx = if var_xa * var_xb >= min_var_sq {
+            ((sxab - sxa * sxb / n) / (var_xa * var_xb).sqrt()).clamp(-1.0, 1.0)
+        } else {
+            -1.0
+        };
+        return (-1.0, nx, -1.0);
     }
-    (cov / denom).clamp(-1.0, 1.0)
+    let ncc_y = ((syab - sya * syb / n) / (var_ya * var_yb).sqrt()).clamp(-1.0, 1.0);
+    let combined = if var_xa * var_xb >= min_var_sq {
+        let ncc_x = ((sxab - sxa * sxb / n) / (var_xa * var_xb).sqrt()).clamp(-1.0, 1.0);
+        return (0.55 * ncc_y + 0.45 * ncc_x, ncc_x, ncc_y);
+    } else {
+        ncc_y
+    };
+    (combined, 0.0, ncc_y)
+}
+
+/// Extract bottom `strip_h` rows of `luma` (`w × h`).
+fn bottom_strip(luma: &[f32], w: usize, h: usize, strip_h: usize) -> Vec<f32> {
+    let sh = strip_h.min(h);
+    luma[(h - sh) * w..h * w].to_vec()
+}
+
+/// Extract top `strip_h` rows of `luma` (`w × h`).
+fn top_strip(luma: &[f32], w: usize, h: usize, strip_h: usize) -> Vec<f32> {
+    let sh = strip_h.min(h);
+    luma[..sh * w].to_vec()
+}
+
+/// Compute fixed horizontal column range `[xb_start, xb_end)` guaranteed in-bounds (with 1-px Sobel
+/// border inset) for every shift `dx` in `[dx_lo, dx_hi]`.
+fn fixed_xb_bounds(wa: usize, wb: usize, dx_lo: i32, dx_hi: i32) -> (usize, usize) {
+    let pad_x = (wa.min(wb) / 25).min(8).max(1);
+    let left_need = (-dx_lo).max(0) as usize;
+    let right_need = dx_hi.max(0) as usize;
+    let xb_start = (pad_x + left_need).min(wb.saturating_sub(1));
+    let xb_end_b = wb.saturating_sub(pad_x);
+    let xb_end_a = wa.saturating_sub(pad_x + right_need);
+    let xb_end = xb_end_a.min(xb_end_b);
+    (xb_start, xb_end)
 }
 
 #[inline]
-fn parabolic_subpixel(zm: f64, z0: f64, zp: f64) -> f64 {
-    let denom = zm - 2.0 * z0 + zp;
-    if denom.abs() < 1e-9 || denom >= 0.0 {
-        0.0
-    } else {
-        (0.5 * (zm - zp) / denom).clamp(-0.5, 0.5)
+fn quadratic_subpixel_2d(z: [[f64; 3]; 3]) -> (f64, f64) {
+    // Fit z(x, y) = f + g_x*x + g_y*y + 0.5*h_xx*x^2 + h_xy*x*y + 0.5*h_yy*y^2 on [-1..=1]^2
+    // indexed as z[dy+1][dx+1]. Removes cross-axis bias on diagonal textures.
+    let gx = ((z[0][2] - z[0][0]) + (z[1][2] - z[1][0]) + (z[2][2] - z[2][0])) / 6.0;
+    let gy = ((z[2][0] - z[0][0]) + (z[2][1] - z[0][1]) + (z[2][2] - z[0][2])) / 6.0;
+    let hxx = ((z[0][0] - 2.0 * z[0][1] + z[0][2])
+        + (z[1][0] - 2.0 * z[1][1] + z[1][2])
+        + (z[2][0] - 2.0 * z[2][1] + z[2][2]))
+        / 3.0;
+    let hyy = ((z[0][0] - 2.0 * z[1][0] + z[2][0])
+        + (z[0][1] - 2.0 * z[1][1] + z[2][1])
+        + (z[0][2] - 2.0 * z[1][2] + z[2][2]))
+        / 3.0;
+    let hxy = (z[2][2] - z[2][0] - z[0][2] + z[0][0]) / 4.0;
+    let det = hxx * hyy - hxy * hxy;
+    if hxx < -1e-9 && hyy < -1e-9 && det > 1e-9 {
+        let sx = -(hyy * gx - hxy * gy) / det;
+        let sy = -(-hxy * gx + hxx * gy) / det;
+        if sx.abs() <= 0.65 && sy.abs() <= 0.65 {
+            return (sx.clamp(-0.5, 0.5), sy.clamp(-0.5, 0.5));
+        }
     }
+    let sx = if hxx < -1e-9 { (-gx / hxx).clamp(-0.5, 0.5) } else { 0.0 };
+    let sy = if hyy < -1e-9 { (-gy / hyy).clamp(-0.5, 0.5) } else { 0.0 };
+    (sx, sy)
 }
 
 #[inline]
@@ -1210,17 +1422,18 @@ fn sample_bilinear_u16(buf: &[u16], w: usize, h: usize, stride_ch: usize, ch: us
 }
 
 /// Stitch an overlapping XPan `135F` pair (`half_a` at lower strip position `pos_A`, `half_b`
-/// at higher strip position `pos_B = pos_A + ~30.0 mm`) into a single continuous panorama.
+/// at higher strip position `pos_B = pos_A + ~29.0 mm`) into a single continuous panorama.
 ///
 /// Pipeline:
-/// 1. Multi-scale 2D ZNCC (`s = (w / 240).max(1)` coarse -> optional stride-2 hi-res -> full-res
-///    `±3 px` search) + 1D parabolic sub-pixel peak refinement on both axes.
-/// 2. Falls back to nominal `(prior_dx_px, expected_overlap_y_px)` if `zncc < 0.25`.
-/// 3. Computes trimmed-mean per-channel additive bias across the central 60% of the overlap
-///    (clamped to `±35.0` 10-bit codes) and subtracts it from Half B.
+/// 1. Multi-scale fixed-window 2D Sobel gradient `(gx, gy)` NCC (coarse -> optional stride-2 ->
+///    full-res `±4 px` search) + 1D parabolic sub-pixel peak refinement on both axes.
+/// 2. Rejects low-confidence matches (`combined < 0.34` or `ncc_y < 0.24`) and edge-pinned peaks
+///    on either axis, falling back to `(prior_dx_px, expected_overlap_y_px)` with zero bias.
+/// 3. Computes trimmed-mean per-channel additive bias across the central interior of the overlap
+///    (clamped to `±20.0` 10-bit codes) and subtracts it from Half B.
 /// 4. Crops lateral overhang so the stitched panorama is cleanly rectangular, resamples Half B
 ///    bilinearly onto Half A's grid for exact sub-pixel alignment, and blends the overlap with a
-///    raised-cosine feather centered in the overlap (`hw = (ov_y * 0.22).clamp(4.0, 220.0)`).
+///    narrow raised-cosine feather centered in the overlap (`hw = (ov_y * 0.08).clamp(4.0, 40.0)`).
 pub fn stitch_xpan_pair(
     half_a: &Frame10,
     half_b: &Frame10,
@@ -1247,32 +1460,51 @@ pub fn stitch_xpan_pair(
 
     let la = frame_luma(half_a);
     let lb = frame_luma(half_b);
-    let s = (wa.min(wb) / 240).max(1);
+    let ov_min_full = (fallback_ov.round() as i32 - search_dy_px.max(0)).max(4);
+    let ov_max_full = (fallback_ov.round() as i32 + search_dy_px.max(0))
+        .min(ha.min(hb) as i32 - 2)
+        .max(ov_min_full);
+    let max_strip_h = ((ov_max_full + 8).max(16) as usize).min(ha).min(hb);
+    let strip_a = bottom_strip(&la, wa, ha, max_strip_h);
+    let strip_b = top_strip(&lb, wb, hb, max_strip_h);
+
+    let s = ((wa.min(wb) / 240).max(1))
+        .min(((ov_min_full / 8).max(1)) as usize)
+        .min(8);
     let mut best_dx_full = prior_dx_px.round() as i32;
     let mut best_ov_full = fallback_ov.round() as i32;
-    let mut best_zncc = -1.0f64;
+    let mut best_score = -1.0f64;
+    let mut best_ncc_y = -1.0f64;
 
     if s > 1 {
-        let (ca, cwa, cha) = box_downsample(&la, wa, ha, s);
-        let (cb, cwb, chb) = box_downsample(&lb, wb, hb, s);
+        let (ca, cwa, cha) = box_downsample(&strip_a, wa, max_strip_h, s);
+        let (cb, cwb, chb) = box_downsample(&strip_b, wb, max_strip_h, s);
+        let (cgxa, cgya) = sobel_gradients(&ca, cwa, cha);
+        let (cgxb, cgyb) = sobel_gradients(&cb, cwb, chb);
         let cdx0 = (prior_dx_px / s as f64).round() as i32;
         let cov0 = (fallback_ov / s as f64).round() as i32;
         let sdx = ((search_dx_px.max(0) as f64) / s as f64).ceil() as i32;
         let sdy = ((search_dy_px.max(0) as f64) / s as f64).ceil() as i32;
-        let ov_min = (cov0 - sdy).max(4);
-        let ov_max = (cov0 + sdy).min(cha.min(chb) as i32 - 2).max(ov_min);
+        let c_ov_min = (cov0 - sdy).max(4);
+        let c_ov_max = (cov0 + sdy).min(cha.min(chb) as i32 - 2).max(c_ov_min);
+        let c_edge = ((c_ov_min as usize) / 8).clamp(1, 4).min((c_ov_min as usize) / 4);
+        let c_win_h = ((c_ov_min - 2 * c_edge as i32).max(2) as usize)
+            .min((c_ov_min as usize).saturating_sub(c_edge).max(1));
         let max_dx = (cwa as i32 / 4).max(sdx + 1);
         let dx_min = (cdx0 - sdx).max(-max_dx);
         let dx_max = (cdx0 + sdx).min(max_dx);
+        let (cxb0, cxb1) = fixed_xb_bounds(cwa, cwb, dx_min, dx_max);
         let mut cdx_best = cdx0;
-        let mut cov_best = cov0.clamp(ov_min, ov_max);
+        let mut cov_best = cov0.clamp(c_ov_min, c_ov_max);
         let mut cz_best = -1.0f64;
-        let c_step = if ov_max - ov_min > 40 { 2 } else { 1 };
-        for ov in ov_min..=ov_max {
+        for ov in c_ov_min..=c_ov_max {
             for dx in dx_min..=dx_max {
-                let z = overlap_zncc(&ca, cwa, cha, &cb, cwb, chb, dx, ov, c_step);
-                if z > cz_best {
-                    cz_best = z;
+                let (sc, _, _) = fixed_window_grad_ncc(
+                    &cgxa, &cgya, cwa, cha, &cgxb, &cgyb, cwb, chb, dx, ov, c_win_h, c_edge,
+                    cxb0, cxb1, 1,
+                );
+                if sc > cz_best {
+                    cz_best = sc;
                     cdx_best = dx;
                     cov_best = ov;
                 }
@@ -1281,23 +1513,34 @@ pub fn stitch_xpan_pair(
         best_dx_full = cdx_best * s as i32;
         best_ov_full = cov_best * s as i32;
 
-        // Intermediate stride-2 hi-res refinement when scaling down heavily (e.g. Mode 2).
-        if s > 2 {
-            let (ma, mwa, mha) = box_downsample(&la, wa, ha, 2);
-            let (mb, mwb, mhb) = box_downsample(&lb, wb, hb, 2);
-            let rad = (s as i32).max(4) / 2 + 2;
+        // Intermediate stride-2 refinement when downsampling heavily (e.g. Mode 1/2).
+        if s > 2 && ov_min_full >= 32 {
+            let (ma, mwa, mha) = box_downsample(&strip_a, wa, max_strip_h, 2);
+            let (mb, mwb, mhb) = box_downsample(&strip_b, wb, max_strip_h, 2);
+            let (mgxa, mgya) = sobel_gradients(&ma, mwa, mha);
+            let (mgxb, mgyb) = sobel_gradients(&mb, mwb, mhb);
+            let rad = (s as i32) / 2 + 3;
             let mdx0 = best_dx_full / 2;
             let mov0 = best_ov_full / 2;
+            let m_ov_min = (mov0 - rad).max(ov_min_full / 2).max(4);
+            let m_ov_max = (mov0 + rad).min(mha.min(mhb) as i32 - 2).max(m_ov_min);
+            let m_edge = ((m_ov_min as usize) / 8).clamp(1, 6).min((m_ov_min as usize) / 4);
+            let m_win_h = ((m_ov_min - 2 * m_edge as i32).max(4) as usize)
+                .min((m_ov_min as usize).saturating_sub(m_edge).max(1));
+            let m_dx_lo = mdx0 - rad;
+            let m_dx_hi = mdx0 + rad;
+            let (mxb0, mxb1) = fixed_xb_bounds(mwa, mwb, m_dx_lo, m_dx_hi);
             let mut mdx_best = mdx0;
-            let mut mov_best = mov0;
+            let mut mov_best = mov0.clamp(m_ov_min, m_ov_max);
             let mut mz_best = -1.0f64;
-            let ov_lo = (mov0 - rad).max(4);
-            let ov_hi = (mov0 + rad).min(mha.min(mhb) as i32 - 2).max(ov_lo);
-            for ov in ov_lo..=ov_hi {
-                for dx in (mdx0 - rad)..=(mdx0 + rad) {
-                    let z = overlap_zncc(&ma, mwa, mha, &mb, mwb, mhb, dx, ov, 4);
-                    if z > mz_best {
-                        mz_best = z;
+            for ov in m_ov_min..=m_ov_max {
+                for dx in m_dx_lo..=m_dx_hi {
+                    let (sc, _, _) = fixed_window_grad_ncc(
+                        &mgxa, &mgya, mwa, mha, &mgxb, &mgyb, mwb, mhb, dx, ov, m_win_h, m_edge,
+                        mxb0, mxb1, 2,
+                    );
+                    if sc > mz_best {
+                        mz_best = sc;
                         mdx_best = dx;
                         mov_best = ov;
                     }
@@ -1308,58 +1551,72 @@ pub fn stitch_xpan_pair(
         }
     }
 
-    // Full-resolution refinement (±3 px around coarse peak if multi-scale, else full search window).
+    // Full-resolution fixed-window Sobel gradient NCC refinement.
+    let (gxa, gya) = sobel_gradients(&strip_a, wa, max_strip_h);
+    let (gxb, gyb) = sobel_gradients(&strip_b, wb, max_strip_h);
     let (dx_lo, dx_hi, ov_lo, ov_hi) = if s > 1 {
         (
-            best_dx_full - 3,
-            best_dx_full + 3,
-            (best_ov_full - 3).max(4),
-            (best_ov_full + 3).min(ha.min(hb) as i32 - 2),
+            best_dx_full - 4,
+            best_dx_full + 4,
+            (best_ov_full - 4).max(ov_min_full).max(4),
+            (best_ov_full + 4).min(ov_max_full).min(max_strip_h as i32 - 2),
         )
     } else {
         let sdx = search_dx_px.max(0);
-        let sdy = search_dy_px.max(0);
-        let ov0 = fallback_ov.round() as i32;
         let dx0 = prior_dx_px.round() as i32;
-        (
-            dx0 - sdx,
-            dx0 + sdx,
-            (ov0 - sdy).max(4),
-            (ov0 + sdy).min(ha.min(hb) as i32 - 2),
-        )
+        (dx0 - sdx, dx0 + sdx, ov_min_full, ov_max_full)
     };
     let ov_hi = ov_hi.max(ov_lo);
-    let full_step = if wa.min(wb) >= 1200 { 4 } else { 1 };
-    let mut final_dx_i = best_dx_full;
+    let edge_margin = ((ov_lo as usize) / 8).clamp(1, 12).min((ov_lo as usize) / 4);
+    let win_h = ((ov_lo - 2 * edge_margin as i32).max(4) as usize)
+        .min((ov_lo as usize).saturating_sub(edge_margin).max(1));
+    let (xb0, xb1) = fixed_xb_bounds(wa, wb, dx_lo - 1, dx_hi + 1);
+    let full_step = if wa.min(wb) >= 1200 { 2 } else { 1 };
+    let mut final_dx_i = best_dx_full.clamp(dx_lo, dx_hi);
     let mut final_ov_i = best_ov_full.clamp(ov_lo, ov_hi);
     for ov in ov_lo..=ov_hi {
         for dx in dx_lo..=dx_hi {
-            let z = overlap_zncc(&la, wa, ha, &lb, wb, hb, dx, ov, full_step);
-            if z > best_zncc {
-                best_zncc = z;
+            let (sc, _, ny) = fixed_window_grad_ncc(
+                &gxa, &gya, wa, max_strip_h, &gxb, &gyb, wb, max_strip_h, dx, ov, win_h,
+                edge_margin, xb0, xb1, full_step,
+            );
+            if sc > best_score {
+                best_score = sc;
+                best_ncc_y = ny;
                 final_dx_i = dx;
                 final_ov_i = ov;
             }
         }
     }
 
-    let edge_pinned = search_dx_px >= 4
+    let edge_pinned_x = search_dx_px >= 4
         && (final_dx_i - prior_dx_px.round() as i32).abs() >= search_dx_px
-        && best_zncc < 0.60;
-    let (dx_px, overlap_y_px, used_fallback) = if best_zncc < MIN_ZNCC_CONFIDENCE || edge_pinned {
-        (prior_dx_px, fallback_ov, true)
-    } else {
-        let sub_step = if wa.min(wb) >= 1200 { 2 } else { 1 };
-        let z0 = overlap_zncc(&la, wa, ha, &lb, wb, hb, final_dx_i, final_ov_i, sub_step);
-        let zxm = overlap_zncc(&la, wa, ha, &lb, wb, hb, final_dx_i - 1, final_ov_i, sub_step);
-        let zxp = overlap_zncc(&la, wa, ha, &lb, wb, hb, final_dx_i + 1, final_ov_i, sub_step);
-        let zym = overlap_zncc(&la, wa, ha, &lb, wb, hb, final_dx_i, final_ov_i - 1, sub_step);
-        let zyp = overlap_zncc(&la, wa, ha, &lb, wb, hb, final_dx_i, final_ov_i + 1, sub_step);
-        let sub_x = parabolic_subpixel(zxm, z0, zxp);
-        let sub_y = parabolic_subpixel(zym, z0, zyp);
-        let ov_ref = (final_ov_i as f64 + sub_y).clamp(4.0, max_ov.max(4.0));
-        (final_dx_i as f64 + sub_x, ov_ref, false)
-    };
+        && best_score < 0.65;
+    let edge_pinned_y = search_dy_px >= 6
+        && (final_ov_i - fallback_ov.round() as i32).abs() >= search_dy_px
+        && best_score < 0.65;
+    let (dx_px, overlap_y_px, used_fallback) =
+        if best_score < MIN_ZNCC_CONFIDENCE
+            || best_ncc_y < MIN_NCC_Y_CONFIDENCE
+            || edge_pinned_x
+            || edge_pinned_y
+        {
+            (prior_dx_px, fallback_ov, true)
+        } else {
+            let mut zgrid = [[0.0f64; 3]; 3];
+            for (yi, dy) in (-1..=1i32).enumerate() {
+                for (xi, dx) in (-1..=1i32).enumerate() {
+                    zgrid[yi][xi] = fixed_window_grad_ncc(
+                        &gxa, &gya, wa, max_strip_h, &gxb, &gyb, wb, max_strip_h,
+                        final_dx_i + dx, final_ov_i + dy, win_h, edge_margin, xb0, xb1, 1,
+                    )
+                    .0;
+                }
+            }
+            let (sub_x, sub_y) = quadratic_subpixel_2d(zgrid);
+            let ov_ref = (final_ov_i as f64 + sub_y).clamp(4.0, max_ov.max(4.0));
+            (final_dx_i as f64 + sub_x, ov_ref, false)
+        };
 
     let dy_step = ha as f64 - overlap_y_px;
 
@@ -1373,20 +1630,23 @@ pub fn stitch_xpan_pair(
     };
     let out_h = (dy_step + hb as f64).round().max(ha as f64) as usize;
 
-    // Photometric leveling: trimmed-mean per-channel additive bias across central 60% of overlap.
+    // Photometric leveling: trimmed-mean per-channel additive bias across central interior of overlap.
     let mut bias_rgb = [0.0f64; 3];
-    if !used_fallback && best_zncc >= 0.45 && overlap_y_px >= 4.0 && out_w >= 8 {
+    if !used_fallback && best_score >= 0.45 && overlap_y_px >= 4.0 && out_w >= 8 {
         let ov_y0 = dy_step.ceil().max(0.0) as usize;
         let ov_y1 = (ha as f64).floor().min(out_h as f64) as usize;
+        let bias_margin = (overlap_y_px * 0.12).round().clamp(2.0, 24.0) as usize;
+        let by0 = ov_y0 + bias_margin;
+        let by1 = ov_y1.saturating_sub(bias_margin);
         let margin_x = (out_w * 20 / 100).min(out_w / 3);
         let sx0 = x_lo + margin_x;
         let sx1 = (x_lo + out_w).saturating_sub(margin_x);
-        if ov_y1 > ov_y0 && sx1 > sx0 {
-            let y_stride = ((ov_y1 - ov_y0) / 48).max(1);
+        if by1 > by0 && sx1 > sx0 {
+            let y_stride = ((by1 - by0) / 48).max(1);
             let x_stride = ((sx1 - sx0) / 64).max(1);
             let mut diffs: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-            let mut y = ov_y0;
-            while y < ov_y1 {
+            let mut y = by0;
+            while y < by1 {
                 let fy_b = y as f64 - dy_step;
                 if fy_b >= 0.0 && fy_b <= (hb - 1) as f64 {
                     let mut x = sx0;
@@ -1418,9 +1678,9 @@ pub fn stitch_xpan_pair(
         }
     }
 
-    // Raised-cosine feather centered in the overlap band.
+    // Narrow raised-cosine feather centered in the overlap band (avoids wide ghosting).
     let y_mid = dy_step + overlap_y_px * 0.5;
-    let feather_hw = (overlap_y_px * 0.22).clamp(4.0, 220.0);
+    let feather_hw = (overlap_y_px * 0.08).clamp(4.0, 40.0);
     let blend_y0 = y_mid - feather_hw;
     let blend_y1 = y_mid + feather_hw;
     let blend_span = (blend_y1 - blend_y0).max(1.0);
@@ -1494,7 +1754,7 @@ pub fn stitch_xpan_pair(
         frame: Frame10 { w: out_w, h: out_h, rgb, ir },
         dx_px,
         overlap_y_px,
-        zncc: best_zncc.max(0.0),
+        zncc: best_score.max(0.0),
         bias_rgb,
         used_fallback,
     }
@@ -1730,13 +1990,14 @@ mod tests {
         let frame_centers: Vec<f64> = (0..5)
             .map(|i| 40.0 + XPAN_FRAME_WIDTH_MM * 0.5 + i as f64 * XPAN_PITCH_MM)
             .collect();
-        // (stop_offset_from_center_mm, expect_reused_a, expect_reused_b)
+        // (stop_offset_from_center_mm, expect_reused_a, expect_reused_b, max_err_mm)
         let cases = [
-            (-15.0f64, true, false),  // CYA25 locked on Half A
-            (15.0f64, false, true),   // CYA25 locked on Half B
-            (0.0f64, false, false),   // CYA25 locked on Center
+            (-15.0f64, true, false, 1.2),  // CYA25 locked on Half A (-15.0 mm)
+            (-13.8f64, true, false, 0.6),  // Roll 0033 real optical Half A offset (-13.8 mm)
+            (15.0f64, false, true, 1.2),   // CYA25 locked on Half B (+15.0 mm)
+            (0.0f64, false, false, 1.2),   // CYA25 locked on Center (0.0 mm)
         ];
-        for (stop_off, exp_ra, exp_rb) in cases {
+        for (stop_off, exp_ra, exp_rb, max_err) in cases {
             let mut slots: Vec<PrescanSlotInfo> = frame_centers
                 .iter()
                 .enumerate()
@@ -1767,7 +2028,7 @@ mod tests {
             for (d, &fc) in det.iter().zip(frame_centers.iter()) {
                 let det_abs = origin_mm + d.center_pos_001mm as f64 / 100.0;
                 let err = (det_abs - fc).abs();
-                assert!(err < 1.2, "stop_off={stop_off} frame {} err={err:.2}mm", d.index);
+                assert!(err < max_err, "stop_off={stop_off} frame {} err={err:.2}mm >= {max_err}", d.index);
                 assert_eq!(d.geom.reused_a, exp_ra, "stop_off={stop_off} reused_a mismatch");
                 assert_eq!(d.geom.reused_b, exp_rb, "stop_off={stop_off} reused_b mismatch");
             }
@@ -1889,6 +2150,85 @@ mod tests {
         assert_eq!(res.dx_px, 0.0);
         assert_eq!(res.overlap_y_px, 40.0);
         assert_eq!(res.bias_rgb, [0.0; 3]);
+    }
+
+    #[test]
+    fn stitch_landscape_sky_ground_and_vignetting_locks_exact_subpixel() {
+        let (w, h) = (1000usize, 1400usize);
+        let true_dx = 3.4f64;
+        let true_ov = 224.6f64;
+        let expected_ov = 210.0f64;
+        let dy_step = h as f64 - true_ov;
+        // Dominant 560-code sky/ground horizon along X (2-px optically antialiased transition),
+        // vertical vignetting ramp along Y, and moderate building/bush edges along Y.
+        let scene = |x: f64, y: f64, ch: usize| -> f64 {
+            let t = ((x - 479.0) / 2.0).clamp(0.0, 1.0);
+            let s = t * t * (3.0 - 2.0 * t);
+            let sky_ground = 760.0 + (200.0 - 760.0) * s;
+            let vig = (y - 700.0) * 0.04;
+            let detail = ((y * 0.055 + ch as f64 * 0.2).sin() * 45.0
+                + ((y * 0.13).cos() * (x * 0.04).sin()) * 35.0)
+                * if x >= 380.0 && x <= 780.0 { 1.0 } else { 0.35 };
+            let smooth = |v: f64, e: f64| -> f64 {
+                let t = ((v - (e - 1.0)) / 2.0).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let box_mask = |x: f64, y: f64, x0: f64, x1: f64, y0: f64, y1: f64| -> f64 {
+                smooth(x, x0) * (1.0 - smooth(x, x1)) * smooth(y, y0) * (1.0 - smooth(y, y1))
+            };
+            let bldg_edge = -90.0 * box_mask(x, y, 320.0, 620.0, 1180.0, 1240.0)
+                + 80.0 * box_mask(x, y, 350.0, 560.0, 1240.0, 1310.0);
+            (sky_ground + vig + detail + bldg_edge).clamp(30.0, 990.0)
+        };
+        let mut rgb_a = Vec::with_capacity(w * h * 3);
+        let mut rgb_b = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3 {
+                    rgb_a.push(scene(x as f64, y as f64, c).round() as u16);
+                    rgb_b.push((scene(x as f64 + true_dx, y as f64 + dy_step, c) + 8.0).round().clamp(0.0, 1023.0) as u16);
+                }
+            }
+        }
+        let ha = Frame10 { w, h, rgb: rgb_a, ir: None };
+        let hb = Frame10 { w, h, rgb: rgb_b, ir: None };
+        let res = stitch_xpan_pair(&ha, &hb, expected_ov, 0.0, 24, 60);
+        assert!(!res.used_fallback, "unexpected fallback (zncc={:.3})", res.zncc);
+        assert!((res.dx_px - true_dx).abs() < 0.35, "dx={} vs {true_dx}", res.dx_px);
+        assert!((res.overlap_y_px - true_ov).abs() < 0.35, "ov={} vs {true_ov}", res.overlap_y_px);
+    }
+
+    #[test]
+    fn stitch_horizontal_only_sky_ocean_falls_back_cleanly() {
+        let (w, h) = (400usize, 600usize);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for _y in 0..h {
+            for x in 0..w {
+                // Pure X-only horizon with zero Y gradient
+                let v = if x < 200 { 780u16 } else { 210u16 };
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let ha = Frame10 { w, h, rgb: rgb.clone(), ir: None };
+        let hb = Frame10 { w, h, rgb, ir: None };
+        let res = stitch_xpan_pair(&ha, &hb, 120.0, 2.0, 12, 30);
+        assert!(res.used_fallback, "pure X-only sky/ocean horizon must fall back (zncc={:.3})", res.zncc);
+        assert_eq!(res.dx_px, 2.0);
+        assert_eq!(res.overlap_y_px, 120.0);
+    }
+
+    #[test]
+    fn crop_xpan_to_aspect_produces_exact_65_24_ratio() {
+        let (w, h) = (1751usize, 4880usize);
+        let f = Frame10 { w, h, rgb: vec![500u16; w * h * 3], ir: None };
+        let c = crop_xpan_to_aspect(&f, 65.0 / 24.0);
+        assert_eq!(c.w, 1751);
+        assert_eq!(c.h, (1751.0f64 * 65.0 / 24.0).round() as usize);
+        let ratio = c.h as f64 / c.w as f64;
+        assert!((ratio - 65.0 / 24.0).abs() < 0.002, "ratio={ratio}");
+
+        let cy = crop_xpan_centered_y(&f, 2000.0, 4742);
+        assert_eq!((cy.w, cy.h), (1751, 4742));
     }
 }
 

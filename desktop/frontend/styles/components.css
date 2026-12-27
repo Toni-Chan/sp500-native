@@ -2758,8 +2758,11 @@ body[data-debug="false"] .debug-only {
   border-color: rgba(16, 201, 126, 0.6);
   color: #6ee7b7;
 }
+#fr-pos-row .fr-rot-btns {
+  gap: 2px;
+}
 .fr-rot-btns input[type="number"].pos-mm-input {
-  width: 48px;
+  width: 42px;
   height: 20px;
   padding: 0 3px;
   font-size: 10px;

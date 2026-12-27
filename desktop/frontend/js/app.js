@@ -295,6 +295,7 @@ const ui = {
   btnFrPos0: $("btn-fr-pos-0"),
   btnFrPosC: $("btn-fr-pos-c"),
   btnFrPosV: $("btn-fr-pos-v"),
+  btnFrPosAll: $("btn-fr-pos-all"),
 
   // Bottom Drawer
   drawer: $("drawer"),
@@ -501,14 +502,18 @@ function nativeSensorDims(res, maskOrIsHalf, magPct = 100) {
   const isHalf = maskOrIsHalf === true || maskOrIsHalf === "135h";
   const mag = Math.max(50, Math.min(200, Number(magPct) || 100));
   const bw = isHalf ? 1704 : 1752;
-  const bh = isHalf ? 612 : isXpan ? 1368 : 1300;
+  const bh = isHalf ? 612 : 1300;
   const cw = Math.max(240, Math.min(2016, Math.floor((Math.round((bw * 100) / mag) + 12) / 24) * 24));
   const ch = Math.max(120, Math.min(1504, Math.floor((Math.round((bh * 100) / mag) + 2) / 4) * 4));
   const ow = res === "Mode2" ? cw * 2 - 2 : cw - 1;
   let oh = res === "Mode0" ? ch * 2 - 1 : res === "Mode2" ? ch * 4 - 2 : ch * 2;
   if (isXpan) {
-    const yPxPerMm = 0.584 * 16.442016202236797 * (res === "Mode2" ? 16 : 8);
-    oh = Math.round(oh + 30.0 * yPxPerMm);
+    if (mag >= 99) {
+      oh = Math.round((ow * 65) / 24);
+    } else {
+      const yPxPerMm = 0.585 * 16.442016202236797 * (res === "Mode2" ? 16 : 8);
+      oh = Math.round(oh + 29.0 * yPxPerMm);
+    }
   }
   const longSide = Math.max(ow, oh);
   const shortSide = Math.min(ow, oh);
@@ -519,11 +524,11 @@ function outputDefLabel(def, res, maskOrIsHalf, magPct = 100) {
   const isXpan = maskOrIsHalf === "135xpan";
   const isHalf = maskOrIsHalf === true || maskOrIsHalf === "135h";
   if (isXpan) {
-    if (def === "1base") return "1-Base (1083 px XPan)";
-    if (def === "4base") return "4-Base (3337 px XPan)";
-    if (def === "16base" || def === "8base") return "16-Base (6067 px XPan)";
-    if (def === "10x15") return "10×15\" (8125 px XPan)";
-    if (def === "12x18") return "Max 12×18\" (9750 px XPan)";
+    if (def === "1base") return "1-Base (1083×400 XPan)";
+    if (def === "4base") return "4-Base (3337×1232 XPan)";
+    if (def === "16base" || def === "8base") return "16-Base (6067×2240 XPan)";
+    if (def === "10x15") return "10×15\" (8125×3000 XPan)";
+    if (def === "12x18") return "Max 12×18\" (9750×3600 XPan)";
   } else {
     if (def === "1base") return isHalf ? "1-Base (600 px AA)" : "1-Base (600×400 AA)";
     if (def === "4base") return isHalf ? "4-Base (1840 px)" : "4-Base (1840×1232 AA)";
@@ -678,7 +683,7 @@ function updateFramePosControls(f = getSelectedFrameDto()) {
     }
     ui.inpFrPosMm.disabled = !editable;
   }
-  const btns = [ui.btnFrPosZ, ui.btnFrPosX, ui.btnFrPos0, ui.btnFrPosC, ui.btnFrPosV];
+  const btns = [ui.btnFrPosZ, ui.btnFrPosX, ui.btnFrPos0, ui.btnFrPosC, ui.btnFrPosV, ui.btnFrPosAll];
   for (const b of btns) {
     if (!b) continue;
     if (b === ui.btnFrPos0) {
@@ -752,6 +757,40 @@ async function nudgeSelectedFramePosition(action) {
     if (appState.viewMode === "contact") renderContactView();
   } catch (err) {
     console.error("nudge_frame_position failed:", err);
+  }
+}
+
+async function applyShiftToAllRemaining() {
+  const snap = appState.snap;
+  if (!snap || snap.phase !== "adjusting") return;
+  const f = getSelectedFrameDto();
+  if (!f || !isFrameEditable(f)) return;
+  const maxShift = 30000;
+  let shiftVal = f.frame_shift || 0;
+  if (ui.inpFrPosMm) {
+    const valMm = Number(ui.inpFrPosMm.value);
+    if (Number.isFinite(valMm)) {
+      shiftVal = Math.max(-maxShift, Math.min(maxShift, Math.round(valMm * 100)));
+    }
+  }
+  for (const slot of snap.frames) {
+    if (isFrameEditable(slot)) {
+      slot.frame_shift = shiftVal;
+      slot.state = "adjusting";
+      slot.state_label = "adjusting";
+    }
+  }
+  updateFramePosControls(f);
+  try {
+    if (hasTauri()) {
+      await api.applyShiftToRemaining(shiftVal);
+    }
+    await renderAllStaleThumbs();
+    refreshSelectedFrameDisplay(true);
+    renderFilmstripView();
+    if (appState.viewMode === "contact") renderContactView();
+  } catch (err) {
+    console.error("apply_shift_to_remaining failed:", err);
   }
 }
 
@@ -4094,6 +4133,7 @@ function bindEvents() {
   if (ui.btnFrPos0) ui.btnFrPos0.addEventListener("click", () => nudgeSelectedFramePosition("reset"));
   if (ui.btnFrPosC) ui.btnFrPosC.addEventListener("click", () => nudgeSelectedFramePosition("fine_fwd"));
   if (ui.btnFrPosV) ui.btnFrPosV.addEventListener("click", () => nudgeSelectedFramePosition("step1_fwd"));
+  if (ui.btnFrPosAll) ui.btnFrPosAll.addEventListener("click", () => applyShiftToAllRemaining());
   if (ui.inpFrPosMm) {
     const commitExactPos = async () => {
       const f = getSelectedFrameDto();

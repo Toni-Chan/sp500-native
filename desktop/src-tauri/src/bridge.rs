@@ -615,7 +615,10 @@ impl BridgeInner {
                 }
                 sp500_core::payload::ScanMask::XPan135 => {
                     let xpan_long = ((p.target_short as f64 * 65.0 / 24.0).round() as usize).max(p.target_long);
-                    sp500_core::render::OutputTarget::LongEdge(xpan_long)
+                    sp500_core::render::OutputTarget::Exact {
+                        short: p.target_short,
+                        long: xpan_long,
+                    }
                 }
             });
         } else {
@@ -3889,5 +3892,75 @@ mod tests {
         let parsed: PersistentSettings = serde_json::from_str(legacy_json).expect("legacy full_gate JSON must parse");
         assert_eq!(parsed.settings_version, 0);
         assert_eq!(parsed.format_presets.len(), 2);
+    }
+
+    #[test]
+    fn apply_shift_to_remaining_updates_only_editable_frames() {
+        let state = AppState::new();
+        let sh = scanflow::new_pipeline(4);
+        {
+            let mut g = sh.0.lock().unwrap();
+            g.prescan_done = true;
+            g.frames[0].state = FrameState::Prescanned;
+            g.frames[1].state = FrameState::Adjusting;
+            g.frames[2].state = FrameState::Queued;
+            g.frames[3].state = FrameState::Done;
+        }
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.shared = Some(sh.clone());
+            g.frames = vec![
+                (1, FrameState::Prescanned),
+                (2, FrameState::Adjusting),
+                (3, FrameState::Queued),
+                (4, FrameState::Done),
+            ]
+            .into_iter()
+            .map(|(frame, st)| FrameSlotData {
+                frame,
+                img: None,
+                fine_img: None,
+                fine_full_dims: None,
+                adjust: Adjust::default(),
+                frontier: FrontierParams::default(),
+                frame_shift: 0,
+                img_shift_001mm: 0,
+                center_offset_ccd: (0, 0),
+                state: st,
+                outputs: vec![],
+                error: None,
+            })
+            .collect();
+        }
+
+        // Mirror `commands::apply_shift_to_remaining` logic without needing an AppHandle
+        let clamped = 150i32;
+        let editable: Vec<u32> = {
+            let mut g = state.inner.lock().unwrap();
+            let mut ed = vec![];
+            for slot in g.frames.iter_mut() {
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                    slot.frame_shift = clamped;
+                    slot.state = FrameState::Adjusting;
+                    ed.push(slot.frame);
+                }
+            }
+            ed
+        };
+        for &f in &editable {
+            scanflow::set_frame_shift(&sh, f, clamped);
+        }
+
+        assert_eq!(editable, vec![1, 2]);
+        let g = state.inner.lock().unwrap();
+        assert_eq!(g.frames[0].frame_shift, 150);
+        assert_eq!(g.frames[1].frame_shift, 150);
+        assert_eq!(g.frames[2].frame_shift, 0);
+        assert_eq!(g.frames[3].frame_shift, 0);
+        let pg = sh.0.lock().unwrap();
+        assert_eq!(pg.frames[0].frame_shift, 150);
+        assert_eq!(pg.frames[1].frame_shift, 150);
+        assert_eq!(pg.frames[2].frame_shift, 0);
+        assert_eq!(pg.frames[3].frame_shift, 0);
     }
 }

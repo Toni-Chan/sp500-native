@@ -1002,6 +1002,37 @@ pub fn set_frame_shift_exact(
     Ok(clamped)
 }
 
+#[tauri::command]
+pub fn apply_shift_to_remaining(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    shift_001mm: i32,
+) -> Result<u32, String> {
+    use sp500_core::payload::represcan;
+    let (sh, clamped, editable) = {
+        let mut g = state.inner.lock().unwrap();
+        let max_s = represcan::max_shift_for_mask(g.cfg.mask);
+        let clamped = shift_001mm.clamp(-max_s, max_s);
+        let mut editable = vec![];
+        for slot in g.frames.iter_mut() {
+            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                slot.frame_shift = clamped;
+                slot.state = FrameState::Adjusting;
+                editable.push(slot.frame);
+            }
+        }
+        (g.shared.clone(), clamped, editable)
+    };
+    // Lock `sh` strictly outside `state.inner` lock (prevents AB/BA deadlock with worker).
+    if let Some(sh) = sh {
+        for &f in &editable {
+            scanflow::set_frame_shift(&sh, f, clamped);
+        }
+    }
+    state.emit_snapshot(&app);
+    Ok(editable.len() as u32)
+}
+
 /// Reset CMY/D adjustments to neutral `(0, 0, 0, 0)` on `from_frame` and all subsequent editable
 /// frames (`frame <= from_frame`) — used when toggling Hold OFF per SP500 manual §10.10.
 #[tauri::command]

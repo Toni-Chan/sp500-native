@@ -71,6 +71,7 @@ pub fn run() {
             commands::reset_adjust_from,
             commands::nudge_frame_position,
             commands::set_frame_shift_exact,
+            commands::apply_shift_to_remaining,
             commands::confirm_frame,
             commands::confirm_all_remaining,
             commands::confirm_batch_frames,

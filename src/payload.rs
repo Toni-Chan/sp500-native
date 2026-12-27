@@ -308,13 +308,15 @@ pub mod finescan {
     pub const HALF_FULL_GATE_CCD_Y0: u32 = 446;
     pub const HALF_FULL_GATE_CCD_W: u32 = 1776;
     pub const HALF_FULL_GATE_CCD_H: u32 = 644;
-    /// Per-half CCD ROI for `ScanMask::XPan135` (`22.81 × 35.62 mm`, `±15.00 mm` step gives `5.62 mm`
-    /// central overlap inside the `65.62 mm` span). Satisfies `x0+w <= 2048`, `y0+h <= 1536`,
-    /// `w % 24 == 0`, `h % 4 == 0`, even `y0`.
+    /// Per-half CCD ROI for `ScanMask::XPan135` matching Fujifilm's metal-mask-free `STD_SCAN_RANGE`
+    /// (`DEFAULT_CCD = (148, 118, 1752, 1300)`, `22.75 × 33.79 mm` at `opt_mag = 0.585`).
+    /// With `±14.50 mm` half-offsets (`29.00 mm` step), yields `4.79 mm` central overlap inside a
+    /// `62.79 mm` stitched span trimmed cleanly to exact `65:24`. Satisfies `x0+w <= 2048`,
+    /// `y0+h <= 1536`, `w % 24 == 0`, `h % 4 == 0`, even `y0`.
     pub const XPAN_CCD_X0: u32 = 148;
-    pub const XPAN_CCD_Y0: u32 = 84;
+    pub const XPAN_CCD_Y0: u32 = 118;
     pub const XPAN_CCD_W: u32 = 1752;
-    pub const XPAN_CCD_H: u32 = 1368;
+    pub const XPAN_CCD_H: u32 = 1300;
     pub const DEFAULT_MAGNI: u32 = 58; // 0x3a = (0.584 * 100)
     /// Default SP500 optical magnification `m = 0.584` (overridden per-scanner from UnitId `opt_mag`).
     pub const DEFAULT_OPT_MAG: f64 = 0.584;
@@ -835,7 +837,7 @@ mod tests {
         assert_eq!(ScanMask::XPan135.finescan_output_dims_for(2, true), (3646, 5470));
         assert_eq!(ScanMask::Full135.finescan_output_dims(2), (3502, 5198));
         assert_eq!(ScanMask::Half135.finescan_output_dims(2), (3406, 2446));
-        assert_eq!(ScanMask::XPan135.finescan_output_dims(2), (3502, 5470));
+        assert_eq!(ScanMask::XPan135.finescan_output_dims(2), (3502, 5198));
 
         let p = finescan::s2_with_mask_exp_shift_and_gate(
             ScanMask::Full135,

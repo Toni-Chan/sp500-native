@@ -118,6 +118,7 @@ export const api = {
   resetAdjustFrom: (fromFrame) => invoke("reset_adjust_from", { fromFrame }),
   nudgeFramePosition: (frame, action) => invoke("nudge_frame_position", { frame, action }),
   setFrameShiftExact: (frame, shift001mm) => invoke("set_frame_shift_exact", { frame, shift001mm }),
+  applyShiftToRemaining: (shift001mm) => invoke("apply_shift_to_remaining", { shift001mm }),
   confirmFrame: (frame) => invoke("confirm_frame", { frame }),
   confirmAllRemaining: () => invoke("confirm_all_remaining"),
   confirmBatchFrames: (items) => invoke("confirm_batch_frames", { items }),

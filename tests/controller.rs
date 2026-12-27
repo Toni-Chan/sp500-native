@@ -953,12 +953,12 @@ fn xpan_end_to_end_survey_prescan_and_finescan_stitch() {
     assert_eq!(prescan_dims.len(), 3, "expected 3 detected XPan frames, got {prescan_dims:?}");
     for &(f, w, h) in &prescan_dims {
         let aspect = (h.max(w) as f64) / (h.min(w) as f64);
-        assert!((2.4..=2.98).contains(&aspect), "prescan frame {f} ({w}x{h}) aspect={aspect:.2} out of range");
+        assert!((2.65..=2.76).contains(&aspect), "prescan frame {f} ({w}x{h}) aspect={aspect:.3} out of 65:24 range");
     }
 
-    // Optical half-reuse: at most N (3) 0x310f calls instead of 2*N (6)!
+    // Optical half-reuse: 1 phase probe (+32.50 mm) + up to N (3) missing halves <= 4 calls!
     let rp_count = c.scanner.c.link.t.represcan_requests.len();
-    assert!(rp_count <= 3, "expected <= 3 0x310f calls with optical half-reuse, got {rp_count}");
+    assert!(rp_count <= 4, "expected <= 4 0x310f calls with optical half-reuse, got {rp_count}");
 
     // Confirm all 3 frames & run reverse-order paired fine scan + stitch
     assert_eq!(scanflow::confirm_all(&sh), 3);
@@ -973,11 +973,18 @@ fn xpan_end_to_end_survey_prescan_and_finescan_stitch() {
     // Verify 3 exported JPEGs with panoramic aspect ratio
     let jpgs: Vec<_> = saved_paths.iter().filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jpg")).collect();
     assert_eq!(jpgs.len(), 3, "expected 3 JPEGs, got {jpgs:?}");
+    let mut fine_dims = Vec::new();
     for p in &jpgs {
         let img = image::open(p).expect("decode stitched JPEG");
         let (w, h) = (img.width(), img.height());
         let aspect = (w.max(h) as f64) / (w.min(h) as f64);
-        assert!((2.4..=2.98).contains(&aspect), "fine JPEG {} ({w}x{h}) aspect={aspect:.2} out of range", p.display());
+        assert!((2.65..=2.76).contains(&aspect), "fine JPEG {} ({w}x{h}) aspect={aspect:.3} out of 65:24 range", p.display());
+        fine_dims.push((w, h));
+    }
+    let (w0, h0) = fine_dims[0];
+    for &(w, h) in &fine_dims[1..] {
+        assert!((w as i32 - w0 as i32).abs() <= 2 && (h as i32 - h0 as i32).abs() <= 2,
+            "all XPan frames must have consistent dimensions, got {fine_dims:?}");
     }
 
     // Verify 6 fine-scan payloads (2 per frame) and identical Lightexp across both halves of each frame
