@@ -170,6 +170,12 @@ pub struct MockScanner {
     pub mock_xpan_strip: bool,
     /// Number of XPan frames rendered onto the synthetic panoramic strip (default `3`).
     pub mock_xpan_frames: u32,
+    /// When true (default for XPan strips), `0x310c` models real `CYA25` optical border detection
+    /// (one slot per XPan frame at Half A `leading_edge + 17.5 mm`, `66.50 mm` apart, with exact
+    /// `0xb10e` `+0x184` `FrmPos`, `+0x168` `Pas=1`, `+0x164` `DX`).
+    pub mock_xpan_optical: bool,
+    /// Physical strip positions (mm) recorded per 1-based slot during `0x310c`, used by `0x310f`/`0x3110`.
+    pub mock_slot_positions_mm: Vec<f64>,
     /// Current `135AfcFeedFull` (`0.01 mm`) updated whenever `CY_AFC_FEED 0x3440` arrives (default `3810`).
     pub mock_afc_feed_full: u16,
     xpan_half_counter: usize,
@@ -198,7 +204,7 @@ impl MockScanner {
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
-               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, mock_xpan_strip: false, mock_xpan_frames: 3, mock_afc_feed_full: 3810, xpan_half_counter: 0, film_on_init: true,
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, mock_xpan_strip: false, mock_xpan_frames: 3, mock_xpan_optical: true, mock_slot_positions_mm: vec![], mock_afc_feed_full: 3810, xpan_half_counter: 0, film_on_init: true,
                carrier_link_error: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
@@ -878,7 +884,11 @@ impl MockScanner {
                 if self.whole_roll_prescan {
                     self.prescan_requests.push(e.ec);
                     let pitch_mm = self.mock_afc_feed_full as f64 / 100.0;
-                    let n = if self.mock_xpan_strip {
+                    self.mock_slot_positions_mm.clear();
+                    let optical_xpan = self.mock_xpan_strip && self.mock_xpan_optical;
+                    let n = if optical_xpan {
+                        self.mock_xpan_frames.max(1)
+                    } else if self.mock_xpan_strip {
                         let strip_end_mm = 10.0 + self.mock_xpan_frames.max(1) as f64 * crate::stitch::XPAN_PITCH_MM + 12.0;
                         ((strip_end_mm / pitch_mm).ceil() as u32).max(2)
                     } else {
@@ -890,6 +900,13 @@ impl MockScanner {
                     for f in 1..=n {
                         self.prescan_order.push(f);
                         self.carrier_pos = f;
+                        let slot_pos_mm = if optical_xpan {
+                            // Real CYA25 optical lock on XPan: stops at Half A (`leading_edge + 17.5 mm`, `66.50 mm` pitch).
+                            10.0 + 17.5 + (f - 1) as f64 * crate::stitch::XPAN_PITCH_MM
+                        } else {
+                            (f - 1) as f64 * pitch_mm
+                        };
+                        self.mock_slot_positions_mm.push(slot_pos_mm);
                         if real_wire {
                             let (w, h) = crate::payload::prescan::dims_from_payload(&e.payload)
                                 .unwrap_or((crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT));
@@ -897,7 +914,7 @@ impl MockScanner {
                                 let y_px_per_mm = crate::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG
                                     * crate::payload::finescan::DEFAULT_OPT_MAG;
                                 let view = Self::synthetic_xpan_view(
-                                    w, h, (f - 1) as f64 * pitch_mm, y_px_per_mm, self.mock_xpan_frames.max(1), [0.0; 3],
+                                    w, h, slot_pos_mm, y_px_per_mm, self.mock_xpan_frames.max(1), [0.0; 3],
                                 );
                                 let t = self.next_tag; self.next_tag += 1;
                                 self.blocks.insert(t, packed::pack_u16le_rgb(&view));
@@ -906,6 +923,11 @@ impl MockScanner {
                                 self.stage_real_rgb16(w, h, f)
                             };
                             let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
+                            let frm_pos = (1800.0 + slot_pos_mm / crate::stitch::CARRIER_MM_PER_PULSE)
+                                .round()
+                                .clamp(0.0, u16::MAX as f64) as u16;
+                            let pas_count: u32 = if optical_xpan && f > 1 { 1 } else { 0 };
+                            let dx_code: u16 = if self.mock_xpan_strip { 0x8010u16.wrapping_add((f * 10) as u16) } else { 0 };
                             self.reply(&e, ind.0, ind.1, |p| {
                                 // Real hardware 0xb10e: tag area A populated, 280 bytes at +0x4c..+0x164 all zero [DATA]
                                 p[0x0c..0x10].copy_from_slice(&f.to_be_bytes());
@@ -913,6 +935,12 @@ impl MockScanner {
                                 p[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
                                 p[0x18..0x1c].copy_from_slice(&size.to_be_bytes());
                                 p[0x1c..0x20].copy_from_slice(&size.to_be_bytes());
+                                if p.len() >= 0x186 {
+                                    p[0x164..0x166].copy_from_slice(&dx_code.to_be_bytes());
+                                    p[0x168..0x16c].copy_from_slice(&pas_count.to_be_bytes());
+                                    p[0x16c..0x170].copy_from_slice(&0u32.to_be_bytes());
+                                    p[0x184..0x186].copy_from_slice(&frm_pos.to_be_bytes());
+                                }
                                 if f == n { p[end_off..end_off + 4].copy_from_slice(&1u32.to_be_bytes()); }
                             });
                         } else {
@@ -985,7 +1013,11 @@ impl MockScanner {
                         let y_px_per_mm = crate::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG
                             * crate::payload::finescan::DEFAULT_OPT_MAG;
                         let pitch_mm = self.mock_afc_feed_full as f64 / 100.0;
-                        let pos_mm = frame.saturating_sub(1) as f64 * pitch_mm + shift_001mm as f64 / 100.0;
+                        let base_mm = self.mock_slot_positions_mm
+                            .get(frame.saturating_sub(1) as usize)
+                            .copied()
+                            .unwrap_or_else(|| frame.saturating_sub(1) as f64 * pitch_mm);
+                        let pos_mm = base_mm + shift_001mm as f64 / 100.0;
                         let bias = if self.xpan_half_counter % 2 == 1 { [6.0, -4.0, 3.0] } else { [0.0; 3] };
                         self.xpan_half_counter += 1;
                         let view = Self::synthetic_xpan_view(w, h, pos_mm, y_px_per_mm, self.mock_xpan_frames.max(1), bias);
@@ -1037,7 +1069,11 @@ impl MockScanner {
                         let ccd_y_px_per_mm = 4.0 * crate::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG
                             * crate::payload::finescan::DEFAULT_OPT_MAG;
                         let pitch_mm = self.mock_afc_feed_full as f64 / 100.0;
-                        let pos_mm = frame.saturating_sub(1) as f64 * pitch_mm + shift_001mm as f64 / 100.0;
+                        let base_mm = self.mock_slot_positions_mm
+                            .get(frame.saturating_sub(1) as usize)
+                            .copied()
+                            .unwrap_or_else(|| frame.saturating_sub(1) as f64 * pitch_mm);
+                        let pos_mm = base_mm + shift_001mm as f64 / 100.0;
                         let bias = if self.xpan_half_counter % 2 == 1 { [8.0, -5.0, 4.0] } else { [0.0; 3] };
                         self.xpan_half_counter += 1;
                         Self::synthetic_xpan_view(cw, ch, pos_mm, ccd_y_px_per_mm, self.mock_xpan_frames.max(1), bias)

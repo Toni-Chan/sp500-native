@@ -1155,12 +1155,14 @@ pub struct Pipeline {
     pub pending_represcan: Option<(u32, i32)>,
     /// True while a single-step `REPRESCAN_EXECUTION 0x310f` is queued or executing on the scanner.
     pub represcan_in_flight: bool,
+    /// Exact real carrier strip anchor positions (`0.01 mm` relative to slot 1 = `0`) from `0xb10e` `FrmPos`.
+    pub xpan_slot_positions_001mm: Vec<i32>,
 }
 pub type Shared = Arc<(Mutex<Pipeline>, Condvar)>;
 
 pub fn new_pipeline(n: u32) -> Shared {
     let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None, frame_shift: 0, center_offset_ccd: (0, 0), xpan_geom: None }).collect();
-    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false, roll_base: None, pending_represcan: None, represcan_in_flight: false }), Condvar::new()))
+    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false, roll_base: None, pending_represcan: None, represcan_in_flight: false, xpan_slot_positions_001mm: Vec::new() }), Condvar::new()))
 }
 
 /// Operator confirms a frame (Enter): it joins the fine-scan queue. Only possible once the whole
@@ -1617,11 +1619,8 @@ impl<T: Transport> Scanner<T> {
         let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_VERSION_TABLE, p, cfg.carrier_timeout_ms)?;
         let cs = r.payload.get(4..0x14).and_then(crate::status::CarrierStatus::decode);
         self.c.log.note(crate::status::cy_version_reply(&r.payload).unwrap_or_else(|| format!("0x7493 len {}", r.payload.len())));
-        let (feed_full, fixed_feed) = if cfg.mask.is_xpan() {
-            (crate::stitch::XPAN_SURVEY_FEED_001MM, true)
-        } else {
-            (cfg.afc_feed.0, cfg.fixed_feed_mode)
-        };
+        let feed_full = cfg.afc_feed.0;
+        let fixed_feed = if cfg.mask.is_xpan() { false } else { cfg.fixed_feed_mode };
         let fp = cfg.payloads.get(&ec::CY_AFC_FEED).cloned().unwrap_or_else(|| Self::cy_afc_feed_payload(feed_full, cfg.afc_feed.1));
         let feed = match self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_AFC_FEED, fp, 10_000) {
             Ok(_) => { self.active_afc_feed_full = feed_full.clamp(0xe10, 4000); Some(true) }
@@ -2021,7 +2020,8 @@ impl<T: Transport> Scanner<T> {
     ) -> Result<()> {
         if cfg.s2_mode_init {
             let film_mode = cfg.film.wire_mode();
-            let _ = self.wrt_mode_for_mask_and_feed(cfg.mask, film_mode, cfg.fixed_feed_mode)?;
+            let fixed_feed = if cfg.mask.is_xpan() { false } else { cfg.fixed_feed_mode };
+            let _ = self.wrt_mode_for_mask_and_feed(cfg.mask, film_mode, fixed_feed)?;
             if self.last_notified_mask != Some(cfg.mask) {
                 let _ = self.sk_notice_mask(cfg.mask);
             }
@@ -3113,14 +3113,17 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     Ok(found)
 }
 
-/// XPan (`65 × 24 mm`) whole-roll survey + paired overlapping prescan stitch.
+/// XPan (`65 × 24 mm`) whole-roll optical-border intake prescan + exact `FrmPos` anchoring +
+/// minimal `0x310f` half-reuse stitch.
 ///
-/// 1. Acquires all fixed-pitch `135F` survey slots via one `0x310c` request.
-/// 2. Detects XPan frame centers across the strip (`66.50 mm` / 14-hole pitch).
-/// 3. For each detected XPan frame, re-prescans Half A (`center - 15.00 mm`) and Half B
-///    (`center + 15.00 mm`) via `0x310f`, crops to active `135F` opening, stitches them
-///    with [`crate::stitch::stitch_xpan_pair`], computes unified `FineKoryo`, and emits
-///    [`Event::Prescan`].
+/// 1. Acquires all `0x310c` slots with optical border detection (`FrmDtc135 = 0`), capturing exact
+///    per-slot carrier metadata (`FrmPos` at `+0x184`, `Pas` at `+0x168`, `DX` at `+0x164`,
+///    `DensInfo` at `+0x16c`).
+/// 2. If carrier optical lock onto the `66.50 mm` XPan pitch is detected, performs ONE `+30.00 mm`
+///    `0x310f` phase probe to resolve whether `CYA25` locked on Half A, Half B, or Center.
+/// 3. Detects exposed XPan frames (rejecting fogged leaders & blank slots), reuses any `0x310c`
+///    slot (and cached phase probe) within `±1.80 mm` of a target half, calls `0x310f` only for
+///    missing halves, stitches with tightened lateral search (`±5 px`), and emits [`Event::Prescan`].
 fn whole_roll_pass_xpan<T: Transport>(
     s: &mut Scanner<T>,
     cfg: &QuickScanConfig,
@@ -3128,27 +3131,53 @@ fn whole_roll_pass_xpan<T: Transport>(
     sh: &Shared,
     emit: &mut dyn FnMut(Event),
 ) -> Result<u32> {
-    let survey_pitch_001mm = if (3600..=4000).contains(&s.active_afc_feed_full) {
+    let fallback_pitch_001mm = if (3600..=4000).contains(&s.active_afc_feed_full) {
         s.active_afc_feed_full as i32
     } else {
-        crate::stitch::XPAN_SURVEY_FEED_001MM as i32
+        3810
     };
     let prescan_y_px_per_mm =
         crate::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG * cfg.effective_opt_mag();
     emit(Event::Step(format!(
-        "XPan whole-roll survey: acquiring fixed-pitch {:.2} mm 135F slots ({})",
-        survey_pitch_001mm as f64 / 100.0,
+        "XPan intake prescan: optical border detection ({})",
         if fast { "FIRST_PRESCAN 0x3112" } else { "PRESCAN 0x310c" }
     )));
 
-    let mut survey_slots: Vec<Frame10> = Vec::new();
-    let n_slots = s.prescan_whole_roll_streaming(cfg, fast, sh, emit, |slot_idx, _ind, pre, emit_inner| {
+    let mut slots: Vec<crate::stitch::PrescanSlotInfo> = Vec::new();
+    let n_slots = s.prescan_whole_roll_streaming(cfg, fast, sh, emit, |slot_idx, ind, pre, emit_inner| {
+        let comp = crate::prescan::Completion::decode(ind.ec, &ind.payload);
+        let (frm_pos_pulses, pass_count, dx_code, dens_info, mode_170) = comp
+            .as_ref()
+            .map(|c| {
+                (
+                    c.frm_pos,
+                    c.pass_count.unwrap_or(0),
+                    c.dx_code.unwrap_or(0),
+                    c.dens_info.unwrap_or(0),
+                    c.mode_170,
+                )
+            })
+            .unwrap_or((None, 0, 0, 0, 1));
         if let Some(img) = pre.decode_frame() {
-            emit_inner(Event::Step(format!("XPan survey slot {slot_idx} captured ({}×{})", img.w, img.h)));
-            survey_slots.push(img);
+            emit_inner(Event::Step(format!(
+                "XPan slot {slot_idx} captured ({}×{}, pos={}, pas={pass_count}, dx={dx_code:#06x}, dens={dens_info})",
+                img.w,
+                img.h,
+                frm_pos_pulses.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+            )));
+            slots.push(crate::stitch::PrescanSlotInfo {
+                slot_index: slot_idx,
+                frm_pos_pulses,
+                pos_001mm: 0,
+                pass_count,
+                dx_code,
+                dens_info,
+                mode_170,
+                image: img,
+            });
         } else {
             emit_inner(Event::Warn(format!(
-                "XPan survey slot {slot_idx}: prescan geometry UNKNOWN ({} bytes)",
+                "XPan slot {slot_idx}: prescan geometry UNKNOWN ({} bytes)",
                 pre.bytes.len()
             )));
         }
@@ -3157,20 +3186,68 @@ fn whole_roll_pass_xpan<T: Transport>(
     if sh.0.lock().unwrap().cancel {
         return Ok(0);
     }
-    if survey_slots.is_empty() {
-        emit(Event::Warn("XPan survey returned no usable slots".into()));
+    if slots.is_empty() {
+        emit(Event::Warn("XPan intake prescan returned no usable slots".into()));
         return Ok(0);
     }
 
+    crate::stitch::compute_slot_positions_001mm(&mut slots, fallback_pitch_001mm);
+    let anchors_001mm: Vec<i32> = slots.iter().map(|sl| sl.pos_001mm).collect();
+    sh.0.lock().unwrap().xpan_slot_positions_001mm = anchors_001mm.clone();
+
     let is_pos = cfg.film == FilmType::ColorPos;
-    let detected = crate::stitch::detect_xpan_frames_from_strip(
-        &survey_slots,
-        survey_pitch_001mm,
+    let mut cached_probe: Option<(u32, i32, Frame10)> = None;
+    let phase_probe_info = crate::stitch::find_xpan_optical_phase_probe(&slots, is_pos, prescan_y_px_per_mm);
+    let phase_probe_img = if let Some(ref probe) = phase_probe_info {
+        emit(Event::Step(format!(
+            "XPan optical lock detected (period {:.2} mm): running 1 phase probe at slot {} {:+.2} mm",
+            probe.lock_period_mm,
+            probe.probe_slot,
+            probe.probe_shift_001mm as f64 / 100.0,
+        )));
+        match s.represcan_frame(cfg, probe.probe_slot, probe.probe_shift_001mm) {
+            Ok(blk) => match blk.decode_frame() {
+                Some(img) => {
+                    cached_probe = Some((probe.probe_slot, probe.probe_shift_001mm, img.clone()));
+                    Some(img)
+                }
+                None => {
+                    emit(Event::Warn("XPan phase probe decode failed; using rebate fallback".into()));
+                    None
+                }
+            },
+            Err(e) => {
+                emit(Event::Warn(format!("XPan phase probe failed ({e:?}); using rebate fallback")));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let probe_arg = match (phase_probe_info.as_ref(), phase_probe_img.as_ref()) {
+        (Some(info), Some(img)) => Some((info, img)),
+        _ => None,
+    };
+    let detected = crate::stitch::detect_xpan_frames_from_slots(
+        &slots,
+        probe_arg,
         is_pos,
         prescan_y_px_per_mm,
     );
+    let reused_halves: usize = detected
+        .iter()
+        .map(|d| usize::from(d.geom.reused_a) + usize::from(d.geom.reused_b))
+        .sum();
+    s.c.log.note(format!(
+        "XPan framing summary: {n_slots} carrier slot(s) ({} with FrmPos) -> {} exposed XPan frame(s), {} reused half/halves, probe={}",
+        slots.iter().filter(|sl| sl.frm_pos_pulses.is_some()).count(),
+        detected.len(),
+        reused_halves,
+        if cached_probe.is_some() { "yes" } else { "no" },
+    ));
     emit(Event::Step(format!(
-        "XPan strip survey: {n_slots} slot(s) -> detected {} XPan frame(s) (65×24 mm, 66.50 mm pitch)",
+        "XPan framing: {n_slots} slot(s) -> {} XPan frame(s) (reusing {reused_halves} intake half/halves)",
         detected.len()
     )));
 
@@ -3184,33 +3261,72 @@ fn whole_roll_pass_xpan<T: Transport>(
             break;
         }
         let mut geom = det.geom;
-        emit(Event::Step(format!(
-            "XPan frame {}: prescanning Half A (slot {}, {:+.2}mm) + Half B (slot {}, {:+.2}mm)",
-            det.index,
-            geom.slot_a,
-            geom.shift_a_001mm as f64 / 100.0,
-            geom.slot_b,
-            geom.shift_b_001mm as f64 / 100.0,
-        )));
+        let slot_a_idx = geom.slot_a.saturating_sub(1) as usize;
+        let slot_b_idx = geom.slot_b.saturating_sub(1) as usize;
 
-        let raw_a = match s.represcan_frame(cfg, geom.slot_a, geom.shift_a_001mm) {
-            Ok(blk) => blk.decode_frame(),
-            Err(e) => {
-                emit(Event::Warn(format!(
-                    "XPan frame {} Half A re-prescan failed ({e:?}); falling back to survey slot {}",
-                    det.index, geom.slot_a
+        let raw_a = if geom.reused_a {
+            slots.get(slot_a_idx).map(|sl| sl.image.clone())
+        } else if let Some((ps, psh, ref pimg)) = cached_probe {
+            if ps == geom.slot_a && (psh - geom.shift_a_001mm).abs() <= 100 {
+                Some(pimg.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let raw_a = match raw_a {
+            Some(img) => Some(img),
+            None => {
+                emit(Event::Step(format!(
+                    "XPan frame {}: prescanning Half A (slot {}, {:+.2} mm)",
+                    det.index,
+                    geom.slot_a,
+                    geom.shift_a_001mm as f64 / 100.0,
                 )));
-                survey_slots.get(geom.slot_a.saturating_sub(1) as usize).cloned()
+                match s.represcan_frame(cfg, geom.slot_a, geom.shift_a_001mm) {
+                    Ok(blk) => blk.decode_frame(),
+                    Err(e) => {
+                        emit(Event::Warn(format!(
+                            "XPan frame {} Half A re-prescan failed ({e:?}); falling back to slot {}",
+                            det.index, geom.slot_a
+                        )));
+                        slots.get(slot_a_idx).map(|sl| sl.image.clone())
+                    }
+                }
             }
         };
-        let raw_b = match s.represcan_frame(cfg, geom.slot_b, geom.shift_b_001mm) {
-            Ok(blk) => blk.decode_frame(),
-            Err(e) => {
-                emit(Event::Warn(format!(
-                    "XPan frame {} Half B re-prescan failed ({e:?}); falling back to survey slot {}",
-                    det.index, geom.slot_b
+
+        let raw_b = if geom.reused_b {
+            slots.get(slot_b_idx).map(|sl| sl.image.clone())
+        } else if let Some((ps, psh, ref pimg)) = cached_probe {
+            if ps == geom.slot_b && (psh - geom.shift_b_001mm).abs() <= 100 {
+                Some(pimg.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let raw_b = match raw_b {
+            Some(img) => Some(img),
+            None => {
+                emit(Event::Step(format!(
+                    "XPan frame {}: prescanning Half B (slot {}, {:+.2} mm)",
+                    det.index,
+                    geom.slot_b,
+                    geom.shift_b_001mm as f64 / 100.0,
                 )));
-                survey_slots.get(geom.slot_b.saturating_sub(1) as usize).cloned()
+                match s.represcan_frame(cfg, geom.slot_b, geom.shift_b_001mm) {
+                    Ok(blk) => blk.decode_frame(),
+                    Err(e) => {
+                        emit(Event::Warn(format!(
+                            "XPan frame {} Half B re-prescan failed ({e:?}); falling back to slot {}",
+                            det.index, geom.slot_b
+                        )));
+                        slots.get(slot_b_idx).map(|sl| sl.image.clone())
+                    }
+                }
             }
         };
 
@@ -3224,11 +3340,11 @@ fn whole_roll_pass_xpan<T: Transport>(
 
         let half_a = ra.crop_xpan_prescan_half(ccd_rect);
         let half_b = rb.crop_xpan_prescan_half(ccd_rect);
-        let step_mm = 2.0 * crate::stitch::XPAN_HALF_OFFSET_001MM as f64 / 100.0;
+        let step_mm = geom.prescan_step_001mm as f64 / 100.0;
         let expected_ov = (half_a.h as f64 - step_mm * prescan_y_px_per_mm)
             .clamp(4.0, (half_a.h.min(half_b.h).saturating_sub(2)).max(4) as f64);
-        let search_dy = (3.5 * prescan_y_px_per_mm).round().clamp(8.0, 64.0) as i32;
-        let stitched = crate::stitch::stitch_xpan_pair(&half_a, &half_b, expected_ov, 0.0, 16, search_dy);
+        let search_dy = (3.0 * prescan_y_px_per_mm).round().clamp(8.0, 48.0) as i32;
+        let stitched = crate::stitch::stitch_xpan_pair(&half_a, &half_b, expected_ov, 0.0, 5, search_dy);
 
         geom.prescan_dx_px = stitched.dx_px.round() as i32;
         geom.prescan_overlap_y_px = stitched.overlap_y_px.round() as i32;
@@ -3237,9 +3353,10 @@ fn whole_roll_pass_xpan<T: Transport>(
         let img = stitched.frame;
         let sig = crate::expcorr::compute_fine_exposure(&img);
         s.c.log.note(format!(
-            "XPan frame {} stitched prescan ({}×{}, dx={:+.2}, ov_y={:.2}, zncc={:.3}, bias={:?}, fallback={}) FineKoryo: Lightexp R={} G={} B={}",
-            det.index, img.w, img.h, stitched.dx_px, stitched.overlap_y_px, stitched.zncc,
-            stitched.bias_rgb, stitched.used_fallback, sig.lightexp.r, sig.lightexp.g, sig.lightexp.b
+            "XPan frame {} stitched prescan ({}×{}, reused=[{},{}], step={:.2}mm, dx={:+.2}, ov_y={:.2}, zncc={:.3}, bias={:?}, fallback={}) FineKoryo: Lightexp R={} G={} B={}",
+            det.index, img.w, img.h, geom.reused_a, geom.reused_b, step_mm, stitched.dx_px,
+            stitched.overlap_y_px, stitched.zncc, stitched.bias_rgb, stitched.used_fallback,
+            sig.lightexp.r, sig.lightexp.g, sig.lightexp.b
         ));
         if !warned_uncalibrated_prescan
             && sig.p_min[0] <= 12 && sig.p_min[1] <= 12 && sig.p_min[2] <= 12
@@ -3361,7 +3478,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     // In XPan mode, NEVER send an XPan frame index to `0x3106`; use a valid survey carrier slot.
     let af_frame = if cfg.mask.is_xpan() {
         m.lock().unwrap().frames.last()
-            .and_then(|f| f.xpan_geom.map(|g| g.survey_slots.max(1)))
+            .and_then(|f| f.xpan_geom.map(|g| g.slot_b.max(1)))
             .unwrap_or(1)
     } else {
         n_frames
@@ -3426,14 +3543,28 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             };
             if let Some((rp_frame, rp_shift)) = maybe_represcan {
                 if cfg.mask.is_xpan() {
-                    let maybe_geom = m.lock().unwrap().frames.get(rp_frame as usize - 1).and_then(|sl| sl.xpan_geom);
+                    let (maybe_geom, anchors) = {
+                        let g = m.lock().unwrap();
+                        (
+                            g.frames.get(rp_frame as usize - 1).and_then(|sl| sl.xpan_geom),
+                            g.xpan_slot_positions_001mm.clone(),
+                        )
+                    };
                     if let Some(mut geom) = maybe_geom {
-                        let ((sa, sha), (sb, shb)) = crate::stitch::xpan_half_targets(
-                            geom.center_pos_001mm,
-                            rp_shift,
-                            geom.survey_slots,
-                            geom.survey_pitch_001mm,
-                        );
+                        let ((sa, sha), (sb, shb)) = if !anchors.is_empty() {
+                            crate::stitch::xpan_half_targets_from_anchors(
+                                geom.center_pos_001mm,
+                                rp_shift,
+                                &anchors,
+                            )
+                        } else {
+                            crate::stitch::xpan_half_targets(
+                                geom.center_pos_001mm,
+                                rp_shift,
+                                geom.survey_slots,
+                                geom.survey_pitch_001mm,
+                            )
+                        };
                         emit(Event::Step(format!(
                             "XPan re-prescan frame {rp_frame} at {:+.2} mm (Half A slot {sa} {:+.2}mm, Half B slot {sb} {:+.2}mm)",
                             rp_shift as f32 * 0.01,
@@ -3455,13 +3586,13 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                             let step_mm = 2.0 * crate::stitch::XPAN_HALF_OFFSET_001MM as f64 / 100.0;
                             let expected_ov = (half_a.h as f64 - step_mm * prescan_y_px_per_mm)
                                 .clamp(4.0, (half_a.h.min(half_b.h).saturating_sub(2)).max(4) as f64);
-                            let search_dy = (3.5 * prescan_y_px_per_mm).round().clamp(8.0, 64.0) as i32;
+                            let search_dy = (3.0 * prescan_y_px_per_mm).round().clamp(8.0, 48.0) as i32;
                             let stitched = crate::stitch::stitch_xpan_pair(
                                 &half_a,
                                 &half_b,
                                 expected_ov,
                                 geom.prescan_dx_px as f64,
-                                16,
+                                5,
                                 search_dy,
                             );
                             geom.slot_a = sa;
@@ -3471,6 +3602,9 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                             geom.prescan_dx_px = stitched.dx_px.round() as i32;
                             geom.prescan_overlap_y_px = stitched.overlap_y_px.round() as i32;
                             geom.prescan_dims = (half_a.w, half_a.h);
+                            geom.reused_a = false;
+                            geom.reused_b = false;
+                            geom.prescan_step_001mm = 2 * crate::stitch::XPAN_HALF_OFFSET_001MM;
                             Ok(stitched.frame)
                         })();
                         match rp_res {
@@ -3576,12 +3710,21 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 let geom = slot_xpan_geom.ok_or_else(|| {
                     Error::Refused(format!("XPan frame {frame}: missing two-half geometry"))
                 })?;
-                let ((sa, sha), (sb, shb)) = crate::stitch::xpan_half_targets(
-                    geom.center_pos_001mm,
-                    frame_shift,
-                    geom.survey_slots,
-                    geom.survey_pitch_001mm,
-                );
+                let anchors = m.lock().unwrap().xpan_slot_positions_001mm.clone();
+                let ((sa, sha), (sb, shb)) = if !anchors.is_empty() {
+                    crate::stitch::xpan_half_targets_from_anchors(
+                        geom.center_pos_001mm,
+                        frame_shift,
+                        &anchors,
+                    )
+                } else {
+                    crate::stitch::xpan_half_targets(
+                        geom.center_pos_001mm,
+                        frame_shift,
+                        geom.survey_slots,
+                        geom.survey_pitch_001mm,
+                    )
+                };
                 emit(Event::Step(format!(
                     "XPan fine scan frame {frame}: Half B (slot {sb}, {:+.2}mm) then Half A (slot {sa}, {:+.2}mm) [unified Lightexp R={} G={} B={}]",
                     shb as f32 * 0.01, sha as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b
@@ -3654,7 +3797,10 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 };
                 let step_mm = 2.0 * crate::stitch::XPAN_HALF_OFFSET_001MM as f64 / 100.0;
                 let expected_ov_fine = if geom.prescan_overlap_y_px > 0 && geom.prescan_dims.1 > 0 {
-                    geom.prescan_overlap_y_px as f64 * (f_a.h as f64 / geom.prescan_dims.1 as f64)
+                    let ov_at_30mm = geom.prescan_overlap_y_px as f64
+                        + ((geom.prescan_step_001mm - 2 * crate::stitch::XPAN_HALF_OFFSET_001MM) as f64 / 100.0)
+                            * prescan_y_px_per_mm;
+                    ov_at_30mm * (f_a.h as f64 / geom.prescan_dims.1 as f64)
                 } else {
                     f_a.h as f64 - step_mm * fine_y_px_per_mm
                 };
@@ -3664,7 +3810,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 } else {
                     0.0
                 };
-                let search_dx_fine = (f_a.w / 48).clamp(8, 80) as i32;
+                let search_dx_fine = (f_a.w / 96).clamp(6, 36) as i32;
                 let search_dy_fine = (3.5 * fine_y_px_per_mm).round().clamp(16.0, (f_a.h / 4).max(16) as f64) as i32;
 
                 let stitched = crate::stitch::stitch_xpan_pair(

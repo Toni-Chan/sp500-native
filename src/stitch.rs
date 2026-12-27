@@ -24,31 +24,72 @@ pub const XPAN_PITCH_MM: f64 = 66.50;
 pub const XPAN_PITCH_001MM: i32 = 6650;
 /// Half-offset from XPan center to each `135F` capture (`±15.00 mm` -> `30.00 mm` step).
 pub const XPAN_HALF_OFFSET_001MM: i32 = 1500;
-/// Fixed-pitch `CY_AFC_FEED 0x3440` full-frame feed used during XPan strip survey (`36.00 mm`).
+/// Fixed-pitch `CY_AFC_FEED 0x3440` full-frame feed used during legacy fixed-pitch XPan survey (`36.00 mm`).
 pub const XPAN_SURVEY_FEED_001MM: u16 = 3600;
+/// Exact physical carrier pulse pitch (`38.10 mm / 346 pulses = 0.1101156 mm/pulse`, matching `CYA25` `pitch = 1101`).
+pub const CARRIER_MM_PER_PULSE: f64 = 38.10 / 346.0;
+/// Tolerance within which an existing `0x310c` prescan slot is reused directly as Half A or Half B without a `0x310f` call (`±1.80 mm`).
+pub const XPAN_HALF_REUSE_TOL_001MM: i32 = 180;
 
 /// Minimum ZNCC score required to accept a measured overlap registration; below this threshold
 /// [`stitch_xpan_pair`] falls back to nominal geometry with zero color bias correction.
-const MIN_ZNCC_CONFIDENCE: f64 = 0.25;
+const MIN_ZNCC_CONFIDENCE: f64 = 0.38;
 /// Maximum absolute per-channel additive bias correction (in 10-bit code units).
 const MAX_BIAS_10BIT: f64 = 35.0;
+
+/// One `0x310c` / `0x3112` prescan slot annotated with exact carrier metadata decoded from `0xb10e` / `0xb115`.
+#[derive(Debug, Clone)]
+pub struct PrescanSlotInfo {
+    /// 1-based slot index emitted by the scanner.
+    pub slot_index: u32,
+    /// Raw `FrmPos` carrier pulse counter (`0xb10e +0x184` / `0xb115 +0x1b0`).
+    pub frm_pos_pulses: Option<u16>,
+    /// Continuous physical strip position in `0.01 mm` units relative to slot 1 (`0`).
+    pub pos_001mm: i32,
+    /// Carrier skipped-frame count (`Pas`, `0xb10e +0x168`; `1` on clean `66.50 mm` XPan steps).
+    pub pass_count: u32,
+    /// Carrier DX edge code (`0xb10e +0x164`; `0x0000` on fogged leader, `0x80xx` on film body).
+    pub dx_code: u16,
+    /// Carrier `DensInfo` (`0xb10e +0x16c`; `0` = normal, `2` = dense, `3` = overexposed/fogged leader).
+    pub dens_info: u32,
+    /// Carrier `KomaType_Cy` mapped (`0xb10e +0x170`).
+    pub mode_170: u32,
+    /// Decoded raw prescan image for this slot.
+    pub image: Frame10,
+}
+
+/// Optional single `+30.00 mm` `0x310f` phase probe target used to resolve whether `CYA25`'s optical
+/// lock stopped on Half A (`+15 mm` to center), Half B (`-15 mm` to center), or Center (`0 mm`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XPanOpticalPhaseProbe {
+    /// 1-based carrier slot index selected for the phase probe.
+    pub probe_slot: u32,
+    /// Shift in `0.01 mm` applied to `probe_slot` (nominally `+3000` = `+30.00 mm`).
+    pub probe_shift_001mm: i32,
+    /// Absolute strip position of the probe image in `0.01 mm` relative to slot 1.
+    pub probe_pos_001mm: i32,
+    /// Median optical lock period (mm, nominally `~66.50 mm`).
+    pub lock_period_mm: f64,
+    /// Consensus optical lock phase `pos_mm mod lock_period_mm`.
+    pub lock_phi_mm: f64,
+}
 
 /// Carrier-slot mapping and prescan alignment metadata for a single XPan frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XPanFrameGeom {
-    /// 1-based survey slot used for Half A (always `<= slot_b`; strictly `<` when `survey_slots >= 2`).
+    /// 1-based carrier slot used for Half A (may equal `slot_b` when only one optical slot exists per XPan frame).
     pub slot_a: u32,
-    /// Signed shift in `0.01 mm` units applied relative to `slot_a`'s nominal center.
+    /// Signed shift in `0.01 mm` units applied relative to `slot_a`'s real anchor position.
     pub shift_a_001mm: i32,
-    /// 1-based survey slot used for Half B.
+    /// 1-based carrier slot used for Half B.
     pub slot_b: u32,
-    /// Signed shift in `0.01 mm` units applied relative to `slot_b`'s nominal center.
+    /// Signed shift in `0.01 mm` units applied relative to `slot_b`'s real anchor position.
     pub shift_b_001mm: i32,
-    /// Total number of `0x310c` fixed-pitch survey slots acquired on the strip.
+    /// Total number of `0x310c` prescan slots acquired on the strip.
     pub survey_slots: u32,
-    /// Pitch between consecutive survey slots in `0.01 mm` units (nominally `3600`).
+    /// Nominal pitch between slots in `0.01 mm` units (used only as fallback when `xpan_slot_positions_001mm` is empty).
     pub survey_pitch_001mm: i32,
-    /// Detected XPan frame center along the strip in `0.01 mm` units (relative to survey slot 1 center = `0`).
+    /// Detected XPan frame center along the strip in `0.01 mm` units (relative to slot 1 = `0`).
     pub center_pos_001mm: i32,
     /// Prescan-measured lateral offset of Half B relative to Half A in prescan pixels.
     pub prescan_dx_px: i32,
@@ -56,6 +97,12 @@ pub struct XPanFrameGeom {
     pub prescan_overlap_y_px: i32,
     /// Prescan half dimensions `(w, h)` corresponding to `prescan_dx_px` / `prescan_overlap_y_px`.
     pub prescan_dims: (usize, usize),
+    /// True if Half A reused `slots[slot_a - 1]` directly from `0x310c` without a `0x310f` call.
+    pub reused_a: bool,
+    /// True if Half B reused `slots[slot_b - 1]` directly from `0x310c` without a `0x310f` call.
+    pub reused_b: bool,
+    /// Actual strip distance (`pos_B - pos_A`) in `0.01 mm` of the prescan halves (nominally `3000`).
+    pub prescan_step_001mm: i32,
 }
 
 /// One XPan frame discovered on a fixed-pitch `135F` survey strip.
@@ -84,6 +131,63 @@ pub struct StitchResult {
     pub bias_rgb: [f64; 3],
     /// True if registration confidence was below `MIN_ZNCC_CONFIDENCE` and nominal geometry was used.
     pub used_fallback: bool,
+}
+
+/// Compute exact continuous physical positions (`0.01 mm` relative to slot 1 = `0`) for all
+/// prescan slots. Uses exact carrier `FrmPos` pulse counts (`0xb10e +0x184` / `0xb115 +0x1b0`)
+/// whenever every slot carries them; otherwise falls back to uniform `fallback_pitch_001mm`.
+pub fn compute_slot_positions_001mm(slots: &mut [PrescanSlotInfo], fallback_pitch_001mm: i32) {
+    if slots.is_empty() {
+        return;
+    }
+    let pitch = fallback_pitch_001mm.max(1);
+    if slots.iter().all(|s| s.frm_pos_pulses.is_some()) {
+        let p0 = slots[0].frm_pos_pulses.unwrap() as i64;
+        for s in slots.iter_mut() {
+            let p = s.frm_pos_pulses.unwrap() as i64;
+            s.pos_001mm = ((p - p0) as f64 * CARRIER_MM_PER_PULSE * 100.0).round() as i32;
+        }
+    } else {
+        for s in slots.iter_mut() {
+            s.pos_001mm = s.slot_index.saturating_sub(1) as i32 * pitch;
+        }
+    }
+}
+
+/// Map a continuous strip position (`0.01 mm`, slot 1 = `0`) to the closest real carrier anchor
+/// slot `1..=anchors_001mm.len()` and its signed residual shift (`0.01 mm`).
+pub fn strip_pos_to_anchor_slot(target_001mm: i32, anchors_001mm: &[i32]) -> (u32, i32) {
+    if anchors_001mm.is_empty() {
+        return (1, target_001mm.clamp(-MAX_SHIFT_001MM, MAX_SHIFT_001MM));
+    }
+    let mut best_idx = 0usize;
+    let mut best_dist = (target_001mm - anchors_001mm[0]).abs();
+    for (i, &anc) in anchors_001mm.iter().enumerate().skip(1) {
+        let d = (target_001mm - anc).abs();
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    let shift = (target_001mm - anchors_001mm[best_idx]).clamp(-MAX_SHIFT_001MM, MAX_SHIFT_001MM);
+    ((best_idx + 1) as u32, shift)
+}
+
+/// Resolve Half A (`center + user_shift - 15.00 mm`) and Half B (`center + user_shift + 15.00 mm`)
+/// against real carrier anchor positions (`anchors_001mm`). Allows `slot_a == slot_b` with distinct
+/// shifts when only one optical carrier slot exists per XPan frame (verified supported in `PPC25`).
+pub fn xpan_half_targets_from_anchors(
+    center_pos_001mm: i32,
+    user_shift_001mm: i32,
+    anchors_001mm: &[i32],
+) -> ((u32, i32), (u32, i32)) {
+    let center = center_pos_001mm.saturating_add(user_shift_001mm);
+    let pos_a = center.saturating_sub(XPAN_HALF_OFFSET_001MM);
+    let pos_b = center.saturating_add(XPAN_HALF_OFFSET_001MM);
+    (
+        strip_pos_to_anchor_slot(pos_a, anchors_001mm),
+        strip_pos_to_anchor_slot(pos_b, anchors_001mm),
+    )
 }
 
 /// Map a continuous strip position (`0.01 mm`, slot 1 center = `0`) to the nearest valid
@@ -134,18 +238,162 @@ pub fn xpan_half_targets(
     ((slot_a, shift_a), (slot_b, shift_b))
 }
 
-/// Detect XPan frame centers (`65.0 mm` exposed frames on `66.50 mm` pitch) from a sequence of
-/// fixed-pitch `135F` survey prescans spaced by `survey_pitch_001mm` (`0.01 mm` units).
-///
-/// - For **negative film** (`is_pos = false`), inter-frame rebates are clear-base **valleys**
-///   (low transmitted code values) and exposed frames sit higher.
-/// - For **positive/slide film** (`is_pos = true`), inter-frame dividers are opaque black
-///   **peaks** (high density code values) and exposed frames sit lower.
-/// - For single-slot (`M == 1`) or uniform/dark strips, falls back to deterministic nominal
-///   `66.50 mm` tiling.
-pub fn detect_xpan_frames_from_strip(
-    slots: &[Frame10],
-    survey_pitch_001mm: i32,
+/// Compute interior mean luminance and mean horizontal row standard deviation for a prescan frame.
+fn slot_interior_stats(img: &Frame10) -> (f64, f64) {
+    if img.w == 0 || img.h == 0 || img.rgb.len() < img.w * img.h * 3 {
+        return (0.0, 0.0);
+    }
+    let x0 = (img.w * 20 / 100).min(img.w - 1);
+    let x1 = (img.w * 80 / 100).max(x0 + 1).min(img.w);
+    let y0 = (img.h * 12 / 100).min(img.h - 1);
+    let y1 = (img.h * 88 / 100).max(y0 + 1).min(img.h);
+    let nx = (x1 - x0) as f64;
+    let ny = (y1 - y0) as f64;
+    let mut sum_mean = 0.0f64;
+    let mut sum_std = 0.0f64;
+    for y in y0..y1 {
+        let row = y * img.w;
+        let mut rs = 0.0f64;
+        let mut rss = 0.0f64;
+        for x in x0..x1 {
+            let i = (row + x) * 3;
+            let v = luma_10bit(img.rgb[i], img.rgb[i + 1], img.rgb[i + 2]) as f64;
+            rs += v;
+            rss += v * v;
+        }
+        let rm = rs / nx;
+        let var = (rss / nx - rm * rm).max(0.0);
+        sum_mean += rm;
+        sum_std += var.sqrt();
+    }
+    (sum_mean / ny, sum_std / ny)
+}
+
+/// Identify the leading fogged-leader prefix length (`0..slots.len()`). Never discards all slots.
+fn leading_leader_prefix_len(slots: &[PrescanSlotInfo], is_pos: bool) -> usize {
+    if slots.len() <= 1 {
+        return 0;
+    }
+    let roll_has_dx = slots.iter().any(|s| (s.dx_code & 0x8000) != 0);
+    let mut prefix = 0usize;
+    for s in slots {
+        let (mean, rstd) = slot_interior_stats(&s.image);
+        let dx_leader = roll_has_dx && s.dx_code == 0 && s.dens_info >= 3;
+        let img_leader = !is_pos && s.dens_info >= 3 && mean > 740.0 && rstd < 35.0;
+        if dx_leader || img_leader {
+            prefix += 1;
+        } else {
+            break;
+        }
+    }
+    if prefix >= slots.len() {
+        0
+    } else {
+        prefix
+    }
+}
+
+/// Detect consecutive non-leader optical lock pairs spaced at the `66.50 mm` (14-hole) XPan pitch.
+/// Returns `(lock_slot_indices, lock_periods_mm, lock_period_mm, lock_phi_mm)`.
+fn find_optical_lock_lattice(
+    slots: &[PrescanSlotInfo],
+    start_idx: usize,
+) -> Option<(Vec<usize>, f64, f64)> {
+    let mut periods = Vec::new();
+    let mut locked_set = vec![false; slots.len()];
+    for i in (start_idx + 1)..slots.len() {
+        let d_mm = (slots[i].pos_001mm - slots[i - 1].pos_001mm) as f64 / 100.0;
+        let strict_hit = (63.5..=69.5).contains(&d_mm);
+        let pas_hit = slots[i].pass_count == 1 && (62.0..=71.0).contains(&d_mm);
+        if strict_hit || pas_hit {
+            periods.push(d_mm);
+            locked_set[i - 1] = true;
+            locked_set[i] = true;
+        }
+    }
+    if periods.is_empty() {
+        return None;
+    }
+    periods.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = periods[periods.len() / 2].clamp(65.5, 67.5);
+
+    let locked_indices: Vec<usize> = locked_set
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ok)| ok.then_some(i))
+        .collect();
+    if locked_indices.is_empty() {
+        return None;
+    }
+
+    // Circular mean phase `pos_mm mod med` across all locked slots.
+    let tau = std::f64::consts::TAU;
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    for &idx in &locked_indices {
+        let ang = tau * (slots[idx].pos_001mm as f64 / 100.0) / med;
+        sx += ang.cos();
+        sy += ang.sin();
+    }
+    let phi = (sy.atan2(sx) * med / tau).rem_euclid(med);
+    Some((locked_indices, med, phi))
+}
+
+/// Normalize angle/offset `d` into `[-period/2, +period/2)`.
+#[inline]
+fn wrap_half_period(d: f64, period: f64) -> f64 {
+    let half = period * 0.5;
+    (d + half).rem_euclid(period) - half
+}
+
+/// Inspect `0x310c` prescan slots for carrier optical lock onto the `66.50 mm` XPan pitch and, if
+/// present, return a single `+30.00 mm` `0x310f` probe target to resolve whether the carrier locked
+/// on Half A (`+15 mm`), Half B (`-15 mm`), or Center (`0 mm`).
+pub fn find_xpan_optical_phase_probe(
+    slots: &[PrescanSlotInfo],
+    is_pos: bool,
+    _y_px_per_mm: f64,
+) -> Option<XPanOpticalPhaseProbe> {
+    let start_idx = leading_leader_prefix_len(slots, is_pos);
+    let (locked_indices, lock_period_mm, lock_phi_mm) = find_optical_lock_lattice(slots, start_idx)?;
+
+    // Choose a middle locked slot with strong interior texture (avoiding strip ends and blanks).
+    let mid_pos = (locked_indices.len() - 1) as f64 * 0.5;
+    let mut best_idx = locked_indices[locked_indices.len() / 2];
+    let mut best_score = -1.0f64;
+    for (rank, &si) in locked_indices.iter().enumerate() {
+        let (mean, rstd) = slot_interior_stats(&slots[si].image);
+        let center_bias = 1.0 - ((rank as f64 - mid_pos) / (mid_pos + 1.0)).abs() * 0.35;
+        let tex_bonus = if !is_pos && mean < 150.0 && rstd < 12.0 {
+            0.05
+        } else {
+            (rstd / 40.0).clamp(0.15, 1.5)
+        };
+        let end_penalty = if si + 1 == slots.len() { 0.4 } else { 1.0 };
+        let score = center_bias * tex_bonus * end_penalty;
+        if score > best_score {
+            best_score = score;
+            best_idx = si;
+        }
+    }
+
+    let slot = &slots[best_idx];
+    let probe_shift_001mm = 3000;
+    Some(XPanOpticalPhaseProbe {
+        probe_slot: slot.slot_index,
+        probe_shift_001mm,
+        probe_pos_001mm: slot.pos_001mm + probe_shift_001mm,
+        lock_period_mm,
+        lock_phi_mm,
+    })
+}
+
+/// Detect XPan frames (`65.0 mm` exposed frames on `66.50 mm` pitch) using exact carrier strip
+/// positions (`PrescanSlotInfo::pos_001mm`), leader/blank rejection, carrier optical-lock lattice,
+/// and an optional single `+30.00 mm` phase probe.
+pub fn detect_xpan_frames_from_slots(
+    slots: &[PrescanSlotInfo],
+    phase_probe: Option<(&XPanOpticalPhaseProbe, &Frame10)>,
     is_pos: bool,
     y_px_per_mm: f64,
 ) -> Vec<DetectedXPanFrame> {
@@ -153,8 +401,14 @@ pub fn detect_xpan_frames_from_strip(
         return Vec::new();
     }
     let survey_slots = slots.len() as u32;
-    let pitch_001mm = survey_pitch_001mm.max(1);
-    let pitch_mm = pitch_001mm as f64 / 100.0;
+    let anchors: Vec<i32> = slots.iter().map(|s| s.pos_001mm).collect();
+    let fallback_pitch = if anchors.len() >= 2 {
+        let mut diffs: Vec<i32> = anchors.windows(2).map(|w| (w[1] - w[0]).max(1)).collect();
+        diffs.sort_unstable();
+        diffs[diffs.len() / 2]
+    } else {
+        XPAN_SURVEY_FEED_001MM as i32
+    };
     let px_per_mm = if y_px_per_mm.is_finite() && y_px_per_mm > 0.5 {
         y_px_per_mm
     } else {
@@ -167,7 +421,21 @@ pub fn detect_xpan_frames_from_strip(
             .enumerate()
             .map(|(i, center_pos_001mm)| {
                 let ((slot_a, shift_a_001mm), (slot_b, shift_b_001mm)) =
-                    xpan_half_targets(center_pos_001mm, 0, survey_slots, pitch_001mm);
+                    xpan_half_targets_from_anchors(center_pos_001mm, 0, &anchors);
+                let mut reused_a = shift_a_001mm.abs() <= XPAN_HALF_REUSE_TOL_001MM;
+                let mut reused_b = shift_b_001mm.abs() <= XPAN_HALF_REUSE_TOL_001MM;
+                if slot_a == slot_b && reused_a && reused_b {
+                    if shift_a_001mm.abs() <= shift_b_001mm.abs() {
+                        reused_b = false;
+                    } else {
+                        reused_a = false;
+                    }
+                }
+                let anc_a = anchors.get(slot_a.saturating_sub(1) as usize).copied().unwrap_or(0);
+                let anc_b = anchors.get(slot_b.saturating_sub(1) as usize).copied().unwrap_or(0);
+                let actual_a = if reused_a { anc_a } else { anc_a + shift_a_001mm };
+                let actual_b = if reused_b { anc_b } else { anc_b + shift_b_001mm };
+                let prescan_step_001mm = (actual_b - actual_a).max(1000);
                 DetectedXPanFrame {
                     index: (i + 1) as u32,
                     center_pos_001mm,
@@ -177,11 +445,14 @@ pub fn detect_xpan_frames_from_strip(
                         slot_b,
                         shift_b_001mm,
                         survey_slots,
-                        survey_pitch_001mm: pitch_001mm,
+                        survey_pitch_001mm: fallback_pitch,
                         center_pos_001mm,
                         prescan_dx_px: 0,
                         prescan_overlap_y_px: 0,
                         prescan_dims: (0, 0),
+                        reused_a,
+                        reused_b,
+                        prescan_step_001mm,
                     },
                 }
             })
@@ -189,68 +460,126 @@ pub fn detect_xpan_frames_from_strip(
     };
 
     if slots.len() == 1 {
-        return build_detected(vec![0]);
+        return build_detected(vec![slots[0].pos_001mm]);
     }
 
-    // Build 0.20 mm strip luminance bins across the unobstructed center band of each survey slot.
+    let start_idx = leading_leader_prefix_len(slots, is_pos);
+    let active_slots = &slots[start_idx..];
+    let first_non_leader_start_mm = active_slots[0].pos_001mm as f64 / 100.0
+        - (active_slots[0].image.h as f64 * 0.5 / px_per_mm);
+
+    // Project every non-leader slot (plus optional phase_probe) onto real 0.20 mm strip bins.
     const BIN_MM: f64 = 0.20;
-    let first_half_mm = (slots[0].h as f64) * 0.5 / px_per_mm;
-    let last_half_mm = (slots[slots.len() - 1].h as f64) * 0.5 / px_per_mm;
-    let min_mm = -first_half_mm;
-    let max_mm = (slots.len() as f64 - 1.0) * pitch_mm + last_half_mm;
+    let mut min_mm = f64::INFINITY;
+    let mut max_mm = f64::NEG_INFINITY;
+    for s in active_slots {
+        let half_mm = s.image.h as f64 * 0.5 / px_per_mm;
+        let c_mm = s.pos_001mm as f64 / 100.0;
+        min_mm = min_mm.min(c_mm - half_mm);
+        max_mm = max_mm.max(c_mm + half_mm);
+    }
+    if let Some((probe, pimg)) = phase_probe {
+        let half_mm = pimg.h as f64 * 0.5 / px_per_mm;
+        let c_mm = probe.probe_pos_001mm as f64 / 100.0;
+        min_mm = min_mm.min(c_mm - half_mm);
+        max_mm = max_mm.max(c_mm + half_mm);
+    }
+    if !min_mm.is_finite() || !max_mm.is_finite() || max_mm <= min_mm {
+        return build_detected(vec![slots[start_idx].pos_001mm]);
+    }
+
     let n_bins = (((max_mm - min_mm) / BIN_MM).ceil() as usize).max(1);
     let mut bin_sum = vec![0.0f64; n_bins];
+    let mut bin_std_sum = vec![0.0f64; n_bins];
     let mut bin_cnt = vec![0u32; n_bins];
 
-    for (k, slot) in slots.iter().enumerate() {
-        if slot.w == 0 || slot.h == 0 || slot.rgb.len() < slot.w * slot.h * 3 {
-            continue;
+    let project_image = |img: &Frame10,
+                         slot_center_mm: f64,
+                         bin_sum: &mut [f64],
+                         bin_std_sum: &mut [f64],
+                         bin_cnt: &mut [u32]| {
+        if img.w == 0 || img.h == 0 || img.rgb.len() < img.w * img.h * 3 {
+            return;
         }
-        let x0 = (slot.w * 22 / 100).min(slot.w - 1);
-        let x1 = (slot.w * 78 / 100).max(x0 + 1).min(slot.w);
-        let (y0, y1) = if slot.h == crate::payload::prescan::DEFAULT_HEIGHT {
-            (24usize, 360usize)
+        let x0 = (img.w * 22 / 100).min(img.w - 1);
+        let x1 = (img.w * 78 / 100).max(x0 + 1).min(img.w);
+        let (y0, y1) = if img.h == crate::payload::prescan::DEFAULT_HEIGHT {
+            (20usize, 364usize)
         } else {
-            let m = (slot.h / 50).min(4);
-            (m, slot.h.saturating_sub(m).max(m + 1))
+            let m = (img.h / 50).min(4);
+            (m, img.h.saturating_sub(m).max(m + 1))
         };
-        let slot_center_mm = k as f64 * pitch_mm;
-        let y_mid = (slot.h as f64 - 1.0) * 0.5;
         let row_n = (x1 - x0) as f64;
+        let (slot_med, _) = slot_interior_stats(img);
+        let mask_cut = slot_med + 170.0;
+        let y_mid = (img.h as f64 - 1.0) * 0.5;
         for y in y0..y1 {
+            let row = y * img.w;
+            let mut sum = 0.0f64;
+            let mut sq = 0.0f64;
+            for x in x0..x1 {
+                let i = (row + x) * 3;
+                let v = luma_10bit(img.rgb[i], img.rgb[i + 1], img.rgb[i + 2]) as f64;
+                sum += v;
+                sq += v * v;
+            }
+            let rmean = sum / row_n;
+            // Skip opaque metal carrier mask rows on negative film.
+            if !is_pos && rmean > mask_cut && rmean > 680.0 {
+                continue;
+            }
+            let rstd = (sq / row_n - rmean * rmean).max(0.0).sqrt();
             let pos_mm = slot_center_mm + (y as f64 - y_mid) / px_per_mm;
             let bi = ((pos_mm - min_mm) / BIN_MM).floor() as isize;
             if bi < 0 || bi >= n_bins as isize {
                 continue;
             }
-            let row = y * slot.w;
-            let mut sum = 0.0f64;
-            for x in x0..x1 {
-                let i = (row + x) * 3;
-                sum += (slot.rgb[i] & 0x3ff) as f64
-                    + (slot.rgb[i + 1] & 0x3ff) as f64
-                    + (slot.rgb[i + 2] & 0x3ff) as f64;
-            }
-            bin_sum[bi as usize] += sum / (3.0 * row_n);
+            bin_sum[bi as usize] += rmean;
+            bin_std_sum[bi as usize] += rstd;
             bin_cnt[bi as usize] += 1;
+        }
+    };
+
+    for s in active_slots {
+        project_image(
+            &s.image,
+            s.pos_001mm as f64 / 100.0,
+            &mut bin_sum,
+            &mut bin_std_sum,
+            &mut bin_cnt,
+        );
+    }
+    if let Some((probe, pimg)) = phase_probe {
+        project_image(
+            pimg,
+            probe.probe_pos_001mm as f64 / 100.0,
+            &mut bin_sum,
+            &mut bin_std_sum,
+            &mut bin_cnt,
+        );
+    }
+
+    let mut bin_valid = vec![false; n_bins];
+    let mut bin_luma = vec![f64::NAN; n_bins];
+    let mut bin_std = vec![0.0f64; n_bins];
+    let mut valid_vals = Vec::new();
+    for b in 0..n_bins {
+        if bin_cnt[b] > 0 {
+            let v = bin_sum[b] / bin_cnt[b] as f64;
+            bin_valid[b] = true;
+            bin_luma[b] = v;
+            bin_std[b] = bin_std_sum[b] / bin_cnt[b] as f64;
+            valid_vals.push(v);
         }
     }
 
-    // Interpolate sparse gaps and apply mild 3-bin smoothing.
-    let mut raw = vec![f64::NAN; n_bins];
-    for b in 0..n_bins {
-        if bin_cnt[b] > 0 {
-            raw[b] = bin_sum[b] / bin_cnt[b] as f64;
-        }
-    }
-    let mut valid_vals: Vec<f64> = raw.iter().copied().filter(|v| v.is_finite()).collect();
     let nominal_tiling = || -> Vec<i32> {
         let strip_len_mm = max_mm - min_mm;
         let count = ((strip_len_mm + 2.0) / XPAN_PITCH_MM).round().max(1.0) as usize;
         let total_span = (count.saturating_sub(1)) as f64 * XPAN_PITCH_MM;
         let start_mm = (min_mm + max_mm) * 0.5 - total_span * 0.5;
-        let lo_001 = 0i32;
-        let hi_001 = ((slots.len() as i32 - 1) * pitch_001mm).max(0);
+        let lo_001 = anchors.first().copied().unwrap_or(0);
+        let hi_001 = anchors.last().copied().unwrap_or(lo_001).max(lo_001);
         (0..count)
             .map(|i| {
                 let c_mm = start_mm + i as f64 * XPAN_PITCH_MM;
@@ -269,88 +598,79 @@ pub fn detect_xpan_frames_from_strip(
         valid_vals[idx.min(valid_vals.len() - 1)]
     };
     let p05 = pct(0.05);
-    let p10 = pct(0.10);
     let p50 = pct(0.50);
-    let p90 = pct(0.90);
     let p95 = pct(0.95);
     let spread = p95 - p05;
 
-    // Flat / very dark strip fallback: tile nominal 66.50 mm pitch.
-    if spread < 25.0 {
+    let optical_lock = find_optical_lock_lattice(slots, start_idx);
+
+    // If neither dynamic range nor carrier optical lock exists, fall back to nominal tiling.
+    if spread < 25.0 && optical_lock.is_none() {
         return build_detected(nominal_tiling());
     }
 
-    // Fill NaN bins by nearest neighbor so smoothing never drops out near slot seams.
-    let mut prof = vec![p50; n_bins];
-    let mut last_seen = p50;
+    // Mild 3-bin smoothing strictly over observed valid bins (never bridging unscanned 30 mm gaps).
+    let mut smooth = vec![f64::NAN; n_bins];
     for b in 0..n_bins {
-        if raw[b].is_finite() {
-            last_seen = raw[b];
+        if !bin_valid[b] {
+            continue;
         }
-        prof[b] = last_seen;
-    }
-    let mut next_seen = last_seen;
-    for b in (0..n_bins).rev() {
-        if raw[b].is_finite() {
-            next_seen = raw[b];
-        } else {
-            prof[b] = 0.5 * (prof[b] + next_seen);
-        }
-    }
-    let mut smooth = vec![0.0f64; n_bins];
-    for b in 0..n_bins {
         let b0 = b.saturating_sub(1);
         let b1 = (b + 1).min(n_bins - 1);
         let mut s = 0.0;
         let mut c = 0.0;
         for j in b0..=b1 {
-            s += prof[j];
-            c += 1.0;
+            if bin_valid[j] {
+                s += bin_luma[j];
+                c += 1.0;
+            }
         }
-        smooth[b] = s / c;
+        if c > 0.0 {
+            smooth[b] = s / c;
+        }
     }
 
-    // Border score peaks strongly on narrow inter-frame rebates (low on neg, high on slide).
-    // Compute a local contrast boost against neighboring bins (±4..±10 mm) so long flat
-    // unexposed leaders/trailers score low while true 1.5 mm inter-frame rebates score sharply.
-    let (border_ref, rebate_thresh) = if is_pos {
-        // Positive/slide: opaque black border sits high (near p95), exposed frame sits lower.
-        let thresh = (p90 - 0.18 * spread).max(p50 + 0.25 * spread);
-        (p95, thresh)
-    } else {
-        // Negative: clear unexposed base rebate sits low (near p05), exposed frame sits higher.
-        let thresh = (p10 + 0.18 * spread).min(p50 - 0.25 * spread);
-        (p05, thresh)
-    };
-    let is_exposed_bin = |v: f64| -> bool {
-        if is_pos {
-            v < rebate_thresh
-        } else {
-            v > rebate_thresh
+    let base_ref = if is_pos { p95 } else { p05 };
+    let exp_delta = (0.16 * spread).max(32.0);
+    let is_exposed_bin = |b: usize| -> bool {
+        if !bin_valid[b] {
+            return false;
         }
+        let v = smooth[b];
+        let above_base = if is_pos { base_ref - v } else { v - base_ref };
+        above_base >= exp_delta || bin_std[b] >= 18.0
     };
+
+    // Border score computed strictly on valid observed bins and their valid neighbors (±1.2..±5.0 mm).
+    let norm = (if is_pos { base_ref - p50 } else { p50 - base_ref }).max(12.0);
     let mut border_score = vec![0.0f64; n_bins];
-    let norm = (if is_pos { border_ref - p50 } else { p50 - border_ref }).max(12.0);
     for b in 0..n_bins {
+        if !bin_valid[b] {
+            continue;
+        }
         let v = smooth[b];
         let base_s = if is_pos {
             (v - p50).max(0.0) / norm
         } else {
             (p50 - v).max(0.0) / norm
         };
-        let l0 = b.saturating_sub(25); // 5 mm left
-        let l1 = b.saturating_sub(6);  // 1.2 mm left
-        let r0 = (b + 6).min(n_bins);  // 1.2 mm right
-        let r1 = (b + 25).min(n_bins); // 5 mm right
+        let l0 = b.saturating_sub(25);
+        let l1 = b.saturating_sub(6);
+        let r0 = (b + 6).min(n_bins);
+        let r1 = (b + 25).min(n_bins);
         let mut nb_sum = 0.0;
         let mut nb_cnt = 0.0;
         for j in l0..l1 {
-            nb_sum += smooth[j];
-            nb_cnt += 1.0;
+            if bin_valid[j] {
+                nb_sum += smooth[j];
+                nb_cnt += 1.0;
+            }
         }
         for j in r0..r1 {
-            nb_sum += smooth[j];
-            nb_cnt += 1.0;
+            if bin_valid[j] {
+                nb_sum += smooth[j];
+                nb_cnt += 1.0;
+            }
         }
         let local_s = if nb_cnt > 0.0 {
             let nb = nb_sum / nb_cnt;
@@ -372,95 +692,276 @@ pub fn detect_xpan_frames_from_strip(
             return None;
         }
         let lo = a.max(0) as usize;
-        let hi = (b.min(n_bins as isize - 1)) as usize;
+        let hi = b.min(n_bins as isize - 1) as usize;
         if hi < lo {
             return None;
         }
         let mut sum = 0.0;
+        let mut cnt = 0usize;
         for j in lo..=hi {
-            sum += border_score[j];
+            if bin_valid[j] {
+                sum += border_score[j];
+                cnt += 1;
+            }
         }
-        Some(sum / (hi - lo + 1) as f64)
+        (cnt > 0).then_some(sum / cnt as f64)
     };
 
-    let exposed_frac = |c_mm: f64, half_w_mm: f64| -> (f64, usize) {
+    let candidate_stats = |c_mm: f64, half_w_mm: f64| -> (f64, usize, f64, f64) {
         let a = ((c_mm - half_w_mm - min_mm) / BIN_MM).floor() as isize;
         let b = ((c_mm + half_w_mm - min_mm) / BIN_MM).ceil() as isize;
         if b < 0 || a >= n_bins as isize {
-            return (0.0, 0);
+            return (0.0, 0, 0.0, 0.0);
         }
         let lo = a.max(0) as usize;
-        let hi = (b.min(n_bins as isize - 1)) as usize;
+        let hi = b.min(n_bins as isize - 1) as usize;
         let mut exp_n = 0usize;
         let mut tot_n = 0usize;
+        let mut above_vals = Vec::new();
+        let mut std_sum = 0.0f64;
         for j in lo..=hi {
-            if is_exposed_bin(smooth[j]) {
+            if !bin_valid[j] {
+                continue;
+            }
+            if is_exposed_bin(j) {
                 exp_n += 1;
             }
+            let ab = if is_pos {
+                (base_ref - smooth[j]).max(0.0)
+            } else {
+                (smooth[j] - base_ref).max(0.0)
+            };
+            above_vals.push(ab);
+            std_sum += bin_std[j];
             tot_n += 1;
         }
         if tot_n == 0 {
-            (0.0, 0)
-        } else {
-            (exp_n as f64 / tot_n as f64, tot_n)
+            return (0.0, 0, 0.0, 0.0);
         }
+        above_vals.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        let p75_idx = ((above_vals.len() - 1) as f64 * 0.75).round() as usize;
+        let p75_above = above_vals[p75_idx.min(above_vals.len() - 1)];
+        let mean_tex = std_sum / tot_n as f64;
+        (exp_n as f64 / tot_n as f64, tot_n, p75_above, mean_tex)
     };
 
-    let max_frame_center_mm = max_mm;
-    // Periodic comb search across period 65.8..=67.4 mm (step 0.1 mm), phase 0..period (step 0.4 mm).
-    let mut best_total = -1.0f64;
-    let mut best_period = XPAN_PITCH_MM;
-    let mut best_phi = 0.0f64;
+    let (best_period, best_phi, lock_delta_center): (f64, f64, Option<(Vec<usize>, f64)>) =
+        if let Some((locked_indices, lock_period, lock_phi)) = optical_lock {
+            let half_p = lock_period * 0.5;
+            let mut resolved_delta: Option<f64> = None;
 
-    let mut period = 65.8f64;
-    while period <= 67.41 {
-        let prior = (-0.5 * ((period - XPAN_PITCH_MM) / 0.6).powi(2)).exp();
-        let half_p = period * 0.5;
-        let mut phi = 0.0f64;
-        while phi < period {
-            let mut k = ((min_mm - phi) / period).floor() as i32;
-            let mut total = 0.0f64;
-            loop {
-                let c_mm = phi + k as f64 * period;
-                if c_mm - XPAN_FRAME_WIDTH_MM * 0.5 > max_frame_center_mm {
-                    break;
+            // Primary phase resolution: inspect the single +30.00 mm probe image when provided.
+            if let Some((probe, pimg)) = phase_probe {
+                let probe_c_mm = probe.probe_pos_001mm as f64 / 100.0;
+                let slot_mid_pos_mm = slots
+                    .get(probe.probe_slot.saturating_sub(1) as usize)
+                    .map(|s| s.pos_001mm as f64 / 100.0)
+                    .unwrap_or(probe_c_mm - probe.probe_shift_001mm as f64 / 100.0);
+
+                // Search clean interior of probe image (y_rel in [-15.0 .. +15.0 mm]) for a narrow 1.5 mm rebate.
+                let x0 = (pimg.w * 22 / 100).min(pimg.w.saturating_sub(1));
+                let x1 = (pimg.w * 78 / 100).max(x0 + 1).min(pimg.w);
+                let row_n = (x1 - x0).max(1) as f64;
+                let y_mid = (pimg.h as f64 - 1.0) * 0.5;
+                let mut pr_luma = Vec::with_capacity(pimg.h);
+                let mut pr_std = Vec::with_capacity(pimg.h);
+                for y in 0..pimg.h {
+                    let row = y * pimg.w;
+                    let mut rs = 0.0f64;
+                    let mut rss = 0.0f64;
+                    for x in x0..x1 {
+                        let i = (row + x) * 3;
+                        let v = luma_10bit(pimg.rgb[i], pimg.rgb[i + 1], pimg.rgb[i + 2]) as f64;
+                        rs += v;
+                        rss += v * v;
+                    }
+                    let rm = rs / row_n;
+                    pr_luma.push(rm);
+                    pr_std.push((rss / row_n - rm * rm).max(0.0).sqrt());
                 }
-                if c_mm + XPAN_FRAME_WIDTH_MM * 0.5 >= min_mm {
-                    let (ef, cnt) = exposed_frac(c_mm, 28.0);
-                    // Require meaningful overlap with the strip and exposed content
-                    if cnt >= 120 && ef >= 0.42 {
-                        let sl = mean_score(c_mm - half_p, 1.0);
-                        let sr = mean_score(c_mm + half_p, 1.0);
-                        let reb = match (sl, sr) {
-                            (Some(l), Some(r)) => 0.5 * (l + r),
-                            (Some(l), None) => l,
-                            (None, Some(r)) => r,
-                            (None, None) => 0.0,
-                        };
-                        total += ef * (0.30 + reb);
+                let mut best_reb_score = 0.0f64;
+                let mut best_reb_mm = probe_c_mm;
+                let nb_lo = (3.0 * px_per_mm).round() as isize;
+                let nb_hi = (6.0 * px_per_mm).round() as isize;
+                for y in 0..pimg.h {
+                    let y_rel_mm = (y as f64 - y_mid) / px_per_mm;
+                    if !(-15.0..=15.0).contains(&y_rel_mm) {
+                        continue;
+                    }
+                    let mut nb_s = 0.0f64;
+                    let mut nb_c = 0.0f64;
+                    for d in -nb_hi..=-nb_lo {
+                        let yy = y as isize + d;
+                        if yy >= 0 && (yy as usize) < pimg.h {
+                            nb_s += pr_luma[yy as usize];
+                            nb_c += 1.0;
+                        }
+                    }
+                    for d in nb_lo..=nb_hi {
+                        let yy = y as isize + d;
+                        if yy >= 0 && (yy as usize) < pimg.h {
+                            nb_s += pr_luma[yy as usize];
+                            nb_c += 1.0;
+                        }
+                    }
+                    if nb_c < 4.0 {
+                        continue;
+                    }
+                    let nb_mean = nb_s / nb_c;
+                    let contrast = if is_pos {
+                        (pr_luma[y] - nb_mean).max(0.0) / norm
+                    } else {
+                        (nb_mean - pr_luma[y]).max(0.0) / norm
+                    };
+                    // Rebate must be relatively uniform across its row (low texture).
+                    let flat_factor = if pr_std[y] < 28.0 {
+                        1.0
+                    } else if pr_std[y] < 50.0 {
+                        0.65
+                    } else {
+                        0.25
+                    };
+                    let sc = contrast * flat_factor;
+                    if sc > best_reb_score {
+                        best_reb_score = sc;
+                        best_reb_mm = probe_c_mm + y_rel_mm;
                     }
                 }
-                k += 1;
+                if best_reb_score >= 0.45 {
+                    let dc = wrap_half_period((best_reb_mm - half_p) - slot_mid_pos_mm, lock_period);
+                    resolved_delta = Some(dc);
+                } else if let Some(mid_slot) = slots.get(probe.probe_slot.saturating_sub(1) as usize) {
+                    // No rebate inside [P + 15 .. P + 45]: check overlap continuity via ZNCC.
+                    let ha = mid_slot.image.crop_135_prescan_active();
+                    let hb = pimg.crop_135_prescan_active();
+                    let step_mm = probe.probe_shift_001mm as f64 / 100.0;
+                    let exp_ov = (ha.h as f64 - step_mm * px_per_mm)
+                        .clamp(4.0, (ha.h.min(hb.h).saturating_sub(2)).max(4) as f64);
+                    let sdy = (3.0 * px_per_mm).round().clamp(8.0, 48.0) as i32;
+                    let st = stitch_xpan_pair(&ha, &hb, exp_ov, 0.0, 5, sdy);
+                    if st.zncc >= MIN_ZNCC_CONFIDENCE {
+                        // Continuous exposed panorama confirms Half A (+15.0 mm); refine against any top-edge rebate.
+                        let mut best_dc = 15.0;
+                        let mut best_sc = -1.0f64;
+                        let mut d = -2.5f64;
+                        while d <= 2.51 {
+                            let dc = 15.0 + d;
+                            let sl = mean_score(lock_phi + dc - half_p, 1.0).unwrap_or(0.0);
+                            let sr = mean_score(lock_phi + dc + half_p, 1.0).unwrap_or(0.0);
+                            let sc = (sl + sr) * (-0.5 * (d / 1.8).powi(2)).exp();
+                            if sc > best_sc {
+                                best_sc = sc;
+                                best_dc = dc;
+                            }
+                            d += 0.25;
+                        }
+                        resolved_delta = Some(if best_sc > 0.55 { best_dc } else { 15.0 });
+                    }
+                }
             }
-            let weighted = total * prior;
-            if weighted > best_total {
-                best_total = weighted;
-                best_period = period;
-                best_phi = phi;
+
+            // Secondary phase resolution (no probe, or low-texture probe): check stacked edge rebates
+            // and real-coordinate border_score comb restricted to {+15.0, -15.0, 0.0} ± 3.5 mm.
+            let delta_center = resolved_delta.unwrap_or_else(|| {
+                let mut best_dc = 15.0f64;
+                let mut best_s = -1.0f64;
+                for &base_dc in &[15.0f64, -15.0, 0.0] {
+                    let mut off = -3.5f64;
+                    while off <= 3.51 {
+                        let dc = base_dc + off;
+                        let cand_phi = (lock_phi + dc).rem_euclid(lock_period);
+                        let mut tot = 0.0f64;
+                        let mut hits = 0.0f64;
+                        let mut k = ((min_mm - cand_phi) / lock_period).floor() as i32;
+                        loop {
+                            let c_mm = cand_phi + k as f64 * lock_period;
+                            if c_mm - XPAN_FRAME_WIDTH_MM * 0.5 > max_mm {
+                                break;
+                            }
+                            if c_mm + XPAN_FRAME_WIDTH_MM * 0.5 >= min_mm {
+                                if let Some(sl) = mean_score(c_mm - half_p, 1.0) {
+                                    tot += sl;
+                                    hits += 1.0;
+                                }
+                                if let Some(sr) = mean_score(c_mm + half_p, 1.0) {
+                                    tot += sr;
+                                    hits += 1.0;
+                                }
+                            }
+                            k += 1;
+                        }
+                        let avg = if hits > 0.0 { tot / hits } else { 0.0 };
+                        let prior = (-0.5 * (off / 2.2).powi(2)).exp();
+                        let s = avg * prior;
+                        if s > best_s {
+                            best_s = s;
+                            best_dc = dc;
+                        }
+                        off += 0.25;
+                    }
+                }
+                if best_s <= 0.05 { 15.0 } else { best_dc }
+            });
+
+            let phi = (lock_phi + delta_center).rem_euclid(lock_period);
+            (lock_period, phi, Some((locked_indices, delta_center)))
+        } else {
+            // No optical lock pairs: periodic comb search across 65.8..=67.4 mm over observed bins.
+            let mut best_total = -1.0f64;
+            let mut b_period = XPAN_PITCH_MM;
+            let mut b_phi = 0.0f64;
+            let mut period = 65.8f64;
+            while period <= 67.41 {
+                let prior = (-0.5 * ((period - XPAN_PITCH_MM) / 0.6).powi(2)).exp();
+                let half_p = period * 0.5;
+                let mut phi = 0.0f64;
+                while phi < period {
+                    let mut k = ((min_mm - phi) / period).floor() as i32;
+                    let mut total = 0.0f64;
+                    loop {
+                        let c_mm = phi + k as f64 * period;
+                        if c_mm - XPAN_FRAME_WIDTH_MM * 0.5 > max_mm {
+                            break;
+                        }
+                        if c_mm + XPAN_FRAME_WIDTH_MM * 0.5 >= min_mm {
+                            let (ef, cnt, _, _) = candidate_stats(c_mm, 28.0);
+                            if cnt >= 60 && ef >= 0.30 {
+                                let sl = mean_score(c_mm - half_p, 1.0);
+                                let sr = mean_score(c_mm + half_p, 1.0);
+                                let reb = match (sl, sr) {
+                                    (Some(l), Some(r)) => 0.5 * (l + r),
+                                    (Some(l), None) => l,
+                                    (None, Some(r)) => r,
+                                    (None, None) => 0.0,
+                                };
+                                total += ef * (0.30 + reb);
+                            }
+                        }
+                        k += 1;
+                    }
+                    let weighted = total * prior;
+                    if weighted > best_total {
+                        best_total = weighted;
+                        b_period = period;
+                        b_phi = phi;
+                    }
+                    phi += 0.4;
+                }
+                period += 0.1;
             }
-            phi += 0.4;
-        }
-        period += 0.1;
-    }
+            if best_total <= 0.0 {
+                return build_detected(nominal_tiling());
+            }
+            (b_period, b_phi, None)
+        };
 
-    if best_total <= 0.0 {
-        return build_detected(nominal_tiling());
-    }
-
-    // Collect candidate frames along the winning comb, skipping empty leader/trailer segments,
-    // and locally refine each center within ±2.0 mm (step 0.2 mm) to lock onto the rebates.
+    // Enumerate candidates along the winning lattice, rejecting leader & blank frames strictly,
+    // and snapping each optically locked frame directly to its carrier `FrmPos`.
     let half_p = best_period * 0.5;
-    let strip_hi_001 = ((slots.len() as i32 - 1) * pitch_001mm).max(0);
+    // Allow centers up to ±XPAN_HALF_OFFSET beyond the first/last carrier anchor (e.g. when CYA25
+    // locks onto Half A, the final frame center sits +15.00 mm beyond the last anchor slot).
+    let strip_lo_001 = anchors.first().copied().unwrap_or(0).saturating_sub(XPAN_HALF_OFFSET_001MM);
+    let strip_hi_001 = anchors.last().copied().unwrap_or(0).saturating_add(XPAN_HALF_OFFSET_001MM);
     let mut centers = Vec::new();
     let mut k = ((min_mm - best_phi) / best_period).floor() as i32;
     loop {
@@ -469,30 +970,52 @@ pub fn detect_xpan_frames_from_strip(
             break;
         }
         if comb_c + XPAN_FRAME_WIDTH_MM * 0.5 >= min_mm {
-            let (ef, cnt) = exposed_frac(comb_c, 28.0);
-            if cnt >= 120 && ef >= 0.40 {
+            // Leader rejection on negative film.
+            if !is_pos && start_idx > 0 && comb_c < first_non_leader_start_mm - 5.0 {
+                k += 1;
+                continue;
+            }
+            let (ef, cnt, p75_above, mean_tex) = candidate_stats(comb_c, 29.0);
+            let is_blank = ef < 0.30 || (p75_above < 45.0 && mean_tex < 16.0);
+            if cnt >= 60 && !is_blank {
                 let mut best_c = comb_c;
-                let mut best_s = -1.0f64;
-                let mut d = -2.0f64;
-                while d <= 2.01 {
-                    let c = comb_c + d;
-                    let sl = mean_score(c - half_p, 0.9);
-                    let sr = mean_score(c + half_p, 0.9);
-                    let reb = match (sl, sr) {
-                        (Some(l), Some(r)) => 0.5 * (l + r),
-                        (Some(l), None) => l,
-                        (None, Some(r)) => r,
-                        (None, None) => 0.0,
-                    };
-                    let prior = (-0.5 * (d / 1.4).powi(2)).exp();
-                    let s = (0.08 + reb) * prior;
-                    if s > best_s {
-                        best_s = s;
-                        best_c = c;
+                let mut snapped = false;
+                if let Some((ref locked_indices, dc)) = lock_delta_center {
+                    let target_lock_mm = comb_c - dc;
+                    let mut best_dist = 3.5f64;
+                    for &si in locked_indices {
+                        let s_mm = slots[si].pos_001mm as f64 / 100.0;
+                        let dist = (s_mm - target_lock_mm).abs();
+                        if dist < best_dist {
+                            best_dist = dist;
+                            best_c = s_mm + dc;
+                            snapped = true;
+                        }
                     }
-                    d += 0.2;
                 }
-                let c_001 = ((best_c * 100.0).round() as i32).clamp(0, strip_hi_001);
+                if !snapped {
+                    let mut best_s = -1.0f64;
+                    let mut d = -2.0f64;
+                    while d <= 2.01 {
+                        let c = comb_c + d;
+                        let sl = mean_score(c - half_p, 0.9);
+                        let sr = mean_score(c + half_p, 0.9);
+                        let reb = match (sl, sr) {
+                            (Some(l), Some(r)) => 0.5 * (l + r),
+                            (Some(l), None) => l,
+                            (None, Some(r)) => r,
+                            (None, None) => 0.0,
+                        };
+                        let prior = (-0.5 * (d / 1.4).powi(2)).exp();
+                        let s = (0.08 + reb) * prior;
+                        if s > best_s {
+                            best_s = s;
+                            best_c = c;
+                        }
+                        d += 0.2;
+                    }
+                }
+                let c_001 = ((best_c * 100.0).round() as i32).clamp(strip_lo_001, strip_hi_001);
                 if centers.last().map_or(true, |&prev: &i32| (c_001 - prev).abs() >= 3000) {
                     centers.push(c_001);
                 }
@@ -505,6 +1028,46 @@ pub fn detect_xpan_frames_from_strip(
         return build_detected(nominal_tiling());
     }
     build_detected(centers)
+}
+
+/// Detect XPan frame centers (`65.0 mm` exposed frames on `66.50 mm` pitch) from a sequence of
+/// uniform-pitch `135F` survey prescans spaced by `survey_pitch_001mm` (`0.01 mm` units).
+pub fn detect_xpan_frames_from_strip(
+    slots: &[Frame10],
+    survey_pitch_001mm: i32,
+    is_pos: bool,
+    y_px_per_mm: f64,
+) -> Vec<DetectedXPanFrame> {
+    let pitch = survey_pitch_001mm.max(1);
+    let infos: Vec<PrescanSlotInfo> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, img)| PrescanSlotInfo {
+            slot_index: (i + 1) as u32,
+            frm_pos_pulses: None,
+            pos_001mm: i as i32 * pitch,
+            pass_count: 0,
+            dx_code: 0,
+            dens_info: 0,
+            mode_170: 1,
+            image: img.clone(),
+        })
+        .collect();
+    let mut detected = detect_xpan_frames_from_slots(&infos, None, is_pos, y_px_per_mm);
+    let survey_slots = slots.len() as u32;
+    for d in &mut detected {
+        let ((sa, sha), (sb, shb)) =
+            xpan_half_targets(d.center_pos_001mm, 0, survey_slots, pitch);
+        d.geom.slot_a = sa;
+        d.geom.shift_a_001mm = sha;
+        d.geom.slot_b = sb;
+        d.geom.shift_b_001mm = shb;
+        d.geom.survey_pitch_001mm = pitch;
+        d.geom.reused_a = false;
+        d.geom.reused_b = false;
+        d.geom.prescan_step_001mm = 2 * XPAN_HALF_OFFSET_001MM;
+    }
+    detected
 }
 
 #[inline]
@@ -780,7 +1343,10 @@ pub fn stitch_xpan_pair(
         }
     }
 
-    let (dx_px, overlap_y_px, used_fallback) = if best_zncc < MIN_ZNCC_CONFIDENCE {
+    let edge_pinned = search_dx_px >= 4
+        && (final_dx_i - prior_dx_px.round() as i32).abs() >= search_dx_px
+        && best_zncc < 0.60;
+    let (dx_px, overlap_y_px, used_fallback) = if best_zncc < MIN_ZNCC_CONFIDENCE || edge_pinned {
         (prior_dx_px, fallback_ov, true)
     } else {
         let sub_step = if wa.min(wb) >= 1200 { 2 } else { 1 };
@@ -809,7 +1375,7 @@ pub fn stitch_xpan_pair(
 
     // Photometric leveling: trimmed-mean per-channel additive bias across central 60% of overlap.
     let mut bias_rgb = [0.0f64; 3];
-    if !used_fallback && overlap_y_px >= 4.0 && out_w >= 8 {
+    if !used_fallback && best_zncc >= 0.45 && overlap_y_px >= 4.0 && out_w >= 8 {
         let ov_y0 = dy_step.ceil().max(0.0) as usize;
         let ov_y1 = (ha as f64).floor().min(out_h as f64) as usize;
         let margin_x = (out_w * 20 / 100).min(out_w / 3);
@@ -1117,4 +1683,212 @@ mod tests {
             assert!(mean_err < 2.5, "{w}x{h}: seam continuity error {mean_err:.2} >= 2.5");
         }
     }
+
+    fn render_xpan_view(
+        pos_mm: f64,
+        frame_centers_mm: &[f64],
+        is_pos: bool,
+        px_per_mm: f64,
+        leader_end_mm: f64,
+    ) -> Frame10 {
+        let w = 241usize;
+        let h = 384usize;
+        let y_mid = (h as f64 - 1.0) * 0.5;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            let ym = pos_mm + (y as f64 - y_mid) / px_per_mm;
+            let hit = frame_centers_mm
+                .iter()
+                .enumerate()
+                .find(|(_, &fc)| (ym - fc).abs() <= XPAN_FRAME_WIDTH_MM * 0.5);
+            for x in 0..w {
+                let v = if !is_pos && ym < leader_end_mm {
+                    [820u16, 825, 815] // fogged leader
+                } else if let Some((fi, &fc)) = hit {
+                    let ly = (ym - (fc - XPAN_FRAME_WIDTH_MM * 0.5)) * 4.0;
+                    let lx = x as f64;
+                    let base = if is_pos { 330.0 } else { 520.0 };
+                    let ph = fi as f64 * 1.4;
+                    let m = (lx * 0.08 + ly * 0.06 + ph).sin() * 95.0
+                        + (lx * 0.14 - ly * 0.09 + ph).cos() * 65.0;
+                    let c = (base + m).clamp(175.0, 760.0) as u16;
+                    [c, c.saturating_add(12), c.saturating_sub(8)]
+                } else if is_pos {
+                    [910u16, 910, 910]
+                } else {
+                    [115u16, 115, 115]
+                };
+                rgb.extend_from_slice(&v);
+            }
+        }
+        Frame10 { w, h, rgb, ir: None }
+    }
+
+    #[test]
+    fn optical_lock_phase_probe_resolves_half_a_half_b_and_center() {
+        let px_per_mm = 9.602_137;
+        let frame_centers: Vec<f64> = (0..5)
+            .map(|i| 40.0 + XPAN_FRAME_WIDTH_MM * 0.5 + i as f64 * XPAN_PITCH_MM)
+            .collect();
+        // (stop_offset_from_center_mm, expect_reused_a, expect_reused_b)
+        let cases = [
+            (-15.0f64, true, false),  // CYA25 locked on Half A
+            (15.0f64, false, true),   // CYA25 locked on Half B
+            (0.0f64, false, false),   // CYA25 locked on Center
+        ];
+        for (stop_off, exp_ra, exp_rb) in cases {
+            let mut slots: Vec<PrescanSlotInfo> = frame_centers
+                .iter()
+                .enumerate()
+                .map(|(i, &fc)| {
+                    let pos_mm = fc + stop_off;
+                    let p0 = frame_centers[0] + stop_off;
+                    let frm_pos = (2000.0 + (pos_mm - p0) / CARRIER_MM_PER_PULSE).round() as u16;
+                    PrescanSlotInfo {
+                        slot_index: (i + 1) as u32,
+                        frm_pos_pulses: Some(frm_pos),
+                        pos_001mm: 0,
+                        pass_count: if i == 0 { 0 } else { 1 },
+                        dx_code: 0x8020 + i as u16,
+                        dens_info: 0,
+                        mode_170: 1,
+                        image: render_xpan_view(pos_mm, &frame_centers, false, px_per_mm, 0.0),
+                    }
+                })
+                .collect();
+            compute_slot_positions_001mm(&mut slots, 3810);
+            let probe = find_xpan_optical_phase_probe(&slots, false, px_per_mm)
+                .expect("expected optical phase probe");
+            let probe_abs_mm = (frame_centers[0] + stop_off) + probe.probe_pos_001mm as f64 / 100.0;
+            let probe_img = render_xpan_view(probe_abs_mm, &frame_centers, false, px_per_mm, 0.0);
+            let det = detect_xpan_frames_from_slots(&slots, Some((&probe, &probe_img)), false, px_per_mm);
+            assert_eq!(det.len(), 5, "stop_off={stop_off}: expected 5 frames, got {}", det.len());
+            let origin_mm = frame_centers[0] + stop_off;
+            for (d, &fc) in det.iter().zip(frame_centers.iter()) {
+                let det_abs = origin_mm + d.center_pos_001mm as f64 / 100.0;
+                let err = (det_abs - fc).abs();
+                assert!(err < 1.2, "stop_off={stop_off} frame {} err={err:.2}mm", d.index);
+                assert_eq!(d.geom.reused_a, exp_ra, "stop_off={stop_off} reused_a mismatch");
+                assert_eq!(d.geom.reused_b, exp_rb, "stop_off={stop_off} reused_b mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn roll_0033_exact_geometry_rejects_leader_and_blanks() {
+        let px_per_mm = 9.602_137;
+        // Real Roll 0033 pulse positions from sp500-debug-20261227-083424Z.log
+        let pulses: &[(u16, u16, u32, u32)] = &[
+            (1886, 0x0000, 0, 3), (2339, 0x0000, 0, 3), (2684, 0x0000, 0, 3), // 3 fogged leader slots
+            (2990, 0x801a, 0, 0), (3338, 0x8020, 0, 0), (3584, 0x8024, 0, 0), // early blank/FixPls
+            (3930, 0x802a, 0, 2), (4276, 0x8030, 0, 2), (4792, 0x8039, 0, 0),
+            (5394, 0x8044, 1, 0), (5999, 0x804e, 1, 0), (6602, 0x8058, 1, 0), // 13 optical-locked XPan frames
+            (7204, 0x8062, 1, 0), (7808, 0x806d, 1, 0), (8412, 0x8078, 1, 0),
+            (9018, 0x8083, 1, 0), (9621, 0x808c, 1, 0), (10224, 0x8097, 1, 0),
+            (10824, 0x80a1, 1, 0), (11430, 0x80ad, 1, 0), (12032, 0x80b6, 1, 0),
+            (12640, 0x80c1, 1, 0),
+            (13060, 0x80c8, 0, 0), (13316, 0x80cd, 0, 0), (13727, 0x80d4, 0, 0), // 3+ blank unexposed gap
+            (14073, 0x80da, 0, 0), (14420, 0x80e0, 0, 0),
+            (15058, 0x80ec, 1, 0), // 1 exposed XPan frame after blank gap
+        ];
+        let p0 = pulses[0].0 as i64;
+        let pulse_to_mm = |p: u16| (p as i64 - p0) as f64 * CARRIER_MM_PER_PULSE;
+        // Exposed XPan centers sit at locked Half A + 15.0 mm (F09..F22 = 14 frames, plus F28 = 1 frame).
+        let exposed_lock_indices = [8usize, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 27];
+        let frame_centers: Vec<f64> = exposed_lock_indices
+            .iter()
+            .map(|&i| pulse_to_mm(pulses[i].0) + 15.0)
+            .collect();
+        let leader_end_mm = pulse_to_mm(pulses[2].0) + 15.0;
+
+        let mut slots: Vec<PrescanSlotInfo> = pulses
+            .iter()
+            .enumerate()
+            .map(|(i, &(fp, dx, pas, dens))| {
+                let pm = pulse_to_mm(fp);
+                PrescanSlotInfo {
+                    slot_index: (i + 1) as u32,
+                    frm_pos_pulses: Some(fp),
+                    pos_001mm: 0,
+                    pass_count: pas,
+                    dx_code: dx,
+                    dens_info: dens,
+                    mode_170: if i < 3 { 3 } else { 1 },
+                    image: render_xpan_view(pm, &frame_centers, false, px_per_mm, leader_end_mm),
+                }
+            })
+            .collect();
+        compute_slot_positions_001mm(&mut slots, 3810);
+        let probe = find_xpan_optical_phase_probe(&slots, false, px_per_mm)
+            .expect("expected optical phase probe on Roll 0033");
+        let probe_img = render_xpan_view(probe.probe_pos_001mm as f64 / 100.0, &frame_centers, false, px_per_mm, leader_end_mm);
+        let det = detect_xpan_frames_from_slots(&slots, Some((&probe, &probe_img)), false, px_per_mm);
+        assert_eq!(det.len(), frame_centers.len(), "expected {} exposed frames, got {}", frame_centers.len(), det.len());
+        for (d, &fc) in det.iter().zip(frame_centers.iter()) {
+            let err = (d.center_pos_001mm as f64 / 100.0 - fc).abs();
+            assert!(err < 1.0, "Roll 0033 frame {} err={err:.2}mm", d.index);
+        }
+        assert!(det.iter().any(|d| d.geom.reused_a), "expected Half A reuse on optical-locked frames");
+    }
+
+    #[test]
+    fn slide_optical_strip_rejects_blank_frame() {
+        let px_per_mm = 9.602_137;
+        let all_positions: Vec<f64> = (0..4).map(|i| 25.0 + i as f64 * XPAN_PITCH_MM).collect();
+        // Frame #3 is blank (opaque black slide border = unexposed)
+        let exposed_centers = vec![all_positions[0], all_positions[1], all_positions[3]];
+        let mut slots: Vec<PrescanSlotInfo> = all_positions
+            .iter()
+            .enumerate()
+            .map(|(i, &fc)| {
+                let pos_mm = fc - 15.0; // Half A
+                let frm_pos = (2000.0 + (pos_mm - (all_positions[0] - 15.0)) / CARRIER_MM_PER_PULSE).round() as u16;
+                PrescanSlotInfo {
+                    slot_index: (i + 1) as u32,
+                    frm_pos_pulses: Some(frm_pos),
+                    pos_001mm: 0,
+                    pass_count: if i == 0 { 0 } else { 1 },
+                    dx_code: 0x8030 + i as u16,
+                    dens_info: 0,
+                    mode_170: 1,
+                    image: render_xpan_view(pos_mm, &exposed_centers, true, px_per_mm, 0.0),
+                }
+            })
+            .collect();
+        compute_slot_positions_001mm(&mut slots, 3810);
+        let probe = find_xpan_optical_phase_probe(&slots, true, px_per_mm)
+            .expect("expected slide phase probe");
+        let origin_mm = all_positions[0] - 15.0;
+        let probe_img = render_xpan_view(origin_mm + probe.probe_pos_001mm as f64 / 100.0, &exposed_centers, true, px_per_mm, 0.0);
+        let det = detect_xpan_frames_from_slots(&slots, Some((&probe, &probe_img)), true, px_per_mm);
+        assert_eq!(det.len(), 3, "expected 3 exposed slide frames (blank #3 rejected), got {}", det.len());
+        for (d, &fc) in det.iter().zip(exposed_centers.iter()) {
+            let err = ((origin_mm + d.center_pos_001mm as f64 / 100.0) - fc).abs();
+            assert!(err < 1.2, "slide frame {} err={err:.2}mm", d.index);
+        }
+    }
+
+    #[test]
+    fn stitch_edge_pin_guard_falls_back_cleanly() {
+        let (w, h) = (218usize, 326usize);
+        // Uncorrelated noise-like patterns that could falsely peak at search_dx edge
+        let mut rgb_a = Vec::with_capacity(w * h * 3);
+        let mut rgb_b = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let va = (((x * 37 + y * 91) ^ (x * y)) % 500 + 200) as u16;
+                let vb = (((x * 73 + y * 29) ^ ((x + 5) * (y + 11))) % 500 + 200) as u16;
+                rgb_a.extend_from_slice(&[va, va, va]);
+                rgb_b.extend_from_slice(&[vb, vb, vb]);
+            }
+        }
+        let ha = Frame10 { w, h, rgb: rgb_a, ir: None };
+        let hb = Frame10 { w, h, rgb: rgb_b, ir: None };
+        let res = stitch_xpan_pair(&ha, &hb, 40.0, 0.0, 5, 16);
+        assert!(res.used_fallback, "expected fallback on uncorrelated pair (zncc={:.3}, dx={:.2})", res.zncc, res.dx_px);
+        assert_eq!(res.dx_px, 0.0);
+        assert_eq!(res.overlap_y_px, 40.0);
+        assert_eq!(res.bias_rgb, [0.0; 3]);
+    }
 }
+

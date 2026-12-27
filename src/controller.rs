@@ -742,22 +742,14 @@ impl<T: Transport> ScannerController<T> {
         // 4. Sync carrier feed pitch (0x3440), non-default mask/film/feed mode (0x3130), & optional startup White Calibration (0x311a)
         let mut calibrated = false;
         let film_mode = opts.scan.film.wire_mode();
-        let (target_feed, target_fixed_feed) = if opts.scan.mask.is_xpan() {
-            (
-                (
-                    crate::stitch::XPAN_SURVEY_FEED_001MM,
-                    opts.scan.afc_feed.1.clamp(1900, 2000),
-                ),
-                true,
-            )
+        let target_feed = (
+            opts.scan.afc_feed.0.clamp(3600, 4000),
+            opts.scan.afc_feed.1.clamp(1900, 2000),
+        );
+        let target_fixed_feed = if opts.scan.mask.is_xpan() {
+            false
         } else {
-            (
-                (
-                    opts.scan.afc_feed.0.clamp(3600, 4000),
-                    opts.scan.afc_feed.1.clamp(1900, 2000),
-                ),
-                opts.scan.fixed_feed_mode,
-            )
+            opts.scan.fixed_feed_mode
         };
         if initialized && !link_err && self.arming.allow_hw {
             if self.film_present_now().is_none() && (resumed || self.active_afc_feed != target_feed) {
@@ -955,13 +947,7 @@ impl<T: Transport> ScannerController<T> {
             return Err(Error::Refused("film mode switch: carrier link error active — reinstall carrier first".into()));
         }
         let mode = film.wire_mode();
-        let target_fixed_feed = if mask.is_xpan() { true } else { self.active_fixed_feed };
-        if mask.is_xpan() && self.active_afc_feed.0 != crate::stitch::XPAN_SURVEY_FEED_001MM {
-            let cf = crate::stitch::XPAN_SURVEY_FEED_001MM;
-            let ch = self.active_afc_feed.1;
-            let _ = self.scanner.set_afc_feed(cf, ch)?;
-            self.active_afc_feed = (cf, ch);
-        }
+        let target_fixed_feed = if mask.is_xpan() { false } else { self.active_fixed_feed };
         self.log().note(format!(
             "CONTROLLER apply_film_mode: mask={} film={} fixed_feed={} (WRT_MODE 0x3130 film_mode={mode})",
             mask.code(), film.label(), target_fixed_feed
@@ -1032,13 +1018,7 @@ impl<T: Transport> ScannerController<T> {
             }
         }
         let film_mode = self.active_film.wire_mode();
-        let target_fixed_feed = if mask.is_xpan() { true } else { self.active_fixed_feed };
-        if mask.is_xpan() && self.active_afc_feed.0 != crate::stitch::XPAN_SURVEY_FEED_001MM {
-            let cf = crate::stitch::XPAN_SURVEY_FEED_001MM;
-            let ch = self.active_afc_feed.1;
-            let _ = self.scanner.set_afc_feed(cf, ch)?;
-            self.active_afc_feed = (cf, ch);
-        }
+        let target_fixed_feed = if mask.is_xpan() { false } else { self.active_fixed_feed };
         self.log().note(format!(
             "CONTROLLER apply_mask_and_calibrate: mask={} film_mode={film_mode} fixed_feed={} calibrate={calibrate} (0x3130 -> 0xb38a{})",
             mask.code(),

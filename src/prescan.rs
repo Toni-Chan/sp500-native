@@ -31,6 +31,7 @@
 
 use crate::ec;
 
+fn be16(p: &[u8], o: usize) -> Option<u16> { p.get(o..o + 2).map(|s| u16::from_be_bytes([s[0], s[1]])) }
 fn be32(p: &[u8], o: usize) -> Option<u32> { p.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]])) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,7 +53,16 @@ impl TagArea {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion { pub ec: u16, pub status: u32, pub w08: u32, pub frame: i32, pub areas: Vec<(&'static str, TagArea)>, pub mode_170: u32,
     /// koma +0xe as sent at +0x180 (0xb10e) / +0x1ac (0xb115); 1 = end of film [CODE]. None if the payload is short.
-    pub film_end: Option<u32> }
+    pub film_end: Option<u32>,
+    /// DX edge code at +0x164 (u16 BE) for 0xb10e/0xb115 (0x8000 valid bit + code); None for 0x710f or short payloads.
+    pub dx_code: Option<u16>,
+    /// Carrier skipped-frame count (`Pas`) at +0x168 (u32 BE) for 0xb10e/0xb115; None for 0x710f or short payloads.
+    pub pass_count: Option<u32>,
+    /// Carrier `DensInfo` at +0x16c (u32 BE) for 0xb10e/0xb115 (0=normal, 2=dense, 3=overexposed/fogged); None for 0x710f or short payloads.
+    pub dens_info: Option<u32>,
+    /// Exact physical carrier strip position (`FrmPos`, stepper pulses) at +0x184 (0xb10e) / +0x1b0 (0xb115); None for 0x710f or short payloads.
+    pub frm_pos: Option<u16>,
+}
 
 impl Completion {
     pub fn decode(ec_: u16, p: &[u8]) -> Option<Self> {
@@ -66,13 +76,17 @@ impl Completion {
         };
         let mut areas = vec![];
         for (n, o) in offs { areas.push((*n, TagArea::decode(p, *o).unwrap_or_default())); }
-        let film_end = match ec_ {
-            ec::IND_PRESCAN_COMPLETION => be32(p, 0x180),
-            ec::IND_FIRST_PRESCAN_COMPLETION => be32(p, 0x1ac),
-            _ => None,
+        let is_ind = matches!(ec_, ec::IND_PRESCAN_COMPLETION | ec::IND_FIRST_PRESCAN_COMPLETION);
+        let dx_code = if is_ind { be16(p, 0x164) } else { None };
+        let pass_count = if is_ind { be32(p, 0x168) } else { None };
+        let dens_info = if is_ind { be32(p, 0x16c) } else { None };
+        let (film_end, frm_pos) = match ec_ {
+            ec::IND_PRESCAN_COMPLETION => (be32(p, 0x180), be16(p, 0x184)),
+            ec::IND_FIRST_PRESCAN_COMPLETION => (be32(p, 0x1ac), be16(p, 0x1b0)),
+            _ => (None, None),
         };
         Some(Self { ec: ec_, status: be32(p, 4)?, w08: be32(p, 8)?, frame: be32(p, 0xc)? as i32, areas, mode_170: be32(p, 0x170).unwrap_or(0),
-            film_end })
+            film_end, dx_code, pass_count, dens_info, frm_pos })
     }
     /// This frame is the last one on the film (film-end flag 1) [CODE].
     pub fn is_film_end(&self) -> bool { self.film_end == Some(1) }
@@ -82,6 +96,10 @@ impl Completion {
         let mut s = format!("{} status {} ({}), frame {}, w08 {:#x}, +0x170 = {}, film-end flag {}", ec::name(self.ec), self.status,
             if self.status == 0 { "OK" } else { "a firmware memory-block lookup failed" }, self.frame, self.w08, self.mode_170,
             self.film_end.map(|f| format!("{f}{}", if f == 1 { " = END OF FILM" } else { "" })).unwrap_or_else(|| "?".into()));
+        if let Some(pos) = self.frm_pos { s += &format!(", pos {pos}"); }
+        if let Some(pas) = self.pass_count { s += &format!(", pas {pas}"); }
+        if let Some(dx) = self.dx_code { s += &format!(", dx {dx:#06x}"); }
+        if let Some(dens) = self.dens_info { s += &format!(", dens {dens}"); }
         for (n, a) in &self.areas { s += &format!("; area {n}: {}", a.describe()); }
         s
     }
@@ -189,5 +207,43 @@ mod film_end_tests {
         assert!(!Completion::decode(ec::IND_PRESCAN_COMPLETION, &q).unwrap().is_film_end());
         // truncated 0xb10e without the flag
         assert_eq!(Completion::decode(ec::IND_PRESCAN_COMPLETION, &q[..0x180]).unwrap().film_end, None);
+    }
+
+    #[test]
+    fn carrier_metadata_fields() {
+        let mut p = vec![0u8; 0x188];
+        p[0x164..0x166].copy_from_slice(&0x8044u16.to_be_bytes());
+        p[0x168..0x16c].copy_from_slice(&1u32.to_be_bytes());
+        p[0x16c..0x170].copy_from_slice(&3u32.to_be_bytes());
+        p[0x184..0x186].copy_from_slice(&5394u16.to_be_bytes());
+        let c = Completion::decode(ec::IND_PRESCAN_COMPLETION, &p).unwrap();
+        assert_eq!(c.dx_code, Some(0x8044));
+        assert_eq!(c.pass_count, Some(1));
+        assert_eq!(c.dens_info, Some(3));
+        assert_eq!(c.frm_pos, Some(5394));
+        assert!(c.describe().contains("pos 5394"));
+        assert!(c.describe().contains("pas 1"));
+        assert!(c.describe().contains("dx 0x8044"));
+        assert!(c.describe().contains("dens 3"));
+
+        // 0xb115 FIRST_PRESCAN_COMPLETION places frm_pos at +0x1b0
+        let mut q = vec![0u8; 0x1b4];
+        q[0x164..0x166].copy_from_slice(&0x801au16.to_be_bytes());
+        q[0x168..0x16c].copy_from_slice(&2u32.to_be_bytes());
+        q[0x16c..0x170].copy_from_slice(&2u32.to_be_bytes());
+        q[0x1b0..0x1b2].copy_from_slice(&2990u16.to_be_bytes());
+        let c2 = Completion::decode(ec::IND_FIRST_PRESCAN_COMPLETION, &q).unwrap();
+        assert_eq!(c2.dx_code, Some(0x801a));
+        assert_eq!(c2.pass_count, Some(2));
+        assert_eq!(c2.dens_info, Some(2));
+        assert_eq!(c2.frm_pos, Some(2990));
+
+        // truncated before +0x164 yields None safely
+        let ct = Completion::decode(ec::IND_PRESCAN_COMPLETION, &p[..0x164]).unwrap();
+        assert_eq!((ct.dx_code, ct.pass_count, ct.dens_info, ct.frm_pos), (None, None, None, None));
+
+        // 0x710f REPRESCAN_EXECUTION_RES never carries these fields
+        let r = Completion::decode(ec::REPRESCAN_EXECUTION | 0x4000, &p[..0x16c]).unwrap();
+        assert_eq!((r.dx_code, r.pass_count, r.dens_info, r.frm_pos), (None, None, None, None));
     }
 }

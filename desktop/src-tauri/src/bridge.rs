@@ -2611,13 +2611,11 @@ impl AppState {
                                     )));
                                 }
                             }
-                            let (desired_feed, desired_fixed_feed) = if cfg.mask.is_xpan() {
-                                (
-                                    (sp500_core::stitch::XPAN_SURVEY_FEED_001MM, cfg.afc_feed.1),
-                                    true,
-                                )
+                            let desired_feed = cfg.afc_feed;
+                            let desired_fixed_feed = if cfg.mask.is_xpan() {
+                                false
                             } else {
-                                (cfg.afc_feed, cfg.fixed_feed_mode)
+                                cfg.fixed_feed_mode
                             };
                             if (s.active_afc_feed != desired_feed || s.active_fixed_feed != desired_fixed_feed)
                                 && s.film_present_now().is_none()

@@ -937,19 +937,12 @@ fn xpan_end_to_end_survey_prescan_and_finescan_stitch() {
     let rep = c.prepare(&ProbeOptions { listen_ms: 50, stage_wait_ms: 200, query_timeout_ms: 500, app_wait_ms: 300, followup_ms: 50, scan: scfg.clone(), watch_ms: 0, ..Default::default() }, &mut |_| {});
     assert!(rep.initialized, "prepare failed: {:?}", rep.steps);
 
-    // Verify CY_AFC_FEED (3600) and WRT_MODE (135F = 0x0000, fixed_feed = 1)
-    let (_, afc_payload) = c.scanner.c.link.t.carrier_requests
-        .iter()
-        .find(|(code, _)| *code == ec::CY_AFC_FEED)
-        .expect("expected CY_AFC_FEED 0x3440");
-    let full_feed = u16::from_be_bytes([afc_payload[4], afc_payload[5]]);
-    assert_eq!(full_feed, sp500_core::stitch::XPAN_SURVEY_FEED_001MM);
-
+    // Verify WRT_MODE (135F = 0x0000, fixed_feed = 0 = optical border detection)
     let last_wrt = c.scanner.c.link.t.wrt_mode_payloads.last().expect("expected WRT_MODE 0x3130");
     assert_eq!(u16::from_be_bytes([last_wrt[4], last_wrt[5]]), 0x0000, "XPan must use 135F physical mask word");
-    assert_eq!(u16::from_be_bytes([last_wrt[8], last_wrt[9]]), 1, "XPan must enable fixed_feed=1");
+    assert_eq!(u16::from_be_bytes([last_wrt[8], last_wrt[9]]), 0, "XPan must use optical border detection (fixed_feed=0)");
 
-    // Prescan survey + paired stitch
+    // Prescan optical lock + 1 phase probe + minimal half-reuse stitch
     let sh = scanflow::new_pipeline(scfg.frames);
     let mut prescan_dims = Vec::new();
     c.prescan_roll(&scfg, &sh, &mut |ev| {
@@ -962,6 +955,10 @@ fn xpan_end_to_end_survey_prescan_and_finescan_stitch() {
         let aspect = (h.max(w) as f64) / (h.min(w) as f64);
         assert!((2.4..=2.98).contains(&aspect), "prescan frame {f} ({w}x{h}) aspect={aspect:.2} out of range");
     }
+
+    // Optical half-reuse: at most N (3) 0x310f calls instead of 2*N (6)!
+    let rp_count = c.scanner.c.link.t.represcan_requests.len();
+    assert!(rp_count <= 3, "expected <= 3 0x310f calls with optical half-reuse, got {rp_count}");
 
     // Confirm all 3 frames & run reverse-order paired fine scan + stitch
     assert_eq!(scanflow::confirm_all(&sh), 3);
