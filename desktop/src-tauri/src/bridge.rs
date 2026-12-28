@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sp500_core::capture::{CaptureLog, Logged};
 use sp500_core::controller::{Arming, ScannerController, StartupOptions};
 use sp500_core::handshake::{Outcome, ProbeOptions, StepResult};
-use sp500_core::idfile::IdFile;
+use sp500_core::idfile::{self, IdFile};
 use sp500_core::nn::Stage;
 use sp500_core::packed::Frame10;
 use sp500_core::render::{Adjust, FrontierParams, RollBaseDensity};
@@ -233,6 +233,13 @@ pub struct ConfigDto {
     pub afc_feed_half: u16,
     #[serde(default)]
     pub fixed_feed_mode: bool,
+    #[serde(default)]
+    pub scan_ahead: bool,
+    #[serde(default)]
+    pub reverse_order: bool,
+    /// Look & Tone every new frame starts with.
+    #[serde(default)]
+    pub look: FrontierParamsDto,
     pub payload_file: Option<String>,
     pub payload_count: usize,
     #[serde(default)]
@@ -411,6 +418,14 @@ pub struct UnitIdDto {
     pub summary_lines: Vec<String>,
 }
 
+/// The saved ID file of the connected scanner, and what differs in the one it just reported.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnitProfileDto {
+    pub serial: u32,
+    pub set_date: String,
+    pub changes: Vec<String>,
+}
+
 impl From<&IdFile> for UnitIdDto {
     fn from(f: &IdFile) -> Self {
         let g0 = f.gray_pix.first().map(|v| v.len()).unwrap_or(0);
@@ -436,7 +451,10 @@ impl From<&IdFile> for UnitIdDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FrameDto {
+    /// Position on the film; the id for every command.
     pub frame: u32,
+    /// The number to show. None while the first pass is still counting a roll that is numbered from the far end.
+    pub number: Option<u32>,
     pub state: String,
     pub state_label: String,
     pub has_image: bool,
@@ -452,6 +470,18 @@ pub struct FrameDto {
     /// Signed per-frame film-advance shift offset in `0.01 mm` units (`100` = `1.00 mm`).
     pub frame_shift: i32,
     pub outputs: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// The frame being moved and scanned again, for the positioning screen.
+#[derive(Debug, Clone, Serialize)]
+pub struct RescanDto {
+    pub frame: u32,
+    /// The scanner has not shown the current position yet.
+    pub busy: bool,
+    pub scanning: bool,
+    /// It was skipped, so there is no old scan to go back to.
+    pub first: bool,
     pub error: Option<String>,
 }
 
@@ -538,6 +568,7 @@ pub struct SnapshotDto {
     pub active_errors: Vec<ScannerErrorDto>,
     pub film_detected: Option<String>,
     pub unit_id: Option<UnitIdDto>,
+    pub unit_profile: Option<UnitProfileDto>,
     pub watch_lines: Vec<String>,
     pub discovered_frames: Option<usize>,
     pub prescanned_count: usize,
@@ -550,6 +581,12 @@ pub struct SnapshotDto {
     pub af_active: bool,
     pub represcan_busy: bool,
     pub represcan_frame: Option<u32>,
+    /// A scanned frame can still be moved and scanned again.
+    pub can_rescan: bool,
+    /// Every frame is scanned and the film is still in: it can go out while grading goes on.
+    pub can_eject: bool,
+    pub carrier_fault: Option<String>,
+    pub rescan: Option<RescanDto>,
     pub frames: Vec<FrameDto>,
     pub saved_files: Vec<SavedFileDto>,
     pub log_path: Option<String>,
@@ -561,6 +598,10 @@ pub struct FrameSlotData {
     pub img: Option<Frame10>,
     /// Display-resolution RGB8 render of the completed fine scan (`(w, h, rgb8)`).
     pub fine_img: Option<(usize, usize, Vec<u8>)>,
+    /// Fine-scan data at display resolution, to grade on (`Event::SharpPreview`).
+    pub sharp: Option<Arc<Frame10>>,
+    /// The same picture for thumbnails.
+    pub sharp_small: Option<Arc<Frame10>>,
     /// Full exported pixel dimensions of the fine scan (`(full_w, full_h)`).
     pub fine_full_dims: Option<(usize, usize)>,
     pub adjust: Adjust,
@@ -572,6 +613,16 @@ pub struct FrameSlotData {
     pub state: FrameState,
     pub outputs: Vec<String>,
     pub error: Option<String>,
+}
+
+/// A frame being moved and scanned again. Its slot shows the prescan meanwhile; this keeps what to go back to.
+pub struct RescanState {
+    pub show: RescanDto,
+    sharp: Option<Arc<Frame10>>,
+    sharp_small: Option<Arc<Frame10>>,
+    img: Option<Frame10>,
+    frame_shift: i32,
+    img_shift_001mm: i32,
 }
 
 pub struct BridgeInner {
@@ -597,6 +648,8 @@ pub struct BridgeInner {
     pub align_prompt: Option<String>,
     pub align_auto_failed: bool,
     pub roll_base: Option<RollBaseDensity>,
+    /// `cfg.reverse_order` when this roll started: changing the setting mid-roll must not renumber it.
+    pub roll_reversed: bool,
     pub last_roll_summary: Option<RollCompleteDto>,
     pub status: String,
     pub status_kind: StatusKind,
@@ -614,6 +667,7 @@ pub struct BridgeInner {
     pub active_errors: Vec<ScannerErrorDto>,
     pub film_detected: Option<String>,
     pub unit_id: Option<UnitIdDto>,
+    pub unit_profile: Option<UnitProfileDto>,
     pub watch_lines: Vec<String>,
     pub shared: Option<Shared>,
     pub discovered_frames: Option<usize>,
@@ -622,6 +676,13 @@ pub struct BridgeInner {
     pub af_active: bool,
     pub represcan_busy: bool,
     pub represcan_frame: Option<u32>,
+    pub can_rescan: bool,
+    pub can_eject: bool,
+    /// The film got stuck during this roll; its scans can still be confirmed.
+    pub carrier_fault: Option<String>,
+    /// Eject Film was used during this roll.
+    pub ejected_early: bool,
+    pub rescan: Option<RescanState>,
     pub frames: Vec<FrameSlotData>,
     pub saved_files: Vec<SavedFileDto>,
     pub contact_sheet_enabled: bool,
@@ -636,7 +697,96 @@ pub struct BridgeInner {
     pub format_presets: Vec<ScanFormatPresetDto>,
 }
 
+impl FrameSlotData {
+    /// Why this frame (shown as `tag`) cannot be moved on the film any more, if it cannot.
+    pub fn position_lock(&self, tag: &str, scanning: Option<u32>) -> Option<String> {
+        if !matches!(self.state, FrameState::Prescanned | FrameState::Adjusting) {
+            return Some(format!("Frame {tag} is locked ({})", self.state.label()));
+        }
+        (self.sharp.is_some() || scanning == Some(self.frame))
+            .then(|| format!("Frame {tag} is already scanned. Use Rescan to move it."))
+    }
+}
+
 impl BridgeInner {
+    /// Show `frame` as its prescan, to be moved. The scan it had comes back with [`Self::rescan_restore`].
+    pub fn rescan_begin(&mut self, frame: u32) -> Result<(), String> {
+        let tag = self.frame_tag(frame);
+        if self.phase != Phase::Adjusting || self.rescan.is_some() {
+            return Err("Finish the current rescan first.".into());
+        }
+        if !self.can_rescan {
+            return Err("The film is out of the scanner, so this frame cannot be scanned again.".into());
+        }
+        let slot = self.frames.iter_mut().find(|s| s.frame == frame).ok_or("Frame not found")?;
+        let first = slot.sharp.is_none();
+        if !(if first { slot.state == FrameState::Skipped } else { matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) }) {
+            return Err(format!("Frame {tag} cannot be scanned again now ({})", slot.state.label()));
+        }
+        slot.state = FrameState::Scanning;
+        self.rescan = Some(RescanState {
+            show: RescanDto { frame, busy: true, scanning: false, first, error: None },
+            sharp: slot.sharp.take(),
+            sharp_small: slot.sharp_small.take(),
+            img: slot.img.clone(),
+            frame_shift: slot.frame_shift,
+            img_shift_001mm: slot.img_shift_001mm,
+        });
+        Ok(())
+    }
+    /// Back to the scan the frame had.
+    pub fn rescan_restore(&mut self) {
+        let Some(r) = self.rescan.take() else { return };
+        if let Some(slot) = self.frames.iter_mut().find(|s| s.frame == r.show.frame) {
+            slot.state = if r.show.first { FrameState::Skipped } else { FrameState::Adjusting };
+            slot.sharp = r.sharp;
+            slot.sharp_small = r.sharp_small;
+            slot.img = r.img;
+            slot.frame_shift = r.frame_shift;
+            slot.img_shift_001mm = r.img_shift_001mm;
+        }
+    }
+
+    /// The number to show for a film position, see [`FrameDto::number`].
+    pub fn frame_number(&self, frame: u32) -> Option<u32> {
+        match self.discovered_frames {
+            _ if !self.roll_reversed => Some(frame),
+            Some(total) => Some((total as u32 + 1).saturating_sub(frame)),
+            None => None,
+        }
+    }
+    pub fn frame_tag(&self, frame: u32) -> String {
+        self.frame_number(frame).map_or("F--".into(), |n| format!("F{n:02}"))
+    }
+
+    /// Use the saved ID file of unit `serial`, else the one it just reported, for colour; note what changed.
+    pub fn apply_unit_profile(&mut self, serial: u32, reported: Option<&IdFile>) {
+        let saved = self.cfg.unit_dir.as_deref().and_then(|d| idfile::load_unit_file(d, serial).ok().flatten());
+        self.cfg.nega_mtx = saved.as_ref().or(reported).and_then(IdFile::nega_matrix)
+            .unwrap_or(sp500_core::render::SP500_NEGA_MTX);
+        self.unit_profile = saved.map(|f| UnitProfileDto {
+            serial,
+            set_date: f.set_date.show(),
+            changes: reported.map(|r| f.calibration_changes(r)).unwrap_or_default(),
+        });
+    }
+
+    pub fn import_unit_file(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.busy {
+            return Err("Wait until the scanner is idle, then import the profile.".into());
+        }
+        let f = IdFile::decode(bytes).map_err(|e| format!("Not a scanner ID file: {e}"))?;
+        if let Some(u) = self.unit_id.as_ref().filter(|u| u.serial != f.serial) {
+            return Err(format!("This profile is for scanner {}, but {} is connected.", f.serial, u.serial));
+        }
+        let dir = self.cfg.unit_dir.clone().ok_or("No folder for scanner profiles")?;
+        idfile::save_unit_file(&dir, bytes)?;
+        self.apply_unit_profile(f.serial, None);
+        self.status = format!("Saved the profile of scanner {} (setup date {}). It is used from the next connection.", f.serial, f.set_date.show());
+        self.status_kind = StatusKind::Ok;
+        Ok(())
+    }
+
     pub fn apply_active_format(&mut self) {
         let Some(p) = self
             .format_presets
@@ -871,6 +1021,27 @@ pub struct PersistentSettings {
     pub afc_feed_half: u16,
     #[serde(default)]
     pub fixed_feed_mode: bool,
+    #[serde(default)]
+    pub scan_ahead: bool,
+    #[serde(default = "default_true")]
+    pub eject_at_end: bool,
+    #[serde(default = "default_true")]
+    pub auto_lightexp: bool,
+    #[serde(default)]
+    pub also_raw: bool,
+    #[serde(default)]
+    pub manual_first_frame: bool,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub jpeg_quality: Option<u8>,
+    #[serde(default)]
+    pub ir_scratch: Option<String>,
+    #[serde(default)]
+    pub reverse_order: bool,
+    /// Look & Tone every new frame starts with.
+    #[serde(default)]
+    pub look: FrontierParamsDto,
 }
 
 impl Default for PersistentSettings {
@@ -904,6 +1075,16 @@ impl Default for PersistentSettings {
             afc_feed_full: default_afc_full(),
             afc_feed_half: default_afc_half(),
             fixed_feed_mode: false,
+            scan_ahead: false,
+            eject_at_end: true,
+            auto_lightexp: true,
+            also_raw: false,
+            manual_first_frame: false,
+            format: None,
+            jpeg_quality: None,
+            ir_scratch: None,
+            reverse_order: false,
+            look: Default::default(),
         }
     }
 }
@@ -929,6 +1110,17 @@ pub fn settings_path() -> PathBuf {
         return PathBuf::from(home).join(".config").join("sp500-native").join("settings.json");
     }
     log_dir().join("settings.json")
+}
+
+/// Saved scanner ID files, `<serial>.bin`, next to the settings file.
+/// The default look from the settings. Rotation and drawn curves are not part of it.
+pub fn starting_look(look: FrontierParamsDto) -> FrontierParams {
+    let plain = FrontierParams::default();
+    FrontierParams { orientation: plain.orientation, curves: plain.curves, ..look.into() }
+}
+
+pub fn units_dir() -> PathBuf {
+    settings_path().with_file_name("units")
 }
 
 impl PersistentSettings {
@@ -1173,7 +1365,6 @@ impl AppState {
         cfg.meta.author = saved.author;
         cfg.meta.copyright = saved.copyright;
         cfg.meta.use_roll_subfolder = true;
-        cfg.eject_at_end = true;
         cfg.write_sidecar = debug_mode;
         let mut migrated_settings = false;
         let format_presets = if saved.format_presets.is_empty() {
@@ -1205,6 +1396,7 @@ impl AppState {
         cfg.af_mode = scanflow::AfMode::parse(&saved.af_mode).unwrap_or(scanflow::AfMode::EachFilm);
         cfg.af_before_finescan = cfg.af_mode != scanflow::AfMode::Off;
         cfg.focus_offset_001mm = saved.focus_offset_001mm.clamp(-200, 200);
+        cfg.unit_dir = Some(units_dir());
         cfg.mask_offset_x_001mm = saved.mask_offset_x_001mm.clamp(-200, 200);
         cfg.mask_offset_y_001mm = saved.mask_offset_y_001mm.clamp(-200, 200);
         cfg.afc_feed = (
@@ -1212,6 +1404,22 @@ impl AppState {
             saved.afc_feed_half.clamp(1900, 2000),
         );
         cfg.fixed_feed_mode = saved.fixed_feed_mode;
+        cfg.scan_ahead = saved.scan_ahead;
+        cfg.eject_at_end = saved.eject_at_end;
+        cfg.auto_lightexp = saved.auto_lightexp;
+        cfg.also_raw = saved.also_raw;
+        cfg.manual_first_frame = saved.manual_first_frame;
+        if let Some(f) = saved.format.as_deref() {
+            cfg.format = parse_format(f);
+        }
+        if let Some(q) = saved.jpeg_quality {
+            cfg.jpeg_quality = q.clamp(50, 100);
+        }
+        if let Some(ir) = saved.ir_scratch.as_deref().and_then(sp500_core::packed::IrScratchStrength::from_str_opt) {
+            cfg.ir_scratch = ir;
+        }
+        cfg.reverse_order = saved.reverse_order;
+        cfg.frontier = starting_look(saved.look);
         let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1240,6 +1448,7 @@ impl AppState {
             align_prompt: None,
             align_auto_failed: false,
             roll_base: None,
+            roll_reversed: false,
             last_roll_summary: None,
             status: "Ready to connect".into(),
             status_kind: StatusKind::Info,
@@ -1261,6 +1470,7 @@ impl AppState {
             active_errors: vec![],
             film_detected: None,
             unit_id: None,
+            unit_profile: None,
             watch_lines: vec![],
             shared: None,
             discovered_frames: None,
@@ -1269,6 +1479,11 @@ impl AppState {
             af_active: false,
             represcan_busy: false,
             represcan_frame: None,
+            can_rescan: false,
+            can_eject: false,
+            carrier_fault: None,
+            ejected_early: false,
+            rescan: None,
             frames: vec![],
             saved_files: vec![],
             contact_sheet_enabled: saved.contact_sheet_enabled,
@@ -1360,6 +1575,16 @@ impl AppState {
             afc_feed_full: g.cfg.afc_feed.0,
             afc_feed_half: g.cfg.afc_feed.1,
             fixed_feed_mode: g.cfg.fixed_feed_mode,
+            scan_ahead: g.cfg.scan_ahead,
+            eject_at_end: g.cfg.eject_at_end,
+            auto_lightexp: g.cfg.auto_lightexp,
+            also_raw: g.cfg.also_raw,
+            manual_first_frame: g.cfg.manual_first_frame,
+            format: Some(format_code(g.cfg.format).into()),
+            jpeg_quality: Some(g.cfg.jpeg_quality),
+            ir_scratch: Some(g.cfg.ir_scratch.label().into()),
+            reverse_order: g.cfg.reverse_order,
+            look: g.cfg.frontier.into(),
         };
         drop(g);
         s.save();
@@ -1415,6 +1640,9 @@ impl AppState {
             afc_feed_full: g.cfg.afc_feed.0,
             afc_feed_half: g.cfg.afc_feed.1,
             fixed_feed_mode: g.cfg.fixed_feed_mode,
+            scan_ahead: g.cfg.scan_ahead,
+            reverse_order: g.cfg.reverse_order,
+            look: g.cfg.frontier.into(),
             payload_file: g.payload_file.clone(),
             payload_count: g.cfg.payloads.len(),
             roll_id: order_id,
@@ -1470,7 +1698,8 @@ impl AppState {
             if slot.img.is_some() {
                 prescanned_count += 1;
             }
-            if matches!(st, FrameState::Queued | FrameState::Scanning | FrameState::Done | FrameState::Passed | FrameState::Skipped) {
+            let rescanning = g.rescan.as_ref().map_or(false, |r| r.show.frame == slot.frame);
+            if !rescanning && matches!(st, FrameState::Queued | FrameState::Scanning | FrameState::Done | FrameState::Passed | FrameState::Skipped) {
                 confirmed_count += 1;
             }
             if matches!(st, FrameState::Done | FrameState::Passed | FrameState::Skipped) {
@@ -1487,10 +1716,11 @@ impl AppState {
             let (fine_width, fine_height) = slot.fine_full_dims.unwrap_or((0, 0));
             frames.push(FrameDto {
                 frame: slot.frame,
+                number: g.frame_number(slot.frame),
                 state: state_slug(st).into(),
-                state_label: st.label().into(),
+                state_label: if rescanning && g.rescan.as_ref().map_or(false, |r| !r.show.first) { "rescanning" } else { st.label() }.into(),
                 has_image: slot.img.is_some() || slot.fine_img.is_some(),
-                has_fine_image: slot.fine_img.is_some(),
+                has_fine_image: slot.fine_img.is_some() || slot.sharp.is_some(),
                 width,
                 height,
                 fine_width,
@@ -1511,7 +1741,11 @@ impl AppState {
             .map(|f| format!("{}×{}", f.width, f.height));
 
         SnapshotDto {
-            version: env!("CARGO_PKG_VERSION").into(),
+            // SP500_BUILD: set when building, tells builds of the same version apart
+            version: match option_env!("SP500_BUILD") {
+                Some(build) => format!("{} · build {build}", env!("CARGO_PKG_VERSION")),
+                None => env!("CARGO_PKG_VERSION").into(),
+            },
             platform: platform_id().into(),
             usb_label: usb_short_label().into(),
             driver_status: g.driver_status.clone(),
@@ -1547,6 +1781,7 @@ impl AppState {
             active_errors: g.active_errors.clone(),
             film_detected: g.film_detected.clone(),
             unit_id: g.unit_id.clone(),
+            unit_profile: g.unit_profile.clone(),
             watch_lines: g.watch_lines.clone(),
             discovered_frames: g.discovered_frames,
             prescanned_count,
@@ -1559,6 +1794,10 @@ impl AppState {
             af_active: g.af_active,
             represcan_busy: g.represcan_busy,
             represcan_frame: g.represcan_frame,
+            can_rescan: g.can_rescan,
+            can_eject: g.can_eject && g.rescan.is_none(),
+            carrier_fault: g.carrier_fault.clone(),
+            rescan: g.rescan.as_ref().map(|r| r.show.clone()),
             frames,
             saved_files: g.saved_files.clone(),
             log_path: self.log.path().map(|p| p.display().to_string()),
@@ -1629,6 +1868,7 @@ impl AppState {
             inner.carrier_removed_seen = true;
         }
         // Inspect uploaded unit ID file (Luke_U_idfile.bin) if present
+        let mut reported = None;
         for u in &s.c.uploads {
             if let Ok(id) = IdFile::decode(&u.bytes) {
                 let dto = UnitIdDto::from(&id);
@@ -1636,7 +1876,11 @@ impl AppState {
                     inner.cfg.opt_mag = dto.opt_mag;
                 }
                 inner.unit_id = Some(dto);
+                reported = Some(id);
             }
+        }
+        if let Some(id) = reported {
+            inner.apply_unit_profile(id.serial, Some(&id));
         }
     }
 
@@ -1814,6 +2058,7 @@ impl AppState {
             g.carrier_link_error = false;
             g.film_detected = None;
             g.unit_id = None;
+            g.unit_profile = None;
             g.watch_lines.clear();
             g.usb_speed = None;
             g.stage = Stage::Unknown;
@@ -2053,6 +2298,12 @@ impl AppState {
                         if let Some(rd) = &rep.readiness {
                             Self::apply_readiness(&mut g, rd);
                         }
+                        if g.unit_id.is_none() && backend == BackendKind::Usb {
+                            // A resumed session never reports its serial; a single saved scanner is unambiguous.
+                            if let Some(serial) = idfile::only_saved_unit(&units_dir()) {
+                                g.apply_unit_profile(serial, None);
+                            }
+                        }
                         let link_err = rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error)
                             || g.carrier_link_error;
                         g.connected = rep.stage == Stage::Application;
@@ -2080,6 +2331,12 @@ impl AppState {
                             } else {
                                 g.status = rep.summary.clone();
                                 g.status_kind = StatusKind::Ok;
+                            }
+                            if let Some(p) = g.unit_profile.as_ref().filter(|p| !p.changes.is_empty()) {
+                                let msg = format!("Scanner {} no longer matches its saved profile: {}", p.serial, p.changes.join("; "));
+                                log.warn(&msg);
+                                g.status = msg;
+                                g.status_kind = StatusKind::Warn;
                             }
                             emit_ready = Some((rep.initialized, g.ready_for_prescan, rep.resumed, rep.calibrated));
                             should_auto_scan = auto_demo;
@@ -2176,8 +2433,13 @@ impl AppState {
             g.scanning = None;
             g.represcan_busy = false;
             g.represcan_frame = None;
+            g.can_rescan = cfg.scan_ahead;
+            g.can_eject = false;
+            g.ejected_early = false;
+            g.rescan = None;
             // Start empty: frames are discovered dynamically during intake prescan (any frame number).
             g.frames.clear();
+            g.roll_reversed = cfg.reverse_order;
             g.saved_files.clear();
             g.insert_prompt = None;
             g.last_roll_summary = None;
@@ -2233,11 +2495,12 @@ impl AppState {
                     let mut handle_event = |e: Event| {
                         match &e {
                             Event::Step(msg) => *last_step_cb.lock().unwrap() = msg.clone(),
-                            Event::FineStart { frame } => *last_step_cb.lock().unwrap() = format!("Fine scan frame F{frame:02}"),
-                            Event::AfStatus { active: true, frame } => *last_step_cb.lock().unwrap() = format!("Auto-focus frame F{frame:02}"),
+                            Event::FineStart { frame } => *last_step_cb.lock().unwrap() = format!("Fine scan frame {}", inner.lock().unwrap().frame_tag(*frame)),
+                            Event::AfStatus { active: true, frame } => *last_step_cb.lock().unwrap() = format!("Auto-focus frame {}", inner.lock().unwrap().frame_tag(*frame)),
                             _ => {}
                         }
                         let mut frame_ready: Option<u32> = None;
+                        let mut rescan_view: Option<u32> = None;
                         let mut rtscan_ready = false;
                         let mut auto_demo_frames: Option<u32> = None;
                         let mut roll_complete_ev: Option<RollCompleteDto> = None;
@@ -2295,11 +2558,13 @@ impl AppState {
                                         slot.img_shift_001mm = 0;
                                         slot.state = FrameState::Prescanned;
                                     } else {
-                                        let default_fp = g.cfg.frontier;
+                                        let default_fp = cfg.frontier; // as the roll started
                                         g.frames.push(FrameSlotData {
                                             frame,
                                             img: Some(img),
                                             fine_img: None,
+                                            sharp: None,
+                                            sharp_small: None,
                                             fine_full_dims: None,
                                             adjust: Adjust::default(),
                                             frontier: default_fp,
@@ -2315,6 +2580,7 @@ impl AppState {
                                     frame_ready = Some(frame);
                                 }
                                 Event::RePrescan { frame, img, shift_001mm } => {
+                                    let tag = g.frame_tag(frame);
                                     g.represcan_busy = false;
                                     g.represcan_frame = None;
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
@@ -2327,19 +2593,20 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, Some(&g.cfg.nega_mtx), sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
                                     }
                                     g.status = format!(
-                                        "Frame F{frame:02} positioned to {:+.2} mm",
+                                        "Frame {tag} positioned to {:+.2} mm",
                                         shift_001mm as f32 * 0.01
                                     );
                                     g.status_kind = StatusKind::Ok;
                                     frame_ready = Some(frame);
                                 }
                                 Event::RePrescanFailed { frame, error } => {
+                                    let tag = g.frame_tag(frame);
                                     g.represcan_busy = false;
                                     g.represcan_frame = None;
-                                    g.status = format!("Frame F{frame:02} position shift failed: {error}");
+                                    g.status = format!("Frame {tag} position shift failed: {error}");
                                     g.status_kind = StatusKind::Warn;
                                 }
                                 Event::PrescanDone { frames } => {
@@ -2355,7 +2622,7 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, Some(&g.cfg.nega_mtx), sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
                                     }
                                     let found = if g.frames.is_empty() {
                                         frames as usize
@@ -2365,12 +2632,12 @@ impl AppState {
                                     g.discovered_frames = Some(found);
                                     let range_desc = match (g.frames.first(), g.frames.last()) {
                                         (Some(lo), Some(hi)) => {
-                                            format!("F{:02} → F{:02}", hi.frame, lo.frame)
+                                            format!("{} → {}", g.frame_tag(hi.frame), g.frame_tag(lo.frame))
                                         }
                                         _ => format!("{found} frames"),
                                     };
                                     g.status = format!(
-                                        "Prescan complete — {found} frame(s) found. Adjust in reverse order ({range_desc}) and press Enter to confirm."
+                                        "Prescan complete — {found} frame(s) found. Adjust in scan order ({range_desc}) and press Enter to confirm."
                                     );
                                     g.status_kind = StatusKind::Ok;
                                     if auto_demo && g.frames.len() >= 3 {
@@ -2378,13 +2645,17 @@ impl AppState {
                                     }
                                 }
                                 Event::Waiting { frame } => {
+                                    let tag = g.frame_tag(frame);
                                     g.waiting_for = Some(frame);
-                                    g.status = format!(
-                                        "Scanner waiting for Frame F{frame:02} — confirm with Enter"
-                                    );
+                                    let unsaved = g.frames.iter().find(|s| s.frame == frame).and_then(|s| s.error.as_ref());
+                                    g.status = match unsaved {
+                                        Some(e) => format!("Frame {tag} was not saved ({e}). The scan is kept: fix that, then confirm again."),
+                                        None => format!("Scanner waiting for Frame {tag} — confirm with Enter"),
+                                    };
                                     g.status_kind = StatusKind::Warn;
                                 }
                                 Event::FineStart { frame } => {
+                                    let tag = g.frame_tag(frame);
                                     if g.waiting_for == Some(frame) {
                                         g.waiting_for = None;
                                     }
@@ -2392,8 +2663,78 @@ impl AppState {
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.state = FrameState::Scanning;
                                     }
-                                    g.status = format!("Fine scanning Frame F{frame:02}…");
+                                    g.status = format!("Fine scanning Frame {tag}…");
                                     g.status_kind = StatusKind::Info;
+                                }
+                                Event::ScanAhead { frame } => {
+                                    let tag = g.frame_tag(frame);
+                                    g.scanning = Some(frame);
+                                    if g.waiting_for == Some(frame) { g.waiting_for = None; }
+                                    g.status = format!("Scanning Frame {tag} for a sharp preview. You can edit any frame meanwhile.");
+                                    g.status_kind = StatusKind::Info;
+                                }
+                                Event::RescanView { frame, img, shift_001mm } => {
+                                    let g = &mut *g;
+                                    if let Some(r) = g.rescan.as_mut().filter(|r| r.show.frame == frame) {
+                                        if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                            r.show.busy = slot.frame_shift != shift_001mm; // nudged again meanwhile
+                                            slot.img = Some(img);
+                                            slot.img_shift_001mm = shift_001mm;
+                                        }
+                                        rescan_view = Some(frame);
+                                    }
+                                }
+                                Event::RescanProblem { frame, error } => {
+                                    let tag = g.frame_tag(frame);
+                                    log.warn(&format!("Rescan of frame {tag}: {error}"));
+                                    if let Some(r) = g.rescan.as_mut() {
+                                        r.show.busy = false;
+                                        r.show.scanning = false;
+                                        let kept = if r.show.first { String::new() } else { format!("The old scan of {tag} is kept; ") };
+                                        r.show.error = Some(format!("The scanner could not do that ({error}). {kept}try again or cancel."));
+                                    }
+                                }
+                                Event::AllScanned => g.can_eject = true,
+                                Event::CarrierFault { error } => {
+                                    log.err(format!("Carrier: {error}"));
+                                    g.carrier_fault = Some(error);
+                                    g.rescan_restore();
+                                    g.can_rescan = false;
+                                    g.can_eject = false;
+                                }
+                                Event::RescanClosed => {
+                                    g.can_rescan = false;
+                                    if std::mem::take(&mut g.can_eject) {
+                                        g.ejected_early = true;
+                                        g.film_detected = None;
+                                        g.status = "Film ejected. The scans are kept, so you can go on editing.".into();
+                                        g.status_kind = StatusKind::Ok;
+                                    }
+                                }
+                                Event::SharpPreview { frame, img, small } => {
+                                    g.scanning = None;
+                                    if g.rescan.as_ref().map_or(false, |r| r.show.frame == frame) {
+                                        let again = if g.rescan.take().map_or(false, |r| r.show.first) { "" } else { " again" };
+                                        if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                            slot.state = FrameState::Adjusting;
+                                        }
+                                        g.status = format!("Frame {} was scanned{again}", g.frame_tag(frame));
+                                        g.status_kind = StatusKind::Ok;
+                                    }
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                        slot.sharp = Some(Arc::new(img));
+                                        slot.sharp_small = Some(Arc::new(small));
+                                    }
+                                    frame_ready = Some(frame);
+                                }
+                                Event::FrameProblem { frame, state, error } => {
+                                    let tag = g.frame_tag(frame);
+                                    log.err(format!("Frame {tag}: {error}"));
+                                    if g.scanning == Some(frame) { g.scanning = None; }
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                        slot.state = state;
+                                        slot.error = Some(error);
+                                    }
                                 }
                                 Event::FinePreview { frame, full_w, full_h, w, h, rgb8 } => {
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
@@ -2421,33 +2762,37 @@ impl AppState {
                                     });
                                 }
                                 Event::FrameDone { frame } => {
+                                    let tag = g.frame_tag(frame);
                                     if g.scanning == Some(frame) {
                                         g.scanning = None;
                                     }
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.state = FrameState::Done;
+                                        slot.error = None;
                                         if slot.fine_img.is_some() {
                                             frame_ready = Some(frame);
                                         }
                                     }
-                                    g.status = format!("Frame F{frame:02} fine scan written");
+                                    g.status = format!("Frame {tag} fine scan written");
                                     g.status_kind = StatusKind::Ok;
                                 }
                                 Event::AfStatus { active, frame } => {
+                                    let tag = g.frame_tag(frame);
                                     g.af_active = active;
                                     if active {
-                                        g.status = format!("Auto-focusing film plane (Frame F{frame:02})…");
+                                        g.status = format!("Auto-focusing film plane (Frame {tag})…");
                                         g.status_kind = StatusKind::Info;
                                     }
                                 }
                                 Event::FramePassed { frame } => {
+                                    let tag = g.frame_tag(frame);
                                     if g.waiting_for == Some(frame) {
                                         g.waiting_for = None;
                                     }
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                         slot.state = FrameState::Skipped;
                                     }
-                                    g.status = format!("Frame F{frame:02} skipped (PASS)");
+                                    g.status = format!("Frame {tag} skipped (PASS)");
                                     g.status_kind = StatusKind::Info;
                                 }
                                 Event::Done { saved } => {
@@ -2469,12 +2814,12 @@ impl AppState {
                                             .iter()
                                             .filter(|s| !matches!(s.state, FrameState::Passed | FrameState::Skipped) && (s.fine_img.is_some() || s.img.is_some()))
                                             .collect();
-                                        cs_slots.sort_by_key(|s| s.frame);
+                                        cs_slots.sort_by_key(|s| g.frame_number(s.frame));
                                         let mut cs_frames = Vec::with_capacity(cs_slots.len());
                                         for s in cs_slots {
                                             if let Some((fw, fh, ref rgb8)) = s.fine_img {
                                                 cs_frames.push(sp500_core::contact_sheet::ContactFrame {
-                                                    frame: s.frame,
+                                                    frame: g.frame_number(s.frame).unwrap_or(s.frame),
                                                     w: fw,
                                                     h: fh,
                                                     rgb8: rgb8.clone(),
@@ -2487,11 +2832,11 @@ impl AppState {
                                                     sp500_core::payload::ScanMask::Full135 | sp500_core::payload::ScanMask::XPan135 => sp500_core::render::Orientation::Rot90Cw,
                                                     sp500_core::payload::ScanMask::Half135 => sp500_core::render::Orientation::Rot0,
                                                 };
-                                                let rend = sp500_core::export::renderer_for_with_base(cfg.film, s.adjust, fp, g.roll_base);
+                                                let rend = sp500_core::export::renderer_for_with_base(cfg.film, s.adjust, fp, g.roll_base).with_nega_mtx(cfg.nega_mtx);
                                                 let px16 = sp500_core::render::Renderer::render(&rend, &active);
                                                 let (ow, oh) = fp.orientation.output_dims(active.w, active.h);
                                                 cs_frames.push(sp500_core::contact_sheet::ContactFrame {
-                                                    frame: s.frame,
+                                                    frame: g.frame_number(s.frame).unwrap_or(s.frame),
                                                     w: ow,
                                                     h: oh,
                                                     rgb8: sp500_core::export::to8(&px16),
@@ -2564,7 +2909,7 @@ impl AppState {
                                         saved,
                                         out_dir: goal_dir.display().to_string(),
                                         file_count: g.saved_files.len(),
-                                        ejected: cfg.eject_at_end,
+                                        ejected: cfg.eject_at_end || g.ejected_early,
                                         contact_sheet_path: contact_sheet_path.clone(),
                                     };
                                     g.last_roll_summary = Some(summary.clone());
@@ -2577,7 +2922,7 @@ impl AppState {
                                     g.cfg.meta.roll_id = next_id;
                                     g.cfg.roll = next_id_str.clone();
                                     g.cfg.meta.folder_override = None;
-                                    let ej_note = if cfg.eject_at_end { " · Film ejected" } else { " · Auto-eject off" };
+                                    let ej_note = if cfg.eject_at_end || g.ejected_early { " · Film ejected" } else { " · Auto-eject off" };
                                     let cs_note = if contact_sheet_path.is_some() { " · Contact sheet saved" } else { "" };
                                     g.status = format!(
                                         "Roll complete — {saved} frame(s) written to {}{cs_note}{ej_note} (next order #{next_id_str} ready)",
@@ -2635,6 +2980,9 @@ impl AppState {
                         state_ref.emit_snapshot(&app);
                         if let Some(f) = frame_ready {
                             let _ = app.emit("sp500:prescan-frame", f);
+                        }
+                        if let Some(f) = rescan_view {
+                            let _ = app.emit("sp500:rescan-view", f);
                         }
                         if let Some(summary) = roll_complete_ev {
                             state_ref.save_persistent_settings();
@@ -2821,6 +3169,10 @@ impl AppState {
                 if matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
                     g.phase = Phase::Finished;
                 }
+                g.can_rescan = false;
+                g.can_eject = false;
+                g.carrier_fault = None; // from here on `carrier_recovery_stage` tells it
+                g.rescan_restore();
                 g.busy = false;
             }
             state_ref.emit_snapshot(&app);
@@ -3592,6 +3944,58 @@ mod tests {
     /// (`Event::Waiting`). Calling `AppState::snapshot()` inside the event callback and
     /// confirming frames from another thread must never deadlock.
     #[test]
+    fn reversed_roll_shows_flipped_numbers_once_counted_and_ignores_a_change_mid_roll() {
+        let state = AppState::new();
+        let mut g = state.inner.lock().unwrap();
+        assert_eq!((g.frame_number(3), g.frame_tag(3)), (Some(3), "F03".into()));
+        g.roll_reversed = true;
+        assert_eq!((g.frame_number(3), g.frame_tag(3)), (None, "F--".into()), "still counting");
+        g.discovered_frames = Some(24);
+        assert_eq!((g.frame_tag(24), g.frame_tag(1)), ("F01".into(), "F24".into()));
+        g.cfg.reverse_order = false; // for the next roll
+        assert_eq!(g.frame_tag(24), "F01");
+    }
+
+    #[test]
+    fn imported_unit_profile_is_checked_saved_and_used_for_colour() {
+        let dir = std::env::temp_dir().join(format!("sp500-desktop-units-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = AppState::new();
+        let mut g = st.inner.lock().unwrap();
+        g.cfg.unit_dir = Some(dir.clone());
+        let bytes = sp500_core::idfile::synthetic();
+        let file = IdFile::decode(&bytes).unwrap();
+
+        g.busy = true;
+        assert!(g.import_unit_file(&bytes).is_err(), "not during a roll");
+        g.busy = false;
+        assert!(g.import_unit_file(b"something else").is_err());
+        let mut other = UnitIdDto::from(&file);
+        other.serial = 7;
+        g.unit_id = Some(other);
+        assert!(g.import_unit_file(&bytes).is_err(), "another scanner is connected");
+        assert!(!dir.exists(), "refused imports write nothing");
+
+        g.unit_id = Some(UnitIdDto::from(&file));
+        g.import_unit_file(&bytes).unwrap();
+        assert_eq!(Some(g.cfg.nega_mtx), file.nega_matrix());
+        assert!(g.unit_profile.as_ref().unwrap().changes.is_empty());
+
+        // the scanner later reports a blank setup date
+        let mut blank = bytes.clone();
+        blank[0x1c..0x20].fill(0);
+        g.apply_unit_profile(file.serial, Some(&IdFile::decode(&blank).unwrap()));
+        let changes = &g.unit_profile.as_ref().unwrap().changes;
+        assert!(changes.len() == 1 && changes[0].starts_with("SetDate"), "{changes:?}");
+
+        // an unknown scanner goes back to the generic colour matrix
+        g.apply_unit_profile(1, None);
+        assert!(g.unit_profile.is_none());
+        assert_eq!(g.cfg.nega_mtx, sp500_core::render::SP500_NEGA_MTX);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn snapshot_inside_waiting_callback_never_deadlocks() {
         let state = AppState::new();
         let out_dir = std::env::temp_dir().join(format!(
@@ -3648,6 +4052,8 @@ mod tests {
                                     frame,
                                     img: Some(img),
                                     fine_img: None,
+                                    sharp: None,
+                                    sharp_small: None,
                                     fine_full_dims: None,
                                     adjust: Adjust::default(),
                                     frontier: FrontierParams::default(),
@@ -3749,6 +4155,8 @@ mod tests {
                     frame: f,
                     img: None,
                     fine_img: None,
+                    sharp: None,
+                    sharp_small: None,
                     fine_full_dims: None,
                     adjust: Adjust::default(),
                     frontier: FrontierParams::default(),
@@ -3872,6 +4280,13 @@ mod tests {
             contact_sheet_logo_path: "C:\\Lab\\logo.png".into(),
             contact_sheet_bg_path: "C:\\Lab\\sheet_bg.png".into(),
             contact_sheet_footer: "Thank you for shooting film".into(),
+            eject_at_end: false,
+            auto_lightexp: false,
+            also_raw: true,
+            manual_first_frame: true,
+            format: Some(format_code(Format::Tiff16).into()),
+            jpeg_quality: Some(77),
+            ir_scratch: Some(sp500_core::packed::IrScratchStrength::High.label().into()),
             ..Default::default()
         };
         s.save_to(&p).expect("save_to");
@@ -3892,6 +4307,14 @@ mod tests {
         assert_eq!(loaded.contact_sheet_logo_path, "C:\\Lab\\logo.png");
         assert_eq!(loaded.contact_sheet_bg_path, "C:\\Lab\\sheet_bg.png");
         assert_eq!(loaded.contact_sheet_footer, "Thank you for shooting film");
+        assert!(!loaded.eject_at_end && !loaded.auto_lightexp && loaded.also_raw && loaded.manual_first_frame);
+        assert_eq!(parse_format(loaded.format.as_deref().unwrap()), Format::Tiff16);
+        assert_eq!(loaded.jpeg_quality, Some(77));
+        assert_eq!(sp500_core::packed::IrScratchStrength::from_str_opt(loaded.ir_scratch.as_deref().unwrap()), Some(sp500_core::packed::IrScratchStrength::High));
+        // a settings file from before these were saved: as the app always started
+        std::fs::write(&p, "{}").unwrap();
+        let old = PersistentSettings::load_from(&p);
+        assert!(old.eject_at_end && old.auto_lightexp && !old.also_raw && !old.manual_first_frame && old.format.is_none() && old.jpeg_quality.is_none() && old.ir_scratch.is_none());
         assert_eq!(scanflow::next_order_id_wrapped(loaded.order_id.unwrap()), 0);
         assert_eq!(scanflow::format_order_id(0), "0000");
         let _ = std::fs::remove_file(&p);
@@ -4043,16 +4466,24 @@ mod tests {
         assert_eq!(legacy.afc_feed_full, 3810);
         assert_eq!(legacy.afc_feed_half, 1940);
         assert!(!legacy.fixed_feed_mode);
+        assert!(!legacy.reverse_order, "off unless asked for");
 
         let mut s_feed = PersistentSettings::default();
         s_feed.afc_feed_full = 3795;
         s_feed.afc_feed_half = 1900;
         s_feed.fixed_feed_mode = true;
+        s_feed.reverse_order = true;
+        s_feed.look.tone = "none".into();
+        s_feed.look.rotate = 180;
         let json_feed = serde_json::to_string(&s_feed).expect("serialize feed");
         let back_feed: PersistentSettings = serde_json::from_str(&json_feed).expect("deserialize feed");
         assert_eq!(back_feed.afc_feed_full, 3795);
         assert_eq!(back_feed.afc_feed_half, 1900);
         assert!(back_feed.fixed_feed_mode);
+        assert!(back_feed.reverse_order);
+        let look = starting_look(back_feed.look);
+        assert_eq!(look, FrontierParams { tone: sp500_core::render::TonePreset::Flat, ..Default::default() }, "rotation is not part of it");
+        assert_eq!(starting_look(legacy.look), FrontierParams::default(), "unchanged unless set");
     }
 
     #[test]
@@ -4106,6 +4537,8 @@ mod tests {
                 img: None,
                 fine_img: None,
                 fine_full_dims: None,
+                sharp: None,
+                sharp_small: None,
                 adjust: Adjust::default(),
                 frontier: FrontierParams::default(),
                 frame_shift: 0,

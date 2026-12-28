@@ -217,6 +217,7 @@
             <div class="divider-v" aria-hidden="true"></div>
 
             <div class="surround-picker" role="radiogroup" aria-label="Viewing surround">
+              <button type="button" class="swatch swatch-white" data-surround="white" title="White background (#ffffff)"></button>
               <button type="button" class="swatch swatch-gray18 active" data-surround="gray18" title="Calibrated 18% neutral gray background (default)"></button>
               <button type="button" class="swatch swatch-darkroom" data-surround="darkroom" title="Darkroom charcoal background (#1c1e24)"></button>
               <button type="button" class="swatch swatch-obsidian" data-surround="obsidian" title="Obsidian black background (#0a0b0e)"></button>
@@ -560,10 +561,10 @@
                   </span>
                   <input type="checkbox" id="chk-setup-also-raw" class="switch" />
                 </label>
-                <label class="toggle-row compact">
+                <label class="toggle-row compact" title="Turn this off to keep the film in the scanner after the last frame, so frames can still be rescanned. Then use Eject Film.">
                   <span class="toggle-copy">
                     <strong data-i18n="lbl.eject_done">Eject film when done</strong>
-                    <small data-i18n="lbl.eject_done_sub">Sends FILMEJECT after F01</small>
+                    <small data-i18n="lbl.eject_done_sub">Sends FILMEJECT (0x3119) after the last frame</small>
                   </span>
                   <input type="checkbox" id="chk-setup-eject" class="switch" checked />
                 </label>
@@ -573,6 +574,13 @@
                     <small data-i18n="lbl.manual_align_short_sub">Live gate + arrow keys</small>
                   </span>
                   <input type="checkbox" id="chk-setup-manual-align" class="switch" />
+                </label>
+                <label class="toggle-row compact" title="Each frame is scanned at full quality right after the preview pass, so you edit on the real scan. Nothing is saved until you confirm. To move a frame that is already scanned, use Rescan next to Frame Pos while the film is still in the scanner.">
+                  <span class="toggle-copy">
+                    <strong>Sharp preview</strong>
+                    <small>Scan first, then edit</small>
+                  </span>
+                  <input type="checkbox" id="chk-setup-scan-ahead" class="switch" />
                 </label>
               </div>
 
@@ -682,6 +690,26 @@
               <div id="before-badge" class="hud-pill hud-top-left hidden" data-i18n="loupe.before_neutral">BEFORE (NEUTRAL)</div>
               <div id="loupe-status-pill" class="hud-pill hud-top-right"></div>
               <div id="loupe-meta-pill" class="hud-pill hud-bottom-left mono"></div>
+              <div id="pick-hint" class="hud-pill hud-bottom-center hidden" role="status"></div>
+            </div>
+          </div>
+
+          <!-- Moving a scanned frame on the film before it is scanned again -->
+          <div id="rescan-side" class="rescan-side hidden">
+            <figure><canvas id="rescan-old"></canvas><figcaption>Old scan</figcaption></figure>
+          </div>
+          <div id="rescan-bar" class="rescan-bar hidden" role="group" aria-label="Rescan frame">
+            <div id="rescan-msg" class="rescan-msg" role="status"></div>
+            <div class="rescan-row">
+              <button type="button" class="btn btn-subtle btn-sm" data-rescan-nudge="step1_back">◀◀ 1 mm <kbd>Z</kbd></button>
+              <button type="button" class="btn btn-subtle btn-sm" data-rescan-nudge="fine_back">◀ 0.1 mm <kbd>X</kbd></button>
+              <span id="rescan-shift" class="rescan-shift mono">0.00 mm</span>
+              <button type="button" class="btn btn-subtle btn-sm" data-rescan-nudge="fine_fwd">0.1 mm ▶ <kbd>C</kbd></button>
+              <button type="button" class="btn btn-subtle btn-sm" data-rescan-nudge="step1_fwd">1 mm ▶▶ <kbd>V</kbd></button>
+              <button type="button" class="btn btn-subtle btn-sm" data-rescan-nudge="reset">Reset</button>
+              <span class="rescan-sep"></span>
+              <button type="button" id="btn-rescan-cancel" class="btn btn-subtle btn-sm">Cancel <kbd>Esc</kbd></button>
+              <button type="button" id="btn-rescan-scan" class="btn btn-primary btn-sm">Scan in HI-RES <kbd>Enter</kbd></button>
             </div>
           </div>
 
@@ -733,6 +761,7 @@
           <div id="insp-lock-notice" class="lock-notice hidden" data-i18n="insp.locked">
             Confirmed &amp; locked for fine scan. Select an unconfirmed frame to adjust.
           </div>
+          <button type="button" id="btn-scan-skipped" class="btn btn-primary btn-sm hidden">↻ Scan this frame…</button>
 
           <!-- Compact Live RGB + Luminance Histogram -->
           <section class="hist-card">
@@ -750,7 +779,12 @@
           <section class="grading-card" id="grading-card">
             <div class="section-title">
               <span data-i18n="insp.dcmy">Frontier DCMY</span>
-              <button type="button" id="btn-reset-frame" class="link-btn" data-i18n="insp.reset_r" title="Reset frame C/M/Y/D to 0 (R)">Reset (R)</button>
+              <span class="fr-head-actions">
+                <button type="button" id="btn-pick-neutral" class="dropper-btn" aria-pressed="false" aria-label="Pick a neutral spot" title="Pick neutral: click something in the picture that should be gray or white, and C/M/Y are set for you (N)">
+                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><g transform="rotate(45 12 12)"><rect x="9.2" y="-2" width="5.6" height="9.5" rx="2.8" fill="currentColor"/><rect x="6.8" y="7" width="10.4" height="3" rx="1.5" fill="currentColor"/><path d="M9.4 10v10.2l2.6 4.3 2.6-4.3V10" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></g></svg>
+                </button>
+                <button type="button" id="btn-reset-frame" class="link-btn" data-i18n="insp.reset_r" title="Reset frame C/M/Y/D to 0 (R)">Reset (R)</button>
+              </span>
             </div>
 
             <div class="cmyd-rows" id="cmyd-rows">
@@ -830,7 +864,7 @@
               <span data-i18n="insp.look_tone">Look &amp; Tone</span>
               <span class="fr-head-actions">
                 <button type="button" id="btn-apply-look-after" class="link-btn" data-i18n="insp.apply_after" title="Apply Contrast, Saturation, Effects &amp; Fuji Green to all unconfirmed frames after this frame (keeps individual DCMY &amp; rotation)">Apply After</button>
-                <button type="button" id="btn-reset-frontier" class="link-btn" data-i18n="insp.reset" title="Reset Frontier look &amp; tone controls to Standard">Reset</button>
+                <button type="button" id="btn-reset-frontier" class="link-btn" data-i18n="insp.reset" title="Reset look &amp; tone to your defaults (User &amp; Lab Settings)">Reset</button>
               </span>
             </div>
 
@@ -845,6 +879,7 @@
               <div class="field-compact">
                 <label for="sel-fr-tone" data-i18n="insp.tone">Tone Curve</label>
                 <select id="sel-fr-tone">
+                  <option value="none">None (flat)</option>
                   <option value="standard">Standard</option>
                   <option value="all-soft">All Soft</option>
                   <option value="soft">Soft</option>
@@ -946,7 +981,10 @@
 
             <div class="fr-rot-row" id="fr-pos-row">
               <span class="fr-rot-label"><span data-i18n="insp.frame_pos">Frame Pos</span> <span id="lbl-fr-pos" class="mono muted hidden">0.00 mm</span></span>
-              <div class="fr-rot-btns">
+              <div id="rescan-row" class="fr-rot-btns hidden">
+                <button type="button" id="btn-rescan-frame" class="btn btn-subtle btn-xs">↻ Rescan…</button>
+              </div>
+              <div id="fr-pos-btns" class="fr-rot-btns">
                 <button type="button" id="btn-fr-pos-z" class="btn btn-subtle btn-xs" title="Shift Frame Back −1.00 mm (Z; Shift+Z = −2.00 mm)">◀◀</button>
                 <button type="button" id="btn-fr-pos-x" class="btn btn-subtle btn-xs" title="Fine Shift Back −0.10 mm (X; Shift+X = −0.50 mm)">◀</button>
                 <input type="number" id="inp-fr-pos-mm" class="pos-mm-input mono" step="0.05" min="-300" max="300" value="0.00" aria-label="Frame shift in millimeters" title="Frame shift offset (mm)" />
@@ -956,6 +994,27 @@
                 <button type="button" id="btn-fr-pos-all" class="btn btn-subtle btn-xs" data-i18n="insp.pos_all" title="Apply this frame's shift offset to all unconfirmed frames">All</button>
               </div>
             </div>
+          </section>
+
+          <!-- The operator's own tone curves -->
+          <section class="keypad-card" id="curve-card">
+            <div class="section-title">
+              <span>Curves</span>
+              <span class="fr-head-actions">
+                <button type="button" id="btn-curve-eye" class="eye-btn" aria-pressed="true" aria-label="Show curves on the picture" title="Before / after: show the picture without your curves. Only the view changes, never the saved photo.">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path class="eye-slash" d="M4 4l16 16"/></svg>
+                </button>
+                <button type="button" id="btn-curve-reset" class="link-btn" title="Straighten the shown curve">Reset</button>
+              </span>
+            </div>
+            <div class="segmented segmented-full segmented-compact" role="radiogroup" aria-label="Curve channel">
+              <button type="button" class="seg-btn" data-curve="0" aria-checked="true">RGB</button>
+              <button type="button" class="seg-btn" data-curve="1" aria-checked="false">Red</button>
+              <button type="button" class="seg-btn" data-curve="2" aria-checked="false">Green</button>
+              <button type="button" class="seg-btn" data-curve="3" aria-checked="false">Blue</button>
+            </div>
+            <canvas id="curve-canvas" class="curve-canvas" tabindex="0" aria-label="Tone curve" title="Click to add a point, drag to bend. Double-click a point, or drag it out of the box, to remove it."></canvas>
+            <div id="curve-readout" class="mono muted curve-readout"></div>
           </section>
 
           <!-- Interactive Tactile Frontier Keypad (keyctrltbl.csv) -->
@@ -977,22 +1036,21 @@
               <button type="button" class="keycap key-n" data-key="2" data-reset-chan="d"><span class="k-num">2</span><span class="k-lbl">N (D=0)</span></button>
               <button type="button" class="keycap key-d" data-key="3" data-bump="d,1"><span class="k-num">3</span><span class="k-lbl">+D</span></button>
             </div>
-
-            <div class="confirm-pass-row">
-              <button type="button" id="btn-pass-frame" class="btn btn-subtle btn-pass" disabled title="PASS (skip) this frame without fine-scanning or exporting (Space)">
-                <span data-i18n="insp.pass">PASS</span>
-                <kbd>Spc</kbd>
-              </button>
-              <button type="button" id="btn-confirm-frame" class="btn btn-primary btn-confirm" disabled title="Confirm frame &amp; advance to next (Enter)">
-                <span data-i18n="insp.confirm">Confirm</span>
-                <kbd>Enter</kbd>
-              </button>
-            </div>
           </section>
         </div>
 
         <!-- Pinned Right-Panel Footer: Contextual Roll Actions + Cancel & Eject -->
         <div class="inspector-footer">
+          <div class="confirm-pass-row">
+            <button type="button" id="btn-pass-frame" class="btn btn-subtle btn-pass" disabled title="PASS (skip) this frame without fine-scanning or exporting (Space)">
+              <span data-i18n="insp.pass">PASS</span>
+              <kbd>Spc</kbd>
+            </button>
+            <button type="button" id="btn-confirm-frame" class="btn btn-primary btn-confirm" disabled title="Confirm frame &amp; advance to next (Enter)">
+              <span data-i18n="insp.confirm">Confirm</span>
+              <kbd>Enter</kbd>
+            </button>
+          </div>
           <div id="active-roll-actions" class="inspector-batch-row hidden">
             <button type="button" id="btn-accept-all" class="btn btn-subtle btn-xs" data-i18n="btn.accept_rest" title="Confirm all remaining frames for fine scan">Accept Rest</button>
             <button type="button" id="btn-pass-all" class="btn btn-subtle btn-xs" data-i18n="btn.pass_rest" title="PASS (skip) all remaining unconfirmed frames (F9 / Shift+Space)">Pass Rest</button>
@@ -1089,6 +1147,10 @@
                 <strong data-i18n="hw.unit_id">Carrier &amp; Unit ID File (Luke_U_idfile.bin)</strong>
                 <button type="button" id="btn-watch" class="btn btn-subtle btn-xs debug-only" disabled data-i18n="btn.watch" title="Listen read-only for carrier, film, and state indications (60 s)">Watch (60 s)</button>
               </div>
+              <div class="field-row">
+                <button type="button" id="btn-import-unit" class="btn btn-subtle btn-xs" title="Choose the Luke_U_idfile.bin saved from this scanner. Its setup date and counters are sent at startup, and its colour matrix is used for negatives.">Import Scanner Profile…</button>
+              </div>
+              <div id="lbl-unit-profile" class="field-hint" role="status"></div>
               <div id="unit-id-body" class="unit-id-body">
                 <div class="empty-mini">Unit ID calibration uploads during INITIALIZE (0x3128).</div>
               </div>
@@ -1164,6 +1226,9 @@
         <div class="sc-row"><span>Yellow + / −</span><span><kbd>6</kbd> / <kbd>9</kbd></span></div>
         <div class="sc-row"><span>Density + / − / Reset D</span><span><kbd>3</kbd> / <kbd>1</kbd> / <kbd>2</kbd></span></div>
         <div class="sc-row"><span>Reset CMYD Neutral</span><span><kbd>0</kbd> / <kbd>Bksp</kbd> / <kbd>R</kbd></span></div>
+        <div class="sc-row"><span>Undo Last Adjustment</span><span><kbd>⌘Z</kbd> / <kbd>Ctrl+Z</kbd></span></div>
+        <div class="sc-row"><span>Redo</span><span><kbd>⌘⇧Z</kbd> / <kbd>Ctrl+Shift+Z</kbd></span></div>
+        <div class="sc-row"><span>Pick Neutral (click a gray or white spot)</span><span><kbd>N</kbd></span></div>
         <div class="sc-row"><span>Confirm Frame / 6-Up Batch</span><span><kbd>Enter</kbd></span></div>
         <div class="sc-row"><span>PASS / Undo PASS (1-Up) / Stage (6-Up)</span><span><kbd>Space</kbd></span></div>
         <div class="sc-row"><span>PASS All Remaining / Toggle Page</span><span><kbd>F9</kbd> / <kbd>Shift+Space</kbd></span></div>
@@ -1175,9 +1240,12 @@
         <div class="sc-row"><span>Next Unconfirmed Frame</span><span><kbd>F3</kbd> / <kbd>W</kbd></span></div>
         <div class="sc-row"><span>Auto Correction (Reset All)</span><span><kbd>F4</kbd></span></div>
         <div class="sc-row"><span>Cycle Sharpness / Monotone</span><span><kbd>F5</kbd> / <kbd id="kbd-alt-f5">Alt+F5</kbd></span></div>
+        <div class="sc-row"><span>Full Screen (adjustments at the right edge)</span><span><kbd>F</kbd></span></div>
         <div class="sc-row"><span>Toggle 6-Up ↔ Loupe</span><span><kbd>F6</kbd> / <kbd>F12</kbd> / <kbd>G</kbd></span></div>
         <div class="sc-row"><span>Apply Grade to Remaining</span><span><kbd>F7</kbd></span></div>
         <div class="sc-row"><span>Rotate ALL Remaining 90° CW</span><span><kbd>Shift+F2</kbd> / <kbd>F8</kbd></span></div>
+        <div class="sc-row"><span>Zoom In / Out (Loupe)</span><span><kbd>⌘+</kbd> / <kbd>⌘−</kbd> / <kbd>⌥ Scroll</kbd></span></div>
+        <div class="sc-row"><span>Reset Zoom to Fit (Loupe)</span><span><kbd>⌘0</kbd></span></div>
         <div class="sc-row"><span>Before / After Compare</span><span><kbd>F10</kbd> / <kbd>\</kbd></span></div>
         <div class="sc-row"><span>Cycle Tone Curve Preset</span><span><kbd>F11</kbd></span></div>
         <div class="sc-row"><span>Split / Clipping / Logs</span><span><kbd>S</kbd> / <kbd>K</kbd> / <kbd>`</kbd></span></div>
@@ -1249,6 +1317,45 @@
           <button type="button" class="token-chip mono" data-tpl-token="{Roll}">{Roll}</button>
         </div>
         <div id="lbl-author-folder-preview" class="field-hint mono"></div>
+      </div>
+      <label class="toggle-row">
+        <span class="toggle-copy">
+          <strong>Reverse frame order</strong>
+          <small>The last frame into the scanner becomes F01, on screen and in file names. Applies from the next roll.</small>
+        </span>
+        <input type="checkbox" id="chk-author-reverse-order" class="switch" />
+      </label>
+
+      <div class="settings-divider"></div>
+
+      <div class="settings-section-title" style="display:flex;justify-content:space-between;align-items:center;">
+        <span>Look &amp; Tone Defaults</span>
+        <button type="button" id="btn-look-factory" class="link-btn" title="Put the original settings back">Factory</button>
+      </div>
+      <div class="field-hint">How every new frame starts. You can still change any frame. Applies from the next roll.</div>
+      <div class="segmented segmented-full" role="radiogroup" aria-label="Default scene">
+        <button type="button" class="seg-btn" data-look-scene="normal" aria-checked="true" data-i18n="scene.normal">Normal</button>
+        <button type="button" class="seg-btn" data-look-scene="cloudy" aria-checked="false" data-i18n="scene.cloudy">Cloudy</button>
+        <button type="button" class="seg-btn" data-look-scene="backlight" aria-checked="false" data-i18n="scene.backlight">Back-lt</button>
+        <button type="button" class="seg-btn" data-look-scene="strobe" aria-checked="false" data-i18n="scene.strobe">Strobe</button>
+      </div>
+      <!-- The menus take their choices from the Look & Tone box -->
+      <div class="look-grid">
+        <div class="field"><label for="sel-look-tone" data-i18n="insp.tone">Tone Curve</label><select id="sel-look-tone"></select></div>
+        <div class="field"><label for="sel-look-channel" data-i18n="insp.channel">Film Channel</label><select id="sel-look-channel"></select></div>
+        <div class="field"><label for="sel-look-hypertone" data-i18n="insp.hypertone">Hyper-Tone</label><select id="sel-look-hypertone"></select></div>
+        <div class="field"><label for="sel-look-monotone" data-i18n="insp.monotone">Monotone</label><select id="sel-look-monotone"></select></div>
+      </div>
+      <div class="look-grid look-grid-4">
+        <div class="field"><label for="inp-look-highlight" data-i18n="insp.hi_contrast">Highlight</label><input type="number" id="inp-look-highlight" class="mono" min="-10" max="10" step="1" value="0" /></div>
+        <div class="field"><label for="inp-look-shadow" data-i18n="insp.sh_contrast">Shadow</label><input type="number" id="inp-look-shadow" class="mono" min="-10" max="10" step="1" value="0" /></div>
+        <div class="field"><label for="inp-look-saturation" data-i18n="insp.saturation">Saturation</label><input type="number" id="inp-look-saturation" class="mono" min="-9" max="9" step="1" value="0" /></div>
+        <div class="field"><label for="inp-look-sharpness" data-i18n="insp.sharpness">Sharpness</label><input type="number" id="inp-look-sharpness" class="mono" min="-3" max="3" step="1" value="0" title="-3 is Off" /></div>
+      </div>
+      <div class="look-toggles">
+        <label class="fr-chip-toggle"><input type="checkbox" id="chk-look-awb_high" /><span data-i18n="insp.high_awb">High AWB</span></label>
+        <label class="fr-chip-toggle"><input type="checkbox" id="chk-look-skin_weight" checked /><span data-i18n="insp.skin_weight">Skin Weight</span></label>
+        <label class="fr-chip-toggle"><input type="checkbox" id="chk-look-green_shift" checked /><span data-i18n="insp.fuji_green">Fuji Green</span></label>
       </div>
 
       <div class="settings-divider"></div>

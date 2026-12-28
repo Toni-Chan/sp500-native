@@ -41,12 +41,15 @@ export function parseFrameBinary(raw) {
   const clipHighlight = dv.getUint32(16, true);
 
   const histAll = new Uint32Array(buf, HEADER_BYTES, 4 * 256);
-  const hist = {
-    r: histAll.subarray(0, 256),
-    g: histAll.subarray(256, 512),
-    b: histAll.subarray(512, 768),
-    y: histAll.subarray(768, 1024),
-  };
+  const split = (all) => ({
+    r: all.subarray(0, 256),
+    g: all.subarray(256, 512),
+    b: all.subarray(512, 768),
+    y: all.subarray(768, 1024),
+  });
+  const hist = split(histAll);
+  // tones going into the curves; sent only when a curve is set
+  const histIn = flags & 16 ? split(new Uint32Array(buf, HEADER_BYTES + HIST_BYTES + width * height * 4, 4 * 256)) : hist;
 
   const pixelBytes = new Uint8ClampedArray(buf, HEADER_BYTES + HIST_BYTES, width * height * 4);
   const imageData = new ImageData(new Uint8ClampedArray(pixelBytes), width, height);
@@ -61,6 +64,7 @@ export function parseFrameBinary(raw) {
     clipShadow,
     clipHighlight,
     hist,
+    histIn,
     imageData,
   };
 }
@@ -117,6 +121,7 @@ export const api = {
   applyLookToAfter: (fromFrame, frontier) => invoke("apply_look_to_after", { fromFrame, frontier }),
   resetAdjustFrom: (fromFrame) => invoke("reset_adjust_from", { fromFrame }),
   nudgeFramePosition: (frame, action) => invoke("nudge_frame_position", { frame, action }),
+  rescanFrame: (frame, action) => invoke("rescan_frame", { frame, action }),
   setFrameShiftExact: (frame, shift001mm) => invoke("set_frame_shift_exact", { frame, shift001mm }),
   applyShiftToRemaining: (shift001mm) => invoke("apply_shift_to_remaining", { shift001mm }),
   confirmFrame: (frame) => invoke("confirm_frame", { frame }),
@@ -128,13 +133,16 @@ export const api = {
   rotateAllRemaining: (deltaDeg = 90) => invoke("rotate_all_remaining", { deltaDeg }),
   saveFormatPresets: (presets, activeId) => invoke("save_format_presets", { presets, activeId }),
   selectFormatPreset: (id) => invoke("select_format_preset", { id }),
-  renderFrame: async (frame, adjust = null, neutral = false, frontier = null, frameShift = null) => {
-    const raw = await invoke("render_frame_buffer", { frame, adjust, frontier, neutral, frameShift });
+  renderFrame: async (frame, adjust = null, neutral = false, frontier = null, frameShift = null, small = false) => {
+    const raw = await invoke("render_frame_buffer", { frame, adjust, frontier, neutral, frameShift, small });
     return parseFrameBinary(raw);
   },
+  pickNeutral: (frame, u, v, adjust, frontier, frameShift) => invoke("pick_neutral", { frame, u, v, adjust, frontier, frameShift }),
   getLogs: (limit = 400) => invoke("get_logs", { limit }),
   pickOutputFolder: () => invoke("pick_output_folder"),
   pickPayloadFile: () => invoke("pick_payload_file"),
   clearPayloadFile: () => invoke("clear_payload_file"),
+  importUnitProfile: () => invoke("import_unit_profile"),
   openFolder: (path) => invoke("open_folder", { path }),
+  setFullScreen: (on) => invoke("set_full_screen", { on }),
 };

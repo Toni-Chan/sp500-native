@@ -232,7 +232,7 @@ impl App {
                             self.auto = false;
                         }
                     }
-                    Event::Waiting { .. } | Event::FineStart { .. } | Event::FinePreview { .. } | Event::FrameDone { .. } | Event::FramePassed { .. } => {}
+                    Event::Waiting { .. } | Event::FineStart { .. } | Event::FinePreview { .. } | Event::ScanAhead { .. } | Event::SharpPreview { .. } | Event::RescanView { .. } | Event::RescanProblem { .. } | Event::AllScanned | Event::RescanClosed | Event::CarrierFault { .. } | Event::FrameProblem { .. } | Event::FrameDone { .. } | Event::FramePassed { .. } => {}
                     Event::Saved { path, .. } => { self.saved.push(path); }
                     Event::Done { saved } => { self.phase = Phase::Finished; self.status = format!("Finished: {saved} frame(s) written to {}", self.cfg.out_dir.display()); }
                     Event::Failed(s) => { self.phase = Phase::Finished; self.status = format!("Stopped: {s}"); }

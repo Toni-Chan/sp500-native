@@ -354,7 +354,7 @@ fn main() {
             let raw = packed::unpack_u16le_rgb(&bytes, pw, ph)
                 .unwrap_or_else(|e| { eprintln!("prescan decode failed: {e:?}"); std::process::exit(1); });
             let rb = if a.film == FilmType::ColorNeg {
-                sp500_core::render::RollBaseDensity::estimate_from_prescans(&[&raw], true, 1.08)
+                sp500_core::render::RollBaseDensity::estimate_from_prescans(&[&raw], Some(&sp500_core::render::SP500_NEGA_MTX), 1.08)
             } else {
                 None
             };
@@ -530,6 +530,7 @@ fn main() {
                                      rtscan_intake: !a.no_rtscan, s2_mode_init: !a.no_s2_mode, af_before_finescan: !a.no_af,
                                      af_mode: a.af_mode, mag_rate_pct: a.mag_rate_pct,
                                      auto_lightexp: !a.no_auto_exp, ir_scratch: a.ir, frontier: a.frontier, meta: roll_meta, ..Default::default() };
+    if let Some(m) = init_params.as_ref().and_then(|f| f.nega_matrix()) { scan_cfg.nega_mtx = m; }
     let init_serial = init_params.as_ref().map(|f| f.serial);
     let arming = controller::Arming { allow_hw: policy.allow_hw, start_app: policy.allow_boot };
     let mut ctl = controller::ScannerController::new(Scanner::new(client), arming);
@@ -711,7 +712,7 @@ fn main() {
                     Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                     Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                     Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                    Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::AfStatus { .. } => {}
+                    Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::ScanAhead { .. } | Event::SharpPreview { .. } | Event::RescanView { .. } | Event::RescanProblem { .. } | Event::AllScanned | Event::RescanClosed | Event::CarrierFault { .. } | Event::FrameProblem { .. } | Event::AfStatus { .. } => {}
                     Event::Done { saved } => println!("done: {saved} frame(s) saved to {}", pre_dir.display()), Event::Failed(m) => println!("FAILED: {m}"),
                 };
                 match ctl.intake_prescan(&cur_cfg, &sh, emit) {
@@ -859,7 +860,7 @@ fn main() {
                 Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                 Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                 Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::AfStatus { .. } => {}
+                Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::ScanAhead { .. } | Event::SharpPreview { .. } | Event::RescanView { .. } | Event::RescanProblem { .. } | Event::AllScanned | Event::RescanClosed | Event::CarrierFault { .. } | Event::FrameProblem { .. } | Event::AfStatus { .. } => {}
                 Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
             });
             if let Err(e) = &r { println!("scan stopped: {e:?}"); log.err(format!("scan stopped: {e:?}")); }

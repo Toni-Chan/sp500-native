@@ -174,6 +174,10 @@ pub struct UserSettingsInput {
     #[serde(default)]
     pub fixed_feed_mode: Option<bool>,
     #[serde(default)]
+    pub reverse_order: Option<bool>,
+    #[serde(default)]
+    pub look: Option<FrontierParamsDto>,
+    #[serde(default)]
     pub order_id_digits: Option<u8>,
 }
 
@@ -233,6 +237,12 @@ pub fn set_user_settings(
         }
         if let Some(my) = settings.mask_offset_y_001mm {
             g.cfg.mask_offset_y_001mm = my.clamp(-200, 200);
+        }
+        if let Some(rev) = settings.reverse_order {
+            g.cfg.reverse_order = rev;
+        }
+        if let Some(look) = settings.look {
+            g.cfg.frontier = crate::bridge::starting_look(look);
         }
         let prev_feed = g.cfg.afc_feed;
         let prev_fixed = g.cfg.fixed_feed_mode;
@@ -354,6 +364,7 @@ pub fn update_config(
                 || cfg.lens != g.cfg.meta.lens
                 || cfg.film_stock != g.cfg.meta.film_stock
                 || cfg.auto_lightexp != g.cfg.auto_lightexp
+                || cfg.scan_ahead != g.cfg.scan_ahead
                 || IrScratchStrength::from_str_opt(&cfg.ir_scratch).unwrap_or(g.cfg.ir_scratch) != g.cfg.ir_scratch
                 || (!cfg.roll_folder.trim().is_empty() && cfg.roll_folder.trim() != cur_folder)
                 || (!cfg.out_dir.trim().is_empty() && PathBuf::from(cfg.out_dir.trim()) != g.cfg.out_dir);
@@ -361,6 +372,8 @@ pub fn update_config(
                 return Err("Roll settings and output folder are locked from prescan until all frames finish exporting.".into());
             }
         } else {
+            let remembered = |c: &scanflow::QuickScanConfig| (c.scan_ahead, c.eject_at_end, c.auto_lightexp, c.also_raw, c.manual_first_frame, c.format, c.jpeg_quality, c.ir_scratch);
+            let before = remembered(&g.cfg);
             g.cfg.carrier = parse_carrier(&cfg.carrier);
             if let Some(m) = sp500_core::payload::ScanMask::parse(&cfg.mask) {
                 g.cfg.mask = m;
@@ -453,10 +466,12 @@ pub fn update_config(
             }
             g.cfg.meta.use_roll_subfolder = cfg.use_roll_subfolder;
             g.cfg.auto_lightexp = cfg.auto_lightexp;
+            g.cfg.scan_ahead = cfg.scan_ahead;
             g.cfg.manual_first_frame = cfg.manual_first_frame;
             if let Some(ir) = IrScratchStrength::from_str_opt(&cfg.ir_scratch) {
                 g.cfg.ir_scratch = ir;
             }
+            persist_changed |= remembered(&g.cfg) != before;
             // Folder name is driven by `folder_template`; clear any legacy manual override
             g.cfg.meta.folder_override = None;
             if let Some(af) = scanflow::AfMode::parse(&cfg.af_mode) {
@@ -607,6 +622,23 @@ pub fn cancel_roll(app: AppHandle, state: State<'_, AppState>) {
     state.emit_snapshot(&app);
 }
 
+/// Full screen without a separate macOS space, so it switches at once. Async because it waits.
+#[tauri::command(async)]
+pub fn set_full_screen(window: tauri::WebviewWindow, on: bool) -> Result<(), String> {
+    let page: &tauri::Webview = window.as_ref();
+    let switched = window.set_simple_fullscreen(on);
+    if cfg!(target_os = "macos") && on {
+        // After the switch the page gets no pointer movement until it was hidden for a moment. The size is asked for
+        // because that waits until the page really is hidden.
+        let _ = page.hide();
+        let _ = window.inner_size();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = page.show();
+    }
+    // The keyboard is left with the view behind the page, where F would do nothing until a click
+    switched.and_then(|_| window.set_focus()).and_then(|_| page.set_focus()).map_err(|e| e.to_string())
+}
+
 /// Mock-only helper: simulates inserting a 135 film strip into the carrier while idle on Stage 2.
 #[tauri::command]
 pub fn simulate_mock_film_insert(state: State<'_, AppState>) -> bool {
@@ -621,6 +653,12 @@ pub fn simulate_mock_film_insert(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 pub fn eject_film(app: AppHandle, state: State<'_, AppState>) {
+    // during a roll the scanner belongs to the scan worker, so that one ejects
+    let roll = { let g = state.inner.lock().unwrap(); g.shared.clone().filter(|_| g.can_eject) };
+    if let Some(sh) = roll {
+        scanflow::request_eject(&sh);
+        return;
+    }
     state.spawn_eject(app);
 }
 
@@ -733,6 +771,9 @@ pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot
         g.scanning = None;
         g.represcan_busy = false;
         g.represcan_frame = None;
+        g.can_rescan = false;
+        g.can_eject = false;
+        g.rescan = None;
         g.frames.clear();
         g.saved_files.clear();
         if crate::bridge::compute_carrier_recovery_stage(&g) == crate::bridge::CarrierRecoveryStage::None {
@@ -776,13 +817,14 @@ pub fn set_frame_adjust(
     let adj: Adjust = adjust.into();
     let sh = {
         let mut g = state.inner.lock().unwrap();
+        let tag = g.frame_tag(frame);
         let slot = g
             .frames
             .iter_mut()
             .find(|s| s.frame == frame)
             .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
         if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+            return Err(format!("Frame {tag} is locked ({})", slot.state.label()));
         }
         slot.adjust = adj;
         slot.state = FrameState::Adjusting;
@@ -806,13 +848,14 @@ pub fn set_frame_frontier(
     let fp: FrontierParams = frontier.into();
     let (sh, adj) = {
         let mut g = state.inner.lock().unwrap();
+        let tag = g.frame_tag(frame);
         let slot = g
             .frames
             .iter_mut()
             .find(|s| s.frame == frame)
             .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
         if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+            return Err(format!("Frame {tag} is locked ({})", slot.state.label()));
         }
         slot.frontier = fp;
         slot.state = FrameState::Adjusting;
@@ -965,19 +1008,23 @@ pub fn nudge_frame_position(
     action: String,
 ) -> Result<i32, String> {
     use sp500_core::payload::represcan;
-    let (sh, next_shift, changed) = {
+    let (sh, next_shift, changed, rescanning) = {
         let mut g = state.inner.lock().unwrap();
         if g.phase != crate::bridge::Phase::Adjusting {
             return Err("Frame positioning is only available during adjustment.".into());
         }
         let max_s = represcan::max_shift_for_mask(g.cfg.mask);
+        let scanning = g.scanning;
+        let tag = g.frame_tag(frame);
+        let g = &mut *g;
+        let mut rescan = g.rescan.as_mut().map(|r| &mut r.show).filter(|r| r.frame == frame && !r.scanning);
         let slot = g
             .frames
             .iter_mut()
             .find(|s| s.frame == frame)
             .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
-        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        if let Some(why) = slot.position_lock(&tag, scanning).filter(|_| rescan.is_none()) {
+            return Err(why);
         }
         let cur = slot.frame_shift;
         let next = match action.trim().to_ascii_lowercase().as_str() {
@@ -995,17 +1042,56 @@ pub fn nudge_frame_position(
         let changed = next != cur;
         if changed {
             slot.frame_shift = next;
-            slot.state = FrameState::Adjusting;
+            match rescan.as_mut() {
+                Some(r) => (r.busy, r.error) = (true, None),
+                None => slot.state = FrameState::Adjusting,
+            }
         }
-        (g.shared.clone(), next, changed)
+        (g.shared.clone(), next, changed, rescan.is_some())
     };
     if changed {
         if let Some(sh) = sh {
-            scanflow::set_frame_shift(&sh, frame, next_shift);
+            if rescanning {
+                scanflow::rescan_move(&sh, next_shift);
+            } else {
+                scanflow::set_frame_shift(&sh, frame, next_shift);
+            }
         }
         state.emit_snapshot(&app);
     }
     Ok(next_shift)
+}
+
+/// Move a scanned frame and scan it again: "start" shows its prescan to be nudged, then "scan" replaces the old scan or
+/// "cancel" keeps it.
+#[tauri::command]
+pub fn rescan_frame(app: AppHandle, state: State<'_, AppState>, frame: u32, action: String) -> Result<(), String> {
+    // shown before the scanner is told, so that its answer always comes after
+    let sh = {
+        let mut g = state.inner.lock().unwrap();
+        let sh = g.shared.clone().ok_or("No roll is loaded")?;
+        if action == "start" {
+            g.rescan_begin(frame)?;
+        }
+        let r = g.rescan.as_mut().map(|r| &mut r.show).filter(|r| r.frame == frame && !r.scanning)
+            .ok_or("This frame is not being rescanned.")?;
+        r.error = None;
+        r.scanning = action == "scan";
+        sh
+    };
+    // never lock the pipeline inside `state.inner`
+    let ok = match action.as_str() {
+        "start" => scanflow::rescan_start(&sh, frame),
+        "scan" => scanflow::rescan_scan(&sh),
+        "cancel" => scanflow::rescan_cancel(&sh),
+        other => return Err(format!("Unknown rescan action: {other}")),
+    };
+    // given up, or refused because the film is on its way out
+    if (action == "cancel") == ok {
+        state.inner.lock().unwrap().rescan_restore();
+    }
+    state.emit_snapshot(&app);
+    if ok { Ok(()) } else { Err("The scanner cannot rescan this frame now.".into()) }
 }
 
 #[tauri::command]
@@ -1019,14 +1105,16 @@ pub fn set_frame_shift_exact(
     let (sh, clamped, changed) = {
         let mut g = state.inner.lock().unwrap();
         let max_s = represcan::max_shift_for_mask(g.cfg.mask);
+        let scanning = g.scanning;
+        let tag = g.frame_tag(frame);
         let clamped = shift_001mm.clamp(-max_s, max_s);
         let slot = g
             .frames
             .iter_mut()
             .find(|s| s.frame == frame)
             .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
-        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        if let Some(why) = slot.position_lock(&tag, scanning) {
+            return Err(why);
         }
         let changed = slot.frame_shift != clamped;
         if changed {
@@ -1051,24 +1139,21 @@ pub fn apply_shift_to_remaining(
     shift_001mm: i32,
 ) -> Result<u32, String> {
     use sp500_core::payload::represcan;
-    let (sh, clamped, editable) = {
-        let mut g = state.inner.lock().unwrap();
+    let (sh, clamped, mut editable) = {
+        let g = state.inner.lock().unwrap();
         let max_s = represcan::max_shift_for_mask(g.cfg.mask);
-        let clamped = shift_001mm.clamp(-max_s, max_s);
-        let mut editable = vec![];
-        for slot in g.frames.iter_mut() {
-            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-                slot.frame_shift = clamped;
-                slot.state = FrameState::Adjusting;
-                editable.push(slot.frame);
-            }
-        }
-        (g.shared.clone(), clamped, editable)
+        let editable: Vec<u32> = g.frames.iter().filter(|s| matches!(s.state, FrameState::Prescanned | FrameState::Adjusting)).map(|s| s.frame).collect();
+        (g.shared.clone(), shift_001mm.clamp(-max_s, max_s), editable)
     };
     // Lock `sh` strictly outside `state.inner` lock (prevents AB/BA deadlock with worker).
-    if let Some(sh) = sh {
-        for &f in &editable {
-            scanflow::set_frame_shift(&sh, f, clamped);
+    // It refuses frames Sharp preview has scanned already: their picture would not match the position.
+    let Some(sh) = sh else { return Ok(0) };
+    editable.retain(|&f| scanflow::set_frame_shift(&sh, f, clamped));
+    {
+        let mut g = state.inner.lock().unwrap();
+        for slot in g.frames.iter_mut().filter(|s| editable.contains(&s.frame)) {
+            slot.frame_shift = clamped;
+            slot.state = FrameState::Adjusting;
         }
     }
     state.emit_snapshot(&app);
@@ -1433,7 +1518,8 @@ pub fn rotate_all_remaining(
 /// Fast binary frame render returning RGBA8 + 256-bin R/G/B/Luma histogram via `tauri::ipc::Response`.
 /// Once a frame's high-resolution fine scan has finished, returns the scanned high-res image instead
 /// of the low-resolution prescan preview (for graded viewing).
-#[tauri::command]
+/// `async`: a plain command runs on the window's own thread and would freeze it for the whole redraw.
+#[tauri::command(async)]
 pub fn render_frame_buffer(
     state: State<'_, AppState>,
     frame: u32,
@@ -1441,25 +1527,30 @@ pub fn render_frame_buffer(
     frontier: Option<FrontierParamsDto>,
     neutral: Option<bool>,
     frame_shift: Option<i32>,
+    small: Option<bool>,
 ) -> Result<Response, String> {
     let want_neutral = neutral.unwrap_or(false);
-    let (fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, mask, mag_rate_pct, ccd_rect, opt_mag) = {
+    let (fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, mask, mag_rate_pct, ccd_rect, opt_mag, nega_mtx) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
-        let eff_fp: FrontierParams = frontier.map(Into::into).unwrap_or(slot.frontier);
+        let mut eff_fp: FrontierParams = frontier.map(Into::into).unwrap_or(slot.frontier);
+        if want_neutral {
+            // "Before" is the frame as it came in: the operator's default look
+            eff_fp = FrontierParams { orientation: eff_fp.orientation, ..g.cfg.frontier };
+        }
         let eff_shift: i32 = frame_shift.unwrap_or(slot.frame_shift);
-        let preview_shift: i32 = eff_shift.saturating_sub(slot.img_shift_001mm);
+        let preview_shift: i32 = if slot.sharp.is_some() { 0 } else { eff_shift.saturating_sub(slot.img_shift_001mm) };
         let has_ir = slot.img.as_ref().map(|i| i.ir.is_some()).unwrap_or(false);
         let fine_opt = if !want_neutral && slot.fine_img.is_some() {
             slot.fine_img.clone()
         } else {
             None
         };
-        let img_opt = if fine_opt.is_none() { slot.img.clone() } else { None };
+        let img_opt = if fine_opt.is_none() { (if small == Some(true) { slot.sharp_small.clone() } else { slot.sharp.clone() }).or_else(|| slot.img.clone().map(std::sync::Arc::new)) } else { None };
         let center_off = if g.cfg.auto_center_frame { slot.center_offset_ccd } else { (0, 0) };
         let ccd_rect = g.cfg.effective_ccd_rect_for_frame(center_off);
-        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag())
+        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag(), g.cfg.nega_mtx)
     };
     if let Some((fw, fh, rgb8)) = fine_opt {
         let is_bw = film == sp500_core::scanflow::FilmType::BwNeg
@@ -1480,8 +1571,36 @@ pub fn render_frame_buffer(
         mag_rate_pct,
         ccd_rect,
         opt_mag,
+        nega_mtx,
     );
     Ok(Response::new(bytes))
+}
+
+/// The C/M/Y that turn the clicked spot (`u`, `v`: 0..1 across the preview) neutral.
+#[tauri::command(async)]
+pub fn pick_neutral(
+    state: State<'_, AppState>,
+    frame: u32,
+    u: f32,
+    v: f32,
+    adjust: AdjustDto,
+    frontier: FrontierParamsDto,
+    frame_shift: i32,
+) -> Result<AdjustDto, String> {
+    let (img, film, adj, fp, shift, roll_base, mask, mag, ccd_rect, opt_mag, nega_mtx) = {
+        let g = state.inner.lock().unwrap();
+        let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
+        let img = slot.sharp.clone().or_else(|| slot.img.clone().map(std::sync::Arc::new)).ok_or("Frame not prescanned yet")?;
+        let shift = if slot.sharp.is_some() { 0 } else { frame_shift.saturating_sub(slot.img_shift_001mm) };
+        let center_off = if g.cfg.auto_center_frame { slot.center_offset_ccd } else { (0, 0) };
+        let ccd_rect = g.cfg.effective_ccd_rect_for_frame(center_off);
+        (img, g.cfg.film, Adjust::from(adjust), FrontierParams::from(frontier), shift, g.roll_base, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag(), g.cfg.nega_mtx)
+    };
+    let sample = |a: Adjust| {
+        let buf = imaging::render_binary_with_ccd_rect(&img, film, a, fp, roll_base, false, shift, mask, mag, ccd_rect, opt_mag, nega_mtx);
+        imaging::spot_rgb(&buf, u, v)
+    };
+    imaging::neutral_adjust(adj, sample).map(Into::into)
 }
 
 #[tauri::command]
@@ -1577,6 +1696,27 @@ pub async fn pick_payload_file(
         g.payload_file = Some(path.display().to_string());
         g.status = format!("Loaded {count} captured XP payload(s) from {}", path.display());
         g.status_kind = StatusKind::Ok;
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(Some(snap))
+}
+
+/// Save a scanner's ID file (`Luke_U_idfile.bin`), used from then on whenever that scanner connects.
+#[tauri::command]
+pub async fn import_unit_profile(app: AppHandle, state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
+    let Some(handle) = rfd::AsyncFileDialog::new()
+        .set_title("Import Scanner Profile (Luke_U_idfile.bin)")
+        .add_filter("Scanner ID file", &["bin"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(handle.path()).map_err(|e| format!("Failed to read file: {e}"))?;
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.import_unit_file(&bytes)?;
     }
     let snap = state.snapshot();
     state.emit_snapshot(&app);

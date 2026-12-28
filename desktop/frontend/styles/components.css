@@ -560,6 +560,7 @@ input[type="range"] {
 .swatch-obsidian { background: #0a0b0e; }
 .swatch-darkroom { background: #262932; }
 .swatch-gray18 { background: #737373; }
+.swatch-white { background: #ffffff; }
 .swatch.active {
   border-color: var(--accent-emerald);
   box-shadow: 0 0 0 1.5px rgba(16, 201, 126, 0.4);
@@ -1069,6 +1070,7 @@ input[type="range"] {
 .hud-top-left { top: 14px; left: 14px; color: #fde68a; border-color: rgba(245, 158, 11, 0.45); }
 .hud-top-right { top: 14px; right: 14px; }
 .hud-bottom-left { bottom: 14px; left: 14px; color: var(--text-secondary); }
+.hud-bottom-center { bottom: 14px; left: 50%; transform: translateX(-50%); white-space: nowrap; }
 
 .split-handle {
   position: absolute;
@@ -1350,6 +1352,7 @@ input[type="range"] {
   text-overflow: ellipsis;
   flex-shrink: 0;
 }
+#btn-scan-skipped { flex-shrink: 0; }
 
 /* Histogram */
 .hist-card,
@@ -1396,6 +1399,59 @@ input[type="range"] {
   background: #0d0f13;
   border: 1px solid rgba(255, 255, 255, 0.06);
 }
+
+/* Look & Tone defaults in the settings window */
+.look-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.look-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.look-toggles { display: flex; gap: 24px; }
+.look-toggles .fr-chip-toggle { font-size: 12px; }
+
+/* Tone curves */
+.curve-canvas {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  display: block;
+  border-radius: 4px;
+  background: #0d0f13;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  cursor: crosshair;
+  touch-action: none;
+  outline: none;
+}
+.eye-btn {
+  display: inline-flex;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-sky);
+  cursor: pointer;
+}
+.eye-btn:disabled { color: var(--text-muted); opacity: 0.5; cursor: default; }
+.eye-btn[aria-pressed="true"] .eye-slash { display: none; }
+.eye-btn[aria-pressed="false"] { color: #fbbf24; }
+.dropper-btn {
+  display: inline-flex;
+  padding: 2px 3px;
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.dropper-btn:hover { background: var(--bg-hover); }
+.dropper-btn:disabled { color: var(--text-muted); opacity: 0.5; cursor: default; }
+.dropper-btn[aria-pressed="true"] {
+  background: var(--accent-emerald-dim);
+  border-color: rgba(16, 201, 126, 0.45);
+  color: var(--accent-emerald);
+}
+.curve-canvas.locked { cursor: not-allowed; opacity: 0.6; }
+.curve-readout { font-size: 10px; text-align: center; }
 
 /* Bipolar Linear C/M/Y/D Sliders */
 .grading-card.disabled {
@@ -1688,6 +1744,7 @@ input[type="range"] {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 5px;
 }
+.inspector-footer .confirm-pass-row { margin-bottom: 5px; }
 .inspector-footer .btn {
   height: 24px;
   min-width: 0;
@@ -2968,3 +3025,32 @@ body[data-debug="false"] .debug-only {
   background: rgba(56, 189, 248, 0.12);
   border-bottom-color: rgba(56, 189, 248, 0.35);
 }
+/* On white, see-through bars with light text need their own dark ground, and a wide shadow shows where it is cut off */
+body[data-surround="white"] .worker-banner:not(.idle),
+body[data-surround="white"] .contact-bar { background: #1b1e24; }
+body[data-surround="white"] .workflow-card { box-shadow: 0 3px 11px rgba(0, 0, 0, 0.3); }
+
+/* ---------------- Rescan positioning screen ---------------- */
+.loupe-view.rescanning { padding-bottom: 104px; }
+.rescan-bar {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 12px;
+  width: fit-content;
+  margin: 0 auto;
+  padding: 9px 12px 11px;
+  border-radius: var(--radius-lg);
+  background: rgba(19, 21, 25, 0.96);
+  border: 1px solid var(--border-default);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
+}
+.rescan-msg { margin-bottom: 8px; font-size: 12px; color: var(--text-secondary); text-align: center; }
+.rescan-msg.error { color: #fecaca; }
+.rescan-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; }
+.rescan-row .btn { white-space: nowrap; }
+.rescan-shift { min-width: 78px; text-align: center; font-size: 14px; font-weight: 600; }
+.rescan-sep { width: 1px; height: 24px; margin: 0 4px; background: var(--border-default); }
+.rescan-side { position: absolute; left: 14px; top: 14px; display: flex; flex-direction: column; gap: 8px; }
+.rescan-side figure { margin: 0; width: 160px; padding: 6px; border-radius: 8px; background: rgba(19, 21, 25, 0.94); border: 1px solid var(--border-default); font-size: 11px; color: var(--text-secondary); }
+.rescan-side canvas { display: block; width: 100%; max-height: 130px; object-fit: contain; border-radius: 2px; margin-bottom: 5px; }

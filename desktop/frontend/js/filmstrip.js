@@ -2,7 +2,7 @@
  * Bottom reverse-order 35mm filmstrip dock renderer.
  */
 
-import { shortState } from "./contact.js";
+import { frameTag, shortState } from "./contact.js";
 
 function fmtAdjNum(v) {
   const n = Number(v) || 0;
@@ -34,16 +34,14 @@ export function renderFilmstrip({
   const n = frames.length;
 
   if (n === 0) {
-    orderEl.textContent = "Scan order: reverse (highest frame first)";
+    orderEl.textContent = "Scan order: from the end of the film";
     countsEl.textContent = snap.roll_stage === "prescanning" ? "Scanning roll…" : "No roll active";
     progressBarEl.style.width = "0%";
     railEl.innerHTML = `<div class="empty-mini">Frames will appear here automatically as intake prescan discovers them.</div>`;
     return;
   }
 
-  const hiFrame = frames[n - 1].frame;
-  const loFrame = frames[0].frame;
-  orderEl.textContent = `Scan order: F${String(hiFrame).padStart(2, "0")} → F${String(loFrame).padStart(2, "0")}`;
+  orderEl.textContent = `Scan order: ${frameTag(frames[n - 1])} → ${frameTag(frames[0])}`;
   if (snap.discovered_frames === null || snap.discovered_frames === undefined) {
     countsEl.textContent = `Found ${snap.prescanned_count} frame(s) (prescanning…)`;
     progressBarEl.style.width = "0%";
@@ -100,9 +98,8 @@ export function renderFilmstrip({
       const foot = document.createElement("div");
       foot.className = "thumb-foot";
       const fn = document.createElement("span");
-      fn.className = "mono";
+      fn.className = "mono thumb-num";
       fn.style.fontWeight = "700";
-      fn.textContent = `F${String(f.frame).padStart(2, "0")}`;
       const st = document.createElement("span");
       st.className = "muted thumb-st-lbl";
       st.style.fontSize = "10px";
@@ -143,7 +140,7 @@ export function renderFilmstrip({
       card.dataset.thumbKey = "";
       canvas.classList.add("hidden");
       ph.classList.remove("hidden");
-      ph.textContent = f.has_image ? "…" : `F${String(f.frame).padStart(2, "0")}`;
+      ph.textContent = f.has_image ? "…" : frameTag(f);
     }
 
     const adjStr = formatAdjMicro(f.adjust);
@@ -158,6 +155,7 @@ export function renderFilmstrip({
     const waitTag = card.querySelector(".thumb-wait-tag");
     waitTag.classList.toggle("hidden", !isWaiting);
 
+    card.querySelector(".thumb-num").textContent = frameTag(f);
     const stLbl = card.querySelector(".thumb-st-lbl");
     const stText = shortState(f.state);
     if (stLbl.textContent !== stText) stLbl.textContent = stText;

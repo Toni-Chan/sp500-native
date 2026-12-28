@@ -156,6 +156,9 @@ pub enum TonePreset {
     ShadowHard,
     /// Frontier RP Tone (punchy photographic print/reversal-like contrast).
     RpTone,
+    /// No tone curve: film density maps to brightness in a straight line, as a base for the operator's own curves.
+    /// Exposure, white balance and the colour model still run; the paper curve and all automatic shaping do not.
+    Flat,
 }
 
 impl TonePreset {
@@ -171,8 +174,9 @@ impl TonePreset {
             "shadow-soft" | "sh-soft" | "shsoft" => Ok(Self::ShadowSoft),
             "shadow-hard" | "sh-hard" | "shhard" => Ok(Self::ShadowHard),
             "rp" | "rp-tone" | "rptone" => Ok(Self::RpTone),
+            "none" | "flat" => Ok(Self::Flat),
             other => Err(format!(
-                "unknown --tone '{other}' (expected standard|all-soft|soft|hard|all-hard|highlight-soft|highlight-hard|shadow-soft|shadow-hard|rp)"
+                "unknown --tone '{other}' (expected standard|all-soft|soft|hard|all-hard|highlight-soft|highlight-hard|shadow-soft|shadow-hard|rp|none)"
             )),
         }
     }
@@ -188,12 +192,13 @@ impl TonePreset {
             Self::ShadowSoft => "shadow-soft",
             Self::ShadowHard => "shadow-hard",
             Self::RpTone => "rp-tone",
+            Self::Flat => "none",
         }
     }
     /// Returns `(shadow_contrast, mid_contrast, highlight_contrast)` offsets.
     fn deltas(&self) -> (f32, f32, f32) {
         match self {
-            Self::Standard => (0.0, 0.0, 0.0),
+            Self::Standard | Self::Flat => (0.0, 0.0, 0.0),
             Self::AllSoft => (-0.30, -0.22, -0.30),
             Self::Soft => (-0.15, -0.12, -0.15),
             Self::Hard => (0.15, 0.14, 0.14),
@@ -407,6 +412,8 @@ pub struct FrontierParams {
     pub monotone: MonotoneMode,
     /// Output image rotation (`0 / 90 / 180 / 270` degrees clockwise).
     pub orientation: Orientation,
+    /// Operator curves on the finished picture.
+    pub curves: crate::curves::Curves,
 }
 
 impl Default for FrontierParams {
@@ -427,6 +434,7 @@ impl Default for FrontierParams {
             film_channel: FilmChannel::Fuji,
             monotone: MonotoneMode::Off,
             orientation: Orientation::Rot90Cw,
+            curves: Default::default(),
         }
     }
 }
@@ -455,6 +463,7 @@ impl FrontierParams {
             film_channel: FilmChannel::Standard,
             monotone: MonotoneMode::Off,
             orientation: Orientation::Rot90Cw,
+            curves: Default::default(),
         }
     }
 
@@ -505,7 +514,7 @@ pub struct RollBaseDensity {
 impl RollBaseDensity {
     /// Estimate roll clear film-base density and channel slope ratios from one or more prescan frames
     /// (raw `241 x 384` full-gate frames or already-cropped frames) [CODE `CalculateBaseDensity`].
-    pub fn estimate_from_prescans(frames: &[&Frame10], nega_profile: bool, color_boost: f32) -> Option<Self> {
+    pub fn estimate_from_prescans(frames: &[&Frame10], nega_mtx: Option<&[[f32; 3]; 3]>, color_boost: f32) -> Option<Self> {
         if frames.is_empty() {
             return None;
         }
@@ -538,7 +547,7 @@ impl RollBaseDensity {
                         if r0 < 28.0 || g0 < 28.0 || b0 < 28.0 || r0 > 460.0 || g0 > 460.0 || b0 > 460.0 {
                             continue;
                         }
-                        let dp = input_dippa(r0, g0, b0, nega_profile, color_boost);
+                        let dp = input_dippa(r0, g0, b0, nega_mtx, color_boost);
                         for c in 0..3 {
                             let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
                             hists_gap[c][bin] += 1.0;
@@ -567,7 +576,7 @@ impl RollBaseDensity {
                     {
                         continue;
                     }
-                    let dp = input_dippa(r0, g0, b0, nega_profile, color_boost);
+                    let dp = input_dippa(r0, g0, b0, nega_mtx, color_boost);
                     for c in 0..3 {
                         let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
                         hists_interior[c][bin] += 1.0;
@@ -634,8 +643,9 @@ pub struct SimplePositive {
     pub shoulder_k: f32,
     /// Inverse-chroma-weighted neutral midtone balance strength (`0.0..=1.0`, negatives only).
     pub wb_strength: f32,
-    /// Apply generic SP500 Nega FFPF density matrix (`INPUT_MTX` + `INPUT_1DLUT_2`) [CODE NegaInput_RD3.prf].
+    /// Apply the SP500 Nega FFPF density matrix (`nega_mtx` + `INPUT_1DLUT_2`) [CODE NegaInput_RD3.prf].
     pub nega_profile: bool,
+    pub nega_mtx: [[f32; 3]; 3],
     /// Apply clean-room SP500 Reversal (`ColorPos` / E-6 slide) dye-crosstalk matrix & physical log-density
     /// transmittance tone reproduction (`RevInput_RD3.prf` / `StatusM` -> `sRGB` architectural equivalent).
     pub rev_profile: bool,
@@ -677,7 +687,8 @@ pub enum OutputTarget {
 
 /// Exact SP500 (`LUKE`) `NegaInput_RD3.prf` `INPUT_MTX` (3x3 dye-crosstalk matrix in density space)
 /// and `INPUT_1DLUT_2` (per-channel dye-gamma equalization) [CODE NegaInput_RD3.prf].
-const SP500_NEGA_MTX: [[f32; 3]; 3] = [
+/// Generic; `SimplePositive::nega_mtx` can hold the unit's own (`IdFile::nega_matrix`).
+pub const SP500_NEGA_MTX: [[f32; 3]; 3] = [
     [ 1.082_308, -0.001_018,  0.023_330],
     [-0.038_482,  1.126_231, -0.033_277],
     [ 0.116_454, -0.082_564,  1.008_411],
@@ -717,6 +728,7 @@ impl SimplePositive {
             shoulder_k: 0.0,
             wb_strength: 0.55,
             nega_profile: true,
+            nega_mtx: SP500_NEGA_MTX,
             rev_profile: false,
             color_boost: DEFAULT_NEGA_COLOR_BOOST,
             roll_base: None,
@@ -749,6 +761,7 @@ impl SimplePositive {
             shoulder_k: 0.0,
             wb_strength: 0.0,
             nega_profile: false,
+            nega_mtx: SP500_NEGA_MTX,
             rev_profile: true,
             color_boost: 1.03,
             roll_base: None,
@@ -769,6 +782,7 @@ impl SimplePositive {
     pub fn with_adjust(mut self, a: Adjust) -> Self { self.adjust = a; self }
     pub fn with_frontier(mut self, fp: FrontierParams) -> Self { self.frontier = fp.clamped(); self }
     pub fn with_roll_base(mut self, rb: Option<RollBaseDensity>) -> Self { self.roll_base = rb; self }
+    pub fn with_nega_mtx(mut self, m: [[f32; 3]; 3]) -> Self { self.nega_mtx = m; self }
     pub fn with_output_target(mut self, target: Option<OutputTarget>) -> Self {
         self.output_target = target;
         self
@@ -950,16 +964,16 @@ fn reversal_density_to_srgb(delta_d: f32, d_span: f32) -> f32 {
 }
 
 #[inline(always)]
-fn input_dippa(r0: f32, g0: f32, b0: f32, nega_profile: bool, color_boost: f32) -> [f32; 3] {
-    input_density(r0, g0, b0, nega_profile, false, color_boost)
+fn input_dippa(r0: f32, g0: f32, b0: f32, nega_mtx: Option<&[[f32; 3]; 3]>, color_boost: f32) -> [f32; 3] {
+    input_density(r0, g0, b0, nega_mtx, false, color_boost)
 }
 
 #[inline(always)]
-fn input_density(r0: f32, g0: f32, b0: f32, nega_profile: bool, rev_profile: bool, color_boost: f32) -> [f32; 3] {
-    let (mut r, mut g, mut b) = if nega_profile {
-        let r1 = SP500_NEGA_MTX[0][0] * r0 + SP500_NEGA_MTX[0][1] * g0 + SP500_NEGA_MTX[0][2] * b0;
-        let g1 = SP500_NEGA_MTX[1][0] * r0 + SP500_NEGA_MTX[1][1] * g0 + SP500_NEGA_MTX[1][2] * b0;
-        let b1 = SP500_NEGA_MTX[2][0] * r0 + SP500_NEGA_MTX[2][1] * g0 + SP500_NEGA_MTX[2][2] * b0;
+fn input_density(r0: f32, g0: f32, b0: f32, nega_mtx: Option<&[[f32; 3]; 3]>, rev_profile: bool, color_boost: f32) -> [f32; 3] {
+    let (mut r, mut g, mut b) = if let Some(m) = nega_mtx {
+        let r1 = m[0][0] * r0 + m[0][1] * g0 + m[0][2] * b0;
+        let g1 = m[1][0] * r0 + m[1][1] * g0 + m[1][2] * b0;
+        let b1 = m[2][0] * r0 + m[2][1] * g0 + m[2][2] * b0;
         (r1 * SP500_NEGA_GAIN[0], g1 * SP500_NEGA_GAIN[1], b1 * SP500_NEGA_GAIN[2])
     } else if rev_profile {
         let r1 = (SP500_REV_MTX[0][0] * r0 + SP500_REV_MTX[0][1] * g0 + SP500_REV_MTX[0][2] * b0).max(0.0);
@@ -1573,6 +1587,19 @@ pub fn resize_aa_rgb16(src: &[u16], sw: usize, sh: usize, dw: usize, dh: usize) 
 }
 
 /// Stage 26 (`ROTATE`): exact lossless rotation of interleaved RGB16 image.
+/// Fill `out` in blocks of whole rows on several cores; `f` gets each block and its offset in `out`.
+/// Small pictures stay on this thread.
+fn par_rows(out: &mut [u16], row_len: usize, f: impl Fn(usize, &mut [u16]) + Sync) {
+    let threads = if out.len() < 300_000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) };
+    let block = (out.len() / row_len.max(1)).div_ceil(threads).max(1) * row_len.max(1);
+    std::thread::scope(|s| {
+        let mut blocks = out.chunks_mut(block).enumerate();
+        let first = blocks.next();
+        for (i, b) in blocks { let f = &f; s.spawn(move || f(i * block, b)); }
+        if let Some((_, b)) = first { f(0, b); }
+    });
+}
+
 pub fn rotate_rgb16(px: Vec<u16>, w: usize, h: usize, ori: Orientation) -> (usize, usize, Vec<u16>) {
     match ori {
         Orientation::Rot0 => (w, h, px),
@@ -1656,7 +1683,8 @@ impl Renderer for SimplePositive {
         let use_frontier_color = is_neg
             && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak)
             && fp.monotone == MonotoneMode::Off;
-        let use_frontier_toning = use_frontier_color && fp.green_shift;
+        let flat = fp.tone == TonePreset::Flat;
+        let use_frontier_toning = use_frontier_color && fp.green_shift && !flat;
 
         // Pass 1: Subsampled interior Setup analysis (~300x450 grid — identical statistics on prescan & Mode 2!)
         // Skip outer border (`border_inset_pct`, default 4%) on real frames so slightly misaligned
@@ -1685,7 +1713,7 @@ impl Renderer for SimplePositive {
                 let r0 = (f.rgb[idx] & 0x3ff) as f32;
                 let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
                 let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
-                let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+                let dp = input_density(r0, g0, b0, self.nega_profile.then_some(&self.nega_mtx), self.rev_profile, self.color_boost);
 
                 let dx = (x as f64 - cx_f) * inv_rx;
                 let r2 = dx * dx + dy * dy;
@@ -1916,7 +1944,7 @@ impl Renderer for SimplePositive {
                 {
                     continue;
                 }
-                let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+                let dp = input_density(r0, g0, b0, self.nega_profile.then_some(&self.nega_mtx), self.rev_profile, self.color_boost);
 
                 let raw_tr = ((dp[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0) as f64;
                 let raw_tg = ((dp[1] - lo[1]) / (hi[1] - lo[1])).clamp(0.0, 1.0) as f64;
@@ -2165,6 +2193,7 @@ impl Renderer for SimplePositive {
 
         // Stage 12-14 + 21 (`CFdiaProfile::Cascade` — Fused 4096-entry LUT per channel)
         let (t_sh, t_mid, t_hi) = fp.tone.deltas();
+        if flat { (ou_shadow_anchor, ou_hi_protect) = (0.0, 0.0); }
         let sh_ctrl = t_sh + (fp.shadow as f32 * 0.045) + scene_sh_ctrl + ou_shadow_anchor;
         let mid_ctrl = t_mid + scene_mid_ctrl;
         let hi_ctrl = t_hi + (fp.highlight as f32 * 0.045) + scene_hi_ctrl - ou_hi_protect;
@@ -2174,6 +2203,20 @@ impl Renderer for SimplePositive {
         let use_rev_curve = !is_neg && self.rev_profile && self.density_span > 0.0;
         let k_scale = (self.density_span / 4.65).clamp(0.55, 1.65);
         const LUT_N: usize = 4096;
+        // `Flat`: the paper density that the colour model turns into each brightness, i.e. its grey axis inverted
+        let grey_pd: Vec<f32> = if flat && use_pd_space {
+            let at = |k: usize| k as f32 / (LUT_N - 1) as f32;
+            let grey: Vec<f32> = (0..LUT_N).map(|k| {
+                let [r, g, b] = apply_frontier_color(at(k), at(k), at(k), &fp, is_neg, true);
+                0.299 * r + 0.587 * g + 0.114 * b
+            }).collect();
+            let mut j = 0;
+            (0..LUT_N).map(|k| {
+                while j + 2 < LUT_N && grey[j + 1] < at(k) { j += 1; }
+                let step = ((at(k) - grey[j]) / (grey[j + 1] - grey[j]).max(1e-6)).clamp(0.0, 1.0);
+                (j as f32 + step) / (LUT_N - 1) as f32
+            }).collect()
+        } else { vec![] };
         let mut luts = [[0.0f32; LUT_N]; 3];
         for c in 0..3 {
             let mg = mid_gamma[c] * scene_gamma;
@@ -2182,7 +2225,7 @@ impl Renderer for SimplePositive {
                 let norm = k as f32 / (LUT_N - 1) as f32;
                 let y = if use_rev_curve {
                     // Physical transparency transmittance -> sRGB OETF (higher density = darker slide)
-                    let mut ys = reversal_density_to_srgb(norm * rev_span_d, rev_span_d);
+                    let mut ys = if flat { 1.0 - norm } else { reversal_density_to_srgb(norm * rev_span_d, rev_span_d) };
                     ys = (ys + scene_ch_bias[c]).clamp(0.0, 1.0);
                     if ys > 0.0 && ys < 1.0 && (mg - 1.0).abs() > 1e-4 {
                         ys = ys.powf(mg);
@@ -2208,7 +2251,9 @@ impl Renderer for SimplePositive {
                     }
                     // Stage 13 (`CONTRAST_KEY`) runs in density space before Stage 21 (`STDTONE`) [CODE IceScript.ini]
                     let t_shaped = shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl);
-                    if use_pd_space {
+                    if flat {
+                        if use_pd_space { grey_pd[(t_shaped * (LUT_N - 1) as f32).round() as usize] } else { t_shaped }
+                    } else if use_pd_space {
                         frontier_stdtone_pd(c, t_shaped, k_scale, eff_shoulder, use_frontier_toning)
                     } else {
                         t_shaped.powf(1.0 / self.gamma)
@@ -2237,12 +2282,11 @@ impl Renderer for SimplePositive {
         // Pass 2: Single streaming pixel pass (`Input` -> fused `Setup+Tone` LUT -> `CHROMA` -> `COLOR3D` -> `MONOTONE`)
         let mut out = vec![0u16; n * 3];
         let lut_scale = (LUT_N - 1) as f32;
-        for i in 0..n {
-            let base = i * 3;
-            let r0 = (rf.rgb[base] & 0x3ff) as f32;
-            let g0 = (rf.rgb[base + 1] & 0x3ff) as f32;
-            let b0 = (rf.rgb[base + 2] & 0x3ff) as f32;
-            let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+        par_rows(&mut out, rf.w * 3, |start, block| for (px, src) in block.chunks_exact_mut(3).zip(rf.rgb[start..].chunks_exact(3)) {
+            let r0 = (src[0] & 0x3ff) as f32;
+            let g0 = (src[1] & 0x3ff) as f32;
+            let b0 = (src[2] & 0x3ff) as f32;
+            let dp = input_density(r0, g0, b0, self.nega_profile.then_some(&self.nega_mtx), self.rev_profile, self.color_boost);
 
             let tr = ((dp[0] + off[0] - lo[0]) * inv_span[0]).clamp(0.0, 1.0);
             let tg = ((dp[1] + off[1] - lo[1]) * inv_span[1]).clamp(0.0, 1.0);
@@ -2253,10 +2297,10 @@ impl Renderer for SimplePositive {
             let yb = luts[2][(tb * lut_scale).round() as usize];
 
             let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg, use_pd_space);
-            out[base] = (rgb[0] * 65535.0).round() as u16;
-            out[base + 1] = (rgb[1] * 65535.0).round() as u16;
-            out[base + 2] = (rgb[2] * 65535.0).round() as u16;
-        }
+            px[0] = (rgb[0] * 65535.0).round() as u16;
+            px[1] = (rgb[1] * 65535.0).round() as u16;
+            px[2] = (rgb[2] * 65535.0).round() as u16;
+        });
 
         // Anti-aliased Frontier-style output resize (before Hyper-Tone & Hyper-Sharpness,
         // matching Frontier S2 `CZoomPage` -> `FdiaFilmResize` placement in `IceScript.ini`).
@@ -2316,6 +2360,7 @@ impl Renderer for SimplePositive {
             HypertoneLevel::Low => (0.16, 0.14),
             HypertoneLevel::Normal => (0.28, 0.24),
             HypertoneLevel::High => (0.42, 0.36),
+            HypertoneLevel::Auto if flat => (0.0, 0.0),
             HypertoneLevel::Auto => {
                 // Engage gently on high-dynamic-range bimodal scenes (shaded subjects against bright
                 // skies/highlights), opening shadows smoothly like Frontier Image Intelligence.
@@ -2335,6 +2380,8 @@ impl Renderer for SimplePositive {
 
         // Stage 18 (`YMIX_HYPER_SHARP`): luminance-only grain-protected sharpening
         apply_hyper_sharp(&mut out, cur_w, cur_h, fp.sharpness, fp.grain_suppress);
+
+        fp.curves.apply(&mut out);
 
         // Stage 26 (`ROTATE`): exact 0/90/180/270 orientation
         rotate_rgb16(out, cur_w, cur_h, fp.orientation)
@@ -2361,6 +2408,38 @@ mod tests {
             }
         }
         Frame10 { w, h, rgb, ir: None }
+    }
+
+    #[test]
+    fn par_rows_fills_every_row_once_whatever_the_size() {
+        for (rows, row_len) in [(0usize, 3usize), (1, 3), (7, 30), (1601, 300), (3, 200_001)] {
+            let mut out = vec![0u16; rows * row_len];
+            par_rows(&mut out, row_len, |start, block| {
+                assert_eq!((start % row_len, block.len() % row_len), (0, 0), "whole rows");
+                for (i, v) in block.iter_mut().enumerate() { *v += ((start + i) % 60_000) as u16 + 1; }
+            });
+            assert!(out.iter().enumerate().all(|(i, &v)| v == (i % 60_000) as u16 + 1), "{rows} x {row_len}");
+        }
+    }
+
+    #[test]
+    fn tone_none_is_a_straight_line_from_film_density_to_brightness() {
+        let f = synthetic_gradient_frame(900, 80);
+        // brightness gained over each tenth of the density range, away from the clipped ends
+        let steps = |tone, film_channel, monotone| -> Vec<f32> {
+            let fp = FrontierParams { tone, film_channel, monotone, sharpness: -3, orientation: Orientation::Rot0, ..Default::default() };
+            let px = SimplePositive::for_negative().with_frontier(fp).render(&f);
+            let lum = |i: usize| { let p = &px[(40 * 900 + 90 + i * 72) * 3..]; 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32 };
+            (0..10).map(|i| lum(i + 1) - lum(i)).collect()
+        };
+        let spread = |v: Vec<f32>| v.iter().cloned().fold(f32::MIN, f32::max) / v.iter().cloned().fold(f32::MAX, f32::min);
+        for (ch, mono) in [(FilmChannel::Fuji, MonotoneMode::Off), (FilmChannel::Standard, MonotoneMode::Off), (FilmChannel::Fuji, MonotoneMode::Bw)] {
+            let s = steps(TonePreset::Flat, ch, mono);
+            assert!(spread(s.clone()) < 1.06, "{ch:?} {mono:?} {s:?}");
+        }
+        let std = steps(TonePreset::Standard, FilmChannel::Fuji, MonotoneMode::Off);
+        assert!(spread(std.clone()) > 2.0, "Standard is an S-curve: {std:?}");
+        assert_eq!(TonePreset::parse(TonePreset::Flat.as_str()), Ok(TonePreset::Flat));
     }
 
     #[test]
@@ -2637,7 +2716,7 @@ mod tests {
             }
         }
         let raw = Frame10 { w, h, rgb, ir: None };
-        let rb = RollBaseDensity::estimate_from_prescans(&[&raw], true, DEFAULT_NEGA_COLOR_BOOST)
+        let rb = RollBaseDensity::estimate_from_prescans(&[&raw], Some(&SP500_NEGA_MTX), DEFAULT_NEGA_COLOR_BOOST)
             .expect("roll base density must be estimated");
         assert!(rb.anchor_prescan_base);
         for c in 0..3 {
@@ -2658,7 +2737,7 @@ mod tests {
         // Uncalibrated cold-boot prescan floored at hardware minimum 0x000a = 10 must be rejected
         let (w, h) = (241usize, 384usize);
         let floored = Frame10 { w, h, rgb: vec![10u16; w * h * 3], ir: None };
-        assert!(RollBaseDensity::estimate_from_prescans(&[&floored], true, DEFAULT_NEGA_COLOR_BOOST).is_none());
+        assert!(RollBaseDensity::estimate_from_prescans(&[&floored], Some(&SP500_NEGA_MTX), DEFAULT_NEGA_COLOR_BOOST).is_none());
 
         // Valid calibrated prescan must always keep slope_ratio = [1.0, 1.0, 1.0] so fine scans
         // never inherit prescan-derived per-channel highlight skew (blue whites).
@@ -2673,7 +2752,7 @@ mod tests {
             }
         }
         let valid = Frame10 { w, h, rgb, ir: None };
-        let rb = RollBaseDensity::estimate_from_prescans(&[&valid], true, DEFAULT_NEGA_COLOR_BOOST).unwrap();
+        let rb = RollBaseDensity::estimate_from_prescans(&[&valid], Some(&SP500_NEGA_MTX), DEFAULT_NEGA_COLOR_BOOST).unwrap();
         assert_eq!(rb.slope_ratio, [1.0, 1.0, 1.0]);
     }
 
@@ -3008,6 +3087,19 @@ mod tests {
             .with_output_target(Some(OutputTarget::Exact { short: 360, long: 540 }))
             .render_with_dims(&fg_ratio);
         assert_eq!((fw, fh), (540, 360));
+    }
+
+    #[test]
+    fn unit_nega_matrix_replaces_the_generic_one() {
+        let f = synthetic_gradient_frame(90, 60);
+        let base = SimplePositive::for_negative();
+        let generic = base.render(&f);
+        assert_eq!(generic, base.with_nega_mtx(SP500_NEGA_MTX).render(&f));
+        let unit = [[1.05, -0.02, -0.02], [-0.02, 1.05, -0.02], [-0.02, -0.02, 1.05]];
+        assert_ne!(generic, base.with_nega_mtx(unit).render(&f));
+        // slides have their own matrix
+        let pos = SimplePositive::for_positive();
+        assert_eq!(pos.render(&f), pos.with_nega_mtx(unit).render(&f));
     }
 
     #[test]

@@ -972,3 +972,519 @@ fn roll_settings_locked_after_prescan_until_all_frames_exported() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- scan_ahead
+
+/// Runs prescan + fine worker; `operator` sees every worker event and may act on the pipeline.
+fn run_roll(m: MockScanner, cfg: &QuickScanConfig, operator: &mut dyn FnMut(&scanflow::Shared, &scanflow::Event)) -> (sp500_core::Result<usize>, scanflow::Shared, Vec<String>) {
+    let (r, sh, seen, _) = run_roll_on(m, cfg, operator);
+    (r, sh, seen)
+}
+/// Like [`run_roll`], and gives the scanner back.
+fn run_roll_on(m: MockScanner, cfg: &QuickScanConfig, operator: &mut dyn FnMut(&scanflow::Shared, &scanflow::Event)) -> (sp500_core::Result<usize>, scanflow::Shared, Vec<String>, MockScanner) {
+    use sp500_core::scanflow::Event;
+    let mut c = prepared(m);
+    let sh = scanflow::new_pipeline(cfg.frames);
+    c.prescan_roll(cfg, &sh, &mut |_| {}).expect("prescan");
+    operator(&sh, &Event::PrescanDone { frames: cfg.frames });
+    let mut seen = vec![];
+    let r = c.fine_worker(cfg, &sh, &mut |e| {
+        operator(&sh, &e);
+        match e {
+            Event::ScanAhead { frame } => seen.push(format!("scan {frame}")),
+            Event::SharpPreview { frame, .. } => seen.push(format!("sharp {frame}")),
+            Event::FineStart { frame } => seen.push(format!("fine {frame}")),
+            Event::Waiting { frame } => seen.push(format!("wait {frame}")),
+            Event::FrameDone { frame } => seen.push(format!("done {frame}")),
+            Event::FramePassed { frame } => seen.push(format!("pass {frame}")),
+            Event::RescanView { frame, shift_001mm, .. } => seen.push(format!("view {frame} {shift_001mm}")),
+            Event::RescanProblem { frame, .. } => seen.push(format!("problem {frame}")),
+            Event::RescanClosed => seen.push("closed".into()),
+            Event::CarrierFault { .. } => seen.push("fault".into()),
+            _ => {}
+        }
+    });
+    (r, sh, seen, c.scanner.c.link.t)
+}
+fn ejected(m: &MockScanner) -> bool { m.log.iter().any(|l| l.starts_with("<- FILMEJECT")) }
+fn held_dirs() -> usize {
+    let mine = format!("sp500-held-{}-", std::process::id());
+    std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&mine)).count()
+}
+fn images(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<_> = walk(dir).into_iter().filter(|p| p.extension().map_or(false, |e| e == "png"))
+        .map(|p| (p.file_name().unwrap().to_string_lossy().to_string(), image::open(&p).unwrap().to_rgb8().into_raw())).collect();
+    v.sort();
+    v
+}
+fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(d).unwrap().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path()] }).collect()
+}
+
+#[test]
+fn scan_ahead_previews_first_and_writes_the_same_pixels_as_a_normal_roll() {
+    use sp500_core::render::Adjust;
+    use sp500_core::scanflow::{Event, Format, FrameState};
+    let _serial = serial();
+    let root = std::env::temp_dir().join(format!("sp500-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let grade = |f: u32| Adjust { c: -(f as f32), y: 2.0, ..Default::default() };
+    let roll = |ahead: bool, out: &str| QuickScanConfig { scan_ahead: ahead, format: Format::Png, out_dir: root.join(out), also_raw: true, ..cfg() };
+
+    let (r, _, seen) = run_roll(MockScanner::app(), &roll(false, "normal"), &mut |sh, e| if let Event::PrescanDone { .. } = e {
+        for f in 1..=3 { assert!(scanflow::confirm(sh, f, grade(f))); }
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(seen, ["fine 3", "done 3", "fine 2", "done 2", "fine 1", "done 1"]);
+
+    let mut held_while_grading = 0;
+    let (r, _, seen) = run_roll(MockScanner::app(), &roll(true, "ahead"), &mut |sh, e| match e {
+        Event::SharpPreview { frame, img, .. } => {
+            assert_eq!(img.rgb.len(), img.w * img.h * 3);
+            assert!(img.rgb.iter().all(|&v| v < 1024));
+            assert!(matches!(sh.0.lock().unwrap().frames[*frame as usize - 1].state, FrameState::Prescanned | FrameState::Adjusting), "still open for grading");
+            assert!(!scanflow::set_frame_shift(sh, *frame, 50), "but its film position is fixed");
+            if *frame == 3 { assert!(scanflow::set_frame_shift(sh, 1, 0), "a frame not scanned yet can still move"); }
+            held_while_grading = held_dirs();
+            // confirmed early: written before the next scan starts
+            if *frame == 2 { assert!(scanflow::confirm(sh, 2, grade(2))); }
+        }
+        Event::Waiting { frame } => assert!(scanflow::confirm(sh, *frame, grade(*frame))),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(seen, ["scan 3", "sharp 3", "scan 2", "sharp 2", "done 2", "scan 1", "sharp 1", "wait 3", "done 3", "wait 1", "done 1"]);
+    assert_eq!((held_while_grading, held_dirs()), (1, 0), "held scans are removed afterwards");
+    let (a, b) = (images(&root.join("normal")), images(&root.join("ahead")));
+    assert_eq!(a.len(), 3);
+    assert!(a == b, "same names and pixels");
+    assert_eq!(walk(&root.join("normal")).len(), walk(&root.join("ahead")).len(), "same raw and sidecar files");
+
+    // numbered from the far end: the same pictures, with the names the other way round
+    for ahead in [false, true] {
+        let out = if ahead { "rev-ahead" } else { "rev" };
+        let cfg = QuickScanConfig { reverse_order: true, also_raw: false, ..roll(ahead, out) };
+        let (r, _, seen) = run_roll(MockScanner::app(), &cfg, &mut |sh, e| if let Event::PrescanDone { .. } = e {
+            for f in 1..=3 { assert!(scanflow::confirm(sh, f, grade(f))); }
+        });
+        assert_eq!(r.unwrap(), 3);
+        assert_eq!(seen.last().unwrap(), "done 1", "the film still moves 3, 2, 1");
+        let rev = images(&root.join(out));
+        for i in 0..3 {
+            assert_eq!(rev[i].0, a[i].0);
+            assert!(rev[i].1 == a[2 - i].1, "{} holds film position {}", rev[i].0, 3 - i);
+        }
+        let json = walk(&root.join(out)).into_iter().find(|p| p.to_string_lossy().ends_with("F01.json")).unwrap();
+        assert!(std::fs::read_to_string(json).unwrap().contains("\"frame\": 1,"));
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn scan_ahead_pass_cancel_and_scanner_failure() {
+    use sp500_core::render::Adjust;
+    use sp500_core::scanflow::{Event, FrameState};
+    let _serial = serial();
+    let root = std::env::temp_dir().join(format!("sp500-ahead2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let roll = QuickScanConfig { scan_ahead: true, out_dir: root.clone(), ..cfg() };
+
+    // PASS after the scan can be undone; one that stands is never written; one before the scan saves the scan
+    let (r, sh, seen) = run_roll(MockScanner::app(), &roll, &mut |sh, e| match e {
+        Event::SharpPreview { frame: 3, .. } => {
+            assert!(scanflow::pass_frame(sh, 3));
+            assert!(scanflow::pass_frame(sh, 1));
+        }
+        Event::SharpPreview { frame: 2, .. } => {
+            assert!(scanflow::pass_frame(sh, 2) && scanflow::unpass_frame(sh, 2));
+        }
+        Event::Waiting { frame } => assert!(scanflow::confirm(sh, *frame, Adjust::default())),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 1);
+    assert_eq!(seen, ["scan 3", "sharp 3", "scan 2", "sharp 2", "pass 1", "wait 2", "done 2", "pass 3"]);
+    assert_eq!(sh.0.lock().unwrap().frames.iter().map(|f| f.state).collect::<Vec<_>>(), [FrameState::Skipped, FrameState::Done, FrameState::Skipped]);
+
+    // cancel while grading
+    let (r, sh, seen) = run_roll(MockScanner::app(), &roll, &mut |sh, e| if let Event::Waiting { .. } = e { scanflow::request_cancel(sh) });
+    assert_eq!(r.unwrap(), 0);
+    assert_eq!(seen.last().unwrap(), "wait 3");
+    assert!(sh.0.lock().unwrap().finished);
+
+    // the scanner fails on frame 2: frame 3 can still be graded and saved, then the error is reported
+    let mut m = MockScanner::app();
+    m.fail_finescan_of = Some(2);
+    let (r, sh, seen) = run_roll(m, &roll, &mut |sh, e| if let Event::Waiting { frame } = e { assert!(scanflow::confirm(sh, *frame, Adjust::default())); });
+    assert!(r.is_err());
+    assert_eq!(seen, ["scan 3", "sharp 3", "scan 2", "closed", "wait 3", "done 3"]);
+    assert_eq!(sh.0.lock().unwrap().frames.iter().map(|f| f.state).collect::<Vec<_>>(), [FrameState::Failed, FrameState::Failed, FrameState::Done]);
+
+    // the output folder cannot be written: the scan is kept and saves once that is fixed
+    let one = QuickScanConfig { out_dir: root.join("gone"), ..roll.clone() };
+    let mut problems = 0;
+    let (r, _, seen) = run_roll(MockScanner::app(), &one, &mut |sh, e| match e {
+        Event::ScanAhead { frame: 1 } => { std::fs::remove_dir_all(&one.out_dir).unwrap(); std::fs::write(&one.out_dir, "in the way").unwrap(); }
+        Event::FrameProblem { state, .. } => {
+            assert_eq!(*state, FrameState::Adjusting);
+            problems += 1;
+            std::fs::remove_file(&one.out_dir).unwrap();
+        }
+        Event::Waiting { frame } => assert!(scanflow::confirm(sh, *frame, Adjust::default())),
+        _ => {}
+    });
+    assert_eq!((r.unwrap(), problems), (3, 1));
+    assert_eq!(seen[6..], ["wait 3", "wait 3", "done 3", "wait 2", "done 2", "wait 1", "done 1"]);
+    assert_eq!(held_dirs(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn rescan_moves_a_scanned_frame_and_replaces_its_scan() {
+    use sp500_core::render::Adjust;
+    use sp500_core::scanflow::{Event, Format};
+    let _serial = serial();
+    let root = std::env::temp_dir().join(format!("sp500-rescan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let roll = |out: &str| QuickScanConfig { scan_ahead: true, eject_at_end: false, format: Format::Png, out_dir: root.join(out), ..cfg() };
+    let confirm = |sh: &scanflow::Shared, f: u32| assert!(scanflow::confirm(sh, f, Adjust::default()));
+
+    let (r, _, _, _) = run_roll_on(MockScanner::app(), &roll("plain"), &mut |sh, e| if let Event::Waiting { frame } = e { confirm(sh, *frame) });
+    assert_eq!(r.unwrap(), 3);
+
+    // the whole roll is scanned and the film kept in: go back to frame 3, nudge it twice, scan it
+    let mut views = 0;
+    let (r, sh, seen, m) = run_roll_on(MockScanner::app(), &roll("moved"), &mut |sh, e| match e {
+        Event::SharpPreview { frame: 1, .. } => assert!(!scanflow::rescan_start(sh, 9), "no such frame"),
+        Event::Waiting { frame: 3 } if views == 0 => {
+            assert!(scanflow::rescan_start(sh, 3));
+            assert!(!scanflow::rescan_start(sh, 2), "one at a time");
+            assert!(!scanflow::confirm(sh, 3, Adjust::default()) && !scanflow::pass_frame(sh, 3), "locked meanwhile");
+            confirm(sh, 2); // others can go on, and are saved
+        }
+        Event::RescanView { .. } => {
+            views += 1;
+            if views == 1 {
+                assert!(scanflow::rescan_move(sh, 40) && scanflow::rescan_move(sh, 80));
+            } else {
+                assert!(scanflow::rescan_scan(sh));
+                assert!(!scanflow::rescan_move(sh, 0) && !scanflow::rescan_cancel(sh), "too late");
+            }
+        }
+        Event::Waiting { frame } => confirm(sh, *frame),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(seen, ["scan 3", "sharp 3", "scan 2", "sharp 2", "scan 1", "sharp 1", "wait 3", "done 2", "view 3 0", "view 3 80", "sharp 3", "wait 3", "done 3", "wait 1", "done 1"]);
+    assert_eq!(m.finescan_shifts, [(3, 0), (2, 0), (1, 0), (3, 80)]);
+    assert_eq!(m.represcan_requests, [(3, 0), (3, 80)], "two quick nudges are one move");
+    assert!(!ejected(&m));
+    assert_eq!(sh.0.lock().unwrap().frames[2].frame_shift, 80);
+    let (a, b) = (images(&root.join("plain")), images(&root.join("moved")));
+    assert_eq!((a.len(), b.len()), (3, 3), "replaced, not added");
+    assert!(a[0] == b[0] && a[1] == b[1] && a[2].0 == b[2].0 && a[2].1 != b[2].1, "only frame 3 changed");
+
+    // given up: the old scan and position stay. The roll can be cancelled from the middle of a rescan, too
+    for cancel_roll in [false, true] {
+        let out = if cancel_roll { "cancelled" } else { "kept" };
+        let mut started = false;
+        let (r, sh, _, m) = run_roll_on(MockScanner::app(), &roll(out), &mut |sh, e| match e {
+            Event::Waiting { frame: 3 } if !started => started = scanflow::rescan_start(sh, 3),
+            Event::RescanView { shift_001mm: 0, .. } => assert!(scanflow::rescan_move(sh, -100)),
+            Event::RescanView { .. } if cancel_roll => scanflow::request_cancel(sh),
+            Event::RescanView { .. } => assert!(scanflow::rescan_cancel(sh)),
+            Event::Waiting { frame } => confirm(sh, *frame),
+            _ => {}
+        });
+        assert_eq!(r.unwrap(), if cancel_roll { 0 } else { 3 });
+        assert_eq!(m.finescan_shifts.len(), 3);
+        assert_eq!(sh.0.lock().unwrap().frames[2].frame_shift, 0);
+        if !cancel_roll { assert!(images(&root.join(out)) == a); }
+    }
+    assert_eq!(held_dirs(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn rescan_with_eject_on_and_when_things_go_wrong() {
+    use sp500_core::render::Adjust;
+    use sp500_core::scanflow::{Event, FrameState};
+    let _serial = serial();
+    let root = std::env::temp_dir().join(format!("sp500-rescan2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let roll = QuickScanConfig { scan_ahead: true, eject_at_end: true, out_dir: root.clone(), ..cfg() };
+    let confirm = |sh: &scanflow::Shared, f: u32| assert!(scanflow::confirm(sh, f, Adjust::default()));
+
+    // eject stays as it was: while the roll is being scanned a rescan goes in between, even during the last frame;
+    // then the film goes out and no frame can be rescanned
+    let mut scanned = 0;
+    let (r, _, seen, m) = run_roll_on(MockScanner::app(), &roll, &mut |sh, e| match e {
+        Event::ScanAhead { frame: 2 } => assert!(!scanflow::rescan_start(sh, 2) && !scanflow::rescan_start(sh, 1), "not scanned yet"),
+        Event::SharpPreview { frame: 2, .. } if scanned == 0 => { scanned = 1; assert!(scanflow::rescan_start(sh, 3)); }
+        Event::ScanAhead { frame: 1 } => assert!(scanflow::rescan_start(sh, 2)),
+        Event::RescanView { .. } => assert!(scanflow::rescan_scan(sh)),
+        Event::Waiting { frame } => { assert!(!scanflow::rescan_start(sh, *frame), "the film is out"); confirm(sh, *frame); }
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(seen[..12], ["scan 3", "sharp 3", "scan 2", "sharp 2", "view 3 0", "sharp 3", "scan 1", "sharp 1", "view 2 0", "sharp 2", "closed", "wait 3"]);
+    assert!(ejected(&m));
+
+    // the new scan cannot be kept: the old one still is, and it can be tried again
+    let block = || std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(&format!("sp500-held-{}-", std::process::id()))).unwrap().join("3.px-new");
+    let mut started = false;
+    let keep = QuickScanConfig { eject_at_end: false, ..roll.clone() };
+    let (r, sh, seen) = run_roll(MockScanner::app(), &keep, &mut |sh, e| match e {
+        Event::Waiting { frame: 3 } if !started => started = scanflow::rescan_start(sh, 3),
+        Event::RescanView { .. } => {
+            std::fs::create_dir(block()).unwrap();
+            assert!(scanflow::rescan_move(sh, 10) && scanflow::rescan_scan(sh));
+        }
+        Event::RescanProblem { .. } => {
+            assert_eq!(std::fs::metadata(block().with_extension("px")).unwrap().len() % 2, 0, "old scan still there");
+            assert_eq!(sh.0.lock().unwrap().frames[2].state, FrameState::Scanning);
+            std::fs::remove_dir(block()).unwrap();
+            assert!(scanflow::rescan_scan(sh));
+        }
+        Event::Waiting { frame } => confirm(sh, *frame),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(seen[6..11], ["wait 3", "view 3 0", "problem 3", "sharp 3", "wait 3"]);
+    assert_eq!(sh.0.lock().unwrap().frames[2].frame_shift, 10);
+    assert_eq!(held_dirs(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn film_can_go_out_once_every_frame_is_scanned_while_grading_goes_on() {
+    use sp500_core::render::Adjust;
+    use sp500_core::scanflow::Event;
+    let _serial = serial();
+    let root = std::env::temp_dir().join(format!("sp500-eject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let roll = QuickScanConfig { scan_ahead: true, eject_at_end: false, out_dir: root.clone(), ..cfg() };
+    let mut out = false;
+    let mut rescanned = false;
+    let (r, _, _, m) = run_roll_on(MockScanner::app(), &roll, &mut |sh, e| match e {
+        Event::ScanAhead { .. } => assert!(!scanflow::request_eject(sh), "not while frames are still to be scanned"),
+        Event::Waiting { .. } if !rescanned => {
+            rescanned = scanflow::rescan_start(sh, 3);
+            assert!(!scanflow::request_eject(sh), "not during a rescan");
+        }
+        Event::RescanView { .. } => assert!(scanflow::rescan_cancel(sh)),
+        Event::Waiting { .. } if !out => {
+            assert!(scanflow::request_eject(sh));
+            assert!(!scanflow::request_eject(sh) && !scanflow::rescan_start(sh, 3), "it is on its way out");
+        }
+        Event::RescanClosed => {
+            out = true;
+            assert!(!scanflow::rescan_start(sh, 3), "the film is out");
+            for f in 1..=3 { assert!(scanflow::confirm(sh, f, Adjust::default()), "the scans are still there"); }
+        }
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert!(out);
+    assert_eq!(m.log.iter().filter(|l| l.starts_with("<- FILMEJECT")).count(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------------------------------------------------------------- v1.6.0 features together with scan_ahead
+
+#[test]
+fn xpan_goes_through_scan_ahead_and_rescan() {
+    use sp500_core::payload::ScanMask;
+    use sp500_core::render::Adjust;
+    use sp500_core::scanflow::{Event, Format, Resolution};
+    let _serial = serial();
+    let root = std::env::temp_dir().join(format!("sp500-xpan-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let strip = || {
+        let mut m = MockScanner::app().with_upload_demo();
+        (m.real_wire_prescan, m.real_wire_finescan, m.mock_xpan_strip) = (true, true, true);
+        m
+    };
+    let roll = |ahead: bool, out: &str| QuickScanConfig { mask: ScanMask::XPan135, resolution: Resolution::Mode0, scan_ahead: ahead, eject_at_end: false,
+        also_raw: true, format: Format::Png, out_dir: root.join(out), ..cfg() };
+    let confirm = |sh: &scanflow::Shared, f: u32| assert!(scanflow::confirm(sh, f, Adjust::default()));
+
+    let (r, _, _, m) = run_roll_on(strip(), &roll(false, "normal"), &mut |sh, e| if let Event::PrescanDone { .. } = e { scanflow::confirm_all(sh); });
+    assert_eq!(r.unwrap(), 3);
+    let normal_shifts = m.finescan_shifts.clone();
+    assert_eq!(normal_shifts.len(), 6, "two halves a frame");
+
+    let (r, _, seen, m) = run_roll_on(strip(), &roll(true, "ahead"), &mut |sh, e| match e {
+        Event::SharpPreview { img, .. } => assert!((2.65..=2.76).contains(&(img.w.max(img.h) as f64 / img.w.min(img.h) as f64)), "{}x{}", img.w, img.h),
+        Event::Waiting { frame } => confirm(sh, *frame),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(seen[..6], ["scan 3", "sharp 3", "scan 2", "sharp 2", "scan 1", "sharp 1"]);
+    assert_eq!(m.finescan_shifts, normal_shifts, "the same places on the film");
+    let (a, b) = (images(&root.join("normal")), images(&root.join("ahead")));
+    assert_eq!(a.len(), 3);
+    assert!(a == b, "same names and pixels");
+    let halves = |out: &str| walk(&root.join(out)).iter().filter(|p| p.to_string_lossy().contains("_half")).count();
+    assert_eq!((halves("normal"), halves("ahead")), (6, 6), "raw halves");
+
+    // numbered from the far end, and frame 2 moved and scanned again
+    let mut started = false;
+    let (r, sh, _, m) = run_roll_on(strip(), &QuickScanConfig { reverse_order: true, ..roll(true, "moved") }, &mut |sh, e| match e {
+        Event::Waiting { .. } if !started => started = scanflow::rescan_start(sh, 2),
+        Event::RescanView { shift_001mm: 0, img, .. } => {
+            assert!(img.w.max(img.h) > 2 * img.w.min(img.h), "both halves");
+            assert!(scanflow::rescan_move(sh, 80));
+        }
+        Event::RescanView { .. } => assert!(scanflow::rescan_scan(sh)),
+        Event::Waiting { frame } => confirm(sh, *frame),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(sh.0.lock().unwrap().frames[1].frame_shift, 80);
+    let again = &m.finescan_shifts[6..];
+    assert_eq!(again.iter().map(|s| s.0).collect::<Vec<_>>(), normal_shifts[2..4].iter().map(|s| s.0).collect::<Vec<_>>());
+    assert!(again.iter().zip(&normal_shifts[2..4]).all(|(n, o)| n.1 - o.1 == 80), "both halves moved: {again:?} {normal_shifts:?}");
+    let c = images(&root.join("moved"));
+    assert!(c[0].1 == a[2].1 && c[2].1 == a[0].1 && c[1].1 != a[1].1);
+    assert_eq!(held_dirs(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn film_jam_during_scan_ahead_keeps_the_scans_and_never_moves_the_film() {
+    use sp500_core::render::Adjust;
+    use sp500_core::scanflow::{Event, FrameState};
+    let _serial = serial();
+    let root = std::env::temp_dir().join(format!("sp500-jam-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let listening = || { let mut m = MockScanner::app(); m.listen_manual_insert = true; m };
+    let jam = || sp500_core::mock::MOCK_CARRIER_EVENT.store(2, std::sync::atomic::Ordering::SeqCst);
+    let confirm = |sh: &scanflow::Shared, f: u32| assert!(scanflow::confirm(sh, f, Adjust::default()));
+    let roll = |eject: bool| QuickScanConfig { scan_ahead: true, eject_at_end: eject, out_dir: root.clone(), ..cfg() };
+    let ejects = |m: &MockScanner| m.log.iter().filter(|l| l.starts_with("<- FILMEJECT")).count();
+    let stuck = |r: sp500_core::Result<usize>| { let e = format!("{:?}", r.unwrap_err()); assert!(e.contains("W-SP-7040"), "{e}"); };
+
+    // while the roll is scanned
+    let (r, sh, seen, m) = run_roll_on(listening(), &roll(true), &mut |sh, e| match e {
+        Event::SharpPreview { frame: 3, .. } => jam(),
+        Event::Waiting { frame } => confirm(sh, *frame),
+        _ => {}
+    });
+    stuck(r);
+    // the mock reports it while frame 2 is on its way
+    assert_eq!(seen, ["scan 3", "sharp 3", "scan 2", "sharp 2", "scan 1", "fault", "closed", "wait 3", "done 3", "wait 2", "done 2"]);
+    assert_eq!(sh.0.lock().unwrap().frames.iter().map(|f| f.state).collect::<Vec<_>>(), [FrameState::Failed, FrameState::Done, FrameState::Done]);
+    assert_eq!((ejects(&m), m.finescan_shifts.len()), (0, 2));
+
+    // the same, given up instead of confirmed
+    let (r, _, _, m) = run_roll_on(listening(), &roll(true), &mut |sh, e| match e {
+        Event::SharpPreview { frame: 3, .. } => jam(),
+        Event::Waiting { .. } => scanflow::request_cancel(sh),
+        _ => {}
+    });
+    stuck(r);
+    assert_eq!(ejects(&m), 0);
+
+    // on the way out, asked for by the operator: not tried a second time, and everything can be saved
+    let sticks_on = |ec: u16| { let mut m = MockScanner::app(); m.jam_on = Some(ec); m };
+    let mut asked = false;
+    let (r, _, seen, m) = run_roll_on(sticks_on(ec::FILMEJECT), &roll(false), &mut |sh, e| match e {
+        Event::Waiting { .. } if !asked => { asked = true; assert!(scanflow::request_eject(sh)); }
+        Event::CarrierFault { .. } => {
+            assert!(!scanflow::request_eject(sh) && !scanflow::rescan_start(sh, 3));
+            for f in 1..=3 { confirm(sh, f); }
+        }
+        _ => {}
+    });
+    stuck(r);
+    assert_eq!(seen[6..], ["wait 3", "fault", "done 3", "done 2", "done 1"], "never \"closed\": the film is not out");
+    assert_eq!(ejects(&m), 1);
+
+    // during a rescan: the old scan stays
+    let mut started = false;
+    let (r, _, seen, m) = run_roll_on(sticks_on(ec::REPRESCAN_EXECUTION), &roll(false), &mut |sh, e| match e {
+        Event::Waiting { .. } if !started => started = scanflow::rescan_start(sh, 2),
+        Event::CarrierFault { .. } => for f in 1..=3 { confirm(sh, f); },
+        _ => {}
+    });
+    stuck(r);
+    assert_eq!(seen[6..], ["wait 3", "fault", "done 3", "done 2", "done 1"]);
+    assert_eq!((ejects(&m), held_dirs()), (0, 0));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn first_roll_after_a_cleared_jam_is_not_refused() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let mask = c.active_mask;
+    c.scanner.c.link.t.simulate_film_jam(0x13ee);
+    c.poll_idle_film(60);
+    assert!(c.prescan_roll(&cfg(), &scanflow::new_pipeline(3), &mut |_| {}).is_err(), "locked while the film is stuck");
+    c.scanner.c.link.t.simulate_carrier_error(0x1388);
+    c.poll_idle_film(60);
+    c.scanner.c.link.t.simulate_carrier_reinstall();
+    c.reidentify_carrier(mask, false, 5000, &mut |_| {}).expect("recovered");
+    c.configure(&cfg()).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).expect("film in");
+    c.intake_prescan(&cfg(), &scanflow::new_pipeline(3), &mut |_| {}).expect("first roll after the recovery");
+}
+
+#[test]
+fn a_skipped_frame_can_be_scanned_while_the_film_is_in() {
+    use sp500_core::render::Adjust;
+    use sp500_core::scanflow::{Event, Format, FrameState};
+    let _serial = serial();
+    let root = std::env::temp_dir().join(format!("sp500-unskip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let roll = |out: &str, eject: bool| QuickScanConfig { scan_ahead: true, eject_at_end: eject, format: Format::Png, out_dir: root.join(out), ..cfg() };
+    let confirm = |sh: &scanflow::Shared, f: u32| assert!(scanflow::confirm(sh, f, Adjust::default()));
+    let state = |sh: &scanflow::Shared, f: u32| sh.0.lock().unwrap().frames[f as usize - 1].state;
+
+    let (r, _, _) = run_roll(MockScanner::app(), &roll("plain", false), &mut |sh, e| if let Event::Waiting { frame } = e { confirm(sh, *frame) });
+    assert_eq!(r.unwrap(), 3);
+
+    // 3 is skipped and scanned between the other frames. 1 is skipped; given up once, then scanned after all others are confirmed
+    let mut tries = 0;
+    let (r, sh, seen) = run_roll(MockScanner::app(), &roll("unskipped", false), &mut |sh, e| match e {
+        Event::PrescanDone { .. } => {
+            assert!(scanflow::pass_frame(sh, 3) && scanflow::pass_frame(sh, 1));
+            assert!(!scanflow::rescan_start(sh, 3), "only passed: Space takes that back");
+        }
+        Event::ScanAhead { frame: 2 } => assert!(scanflow::rescan_start(sh, 3)),
+        Event::RescanView { frame: 3, .. } => assert!(scanflow::rescan_scan(sh)),
+        Event::Waiting { frame: 3 } => assert!(scanflow::rescan_start(sh, 1)),
+        Event::RescanView { frame: 1, .. } => {
+            tries += 1;
+            if tries == 1 {
+                assert!(scanflow::rescan_cancel(sh));
+                assert_eq!(state(sh, 1), FrameState::Skipped, "no scan to grade");
+                assert!(!scanflow::confirm(sh, 1, Adjust::default()));
+                assert!(scanflow::rescan_start(sh, 1));
+                (2..=3).for_each(|f| confirm(sh, f));
+            } else {
+                assert!(scanflow::rescan_scan(sh));
+            }
+        }
+        Event::Waiting { frame } => confirm(sh, *frame),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(tries, 2);
+    assert_eq!(seen[..5], ["pass 3", "scan 2", "sharp 2", "view 3 0", "sharp 3"]);
+    assert!((1..=3).all(|f| state(&sh, f) == FrameState::Done), "{seen:?}");
+    assert!(images(&root.join("plain")) == images(&root.join("unskipped")), "same names and pixels");
+
+    // the film goes out after the last scan: a skipped frame stays skipped
+    let (r, sh, _) = run_roll(MockScanner::app(), &roll("out", true), &mut |sh, e| match e {
+        Event::PrescanDone { .. } => assert!(scanflow::pass_frame(sh, 3)),
+        Event::Waiting { frame } => { assert!(!scanflow::rescan_start(sh, 3)); confirm(sh, *frame); }
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), 2);
+    assert_eq!(state(&sh, 3), FrameState::Skipped);
+    assert_eq!(held_dirs(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}

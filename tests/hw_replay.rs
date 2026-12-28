@@ -653,7 +653,7 @@ fn mock_link_error_refuses_carrier_init_and_prescan() {
     assert!(s.c.link.t.carrier_requests.iter().all(|(e, _)| *e == ec::CY_VERSION_TABLE), "{:?}", s.c.link.t.carrier_requests);
     assert!(!s.c.link.t.prescan_order_nonempty());
     let cfg = scanflow::QuickScanConfig { settle_ms: 100, film_wait_ms: 100, prescan_force: true, ..Default::default() };
-    match s.prescan_preflight(&cfg) { Err(Error::Refused(m)) => assert!(m.contains("cannot talk to the film carrier"), "{m}"), x => panic!("{x:?}") }
+    match s.prescan_preflight(&cfg) { Err(Error::Refused(m)) => assert!(m.contains("Communication error between CTL CB and carrier"), "{m}"), x => panic!("{x:?}") }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -5,8 +5,10 @@
 import { api, hasTauri, listen } from "./tauri-api.js";
 import { applyTranslations, getLang, setLang, t } from "./i18n.js";
 import { drawHistogram } from "./histogram.js";
+import { CurveEditor } from "./curves.js";
 import { LoupeController } from "./loupe.js";
-import { renderContactSheet, shortState, stateTone } from "./contact.js";
+import { UndoStack } from "./undo.js";
+import { frameTag, renderContactSheet, shortState, stateTone } from "./contact.js";
 import { renderFilmstrip, scrollSelectedThumbIntoView } from "./filmstrip.js";
 
 const $ = (id) => document.getElementById(id);
@@ -94,6 +96,7 @@ const ui = {
   selCarrier: $("sel-carrier"),
   lblSetupSlideHint: $("lbl-setup-slide-hint"),
   chkSetupAutoExp: $("chk-setup-auto-exp"),
+  chkSetupScanAhead: $("chk-setup-scan-ahead"),
   chkSetupAlsoRaw: $("chk-setup-also-raw"),
   chkSetupEject: $("chk-setup-eject"),
   chkSetupManualAlign: $("chk-setup-manual-align"),
@@ -261,6 +264,8 @@ const ui = {
   gradingCard: $("grading-card"),
   keypadCard: $("keypad-card"),
   btnResetFrame: $("btn-reset-frame"),
+  btnPickNeutral: $("btn-pick-neutral"),
+  pickHint: $("pick-hint"),
   drR: $("dr-r"),
   drG: $("dr-g"),
   drB: $("dr-b"),
@@ -304,6 +309,18 @@ const ui = {
   btnFrPos0: $("btn-fr-pos-0"),
   btnFrPosC: $("btn-fr-pos-c"),
   btnFrPosV: $("btn-fr-pos-v"),
+  frPosBtns: $("fr-pos-btns"),
+  rescanRow: $("rescan-row"),
+  btnRescanFrame: $("btn-rescan-frame"),
+  btnScanSkipped: $("btn-scan-skipped"),
+  inspector: $("inspector"),
+  rescanSide: $("rescan-side"),
+  rescanOld: $("rescan-old"),
+  rescanBar: $("rescan-bar"),
+  rescanMsg: $("rescan-msg"),
+  rescanShift: $("rescan-shift"),
+  btnRescanCancel: $("btn-rescan-cancel"),
+  btnRescanScan: $("btn-rescan-scan"),
   btnFrPosAll: $("btn-fr-pos-all"),
 
   // Bottom Drawer
@@ -321,6 +338,8 @@ const ui = {
   hwUsbSpeed: $("hw-usb-speed"),
   handshakeList: $("handshake-list"),
   unitIdBody: $("unit-id-body"),
+  btnImportUnit: $("btn-import-unit"),
+  lblUnitProfile: $("lbl-unit-profile"),
   outputsSummary: $("outputs-summary"),
   btnOutputsOpenDir: $("btn-outputs-open-dir"),
   outputsList: $("outputs-list"),
@@ -369,8 +388,12 @@ const appState = {
   staleRenderQueued: false,
   displayedKey: "",
   renderEpoch: 0,
-  adjustIpcInFlight: false,
-  adjustIpcPending: null,
+  undo: new UndoStack(),
+  undoQueue: Promise.resolve(), // quick repeats of undo and redo run one after the other
+  backToUntouched: new Set(), // frames undone to how they came in, so they still take the held look
+  editsPending: new Map(),  // frame -> newest unsent edit
+  editLoop: null,           // promise while edits are being saved and redrawn
+  editFrame: null,          // frame that loop is redrawing
 };
 
 const loupe = new LoupeController({
@@ -382,7 +405,46 @@ const loupe = new LoupeController({
   metaPillEl: $("loupe-meta-pill"),
 });
 
+const curveEditor = new CurveEditor({
+  canvasEl: $("curve-canvas"),
+  readoutEl: $("curve-readout"),
+  eyeEl: $("btn-curve-eye"),
+  onChange: (curves) => applyFrontierToSelected({ curves }),
+  onShown: previewCurves,
+});
+
 /* ---------------- Helpers ---------------- */
+
+/** Mark the zoom button that matches the Loupe; none does between steps. */
+function showZoomButton() {
+  document.querySelectorAll("[data-zoom]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.zoom === String(loupe.zoom))));
+}
+
+/** Draw a frame with everything it has, curves included. */
+function showFrame(data) {
+  curveEditor.showCurves();
+  loupe.setFrameData(data);
+}
+
+/** The eye next to the curves: show the selected frame without them, or as it is. Never touches what is saved. */
+async function previewCurves(shown) {
+  if (shown) {
+    appState.displayedKey = "";
+    refreshSelectedFrameDisplay(false);
+    return;
+  }
+  const f = getSelectedFrameDto();
+  const plain = await api.renderFrame(f.frame, f.adjust, false, { ...getFrameFrontier(f), curves: defaultFrontier().curves });
+  // clicked again, edited or moved on meanwhile
+  if (curveEditor.shown || appState.selectedFrame !== f.frame) return;
+  loupe.setFrameData({ graded: plain, neutral: loupe.neutral, frameMeta: f });
+  showHistogram(plain);
+}
+
+function showHistogram(data) {
+  drawHistogram(ui.histCanvas, data, ui.clipShadowPill, ui.clipHighlightPill);
+  curveEditor.setHistogram(data?.histIn);
+}
 
 function defaultFrontier() {
   return {
@@ -401,7 +463,41 @@ function defaultFrontier() {
     channel: "fuji",
     monotone: "off",
     rotate: 90,
+    curves: [[], [], [], []], // master, red, green, blue
   };
+}
+
+/** How a new frame starts: the operator's Look & Tone defaults from the settings. */
+function defaultLook() {
+  return { ...defaultFrontier(), ...appState.snap?.config.look };
+}
+
+/** What a cached "Before" picture depends on. */
+function neutralCacheKey(film, rotate, frameShift) {
+  return `${film}:${rotate}:${frameShift || 0}:${JSON.stringify(defaultLook())}`;
+}
+
+const LOOK_SELECTS = { tone: "sel-fr-tone", channel: "sel-fr-channel", hypertone: "sel-fr-ht", monotone: "sel-fr-mono" };
+const LOOK_NUMBERS = { highlight: 10, shadow: 10, saturation: 9, sharpness: 3 }; // largest value either way
+const LOOK_CHECKS = ["awb_high", "skin_weight", "green_shift"];
+
+function showLookDefaults(look) {
+  document.querySelectorAll("[data-look-scene]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.lookScene === look.scene)));
+  for (const [k, source] of Object.entries(LOOK_SELECTS)) {
+    $(`sel-look-${k}`).innerHTML = $(source).innerHTML;
+    $(`sel-look-${k}`).value = look[k];
+  }
+  for (const k of Object.keys(LOOK_NUMBERS)) $(`inp-look-${k}`).value = look[k];
+  for (const k of LOOK_CHECKS) $(`chk-look-${k}`).checked = look[k];
+  $("chk-look-green_shift").disabled = look.tone === "none";
+}
+
+function readLookDefaults() {
+  const look = { ...defaultLook(), scene: document.querySelector('[data-look-scene][aria-checked="true"]').dataset.lookScene };
+  for (const k of Object.keys(LOOK_SELECTS)) look[k] = $(`sel-look-${k}`).value;
+  for (const [k, max] of Object.entries(LOOK_NUMBERS)) look[k] = Math.max(-max, Math.min(max, Math.round(Number($(`inp-look-${k}`).value) || 0)));
+  for (const k of LOOK_CHECKS) look[k] = $(`chk-look-${k}`).checked;
+  return look;
 }
 
 function getFrameFrontier(f) {
@@ -454,6 +550,11 @@ function computeAdjustDensityRgb(adj) {
 function getSelectedFrameDto() {
   if (!appState.snap || appState.selectedFrame === null) return null;
   return appState.snap.frames.find((f) => f.frame === appState.selectedFrame) || null;
+}
+
+/** Its position can still be changed: not scanned yet, and not being scanned (Sharp preview). */
+function isFrameMovable(f) {
+  return isFrameEditable(f) && !f.has_fine_image && appState.snap?.scanning !== f.frame;
 }
 
 function isFrameEditable(f) {
@@ -692,7 +793,20 @@ function formatShiftMm(shift001) {
 
 function updateFramePosControls(f = getSelectedFrameDto()) {
   const snap = appState.snap;
-  const editable = Boolean(snap?.phase === "adjusting" && isFrameEditable(f));
+  const rescan = rescanOf(f);
+  const scanned = Boolean(snap?.phase === "adjusting" && isFrameEditable(f) && f.has_fine_image);
+  ui.frPosBtns.classList.toggle("hidden", scanned);
+  ui.rescanRow.classList.toggle("hidden", !scanned);
+  ui.btnRescanFrame.disabled = !snap?.can_rescan || Boolean(snap.rescan);
+  ui.btnRescanFrame.textContent = !scanned || snap.can_rescan ? "↻ Rescan…" : snap.carrier_fault ? "↻ Rescan (film is stuck)" : "↻ Rescan (film is out)";
+  ui.btnRescanFrame.title = snap?.rescan
+    ? "Finish the current rescan first"
+    : snap?.can_rescan
+      ? "Move this frame on the film and scan it again. The old scan is kept until the new one is finished."
+      : snap?.carrier_fault || "The film is out of the scanner. To be able to rescan, turn off “Eject film when done” before the next roll.";
+  const editable = rescan
+    ? !rescan.scanning
+    : Boolean(snap?.phase === "adjusting" && isFrameEditable(f) && !f.has_fine_image && snap.scanning !== f.frame);
   const shiftVal = f ? (f.frame_shift || 0) : 0;
   if (ui.lblFrPos) {
     ui.lblFrPos.textContent = formatShiftMm(shiftVal);
@@ -701,7 +815,7 @@ function updateFramePosControls(f = getSelectedFrameDto()) {
     if (document.activeElement !== ui.inpFrPosMm) {
       ui.inpFrPosMm.value = (shiftVal * 0.01).toFixed(2);
     }
-    ui.inpFrPosMm.disabled = !editable;
+    ui.inpFrPosMm.disabled = !editable || Boolean(rescan);
   }
   const btns = [ui.btnFrPosZ, ui.btnFrPosX, ui.btnFrPos0, ui.btnFrPosC, ui.btnFrPosV, ui.btnFrPosAll];
   for (const b of btns) {
@@ -718,7 +832,8 @@ async function nudgeSelectedFramePosition(action) {
   const snap = appState.snap;
   if (!snap || snap.phase !== "adjusting") return;
   const f = getSelectedFrameDto();
-  if (!f || !isFrameEditable(f)) return;
+  const rescan = rescanOf(f);
+  if (!f || (rescan ? rescan.scanning : !isFrameEditable(f) || f.has_fine_image || snap.scanning === f.frame)) return;
 
   const maxShift = 30000;
   const cur = f.frame_shift || 0;
@@ -743,12 +858,15 @@ async function nudgeSelectedFramePosition(action) {
   const fp = getFrameFrontier(f);
   const key = frameCacheKey(film, adj, fp, Boolean(f.has_fine_image), nextShift);
   f.frame_shift = nextShift;
-  f.state = "adjusting";
-  f.state_label = "adjusting";
+  if (!rescan) {
+    f.state = "adjusting";
+    f.state_label = "adjusting";
+  }
   updateFramePosControls(f);
+  updateRescanUi();
 
   try {
-    const neutralKey = `${film}:${fp.rotate}:${nextShift}`;
+    const neutralKey = neutralCacheKey(film, fp.rotate, nextShift);
     const needNeutral =
       (loupe.showBefore || loupe.splitMode) &&
       appState.neutralCache.get(frameNum)?.film !== neutralKey;
@@ -770,8 +888,8 @@ async function nudgeSelectedFramePosition(action) {
       const curNeutral = (loupe.showBefore || loupe.splitMode)
         ? (appState.neutralCache.get(frameNum)?.data || graded)
         : graded;
-      loupe.setFrameData({ graded, neutral: curNeutral, frameMeta: latest });
-      drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? curNeutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
+      showFrame({ graded, neutral: curNeutral, frameMeta: latest });
+      showHistogram(loupe.showBefore && !loupe.splitMode ? curNeutral : graded);
     }
     renderFilmstripView();
     if (appState.viewMode === "contact") renderContactView();
@@ -780,11 +898,65 @@ async function nudgeSelectedFramePosition(action) {
   }
 }
 
+/* ---------------- Rescan: move a scanned frame and scan it again ---------------- */
+
+/** The running rescan if it is of frame `f`. */
+function rescanOf(f) {
+  const r = appState.snap?.rescan;
+  return r && f && r.frame === f.frame ? r : null;
+}
+
+/** The running rescan if its positioning screen is up. */
+function openRescan() {
+  return appState.viewMode === "loupe" ? rescanOf(getSelectedFrameDto()) : null;
+}
+
+function updateRescanUi() {
+  const r = openRescan();
+  ui.rescanBar.classList.toggle("hidden", !r);
+  ui.rescanSide.classList.toggle("hidden", !r || r.first);
+  ui.loupeView.classList.toggle("rescanning", Boolean(r));
+  if (!r) return;
+  const snap = appState.snap;
+  const f = getSelectedFrameDto();
+  const tag = frameTag(f);
+  const other = snap.scanning && snap.scanning !== r.frame ? snap.frames.find((x) => x.frame === snap.scanning) : null;
+  ui.rescanMsg.classList.toggle("error", Boolean(r.error));
+  ui.rescanMsg.textContent =
+    r.error ||
+    (r.scanning
+      ? `Scanning ${tag} in HI-RES…`
+      : other
+        ? `The scanner finishes ${frameTag(other)} first, then goes to ${tag}…`
+        : r.busy
+          ? `Moving ${tag} and taking a new prescan…`
+          : `This is ${tag} as the scanner sees it now. Nudge it, or scan it.`);
+  ui.rescanShift.textContent = formatShiftMm(f.frame_shift);
+  ui.rescanBar.querySelectorAll("button").forEach((b) => (b.disabled = r.scanning));
+}
+
+async function rescan(action, frame = appState.selectedFrame) {
+  if (action === "start") {
+    const old = appState.thumbCache.get(frame)?.contactCanvas;
+    ui.rescanOld.width = old?.width || 0;
+    ui.rescanOld.height = old?.height || 0;
+    if (old) ui.rescanOld.getContext("2d").drawImage(old, 0, 0);
+    setViewMode("loupe");
+    loupe.setZoom("fit");
+    showZoomButton();
+  }
+  try {
+    await api.rescanFrame(frame, action);
+  } catch (err) {
+    ui.statusText.textContent = String(err);
+  }
+}
+
 async function applyShiftToAllRemaining() {
   const snap = appState.snap;
   if (!snap || snap.phase !== "adjusting") return;
   const f = getSelectedFrameDto();
-  if (!f || !isFrameEditable(f)) return;
+  if (!isFrameMovable(f)) return;
   const maxShift = 30000;
   let shiftVal = f.frame_shift || 0;
   if (ui.inpFrPosMm) {
@@ -794,7 +966,7 @@ async function applyShiftToAllRemaining() {
     }
   }
   for (const slot of snap.frames) {
-    if (isFrameEditable(slot)) {
+    if (isFrameMovable(slot)) {
       slot.frame_shift = shiftVal;
       slot.state = "adjusting";
       slot.state_label = "adjusting";
@@ -1064,6 +1236,7 @@ function readConfigFromDom() {
     use_roll_subfolder: cur.use_roll_subfolder !== false,
     ir_scratch: activeIr,
     auto_lightexp: ui.chkSetupAutoExp ? ui.chkSetupAutoExp.checked : (cur.auto_lightexp !== false),
+    scan_ahead: ui.chkSetupScanAhead.checked,
     manual_first_frame: ui.chkSetupManualAlign ? ui.chkSetupManualAlign.checked : Boolean(cur.manual_first_frame),
     frames: ui.inpMockFrames ? Math.max(1, Number(ui.inpMockFrames.value) || cur.frames || 6) : (cur.frames || 6),
     eject_at_end: ui.chkSetupEject ? ui.chkSetupEject.checked : Boolean(cur.eject_at_end),
@@ -1106,7 +1279,7 @@ function frameCacheKey(film, adj, frontier = null, hasFine = false, frameShift =
   const geomTag = cfgNow
     ? `${cfgNow.mag_rate_pct || 100}%:${cfgNow.mask_offset_x_001mm || 0},${cfgNow.mask_offset_y_001mm || 0}`
     : "100%:0,0";
-  return `${film}:${hasFine ? "H" : "P"}:${geomTag}:${frameShift || 0}:${c},${m},${y},${d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.green_shift ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate}`;
+  return `${film}:${hasFine ? "H" : "P"}:${geomTag}:${frameShift || 0}:${c},${m},${y},${d}|${fp.scene},${fp.tone},${fp.highlight},${fp.shadow},${fp.hypertone},${fp.sharpness},${fp.grain_suppress},${fp.saturation},${fp.awb_high ? 1 : 0},${fp.skin_weight ? 1 : 0},${fp.green_shift ? 1 : 0},${fp.channel},${fp.monotone},${fp.rotate},${JSON.stringify(fp.curves)}`;
 }
 
 /* ---------------- Frame Image Rendering ---------------- */
@@ -1150,7 +1323,7 @@ async function ensureNeutralRendered(frame) {
   if (!f || !f.has_image) return null;
   const film = snap.config.film;
   const fp = getFrameFrontier(f);
-  const neutralKey = `${film}:${fp.rotate}:${f.frame_shift || 0}`;
+  const neutralKey = neutralCacheKey(film, fp.rotate, f.frame_shift);
   const cachedNeutral = appState.neutralCache.get(frame);
   if (cachedNeutral && cachedNeutral.film === neutralKey) {
     return cachedNeutral.data;
@@ -1189,8 +1362,9 @@ async function ensureFrameRendered(frame, force = false, needFullRes = false) {
     }
   }
   try {
-    const graded = await api.renderFrame(frame, f.adjust, false, fp);
-    storeRenderedFrame(frame, key, graded, needFullRes || frame === appState.selectedFrame);
+    const full = needFullRes || frame === appState.selectedFrame;
+    const graded = await api.renderFrame(frame, f.adjust, false, fp, null, !full);
+    storeRenderedFrame(frame, key, graded, full);
     return graded;
   } catch (err) {
     console.error("render_frame_buffer failed:", err);
@@ -1204,9 +1378,10 @@ async function refreshSelectedFrameDisplay(forceRender = false) {
 
   if (!f || !f.has_image) {
     appState.displayedKey = "";
-    drawHistogram(ui.histCanvas, null, ui.clipShadowPill, ui.clipHighlightPill);
+    showHistogram(null);
     return;
   }
+  if (appState.editFrame === f.frame) return; // the edit loop is drawing it
 
   const fp = getFrameFrontier(f);
   const fKey = frameCacheKey(snap.config.film, f.adjust, fp, Boolean(f.has_fine_image), f.frame_shift || 0);
@@ -1226,8 +1401,8 @@ async function refreshSelectedFrameDisplay(forceRender = false) {
   }
 
   appState.displayedKey = key;
-  loupe.setFrameData({ graded, neutral, frameMeta: f });
-  drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? neutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
+  showFrame({ graded, neutral, frameMeta: f });
+  showHistogram(loupe.showBefore && !loupe.splitMode ? neutral : graded);
   renderFilmstripView();
   if (appState.viewMode === "contact") {
     renderContactView();
@@ -1251,7 +1426,7 @@ async function renderAllStaleThumbs() {
       frames.sort((a, b) => (b.frame === appState.selectedFrame ? 1 : 0) - (a.frame === appState.selectedFrame ? 1 : 0));
       let changed = false;
       for (const f of frames) {
-        if (!f.has_image) continue;
+        if (!f.has_image || f.frame === appState.editFrame) continue;
         const curSnap = appState.snap;
         if (!curSnap || curSnap.config.film !== film) break;
         const key = frameCacheKey(film, f.adjust, getFrameFrontier(f), Boolean(f.has_fine_image), f.frame_shift || 0);
@@ -1337,57 +1512,108 @@ function scheduleHoldAdjustSync(fromFrame, clamped, immediate = false) {
   return Promise.resolve();
 }
 
-async function flushAdjustIpcQueue() {
-  if (appState.adjustIpcInFlight) return;
-  appState.adjustIpcInFlight = true;
-  try {
-    while (appState.adjustIpcPending) {
-      const { frameNum, clamped, fp, key } = appState.adjustIpcPending;
-      appState.adjustIpcPending = null;
-      const [metrics, graded] = await Promise.all([
-        api.setFrameAdjust(frameNum, clamped),
-        api.renderFrame(frameNum, clamped, false, fp),
+/**
+ * Queue a frame's newest settings to be saved and redrawn. A drag redraws as fast as pictures come back:
+ * steps in between are skipped, the last one never is.
+ */
+function queueEdit(f, saved) {
+  const prev = appState.editsPending.get(f.frame);
+  appState.editsPending.set(f.frame, { ...prev, ...saved, adjust: f.adjust, frontier: getFrameFrontier(f) });
+  appState.editLoop ??= runEditLoop();
+  return appState.editLoop;
+}
+
+/** Wait until every edit is saved. Needed before anything that reads or overwrites saved settings, like Confirm. */
+async function flushEdits() {
+  while (appState.editLoop) await appState.editLoop;
+}
+
+async function runEditLoop() {
+  while (appState.editsPending.size > 0) {
+    const [frameNum, edit] = appState.editsPending.entries().next().value;
+    appState.editsPending.delete(frameNum);
+    appState.editFrame = frameNum;
+    try {
+      const f = appState.snap.frames.find((x) => x.frame === frameNum);
+      const key = frameCacheKey(appState.snap.config.film, edit.adjust, edit.frontier, Boolean(f?.has_fine_image), f?.frame_shift || 0);
+      const [metrics, savedFp, graded] = await Promise.all([
+        edit.saveAdjust ? api.setFrameAdjust(frameNum, edit.adjust) : null,
+        edit.saveFrontier ? api.setFrameFrontier(frameNum, edit.frontier) : null,
+        api.renderFrame(frameNum, edit.adjust, false, edit.frontier),
       ]);
       const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
       if (!latest) continue;
-      latest.metrics = metrics;
-      const latestKey = frameCacheKey(
-        appState.snap.config.film,
-        latest.adjust,
-        getFrameFrontier(latest),
-        Boolean(latest.has_fine_image),
-        latest.frame_shift || 0
-      );
-      if (latestKey !== key) {
-        continue;
-      }
-      storeRenderedFrame(frameNum, key, graded, frameNum === appState.selectedFrame);
-      if (appState.selectedFrame === frameNum) {
+      const newest = !appState.editsPending.has(frameNum);
+      if (newest && metrics) latest.metrics = metrics;
+      if (newest && savedFp) latest.frontier = savedFp;
+      const selected = appState.selectedFrame === frameNum;
+      storeRenderedFrame(frameNum, key, graded, selected);
+      if (selected) {
+        const neutral = loupe.showBefore || loupe.splitMode ? (await ensureNeutralRendered(frameNum)) || graded : graded;
         appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}|${loupe.splitMode}`;
-        updateDensityReadout(metrics);
-        const neutral = (loupe.showBefore || loupe.splitMode)
-          ? (appState.neutralCache.get(frameNum)?.data || graded)
-          : graded;
-        loupe.setFrameData({ graded, neutral, frameMeta: latest });
-        drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? neutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
+        if (newest && metrics) updateDensityReadout(metrics);
+        showFrame({ graded, neutral, frameMeta: latest });
+        showHistogram(loupe.showBefore && !loupe.splitMode ? neutral : graded);
       }
       renderFilmstripView();
       if (appState.viewMode === "contact") renderContactView();
-    }
-  } catch (err) {
-    console.error("set_frame_adjust failed:", err);
-  } finally {
-    appState.adjustIpcInFlight = false;
-    if (appState.adjustIpcPending) {
-      flushAdjustIpcQueue();
+    } catch (err) {
+      console.error("saving or redrawing an edit failed:", err);
     }
   }
+  appState.editFrame = null;
+  appState.editLoop = null;
+  refreshSelectedFrameDisplay(false); // draws only if something else changed meanwhile
+}
+
+/** Editable frames as undo sees them: one undone to how it came in counts as untouched again. */
+function undoableFrames() {
+  return (appState.snap?.frames || [])
+    .filter(isFrameEditable)
+    .map((x) => (appState.backToUntouched.has(x.frame) ? { ...x, state: "prescanned" } : x));
+}
+
+/** Remember editable frames before an edit. `touches` says which ones besides the selected frame. */
+function noteUndo(touches = () => false) {
+  const frames = undoableFrames().filter((x) => x.frame === appState.selectedFrame || touches(x));
+  appState.undo.note(frames, { selected: appState.selectedFrame, stickyLook: appState.stickyLook, hold: appState.holdGrade });
+  frames.forEach((x) => appState.backToUntouched.delete(x.frame));
+}
+
+/** Undo the last adjustment, or redo the last undone one. */
+function undoAdjustment(redo = false) {
+  appState.undoQueue = appState.undoQueue.then(async () => {
+    await flushHoldAdjustSync();
+    await flushEdits();
+    const keyOf = (x) => frameCacheKey("", x.adjust, getFrameFrontier(x), false, 0);
+    const now = { stickyLook: appState.stickyLook, hold: appState.holdGrade };
+    const step = appState.undo[redo ? "redo" : "undo"](undoableFrames(), keyOf, now);
+    if (!step) return;
+    const { selected, stickyLook, hold } = step.context;
+    appState.stickyLook = stickyLook;
+    setHoldGradeUi(hold);
+    for (const was of step.changed) {
+      await api.setFrameAdjust(was.frame, was.adjust);
+      await api.setFrameFrontier(was.frame, was.frontier);
+      if (was.state === "prescanned") appState.backToUntouched.add(was.frame);
+      else appState.backToUntouched.delete(was.frame);
+      Object.assign(appState.snap.frames.find((x) => x.frame === was.frame) || {}, { adjust: was.adjust, frontier: was.frontier });
+    }
+    // show what changed if it was done from another frame
+    if (selected !== appState.selectedFrame && !step.changed.some((was) => was.frame === appState.selectedFrame)) {
+      selectFrame(step.changed.some((was) => was.frame === selected) ? selected : step.changed.at(-1).frame);
+    }
+    updateInspectorPanel();
+    refreshSelectedFrameDisplay(true);
+    renderAllStaleThumbs();
+  }).catch((err) => console.error("undo or redo failed:", err));
 }
 
 async function applyAdjustToSelected(nextAdj) {
   const snap = appState.snap;
   const f = getSelectedFrameDto();
   if (!snap || !isFrameEditable(f)) return;
+  noteUndo((x) => appState.holdGrade && x.frame < f.frame);
 
   const clamped = {
     c: clampAdjLinear(nextAdj.c),
@@ -1398,9 +1624,6 @@ async function applyAdjustToSelected(nextAdj) {
 
   // Optimistic local state update for instant 60fps smooth dragging
   const frameNum = f.frame;
-  const film = snap.config.film;
-  const fp = getFrameFrontier(f);
-  const key = frameCacheKey(film, clamped, fp, Boolean(f.has_fine_image), f.frame_shift || 0);
   f.adjust = clamped;
   f.state = "adjusting";
   f.state_label = "adjusting";
@@ -1411,16 +1634,14 @@ async function applyAdjustToSelected(nextAdj) {
   if (appState.holdGrade) {
     scheduleHoldAdjustSync(frameNum, clamped, false);
   }
-
-  // Coalesce continuous pointermove IPC calls so dragging never queues redundant renders
-  appState.adjustIpcPending = { frameNum, clamped, fp, key };
-  await flushAdjustIpcQueue();
+  await queueEdit(f, { saveAdjust: true });
 }
 
 async function applyFrontierToSelected(patch) {
   const snap = appState.snap;
   const f = getSelectedFrameDto();
   if (!snap || !isFrameEditable(f)) return;
+  noteUndo();
 
   const nextFp = { ...getFrameFrontier(f), ...patch };
   // Automatically hold Contrast, Saturation, Effects & Fuji Green settings for the next frame!
@@ -1429,46 +1650,63 @@ async function applyFrontierToSelected(patch) {
     const { rotate: _ignoredRot, ...lookOnly } = nextFp;
     appState.stickyLook = lookOnly;
   }
-  const frameNum = f.frame;
-  const film = snap.config.film;
-  const adj = f.adjust;
-  const key = frameCacheKey(film, adj, nextFp, Boolean(f.has_fine_image), f.frame_shift || 0);
   f.frontier = nextFp;
   f.state = "adjusting";
   f.state_label = "adjusting";
   updateFrontierControls(f);
+  await queueEdit(f, { saveFrontier: true });
+}
 
+/* Neutral picker: the next click on the picture sets C/M/Y so that spot turns gray. */
+const PICK_HINTS = {
+  start: "Click something that should be gray or white • Esc to cancel",
+  busy: "Balancing…",
+  too_bright: "Too bright to read a color there. Try a light gray spot • Esc to cancel",
+  too_dark: "Too dark to read a color there. Try a lighter spot • Esc to cancel",
+  no_fix: "C/M/Y cannot make that spot gray. Try another one • Esc to cancel",
+};
+
+function canPickNeutral(f) {
+  const snap = appState.snap;
+  return snap?.phase === "adjusting" && isFrameEditable(f) && snap.config.film !== "BwNeg" && getFrameFrontier(f).monotone === "off";
+}
+
+function setPicking(on) {
+  loupe.picking = on;
+  ui.btnPickNeutral.setAttribute("aria-pressed", String(on));
+  loupe.hostEl.classList.toggle("picking", on);
+  ui.pickHint.classList.toggle("hidden", !on);
+  ui.pickHint.textContent = PICK_HINTS.start;
+}
+
+function togglePicking() {
+  if (!canPickNeutral(getSelectedFrameDto())) return;
+  if (appState.viewMode !== "loupe") setViewMode("loupe");
+  setPicking(!loupe.picking);
+}
+
+async function pickNeutralAt(e) {
+  const f = getSelectedFrameDto();
+  if (!loupe.picking || appState.pickBusy || !canPickNeutral(f)) return;
+  appState.pickBusy = true;
+  ui.pickHint.textContent = PICK_HINTS.busy;
+  const [u, v] = loupe.pointAt(e);
+  let failed = null;
+  let picked = null;
   try {
-    const neutralKey = `${film}:${nextFp.rotate}:${f.frame_shift || 0}`;
-    const needNeutral =
-      (loupe.showBefore || loupe.splitMode) &&
-      appState.neutralCache.get(frameNum)?.film !== neutralKey;
-    const [savedFp, graded, neutral] = await Promise.all([
-      api.setFrameFrontier(frameNum, nextFp),
-      api.renderFrame(frameNum, adj, false, nextFp),
-      needNeutral ? api.renderFrame(frameNum, null, true, nextFp) : Promise.resolve(null),
-    ]);
-    const latest = appState.snap?.frames.find((x) => x.frame === frameNum);
-    if (!latest || frameCacheKey(appState.snap.config.film, latest.adjust, getFrameFrontier(latest), Boolean(latest.has_fine_image), latest.frame_shift || 0) !== key) {
-      return;
-    }
-    latest.frontier = savedFp;
-    storeRenderedFrame(frameNum, key, graded, frameNum === appState.selectedFrame);
-    if (neutral) appState.neutralCache.set(frameNum, { film: neutralKey, data: neutral });
-
-    if (appState.selectedFrame === frameNum) {
-      appState.displayedKey = `${frameNum}|${key}|${latest.state}|${loupe.showBefore}|${loupe.splitMode}`;
-      const curNeutral = (loupe.showBefore || loupe.splitMode)
-        ? (appState.neutralCache.get(frameNum)?.data || graded)
-        : graded;
-      loupe.setFrameData({ graded, neutral: curNeutral, frameMeta: latest });
-      drawHistogram(ui.histCanvas, loupe.showBefore && !loupe.splitMode ? curNeutral : graded, ui.clipShadowPill, ui.clipHighlightPill);
-    }
-    renderFilmstripView();
-    if (appState.viewMode === "contact") renderContactView();
+    picked = await api.pickNeutral(f.frame, u, v, f.adjust, getFrameFrontier(f), f.frame_shift || 0);
   } catch (err) {
-    console.error("set_frame_frontier failed:", err);
+    failed = PICK_HINTS[err] || String(err);
   }
+  appState.pickBusy = false;
+  // cancelled, or moved to another frame, while it was working
+  if (!loupe.picking || appState.selectedFrame !== f.frame) return;
+  if (failed) {
+    ui.pickHint.textContent = failed;
+    return;
+  }
+  setPicking(false);
+  await applyAdjustToSelected(picked);
 }
 
 function rotateSelectedFrame(deltaDeg) {
@@ -1503,7 +1741,7 @@ async function carryLookToNextFrame(nextFrameNum) {
 
   // Carry sticky Look/Tone/Effects/Fuji Green onto the next untouched frame (`prescanned`),
   // preserving its individual orientation and CMY/D! Never overwrite singularly adjusted frames.
-  if (appState.stickyLook && nxt.state === "prescanned") {
+  if (appState.stickyLook && (nxt.state === "prescanned" || appState.backToUntouched.has(nextFrameNum))) {
     const curFp = getFrameFrontier(nxt);
     const mergedFp = { ...curFp, ...appState.stickyLook, rotate: curFp.rotate };
     await api.setFrameFrontier(nextFrameNum, mergedFp);
@@ -1520,6 +1758,7 @@ async function confirmFrameByNum(frameNum) {
     // Flush any pending debounced Hold propagation from prior CMY/D edits before confirming,
     // but NEVER supersede the next frame's (or any singularly adjusted frame's) settings on Enter.
     await flushHoldAdjustSync();
+    await flushEdits();
 
     const res = await api.confirmFrame(frameNum);
     if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
@@ -1538,6 +1777,7 @@ async function passFrameByNum(frameNum) {
       await api.unpassFrame(frameNum);
       return;
     }
+    await flushEdits();
     const res = await api.passFrame(frameNum);
     if (res.confirmed && res.next_frame !== null && res.next_frame !== undefined) {
       selectFrame(res.next_frame);
@@ -1591,6 +1831,7 @@ function toggleBatchPassPage() {
 async function confirmCurrentContactBatch() {
   try {
     await flushHoldAdjustSync();
+    await flushEdits();
     const { slice, page, totalPages } = getCurrentContactPageFrames();
     const items = [];
     for (const f of slice) {
@@ -1617,6 +1858,8 @@ async function confirmCurrentContactBatch() {
 
 async function rotateAllRemainingFrames(deltaDeg = 90) {
   try {
+    await flushEdits();
+    noteUndo(() => true);
     const count = await api.rotateAllRemaining(deltaDeg);
     if (count > 0) {
       await renderAllStaleThumbs();
@@ -1677,7 +1920,7 @@ async function resetFullAutoCorrection() {
   const f = getSelectedFrameDto();
   if (!isFrameEditable(f)) return;
   await applyAdjustToSelected({ c: 0, m: 0, y: 0, d: 0 });
-  await applyFrontierToSelected(defaultFrontier());
+  await applyFrontierToSelected(defaultLook());
 }
 
 function selectFrame(frameNum, openLoupe = false) {
@@ -1685,6 +1928,7 @@ function selectFrame(frameNum, openLoupe = false) {
   const target = appState.snap.frames.find((f) => f.frame === frameNum);
   if (!target) return;
   appState.selectedFrame = frameNum;
+  setPicking(false);
 
   // Keep 6-up page synced with selected frame (works for arbitrary frame numbers)
   const ordered = [...appState.snap.frames].reverse();
@@ -1717,15 +1961,34 @@ function stepSelection(direction) {
 
 function setViewMode(mode) {
   appState.viewMode = mode;
+  setPicking(false);
   document.querySelectorAll("[data-view]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.view === mode));
   });
   updateViewportVisibility();
+  updateRescanUi();
   if (mode === "contact") {
     renderContactView();
   } else {
     loupe.render();
   }
+}
+
+/* ---------------- Full view: only the picture, the adjustments slide in at the right edge ---------------- */
+
+const isFullView = () => document.body.classList.contains("full-view");
+
+function setFullView(on) {
+  document.body.classList.toggle("full-view", on);
+  document.body.classList.remove("peek");
+  api.setFullScreen(on).catch((err) => console.error("set_full_screen failed:", err));
+}
+
+function peekAdjustments(e) {
+  if (!isFullView() || e.buttons) return; // never while something is being dragged
+  const fromRight = window.innerWidth - e.clientX;
+  if (fromRight <= 24) document.body.classList.add("peek");
+  else if (fromRight > ui.inspector.offsetWidth) document.body.classList.remove("peek");
 }
 
 function updateViewportVisibility() {
@@ -1738,6 +2001,7 @@ function updateViewportVisibility() {
   ui.rollSetupStage.classList.toggle("hidden", !showSetup);
   ui.loupeView.classList.toggle("hidden", !hasFrames || appState.viewMode !== "loupe");
   ui.contactView.classList.toggle("hidden", !hasFrames || appState.viewMode !== "contact");
+  if (!hasFrames && isFullView()) setFullView(false);
 
   if (showSetup && snap) {
     const isAligning = snap.roll_stage === "aligning_frame";
@@ -1828,6 +2092,9 @@ function updateDensityReadout(metrics) {
 }
 
 function updateFrontierControls(f) {
+  const canPick = canPickNeutral(f);
+  ui.btnPickNeutral.disabled = !canPick;
+  if (loupe.picking && !canPick) setPicking(false);
   if (!ui.frontierCard) return;
   const fp = getFrameFrontier(f);
   if (ui.lblFrScene) ui.lblFrScene.textContent = fp.scene;
@@ -1849,7 +2116,9 @@ function updateFrontierControls(f) {
   if (ui.chkFrAwbHigh) ui.chkFrAwbHigh.checked = Boolean(fp.awb_high);
   if (ui.chkFrSkin) ui.chkFrSkin.checked = fp.skin_weight !== false;
   if (ui.chkFrGreen) ui.chkFrGreen.checked = fp.green_shift !== false;
+  if (ui.chkFrGreen) ui.chkFrGreen.disabled = fp.tone === "none"; // it is part of the paper curve
   if (ui.lblFrRot) ui.lblFrRot.textContent = `${fp.rotate || 0}°`;
+  curveEditor.setCurves(f?.frame, fp.curves, isFrameEditable(f));
   updateFramePosControls(f);
 }
 
@@ -1867,6 +2136,7 @@ function updateInspectorPanel() {
   const snap = appState.snap;
   const f = getSelectedFrameDto();
   const n = snap?.frames.length || 0;
+  updateRescanUi();
 
   if (!f) {
     ui.inspFrameNum.textContent = "—";
@@ -1874,6 +2144,7 @@ function updateInspectorPanel() {
     ui.inspFrameState.className = "pill pill-muted";
     ui.inspFrameState.textContent = "Idle";
     ui.inspLockNotice.classList.add("hidden");
+    ui.btnScanSkipped.classList.add("hidden");
     ui.gradingCard.classList.add("disabled");
     if (ui.frontierCard) ui.frontierCard.classList.add("disabled");
     ui.keypadCard.classList.add("disabled");
@@ -1883,7 +2154,7 @@ function updateInspectorPanel() {
     return;
   }
 
-  ui.inspFrameNum.textContent = `F${String(f.frame).padStart(2, "0")}`;
+  ui.inspFrameNum.textContent = frameTag(f);
   if (snap.discovered_frames !== null && snap.discovered_frames !== undefined) {
     const pos = [...snap.frames].reverse().findIndex((x) => x.frame === f.frame) + 1;
     ui.inspFrameOf.textContent = `(${pos} of ${n} found)`;
@@ -1891,20 +2162,27 @@ function updateInspectorPanel() {
     ui.inspFrameOf.textContent = "(prescanning…)";
   }
   ui.inspFrameState.className = `pill pill-${stateTone(f.state)}`;
-  ui.inspFrameState.textContent = shortState(f.state);
+  const rescan = rescanOf(f);
+  ui.inspFrameState.textContent = rescan && !rescan.first ? "Rescanning" : shortState(f.state);
 
   const inAdjustPhase = snap.phase === "adjusting";
   const editable = inAdjustPhase && isFrameEditable(f);
   const canUnpass = inAdjustPhase && f.state === "passed";
   const locked = inAdjustPhase && !editable && f.state !== "pending";
 
+  // With Sharp preview the scanner can go back to a skipped frame while the film is in
+  const canScanSkipped = locked && f.state === "skipped" && Boolean(snap.can_rescan);
+  ui.btnScanSkipped.classList.toggle("hidden", !canScanSkipped);
+  ui.btnScanSkipped.disabled = Boolean(snap.rescan);
+  ui.btnScanSkipped.title = snap.rescan ? "Finish the current rescan first" : "Go back to this frame on the film and scan it";
   ui.inspLockNotice.classList.toggle("hidden", !locked);
   if (ui.inspLockNotice && locked) {
-    ui.inspLockNotice.textContent =
-      f.state === "passed"
+    ui.inspLockNotice.textContent = rescan
+      ? rescan.first ? "Scanning. You can edit it when it is done." : "Rescanning. Your edits are kept and unlock when it is done."
+      : f.state === "passed"
         ? "Passed (reversible) — Space to undo."
         : f.state === "skipped"
-          ? "Skipped — scanner has passed this frame."
+          ? canScanSkipped ? "Skipped. The film is still in the scanner." : "Skipped — scanner has passed this frame."
           : "Confirmed & locked for fine scan.";
     ui.inspLockNotice.title =
       f.state === "passed"
@@ -2427,6 +2705,8 @@ function updateRollSetupStage(snap) {
     ui.chkSetupAutoExp.checked = cfg.auto_lightexp !== false;
     ui.chkSetupAutoExp.disabled = locked;
   }
+  ui.chkSetupScanAhead.checked = Boolean(cfg.scan_ahead);
+  ui.chkSetupScanAhead.disabled = locked;
   if (ui.chkSetupAlsoRaw) {
     ui.chkSetupAlsoRaw.checked = Boolean(cfg.also_raw);
     ui.chkSetupAlsoRaw.disabled = locked;
@@ -2682,25 +2962,47 @@ function updateWorkerBanner(snap) {
     return;
   }
 
-  if (snap.phase === "adjusting" && snap.waiting_for) {
-    const wf = snap.waiting_for;
+  if (snap.rescan) {
+    const tag = frameTag(snap.frames.find((x) => x.frame === snap.rescan.frame));
     b.classList.add("waiting");
     ui.workerBannerDot.className = "led led-warn led-pulse";
-    ui.workerBannerText.textContent = `Scanner worker is waiting for Frame F${String(wf).padStart(2, "0")} — confirm to resume fine scan.`;
+    ui.workerBannerText.textContent = snap.rescan.first ? `Scanning ${tag}, which was skipped.` : `Rescanning ${tag}. The old scan is kept until the new one is finished.`;
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "btn btn-subtle btn-xs";
+    go.textContent = `Go to ${tag}`;
+    go.addEventListener("click", () => selectFrame(snap.rescan.frame, true));
+    ui.workerBannerActions.append(go);
+    return;
+  }
+
+  if (snap.phase === "adjusting" && snap.waiting_for) {
+    const wf = snap.waiting_for;
+    b.classList.add(snap.carrier_fault ? "error" : "waiting");
+    ui.workerBannerDot.className = "led led-warn led-pulse";
+    const wfDto = snap.frames.find((x) => x.frame === wf);
+    const wfTag = frameTag(wfDto);
+    ui.workerBannerText.textContent = snap.carrier_fault
+      ? `${snap.carrier_fault}. The scans are safe: confirm or pass the frames that are left, then take the film out by hand.`
+      : wfDto?.error
+      ? `Frame ${wfTag} was not saved (${wfDto.error}). The scan is kept: fix that, then confirm again.`
+      : snap.config.scan_ahead
+      ? `Frame ${wfTag} is scanned. Confirm to save it.`
+      : `Scanner worker is waiting for Frame ${wfTag} — confirm to resume fine scan.`;
     const jumpBtn = document.createElement("button");
     jumpBtn.type = "button";
     jumpBtn.className = "btn btn-subtle btn-xs";
-    jumpBtn.textContent = `Jump to F${String(wf).padStart(2, "0")} (W)`;
+    jumpBtn.textContent = `Jump to ${wfTag} (W)`;
     jumpBtn.addEventListener("click", () => selectFrame(wf));
     const passBtn = document.createElement("button");
     passBtn.type = "button";
     passBtn.className = "btn btn-subtle btn-xs";
-    passBtn.textContent = `PASS F${String(wf).padStart(2, "0")} (Space)`;
+    passBtn.textContent = `PASS ${wfTag} (Space)`;
     passBtn.addEventListener("click", () => passFrameByNum(wf));
     const confBtn = document.createElement("button");
     confBtn.type = "button";
     confBtn.className = "btn btn-primary btn-xs";
-    confBtn.textContent = `Confirm F${String(wf).padStart(2, "0")} ↵`;
+    confBtn.textContent = `Confirm ${wfTag} ↵`;
     confBtn.addEventListener("click", () => confirmFrameByNum(wf));
     ui.workerBannerActions.append(jumpBtn, passBtn, confBtn);
     return;
@@ -2709,7 +3011,7 @@ function updateWorkerBanner(snap) {
   if (snap.phase === "adjusting" && snap.scanning) {
     b.classList.add("scanning");
     ui.workerBannerDot.className = "led led-ok led-pulse";
-    ui.workerBannerText.textContent = `Fine scanning Frame F${String(snap.scanning).padStart(2, "0")} in background while you grade remaining frames…`;
+    ui.workerBannerText.textContent = `Fine scanning Frame ${frameTag(snap.frames.find((x) => x.frame === snap.scanning))} in background while you grade remaining frames…`;
     return;
   }
 
@@ -2799,7 +3101,11 @@ function updateHardwareTelemetry(snap) {
   const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
   updateCalibrateButtons(snap);
   if (ui.btnEjectFilm) {
-    ui.btnEjectFilm.disabled = !snap.connected || !snap.initialized || snap.busy || !hwAllowed || isCarrierHardBlocked(snap);
+    const idle = snap.connected && snap.initialized && !snap.busy && hwAllowed && !isCarrierHardBlocked(snap);
+    ui.btnEjectFilm.disabled = !idle && !snap.can_eject;
+    ui.btnEjectFilm.title = snap.can_eject
+      ? "Eject the film now. The scans are kept and you can go on editing, but frames cannot be rescanned any more."
+      : "Send FILMEJECT (0x3119) to eject film from the carrier";
   }
   if (ui.btnWatch) ui.btnWatch.disabled = !snap.connected || snap.busy;
 
@@ -2827,6 +3133,14 @@ function updateHardwareTelemetry(snap) {
       ui.handshakeList.appendChild(row);
     }
   }
+
+  const up = snap.unit_profile;
+  ui.btnImportUnit.disabled = snap.busy;
+  ui.lblUnitProfile.textContent = !up
+    ? "No saved profile in use. Starting a scanner without one blanks its setup date."
+    : up.changes.length > 0
+      ? `⚠ Scanner ${up.serial} differs from its saved profile: ${up.changes.join("; ")}`
+      : `Using the saved profile of scanner ${up.serial} (setup date ${up.set_date}).`;
 
   // Unit ID + Carrier + Watch lines
   ui.unitIdBody.innerHTML = "";
@@ -2892,7 +3206,7 @@ function updateOutputsTab(snap) {
     const row = document.createElement("div");
     row.className = "out-row";
     const fn = document.createElement("span");
-    fn.textContent = `F${String(f.frame).padStart(2, "0")}`;
+    fn.textContent = frameTag(f);
     const badge = document.createElement("span");
     const tone = f.kind === "image" ? "emerald" : f.kind === "raw" ? "sky" : f.kind === "bin" ? "amber" : "muted";
     badge.className = `pill pill-${tone}`;
@@ -3073,6 +3387,8 @@ function applySnapshot(snap) {
   const prevPhase = appState.lastPhase;
   const prevFilm = appState.snap?.config.film;
   const prevFrameCount = appState.snap?.frames?.length || 0;
+  const prevRescan = appState.snap?.rescan?.frame;
+  if (prevRescan !== snap.rescan?.frame) appState.neutralCache.delete(prevRescan ?? snap.rescan.frame);
   appState.snap = snap;
   appState.lastPhase = snap.phase;
   syncPlatformUi(snap);
@@ -3093,6 +3409,8 @@ function applySnapshot(snap) {
   if (snap.frames.length === 0) {
     appState.stickyLook = null;
     appState.batchPassSet.clear();
+    appState.undo.clear();
+    appState.backToUntouched.clear();
     if (appState.holdGrade) setHoldGradeUi(false);
   }
   const isAlignNow = snap.roll_stage === "aligning_frame";
@@ -3171,7 +3489,7 @@ function applySnapshot(snap) {
   if (ui.btnAcceptAll) ui.btnAcceptAll.classList.toggle("hidden", snap.phase !== "adjusting");
   if (ui.btnPassAll) ui.btnPassAll.classList.toggle("hidden", snap.phase !== "adjusting");
   if (ui.btnCancelRoll) {
-    ui.btnCancelRoll.disabled = !snap.busy;
+    ui.btnCancelRoll.disabled = !snap.busy || Boolean(snap.rescan); // not to be mixed up with giving up the rescan
   }
   if (ui.btnNewRoll) {
     ui.btnNewRoll.classList.toggle("hidden", snap.phase !== "finished" || snap.busy || isCarrierLocked(snap));
@@ -3501,6 +3819,7 @@ function bindEvents() {
     });
   });
   if (ui.chkSetupAutoExp) ui.chkSetupAutoExp.addEventListener("change", () => pushConfigUpdate(true));
+  ui.chkSetupScanAhead.addEventListener("change", () => pushConfigUpdate(true));
   if (ui.chkSetupAlsoRaw) ui.chkSetupAlsoRaw.addEventListener("change", () => pushConfigUpdate(true));
   if (ui.chkSetupEject) ui.chkSetupEject.addEventListener("change", () => pushConfigUpdate(true));
   if (ui.chkSetupManualAlign) ui.chkSetupManualAlign.addEventListener("change", () => pushConfigUpdate(true));
@@ -3841,7 +4160,11 @@ function bindEvents() {
   }
 
   // Right-Panel Roll & Hardware Actions
-  if (ui.btnAcceptAll) ui.btnAcceptAll.addEventListener("click", () => api.confirmAllRemaining());
+  if (ui.btnAcceptAll) ui.btnAcceptAll.addEventListener("click", async () => {
+    await flushHoldAdjustSync();
+    await flushEdits();
+    api.confirmAllRemaining();
+  });
   if (ui.btnPassAll) ui.btnPassAll.addEventListener("click", () => api.passAllRemaining());
   if (ui.btnCancelRoll) ui.btnCancelRoll.addEventListener("click", () => api.cancelRoll());
   if (ui.btnNewRoll) ui.btnNewRoll.addEventListener("click", () => startNextRoll());
@@ -3894,6 +4217,14 @@ function bindEvents() {
       }
     });
   }
+  ui.btnImportUnit.addEventListener("click", async () => {
+    try {
+      const snap = await api.importUnitProfile();
+      if (snap) applySnapshot(snap);
+    } catch (err) {
+      ui.statusText.textContent = `Profile not imported: ${err}`;
+    }
+  });
   if (ui.btnClearPayload) {
     ui.btnClearPayload.addEventListener("click", async () => {
       const snap = await api.clearPayloadFile();
@@ -4093,6 +4424,8 @@ function bindEvents() {
       if (ui.inpAuthorAfcFull) ui.inpAuthorAfcFull.value = ((cfg?.afc_feed_full || 3810) * 0.01).toFixed(2);
       if (ui.inpAuthorAfcHalf) ui.inpAuthorAfcHalf.value = ((cfg?.afc_feed_half || 1940) * 0.01).toFixed(2);
       if (ui.selAuthorFeedMode) ui.selAuthorFeedMode.value = cfg?.fixed_feed_mode ? "fixed" : "auto";
+      $("chk-author-reverse-order").checked = Boolean(cfg?.reverse_order);
+      showLookDefaults(defaultLook());
       const sourcePresets = Array.isArray(cfg?.format_presets) && cfg.format_presets.length > 0
         ? cfg.format_presets
         : FALLBACK_FORMAT_PRESETS;
@@ -4218,6 +4551,8 @@ function bindEvents() {
         afc_feed_full: Math.max(3600, Math.min(4000, Math.round((Number(ui.inpAuthorAfcFull?.value) || 38.10) * 100))),
         afc_feed_half: Math.max(1900, Math.min(2000, Math.round((Number(ui.inpAuthorAfcHalf?.value) || 19.40) * 100))),
         fixed_feed_mode: ui.selAuthorFeedMode?.value === "fixed",
+        reverse_order: $("chk-author-reverse-order").checked,
+        look: readLookDefaults(),
       };
       if (ui.inpAfcFull) ui.inpAfcFull.value = String(settings.afc_feed_full);
       if (ui.inpAfcHalf) ui.inpAfcHalf.value = String(settings.afc_feed_half);
@@ -4294,21 +4629,29 @@ function bindEvents() {
   });
   document.querySelectorAll("[data-zoom]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-zoom]").forEach((b) =>
-        b.setAttribute("aria-checked", String(b === btn))
-      );
       loupe.setZoom(btn.dataset.zoom === "fit" ? "fit" : Number(btn.dataset.zoom));
+      showZoomButton();
     });
   });
   ui.btnRotateCcw.addEventListener("click", () => rotateSelectedFrame(-90));
   ui.btnRotateCw.addEventListener("click", () => rotateSelectedFrame(90));
 
-  document.querySelectorAll("[data-surround]").forEach((btn) => {
+  // Background color, kept for the next start. Not [data-surround]: the body has that too
+  const surrounds = document.querySelectorAll(".swatch");
+  const setSurround = (name) => {
+    surrounds.forEach((b) => b.classList.toggle("active", b.dataset.surround === name));
+    document.body.dataset.surround = name;
+  };
+  surrounds.forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-surround]").forEach((b) => b.classList.toggle("active", b === btn));
-      document.body.dataset.surround = btn.dataset.surround;
+      setSurround(btn.dataset.surround);
+      try { localStorage.setItem("sp500_native_surround", btn.dataset.surround); } catch (_) {}
     });
   });
+  try {
+    const saved = localStorage.getItem("sp500_native_surround");
+    if ([...surrounds].some((b) => b.dataset.surround === saved)) setSurround(saved);
+  } catch (_) {}
 
   // Contact sheet paging
   ui.btnPagePrev.addEventListener("click", () => {
@@ -4321,6 +4664,14 @@ function bindEvents() {
   });
 
   // Inspector actions (DCMY + Frontier Look & Tone)
+  ui.btnPickNeutral.addEventListener("click", togglePicking);
+  loupe.canvasEl.addEventListener("click", pickNeutralAt);
+  loupe.hostEl.addEventListener("wheel", (e) => {
+    if (!e.altKey) return; // Option, as in Photoshop
+    e.preventDefault();
+    loupe.wheelZoom(e);
+    showZoomButton();
+  }, { passive: false });
   ui.btnResetFrame.addEventListener("click", () => {
     applyAdjustToSelected({ c: 0, m: 0, y: 0, d: 0 });
   });
@@ -4329,6 +4680,8 @@ function bindEvents() {
       const f = getSelectedFrameDto();
       if (!f) return;
       const fp = getFrameFrontier(f);
+      await flushEdits();
+      noteUndo((x) => x.frame < f.frame);
       const { rotate: _ignoredRot, ...lookOnly } = fp;
       appState.stickyLook = lookOnly;
       const count = await api.applyLookToAfter(f.frame, fp);
@@ -4339,10 +4692,27 @@ function bindEvents() {
   }
   if (ui.btnResetFrontier) {
     ui.btnResetFrontier.addEventListener("click", () => {
+      noteUndo();
       appState.stickyLook = null;
-      applyFrontierToSelected(defaultFrontier());
+      applyFrontierToSelected(defaultLook());
     });
   }
+  $("btn-look-factory").addEventListener("click", () => showLookDefaults(defaultFrontier()));
+  $("sel-look-tone").addEventListener("change", (e) => {
+    $("chk-look-green_shift").disabled = e.target.value === "none";
+  });
+  document.querySelectorAll("[data-look-scene]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-look-scene]").forEach((b) => b.setAttribute("aria-checked", String(b === btn)));
+    });
+  });
+  $("btn-curve-reset").addEventListener("click", () => curveEditor.resetChannel());
+  document.querySelectorAll("[data-curve]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-curve]").forEach((b) => b.setAttribute("aria-checked", String(b === btn)));
+      curveEditor.setChannel(Number(btn.dataset.curve));
+    });
+  });
   document.querySelectorAll("[data-fr-scene]").forEach((btn) => {
     btn.addEventListener("click", () => applyFrontierToSelected({ scene: btn.dataset.frScene }));
   });
@@ -4378,11 +4748,18 @@ function bindEvents() {
   if (ui.btnFrPos0) ui.btnFrPos0.addEventListener("click", () => nudgeSelectedFramePosition("reset"));
   if (ui.btnFrPosC) ui.btnFrPosC.addEventListener("click", () => nudgeSelectedFramePosition("fine_fwd"));
   if (ui.btnFrPosV) ui.btnFrPosV.addEventListener("click", () => nudgeSelectedFramePosition("step1_fwd"));
+  ui.btnRescanFrame.addEventListener("click", () => rescan("start"));
+  ui.btnScanSkipped.addEventListener("click", () => rescan("start"));
+  document.querySelectorAll("[data-rescan-nudge]").forEach((b) => {
+    b.addEventListener("click", () => nudgeSelectedFramePosition(b.dataset.rescanNudge));
+  });
+  ui.btnRescanCancel.addEventListener("click", () => rescan("cancel"));
+  ui.btnRescanScan.addEventListener("click", () => rescan("scan"));
   if (ui.btnFrPosAll) ui.btnFrPosAll.addEventListener("click", () => applyShiftToAllRemaining());
   if (ui.inpFrPosMm) {
     const commitExactPos = async () => {
       const f = getSelectedFrameDto();
-      if (!f || !isFrameEditable(f)) return;
+      if (!f || !isFrameEditable(f) || f.has_fine_image || appState.snap?.scanning === f.frame) return;
       const valMm = Number(ui.inpFrPosMm.value);
       if (!Number.isFinite(valMm)) return;
       const maxShift = 30000;
@@ -4411,6 +4788,8 @@ function bindEvents() {
       if (!nextHold) {
         // SP500 manual §10.10: Hold OFF resets CMY/D on the current frame and all subsequent editable frames
         await flushHoldAdjustSync();
+        await flushEdits();
+        if (f) noteUndo((x) => x.frame < f.frame);
         setHoldGradeUi(false);
         if (f && hasTauri()) {
           const count = await api.resetAdjustFrom(f.frame);
@@ -4421,6 +4800,7 @@ function bindEvents() {
         }
         return;
       }
+      if (f) noteUndo((x) => x.frame < f.frame);
       setHoldGradeUi(true);
       if (f && isFrameEditable(f)) {
         await scheduleHoldAdjustSync(f.frame, f.adjust, true);
@@ -4445,6 +4825,8 @@ function bindEvents() {
   ui.btnApplyRemaining.addEventListener("click", async () => {
     const f = getSelectedFrameDto();
     if (!f) return;
+    await flushEdits();
+    noteUndo(() => true);
     const count = await api.applyGradeToRemaining(f.adjust, getFrameFrontier(f));
     if (count > 0) {
       await renderAllStaleThumbs();
@@ -4590,6 +4972,16 @@ function bindKeyboardShortcuts() {
     }
   }, true);
 
+  // One undo step per press, per key (held down or not) and per run of the scroll wheel
+  window.addEventListener("pointerdown", () => appState.undo.newGesture(), true);
+  window.addEventListener("keydown", (e) => { if (!e.repeat) appState.undo.newGesture(); }, true);
+  window.addEventListener("pointermove", peekAdjustments, { capture: true, passive: true });
+  let lastWheel = 0;
+  window.addEventListener("wheel", (e) => {
+    if (e.timeStamp - lastWheel > 400) appState.undo.newGesture();
+    lastWheel = e.timeStamp;
+  }, { capture: true, passive: true });
+
   // Capture phase ensures preview-panel arrow keys (and Space/Enter) intercept BEFORE any focused
   // range slider, dropdown, checkbox, or button can consume them.
   window.addEventListener("keydown", (e) => {
@@ -4665,6 +5057,51 @@ function bindKeyboardShortcuts() {
         api.cancelFirstFrame();
         return;
       }
+      return;
+    }
+
+    // Positioning screen of a rescan: Enter scans, Esc keeps the old scan, and Space must not PASS the frame
+    const rescanning = openRescan();
+    if (rescanning && (e.key === "Enter" || e.key === "Escape" || e.code === "Space")) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!rescanning.scanning && !e.repeat && e.code !== "Space") rescan(e.key === "Enter" ? "scan" : "cancel");
+      return;
+    }
+
+    if (e.key === "Escape" && loupe.picking) {
+      e.preventDefault();
+      e.stopPropagation();
+      setPicking(false);
+      return;
+    }
+
+    const plainF = e.key.toLowerCase() === "f" && !e.metaKey && !e.ctrlKey && !e.altKey;
+    if (plainF || (e.key === "Escape" && isFullView())) {
+      e.preventDefault();
+      e.stopPropagation();
+      const hasPicture = !ui.loupeView.classList.contains("hidden") || !ui.contactView.classList.contains("hidden");
+      if (!e.repeat && (isFullView() || hasPicture)) setFullView(!isFullView());
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      undoAdjustment(e.shiftKey);
+      return;
+    }
+
+    const zoomDir = { "+": 1, "=": 1, "-": -1, _: -1 }[e.key]; // "=" is the + key without Shift
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && zoomDir && appState.viewMode === "loupe") {
+      e.preventDefault();
+      loupe.stepZoom(zoomDir);
+      showZoomButton();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === "0" && appState.viewMode === "loupe") {
+      e.preventDefault();
+      loupe.setZoom("fit");
+      showZoomButton();
       return;
     }
 
@@ -4754,6 +5191,7 @@ function bindKeyboardShortcuts() {
         blurSidePanelControl(active);
         e.preventDefault();
         e.stopPropagation();
+        if (e.repeat) return; // held down: one frame only
         if (appState.viewMode === "contact") {
           if (e.shiftKey) {
             toggleBatchPassPage();
@@ -4856,6 +5294,7 @@ function bindKeyboardShortcuts() {
     if (k === "g") { setViewMode("contact"); return; }
     if (k === "s") { ui.btnSplitView.click(); return; }
     if (k === "k") { ui.btnClipping.click(); return; }
+    if (k === "n") { togglePicking(); return; }
     if (k === "r") { ui.btnResetFrame.click(); return; }
     if (k === "w" && appState.snap?.waiting_for) { selectFrame(appState.snap.waiting_for); return; }
     if (e.key === "[") { rotateSelectedFrame(-90); return; }
@@ -4909,6 +5348,16 @@ async function init() {
   await listen("sp500:rtscan-frame", async () => {
     await refreshRtScanCanvas();
   });
+  // a new prescan at the position already shown, so the cached picture is out of date
+  await listen("sp500:rescan-view", async (frameNum) => {
+    appState.neutralCache.delete(frameNum);
+    await ensureFrameRendered(frameNum, true, appState.selectedFrame === frameNum);
+    renderFilmstripView();
+    if (appState.viewMode === "contact") renderContactView();
+    appState.displayedKey = "";
+    refreshSelectedFrameDisplay(false);
+  });
+
   await listen("sp500:prescan-frame", async (frameNum) => {
     if (appState.snap?.phase === "prescanning") {
       appState.selectedFrame = frameNum;

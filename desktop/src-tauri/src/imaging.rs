@@ -14,10 +14,11 @@
 //! `tauri::ipc::Response` in <1 ms and rendered straight into an `ImageData` canvas.
 
 use serde::{Deserialize, Serialize};
+use sp500_core::curves::{Curve, Curves};
 use sp500_core::export;
 use sp500_core::packed::Frame10;
 use sp500_core::render::{
-    Adjust, ExposureCorrection, FilmChannel, FrontierParams, HypertoneLevel, MonotoneMode,
+    Adjust, ADJUST_MAX_F32, ADJUST_MIN_F32, ExposureCorrection, FilmChannel, FrontierParams, HypertoneLevel, MonotoneMode,
     Orientation, Renderer, RollBaseDensity, SceneMode, TonePreset,
 };
 use sp500_core::scanflow::{FilmType, RtScanFrame};
@@ -63,6 +64,8 @@ pub struct FrontierParamsDto {
     pub channel: String,
     pub monotone: String,
     pub rotate: u16,
+    /// Master, red, green, blue: `[input, output]` points; empty = straight.
+    pub curves: [Vec<(u8, u8)>; 4],
 }
 
 impl Default for FrontierParamsDto {
@@ -95,6 +98,7 @@ impl From<FrontierParams> for FrontierParamsDto {
             channel: fp.film_channel.as_str().into(),
             monotone: fp.monotone.as_str(),
             rotate: fp.orientation.degrees(),
+            curves: fp.curves.0.map(|c| c.points().to_vec()),
         }
     }
 }
@@ -117,6 +121,7 @@ impl From<FrontierParamsDto> for FrontierParams {
             film_channel: FilmChannel::parse(&d.channel).unwrap_or(FilmChannel::Fuji),
             monotone: MonotoneMode::parse(&d.monotone).unwrap_or(MonotoneMode::Off),
             orientation: Orientation::from_degrees(d.rotate as i32).unwrap_or(Orientation::Rot90Cw),
+            curves: Curves(d.curves.map(|c| Curve::new(&c))),
         }
     }
 }
@@ -229,7 +234,21 @@ pub fn render_binary_with_options(
         mag_rate_pct,
         ccd_rect,
         sp500_core::payload::finescan::DEFAULT_OPT_MAG,
+        sp500_core::render::SP500_NEGA_MTX,
     )
+}
+
+/// 256-bin R, G, B and luminance counts.
+fn histogram(px16: &[u16]) -> [[u32; 256]; 4] {
+    let mut h = [[0u32; 256]; 4];
+    for p in px16.chunks_exact(3) {
+        let [r, g, b] = [p[0] >> 8, p[1] >> 8, p[2] >> 8].map(u32::from);
+        h[0][r as usize] += 1;
+        h[1][g as usize] += 1;
+        h[2][b as usize] += 1;
+        h[3][((r * 77 + g * 150 + b * 29) >> 8) as usize] += 1;
+    }
+    h
 }
 
 /// Render a 10-bit prescan frame using the exact `0x3110` CCD ROI (`ccd_rect`) and scanner
@@ -249,22 +268,21 @@ pub fn render_binary_with_ccd_rect(
     mag_rate_pct: u16,
     ccd_rect: (u32, u32, u32, u32),
     opt_mag: f64,
+    nega_mtx: [[f32; 3]; 3],
 ) -> Vec<u8> {
     let is_raw = match mask {
         sp500_core::payload::ScanMask::Full135 => frame.is_raw_135_full_prescan(),
         sp500_core::payload::ScanMask::Half135 => frame.is_raw_135_half_prescan(),
         sp500_core::payload::ScanMask::XPan135 => false,
     };
-    let (eff_adj, eff_fp) = if neutral {
-        let mut base = FrontierParams::default();
+    let (eff_adj, mut eff_fp) = if neutral {
+        let mut base = frontier; // the look to compare with, from the caller
         if film == FilmType::ColorPos {
             base.film_channel = FilmChannel::Slide;
             base.skin_weight = false;
             base.green_shift = false;
             base.over_under = ExposureCorrection::Off;
         }
-        // Keep the frame's orientation even in Before/Neutral comparison so split-view lines up!
-        base.orientation = frontier.orientation;
         (Adjust::default(), base)
     } else {
         (adjust, frontier)
@@ -275,7 +293,9 @@ pub fn render_binary_with_ccd_rect(
     } else {
         sp500_core::payload::finescan::DEFAULT_OPT_MAG
     };
-    let (out_w, out_h, px16) = if is_raw {
+    // The curve panel shows the tones going into the curves, so they are applied here, after counting those
+    let curves = std::mem::take(&mut eff_fp.curves);
+    let (out_w, out_h, mut px16) = if is_raw {
         let (px0, py0, pw, ph) =
             Frame10::prescan_rect_for_ccd_rect(mask, ccd_rect, frame.w, frame.h);
         let active = frame.crop(px0, py0, pw, ph);
@@ -284,13 +304,13 @@ pub fn render_binary_with_ccd_rect(
             eff_opt_mag * sp500_core::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG;
         let dy_px = (shift_001mm as f64 * 0.01 * px_per_mm).round() as i32;
         if dy_px == 0 {
-            let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct);
+            let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct).with_nega_mtx(nega_mtx);
             r.render_with_dims(&active)
         } else {
             let (shifted_raw, valid_rows) = frame.crop_with_y_shift_mask(px0, py0, pw, ph, dy_px);
             let mut unrot_fp = eff_fp;
             unrot_fp.orientation = Orientation::Rot0;
-            let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct);
+            let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct).with_nega_mtx(nega_mtx);
             let (sw, sh, mut base_px) = r.render_with_dims_using_stats(&active, &shifted_raw);
             // Subtle dark film-gate matte (#14161a) only for rows genuinely outside the physical prescan.
             let matte = [0x1400u16, 0x1600u16, 0x1a00u16];
@@ -305,13 +325,13 @@ pub fn render_binary_with_ccd_rect(
             sp500_core::render::rotate_rgb16(base_px, sw, sh, eff_fp.orientation)
         }
     } else if shift_001mm == 0 {
-        let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct);
+        let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct).with_nega_mtx(nega_mtx);
         r.render_with_dims(frame)
     } else {
         // Non-raw fallback (e.g. synthetic mock frames): render in unrotated space then shift rows.
         let mut unrot_fp = eff_fp;
         unrot_fp.orientation = Orientation::Rot0;
-        let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct);
+        let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct).with_nega_mtx(nega_mtx);
         let (sw, sh, base_px) = r.render_with_dims(frame);
         let px_per_mm = if mask.is_xpan() {
             eff_opt_mag * sp500_core::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG
@@ -342,44 +362,28 @@ pub fn render_binary_with_ccd_rect(
         sp500_core::render::rotate_rgb16(shifted, sw, sh, eff_fp.orientation)
     };
 
-    let n = out_w * out_h;
-    let mut hist_r = [0u32; 256];
-    let mut hist_g = [0u32; 256];
-    let mut hist_b = [0u32; 256];
-    let mut hist_y = [0u32; 256];
+    let hist_in = (!curves.is_identity()).then(|| {
+        let hist = histogram(&px16);
+        curves.apply(&mut px16);
+        hist
+    });
+    let hist = histogram(&px16);
+
     let mut clip_shadow = 0u32;
     let mut clip_highlight = 0u32;
-
-    let mut out = Vec::with_capacity(HEADER_BYTES + HIST_BYTES + n * 4);
+    let mut out = Vec::with_capacity(HEADER_BYTES + 2 * HIST_BYTES + out_w * out_h * 4);
     out.resize(HEADER_BYTES + HIST_BYTES, 0);
-
     for p in px16.chunks_exact(3) {
-        let r = (p[0] >> 8) as u8;
-        let g = (p[1] >> 8) as u8;
-        let b = (p[2] >> 8) as u8;
-        let y = (((r as u32) * 77 + (g as u32) * 150 + (b as u32) * 29) >> 8) as u8;
-
-        hist_r[r as usize] += 1;
-        hist_g[g as usize] += 1;
-        hist_b[b as usize] += 1;
-        hist_y[y as usize] += 1;
-
-        if r == 0 || g == 0 || b == 0 {
-            clip_shadow += 1;
-        }
-        if r == 255 || g == 255 || b == 255 {
-            clip_highlight += 1;
-        }
-
-        out.push(r);
-        out.push(g);
-        out.push(b);
-        out.push(255);
+        let rgb = [(p[0] >> 8) as u8, (p[1] >> 8) as u8, (p[2] >> 8) as u8];
+        clip_shadow += u32::from(rgb.contains(&0));
+        clip_highlight += u32::from(rgb.contains(&255));
+        out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
     }
 
     let flags: u32 = (u32::from(frame.ir.is_some()))
         | (u32::from(neutral) << 1)
-        | (u32::from(is_bw) << 2);
+        | (u32::from(is_bw) << 2)
+        | (u32::from(hist_in.is_some()) << 4);
 
     out[0..4].copy_from_slice(&(out_w as u32).to_le_bytes());
     out[4..8].copy_from_slice(&(out_h as u32).to_le_bytes());
@@ -388,15 +392,86 @@ pub fn render_binary_with_ccd_rect(
     out[16..20].copy_from_slice(&clip_highlight.to_le_bytes());
     out[20..24].copy_from_slice(&0u32.to_le_bytes());
 
-    let mut cursor = HEADER_BYTES;
-    for arr in [&hist_r, &hist_g, &hist_b, &hist_y] {
-        for &bin in arr {
-            out[cursor..cursor + 4].copy_from_slice(&bin.to_le_bytes());
-            cursor += 4;
-        }
+    for (dst, bin) in out[HEADER_BYTES..].chunks_exact_mut(4).zip(hist.iter().flatten()) {
+        dst.copy_from_slice(&bin.to_le_bytes());
     }
+    // flag bit 4: the histogram before the curves follows the pixels
+    out.extend(hist_in.iter().flatten().flatten().flat_map(|bin| bin.to_le_bytes()));
 
     out
+}
+
+/// Average color (0..255) of a small square around `u`, `v` (0..1) in a rendered preview buffer; averaged against grain.
+pub fn spot_rgb(buf: &[u8], u: f32, v: f32) -> [f32; 3] {
+    let dim = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) as usize;
+    let (w, h) = (dim(0), dim(4));
+    let r = (w.max(h) / 300).max(1);
+    let (cx, cy) = (((u * w as f32) as usize).min(w - 1), ((v * h as f32) as usize).min(h - 1));
+    let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+    for y in cy.saturating_sub(r)..(cy + r + 1).min(h) {
+        for x in cx.saturating_sub(r)..(cx + r + 1).min(w) {
+            let i = HEADER_BYTES + HIST_BYTES + (y * w + x) * 4;
+            for c in 0..3 { sum[c] += buf[i + c] as f32; }
+            n += 1.0;
+        }
+    }
+    sum.map(|s| s / n)
+}
+
+fn det3(m: [[f32; 3]; 3]) -> f32 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// Find the C/M/Y that make a spot grey at its present brightness; D stays. `sample` renders the picture with
+/// the given settings and measures the spot, so look, curves and film type are all accounted for.
+/// The three keys influence each other, so this is Newton's method with Broyden updates (about 6 to 10 renders).
+pub fn neutral_adjust(start: Adjust, mut sample: impl FnMut(Adjust) -> [f32; 3]) -> Result<Adjust, String> {
+    let with = |k: [f32; 3]| Adjust::from_f32(k[0], k[1], k[2], start.d);
+    let mut keys = [start.c, start.m, start.y];
+    let mut now = sample(start);
+    if now.iter().any(|&v| v > 250.0) { return Err("too_bright".into()); }
+    if now.iter().any(|&v| v < 8.0) { return Err("too_dark".into()); }
+    let grey = 0.299 * now[0] + 0.587 * now[1] + 0.114 * now[2];
+    let off = |v: [f32; 3]| v.iter().map(|c| (c - grey).abs()).fold(0.0, f32::max);
+    let first = off(now);
+    let mut best = (first, keys);
+
+    // effect of one click of each key on R, G and B
+    let mut slope = [[0.0f32; 3]; 3];
+    for k in 0..3 {
+        let click = if keys[k] > 0.0 { -1.0 } else { 1.0 };
+        let mut probe = keys;
+        probe[k] += click;
+        let v = sample(with(probe));
+        for c in 0..3 { slope[c][k] = (v[c] - now[c]) / click; }
+    }
+    for _ in 0..8 {
+        if best.0 < 0.4 { break; }
+        let det = det3(slope);
+        if det.abs() < 1e-3 { break; }
+        let mut next = keys;
+        for k in 0..3 {
+            let mut m = slope;
+            for c in 0..3 { m[c][k] = grey - now[c]; }
+            next[k] = (keys[k] + (det3(m) / det).clamp(-4.0, 4.0)).clamp(ADJUST_MIN_F32, ADJUST_MAX_F32);
+        }
+        let step = [next[0] - keys[0], next[1] - keys[1], next[2] - keys[2]];
+        let len2: f32 = step.iter().map(|s| s * s).sum();
+        if len2 < 1e-4 { break; }
+        let v = sample(with(next));
+        for c in 0..3 {
+            let expected: f32 = (0..3).map(|k| slope[c][k] * step[k]).sum();
+            let miss = (v[c] - now[c] - expected) / len2;
+            for k in 0..3 { slope[c][k] += miss * step[k]; }
+        }
+        (keys, now) = (next, v);
+        if off(now) < best.0 { best = (off(now), keys); }
+    }
+    // no real improvement on a visible cast: say so instead of moving the sliders for nothing
+    if first > 1.5 && best.0 > first * 0.7 { return Err("no_fix".into()); }
+    Ok(with(best.1))
 }
 
 /// Pack an already-rendered display-resolution high-res RGB8 fine scan into the exact same binary
@@ -541,6 +616,86 @@ pub fn render_rtscan_binary(frame: &RtScanFrame) -> Vec<u8> {
 mod tests {
     use super::*;
     use sp500_core::mock::MockScanner;
+
+    #[test]
+    fn before_view_is_the_given_look_without_color_edits() {
+        let frame = Frame10 { w: 40, h: 30, rgb: (0..3600).map(|i| 200 + (i * 7 % 500) as u16).collect(), ir: None };
+        let look = FrontierParams { tone: TonePreset::Flat, ..Default::default() };
+        let render = |adj, neutral| render_binary_with_frontier(&frame, FilmType::ColorNeg, adj, look, neutral)[HEADER_BYTES..].to_vec();
+        let edited = Adjust { d: 3.0, ..Default::default() };
+        assert_eq!(render(edited, true), render(Adjust::default(), false));
+        assert_ne!(render(edited, true), render(edited, false));
+    }
+
+    #[test]
+    fn curves_survive_the_window_and_preview_matches_the_saved_picture() {
+        let dto: FrontierParamsDto = serde_json::from_str(r#"{"curves": [[[0,10],[128,170],[255,240]], [], [[0,0],[255,200]], []]}"#).unwrap();
+        let fp: FrontierParams = dto.clone().into();
+        assert_eq!(FrontierParamsDto::from(fp).curves, dto.curves);
+        assert!(FrontierParamsDto::default().curves.iter().all(Vec::is_empty));
+
+        let (w, h) = (40, 30);
+        let frame = Frame10 { w, h, rgb: (0..w * h * 3).map(|i| 200 + (i * 7 % 500) as u16).collect(), ir: None };
+        let render = |fp| render_binary_with_frontier(&frame, FilmType::ColorNeg, Adjust::default(), fp, false);
+        let buf = render(fp);
+        let (_, _, saved) = export::renderer_for_with_frontier(FilmType::ColorNeg, Adjust::default(), fp).render_with_dims(&frame);
+        let px = &buf[HEADER_BYTES + HIST_BYTES..][..w * h * 4];
+        assert!(px.chunks_exact(4).flat_map(|p| &p[..3]).copied().eq(saved.iter().map(|v| (v >> 8) as u8)));
+        // the counts before the curves are those of the plain picture
+        let plain = render(FrontierParams::default());
+        assert_eq!((buf[8] & 16, plain[8] & 16), (16, 0));
+        assert_eq!(buf[buf.len() - HIST_BYTES..], plain[HEADER_BYTES..][..HIST_BYTES]);
+    }
+
+    #[test]
+    fn neutral_pick_greys_the_spot_and_keeps_density_and_brightness() {
+        let curves: FrontierParamsDto = serde_json::from_str(r#"{"curves": [[], [[0,0],[128,150],[255,255]], [], []]}"#).unwrap();
+        let looks = [
+            FrontierParams::default(),
+            FrontierParams { tone: TonePreset::Flat, ..Default::default() },
+            FrontierParams { film_channel: FilmChannel::Kodak, saturation: 5, ..Default::default() },
+            curves.into(),
+        ];
+        let mut frame = MockScanner::synthetic_negative(120, 90, 1);
+        for px in frame.rgb.chunks_exact_mut(3) { px[0] += 25; px[2] = px[2].saturating_sub(25); }
+        let start = Adjust::from_f32(1.0, 0.0, -1.0, 0.5);
+        let mut checked = 0;
+        for look in looks {
+            for (u, v) in [(0.3, 0.3), (0.5, 0.5), (0.7, 0.6)] {
+                let spot = |a| spot_rgb(&render_binary_with_frontier(&frame, FilmType::ColorNeg, a, look, false), u, v);
+                let before = spot(start);
+                if before.iter().any(|&c| !(20.0..=245.0).contains(&c)) { continue; }
+                let picked = neutral_adjust(start, spot).unwrap();
+                let after = spot(picked);
+                let luma = |p: [f32; 3]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+                assert_eq!(picked.d, start.d);
+                assert!(after.iter().all(|c| (c - luma(before)).abs() < 1.5), "{before:?} -> {after:?} with {picked:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 6, "only {checked} usable spots");
+    }
+
+    #[test]
+    fn neutral_pick_refuses_spots_without_usable_color() {
+        let fixed = |rgb: [f32; 3]| neutral_adjust(Adjust::default(), move |_| rgb);
+        assert_eq!(fixed([254.0, 240.0, 230.0]), Err("too_bright".into()));
+        assert_eq!(fixed([60.0, 40.0, 3.0]), Err("too_dark".into()));
+        assert_eq!(fixed([120.0, 90.0, 60.0]), Err("no_fix".into())); // the sliders do nothing here
+        assert_eq!(fixed([100.0, 100.0, 100.0]), Ok(Adjust::default()));
+    }
+
+    #[test]
+    fn spot_uses_width_across_and_height_down() {
+        // 4 x 2 picture, only the bottom right corner lit
+        let mut buf = vec![0u8; HEADER_BYTES + HIST_BYTES + 4 * 2 * 4];
+        buf[0] = 4;
+        buf[4] = 2;
+        let last = buf.len() - 4;
+        buf[last] = 240;
+        assert_eq!(spot_rgb(&buf, 0.0, 0.99)[0], 0.0);
+        assert_eq!(spot_rgb(&buf, 1.0, 1.0)[0], 60.0); // one of the four pixels around the corner
+    }
 
     #[test]
     fn binary_payload_has_expected_layout_and_histogram_counts() {
