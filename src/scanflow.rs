@@ -3692,345 +3692,90 @@ pub fn prescan_roll_after_init_with_align<T: Transport>(
     Ok(())
 }
 
-/// Phases 2+3 (scanner side): fine-scan confirmed frames in **reverse order** N..1, waiting for
-/// each frame to be confirmed, and write every output as soon as its scan finishes. Runs
-/// concurrently with the operator adjusting later (lower-numbered) frames.
 #[cfg(feature = "export")]
-pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<usize> {
-    use crate::export;
-    let date = export::local_date();
-    let goal_dir = cfg.effective_out_dir(&date);
-    std::fs::create_dir_all(&goal_dir).map_err(|e| Error::Io(e.to_string()))?;
-    let (m, cv) = &**sh;
-    let mut saved = 0;
-    // 0.2.13: the frames found by the whole-roll prescan (pipeline length), last first
-    let n_frames = m.lock().unwrap().frames.len() as u32;
-    let eff_af_mode = if !cfg.af_before_finescan { AfMode::Off } else { cfg.af_mode };
-    // 0.2.17 / 1.4.0: auto-focus on the last prescanned frame right before reverse-order fine scans
-    // (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycle 11 #185) [DATA + CODE ScanMain 0x41e66a].
-    // In XPan mode, NEVER send an XPan frame index to `0x3106`; use a valid survey carrier slot.
-    let af_frame = if cfg.mask.is_xpan() {
-        m.lock().unwrap().frames.last()
-            .and_then(|f| f.xpan_geom.map(|g| g.slot_b.max(1)))
-            .unwrap_or(1)
-    } else {
-        n_frames
-    };
-    if n_frames > 0 && eff_af_mode != AfMode::Off && cfg.s2_mode_init {
-        emit(Event::AfStatus { active: true, frame: af_frame });
-        emit(Event::Step(format!(
-            "AF_EXECUTION 0x3106: auto-focusing film plane on frame {af_frame} (offset {:+.2} mm) before reverse fine scans",
-            cfg.focus_offset_001mm as f32 * 0.01
-        )));
-        let af_res = s.af_execution_with_film_and_offset(af_frame, cfg.film.wire_mode(), cfg.focus_offset_001mm);
-        emit(Event::AfStatus { active: false, frame: af_frame });
-        af_res?;
-    }
-    let mut last_scanned_frame: Option<u32> = None;
-    let mut xpan_stitch_history: Vec<(f64, f64)> = Vec::new();
-    for frame in (1..=n_frames).rev() {
-        // wait until this frame is confirmed or passed (skipped), servicing any queued per-frame
-        // `REPRESCAN_EXECUTION 0x310f` positioning requests immediately between scans!
-        let mut announced = false;
-        let step = loop {
-            let maybe_represcan = {
-                let mut g = m.lock().unwrap();
-                if let Some(req) = g.pending_represcan.take() {
-                    Some(req)
-                } else {
-                    if g.cancel {
-                        g.waiting_for = None;
-                        g.scanning = None;
-                        g.finished = true;
-                        drop(g);
-                        if let Some(info) = s.active_carrier_fault() {
-                            emit(Event::Warn("Cancelled — film carrier fault active; remove carrier tray to extract film.".into()));
-                            return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
-                        }
-                        if s.carrier_link_error_seen() {
-                            emit(Event::Warn("Cancelled — film carrier link lost; remove carrier tray to extract film.".into()));
-                            return Err(Error::Refused("Cancelled — carrier link error active; remove and reinstall the empty carrier tray.".into()));
-                        }
-                        emit(Event::Step("Cancelling — ejecting remaining film (FILMEJECT 0x3119)…".into()));
-                        if let Err(e) = s.eject() {
-                            if s.active_carrier_fault().is_some() {
-                                return Err(e);
-                            }
-                            emit(Event::Warn(format!("Cancel eject warning: {e:?}")));
-                        }
-                        emit(Event::Warn("Cancelled — remaining film ejected".into()));
-                        return Ok(saved);
-                    }
-                    let st = g.frames[frame as usize - 1].state;
-                    if st == FrameState::Queued || st == FrameState::Passed {
-                        g.waiting_for = None;
-                        if st == FrameState::Passed {
-                            g.frames[frame as usize - 1].state = FrameState::Skipped;
-                            break None;
-                        } else {
-                            g.scanning = Some(frame);
-                            g.frames[frame as usize - 1].state = FrameState::Scanning;
-                            let slot = &g.frames[frame as usize - 1];
-                            break Some((
-                                slot.adjust,
-                                slot.frontier,
-                                slot.prescan_sig.clone(),
-                                slot.frame_shift,
-                                slot.center_offset_ccd,
-                                slot.xpan_geom,
-                            ));
-                        }
-                    }
-                    if !announced { g.waiting_for = Some(frame); announced = true; emit(Event::Waiting { frame }); }
-                    let _ = cv.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap();
-                    None
-                }
-            };
-            if let Some((rp_frame, rp_shift)) = maybe_represcan {
-                if cfg.mask.is_xpan() {
-                    let (maybe_geom, anchors) = {
-                        let g = m.lock().unwrap();
-                        (
-                            g.frames.get(rp_frame as usize - 1).and_then(|sl| sl.xpan_geom),
-                            g.xpan_slot_positions_001mm.clone(),
-                        )
-                    };
-                    if let Some(mut geom) = maybe_geom {
-                        let ((sa, sha), (sb, shb)) = if !anchors.is_empty() {
-                            crate::stitch::xpan_half_targets_from_anchors(
-                                geom.center_pos_001mm,
-                                rp_shift,
-                                &anchors,
-                            )
-                        } else {
-                            crate::stitch::xpan_half_targets(
-                                geom.center_pos_001mm,
-                                rp_shift,
-                                geom.survey_slots,
-                                geom.survey_pitch_001mm,
-                            )
-                        };
-                        emit(Event::Step(format!(
-                            "XPan re-prescan frame {rp_frame} at {:+.2} mm (Half A slot {sa} {:+.2}mm, Half B slot {sb} {:+.2}mm)",
-                            rp_shift as f32 * 0.01,
-                            sha as f32 * 0.01,
-                            shb as f32 * 0.01,
-                        )));
-                        let rp_res = (|| -> Result<Frame10> {
-                            let ccd_rect = cfg.effective_ccd_rect_for_frame((0, 0));
-                            let ra = s.represcan_frame(cfg, sa, sha)?
-                                .decode_frame()
-                                .ok_or(Error::Refused("XPan Half A re-prescan geometry unknown".into()))?;
-                            let rb = s.represcan_frame(cfg, sb, shb)?
-                                .decode_frame()
-                                .ok_or(Error::Refused("XPan Half B re-prescan geometry unknown".into()))?;
-                            let half_a = ra.crop_xpan_prescan_half(ccd_rect);
-                            let half_b = rb.crop_xpan_prescan_half(ccd_rect);
-                            let prescan_y_px_per_mm =
-                                crate::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG * cfg.effective_opt_mag();
-                            let step_mm = 2.0 * crate::stitch::XPAN_HALF_OFFSET_001MM as f64 / 100.0;
-                            let expected_ov = (half_a.h as f64 - step_mm * prescan_y_px_per_mm)
-                                .clamp(4.0, (half_a.h.min(half_b.h).saturating_sub(2)).max(4) as f64);
-                            let search_dy = (1.25 * prescan_y_px_per_mm).round().clamp(6.0, 18.0) as i32;
-                            let stitched = crate::stitch::stitch_xpan_pair(
-                                &half_a,
-                                &half_b,
-                                expected_ov,
-                                0.0,
-                                3,
-                                search_dy,
-                            );
-                            geom.slot_a = sa;
-                            geom.shift_a_001mm = sha;
-                            geom.slot_b = sb;
-                            geom.shift_b_001mm = shb;
-                            geom.prescan_dx_px = stitched.dx_px.round() as i32;
-                            geom.prescan_overlap_y_px = stitched.overlap_y_px.round() as i32;
-                            geom.prescan_dims = (half_a.w, half_a.h);
-                            geom.reused_a = false;
-                            geom.reused_b = false;
-                            geom.prescan_step_001mm = 2 * crate::stitch::XPAN_HALF_OFFSET_001MM;
-                            let out_img = if cfg.mag_rate_pct >= 99 {
-                                crate::stitch::crop_xpan_to_aspect(&stitched.frame, 65.0 / 24.0)
-                            } else {
-                                stitched.frame
-                            };
-                            Ok(out_img)
-                        })();
-                        match rp_res {
-                            Ok(img) => {
-                                let sig = crate::expcorr::compute_fine_exposure(&img);
-                                {
-                                    let mut g = m.lock().unwrap();
-                                    if let Some(slot) = g.frames.get_mut(rp_frame as usize - 1) {
-                                        slot.prescan_sig = Some(sig);
-                                        slot.frame_shift = rp_shift;
-                                        slot.xpan_geom = Some(geom);
-                                    }
-                                    g.represcan_in_flight = false;
-                                }
-                                emit(Event::RePrescan { frame: rp_frame, img, shift_001mm: rp_shift });
-                            }
-                            Err(e) => {
-                                m.lock().unwrap().represcan_in_flight = false;
-                                let msg = format!("XPan re-prescan frame {rp_frame} failed: {e:?}");
-                                emit(Event::Warn(msg.clone()));
-                                emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
-                            }
-                        }
-                    } else {
-                        m.lock().unwrap().represcan_in_flight = false;
-                        let msg = format!("XPan re-prescan frame {rp_frame}: missing geometry");
-                        emit(Event::Warn(msg.clone()));
-                        emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
-                    }
-                    continue;
-                }
-                emit(Event::Step(format!(
-                    "Re-prescan frame {rp_frame} at {:+.2} mm (0x310f)",
-                    rp_shift as f32 * 0.01
-                )));
-                match s.represcan_frame(cfg, rp_frame, rp_shift) {
-                    Ok(blk) => match blk.decode_frame() {
-                        Some(img) => {
-                            let sig = crate::expcorr::compute_fine_exposure(&img);
-                            s.c.log.note(format!(
-                                "Frame {rp_frame} Re-Prescan FineKoryo (shift {:+.2}mm): Lightexp R={} G={} B={}",
-                                rp_shift as f32 * 0.01, sig.lightexp.r, sig.lightexp.g, sig.lightexp.b
-                            ));
-                            {
-                                let mut g = m.lock().unwrap();
-                                if let Some(slot) = g.frames.get_mut(rp_frame as usize - 1) {
-                                    slot.prescan_sig = Some(sig);
-                                    slot.frame_shift = rp_shift;
-                                }
-                                g.represcan_in_flight = false;
-                            }
-                            emit(Event::RePrescan { frame: rp_frame, img, shift_001mm: rp_shift });
-                        }
-                        None => {
-                            m.lock().unwrap().represcan_in_flight = false;
-                            let msg = format!("Frame {rp_frame}: re-prescan geometry unknown ({} bytes)", blk.bytes.len());
-                            emit(Event::Warn(msg.clone()));
-                            emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
-                        }
-                    },
-                    Err(e) => {
-                        m.lock().unwrap().represcan_in_flight = false;
-                        let msg = format!("Re-prescan frame {rp_frame} failed: {e:?}");
-                        emit(Event::Warn(msg.clone()));
-                        emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
-                    }
-                }
-            }
-        };
-        let Some((adjust, slot_frontier, prescan_sig, frame_shift, slot_center_offset, slot_xpan_geom)) = step else {
-            emit(Event::Step(format!("Frame {frame}: PASS (skipped)")));
-            emit(Event::FramePassed { frame });
-            continue;
-        };
-        let lightexp = if cfg.auto_lightexp {
-            prescan_sig.as_ref().map(|sig| sig.lightexp).unwrap_or(crate::expcorr::FineExposure::ZERO)
-        } else {
-            crate::expcorr::FineExposure::ZERO
-        };
-        let eff_ir = if cfg.film == FilmType::BwNeg { packed::IrScratchStrength::Off } else { cfg.ir_scratch };
-        emit(Event::FineStart { frame });
-        let eff_res = cfg.effective_resolution();
-        let ccd_rect = cfg.effective_ccd_rect_for_frame(slot_center_offset);
-        let frame_ccd_dims = cfg.payloads.get(&ec::FINESCAN_EXECUTION)
-            .and_then(|p| finescan::ccd_dims_from_payload(p))
-            .or_else(|| cfg.s2_mode_init.then_some((ccd_rect.2 as usize, ccd_rect.3 as usize)));
-        emit(Event::Step(format!(
-            "Fine scan frame {frame} ({} / {} / mag {}%), reverse order (shift {:+.2}mm, Lightexp R={} G={} B={}, IR {})",
-            cfg.output_def.label(), eff_res.label(), cfg.mag_rate_pct, frame_shift as f32 * 0.01,
-            lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
-        )));
-        let per_frame_af = match eff_af_mode {
-            AfMode::Off => false,
-            AfMode::EachFrame => true,
-            AfMode::EachFilm => match last_scanned_frame {
-                None => true,
-                Some(prev) => prev.saturating_sub(frame) > 1,
-            },
-        };
-        let res = (|| -> Result<(Vec<PathBuf>, Option<export::FinePreview>)> {
-            let stem = output_stem(&goal_dir, &cfg.roll, &date, frame, cfg.format.ext());
-            if cfg.mask.is_xpan() {
-                let geom = slot_xpan_geom.ok_or_else(|| {
-                    Error::Refused(format!("XPan frame {frame}: missing two-half geometry"))
-                })?;
-                let anchors = m.lock().unwrap().xpan_slot_positions_001mm.clone();
-                let ((sa, sha), (sb, shb)) = if !anchors.is_empty() {
-                    crate::stitch::xpan_half_targets_from_anchors(
-                        geom.center_pos_001mm,
-                        frame_shift,
-                        &anchors,
-                    )
-                } else {
-                    crate::stitch::xpan_half_targets(
-                        geom.center_pos_001mm,
-                        frame_shift,
-                        geom.survey_slots,
-                        geom.survey_pitch_001mm,
-                    )
-                };
-                emit(Event::Step(format!(
-                    "XPan fine scan frame {frame}: Half B (slot {sb}, {:+.2}mm) then Half A (slot {sa}, {:+.2}mm) [unified Lightexp R={} G={} B={}]",
-                    shb as f32 * 0.01, sha as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b
-                )));
-                // Capture Half B first (higher slot index >= slot_a) to respect reverse-order travel.
-                if per_frame_af {
-                    emit(Event::AfStatus { active: true, frame: sb });
-                }
-                let rb_res = s.finescan_with_rect(
-                    cfg,
-                    sb,
-                    ccd_rect,
-                    lightexp,
-                    shb,
-                    per_frame_af,
-                    cfg.focus_offset_001mm,
-                );
-                if per_frame_af {
-                    emit(Event::AfStatus { active: false, frame: sb });
-                }
-                let rb = rb_res?;
-                let blk_b = s.fetch_finescan(&rb, cfg, frame_ccd_dims, 300_000)?;
-                // Identical unified Lightexp on Half A; AF disabled on second half of same frame plane.
-                let ra = s.finescan_with_rect(
-                    cfg,
-                    sa,
-                    ccd_rect,
-                    lightexp,
-                    sha,
-                    false,
-                    cfg.focus_offset_001mm,
-                )?;
-                let blk_a = s.fetch_finescan(&ra, cfg, frame_ccd_dims, 300_000)?;
-                last_scanned_frame = Some(frame);
+enum ExportJobPayload {
+    Regular {
+        blk: Block,
+    },
+    XPan {
+        blk_a: Block,
+        blk_b: Block,
+        sa: u32,
+        sha: i32,
+        sb: u32,
+        shb: i32,
+        anchors: Vec<i32>,
+        geom: crate::stitch::XPanFrameGeom,
+    },
+}
 
+#[cfg(feature = "export")]
+struct ExportJob {
+    frame: u32,
+    stem: PathBuf,
+    cfg: QuickScanConfig,
+    adjust: Adjust,
+    prescan_sig: Option<crate::expcorr::PrescanSignature>,
+    lightexp: crate::expcorr::FineExposure,
+    eff_ir: packed::IrScratchStrength,
+    eff_res: Resolution,
+    roll_base: Option<crate::render::RollBaseDensity>,
+    payload: ExportJobPayload,
+}
+
+#[cfg(feature = "export")]
+struct ExportOutcome {
+    frame: u32,
+    res: Result<(Vec<PathBuf>, Option<crate::export::FinePreview>)>,
+    warn: Option<String>,
+}
+
+#[cfg(feature = "export")]
+fn run_export_job(
+    job: ExportJob,
+    log: &crate::capture::CaptureLog,
+    xpan_stitch_history: &mut Vec<(f64, f64)>,
+) -> ExportOutcome {
+    use crate::export;
+    let t0 = std::time::Instant::now();
+    let ExportJob {
+        frame,
+        stem,
+        cfg,
+        adjust,
+        prescan_sig,
+        lightexp,
+        eff_ir,
+        eff_res,
+        roll_base,
+        payload,
+    } = job;
+    let mut warn: Option<String> = None;
+
+    let res = (|| -> Result<(Vec<PathBuf>, Option<export::FinePreview>)> {
+        match payload {
+            ExportJobPayload::XPan { blk_a, blk_b, sa, sha, sb, shb, anchors, geom } => {
                 let (Some((f_b, ir_b, align_b)), Some((f_a, ir_a, align_a))) = (
                     blk_b.decode_frame_full(eff_ir),
                     blk_a.decode_frame_full(eff_ir),
                 ) else {
                     let p = stem.with_extension("bin");
                     std::fs::write(&p, &blk_a.bytes).map_err(|e| Error::Io(e.to_string()))?;
-                    emit(Event::Warn(format!(
+                    warn = Some(format!(
                         "XPan frame {frame}: image geometry UNKNOWN (Half A {} B, Half B {} B)",
                         blk_a.bytes.len(), blk_b.bytes.len()
-                    )));
+                    ));
                     return Ok((vec![p], None));
                 };
                 if align_a.aligned_shots > 0 || align_b.aligned_shots > 0 {
-                    s.c.log.note(format!(
+                    log.note(format!(
                         "XPan frame {frame} shot alignment: A={} (max {:.2}px) B={} (max {:.2}px)",
                         align_a.aligned_shots, align_a.max_shift_px,
                         align_b.aligned_shots, align_b.max_shift_px
                     ));
                 }
                 if eff_ir != packed::IrScratchStrength::Off {
-                    s.c.log.note(format!(
+                    log.note(format!(
                         "XPan frame {frame} IR ({}): A {} px ({:.3}%), B {} px ({:.3}%)",
                         eff_ir.label(),
                         ir_a.detected_pixels, ir_a.fraction_pct,
@@ -4096,7 +3841,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     && ((stitched.overlap_y_px - expected_ov_fine).abs() > 0.65 * fine_y_px_per_mm
                         || (stitched.dx_px - prior_dx_fine).abs() > 0.25 * fine_x_px_per_mm)
                 {
-                    s.c.log.note(format!(
+                    log.note(format!(
                         "XPan frame {frame} stitch outlier (dx={:+.2} vs med {:+.2}, ov_y={:.2} vs med {:.2}, zncc={:.3}); locking to roll median",
                         stitched.dx_px, prior_dx_fine, stitched.overlap_y_px, expected_ov_fine, stitched.zncc
                     ));
@@ -4112,7 +3857,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 if !stitched.used_fallback && stitched.zncc >= 0.45 && is_nominal_step {
                     xpan_stitch_history.push((stitched.dx_px, stitched.overlap_y_px));
                 }
-                s.c.log.note(format!(
+                log.note(format!(
                     "XPan frame {frame} fine stitch: {}×{} -> {}×{} (step={:.2}mm, dx={:+.2}, ov_y={:.2}, zncc={:.3}, bias={:?}, fallback={})",
                     f_a.w, f_a.h, stitched.frame.w, stitched.frame.h, step_mm,
                     stitched.dx_px, stitched.overlap_y_px, stitched.zncc, stitched.bias_rgb, stitched.used_fallback
@@ -4125,16 +3870,13 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 if cfg.auto_lightexp && !lightexp.is_zero() {
                     if let Some(ref sig) = prescan_sig {
                         let lut = crate::expcorr::PreFineLut::fit_with_crop(&f, sig, 0.88);
-                        s.c.log.note(format!("XPan frame {frame} {}", lut.summary()));
+                        log.note(format!("XPan frame {frame} {}", lut.summary()));
                         lut.apply(&mut f);
                     }
                 }
                 let pi = PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } };
-                let mut frame_cfg = cfg.clone();
-                if let Some(fp) = slot_frontier { frame_cfg.frontier = fp; }
-                let roll_base = m.lock().unwrap().roll_base;
                 let (mut paths, preview) = export::write_frame_with_base_and_preview(
-                    &f, &frame_cfg, &stem, &pi, frame, adjust, roll_base, Some(1440),
+                    &f, &cfg, &stem, &pi, frame, adjust, roll_base, Some(1440),
                 ).map_err(Error::Io)?;
                 if cfg.also_raw {
                     let raw_a = stem.with_file_name(format!("{}_halfA.bin", stem.file_name().unwrap_or_default().to_string_lossy()));
@@ -4144,97 +3886,613 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     paths.push(raw_a);
                     paths.push(raw_b);
                 }
-                return Ok((paths, preview));
+                Ok((paths, preview))
             }
-            if per_frame_af {
-                emit(Event::AfStatus { active: true, frame });
-            }
-            let r_res = s.finescan_with_rect(
-                cfg,
-                frame,
-                ccd_rect,
-                lightexp,
-                frame_shift,
-                per_frame_af,
-                cfg.focus_offset_001mm,
-            );
-            if per_frame_af {
-                emit(Event::AfStatus { active: false, frame });
-            }
-            let r = r_res?;
-            last_scanned_frame = Some(frame);
-            let blk = s.fetch_finescan(&r, cfg, frame_ccd_dims, 300_000)?;
-            match blk.decode_frame_full(eff_ir) {
-                Some((mut f, ir_stats, align_stats)) => {
-                    if align_stats.aligned_shots > 0 {
-                        s.c.log.note(format!(
-                            "Frame {frame} sub-pixel shot alignment: corrected {} shot(s), max shift {:.2}px (s0=({:+.2},{:+.2}) s1=({:+.2},{:+.2}) s2=({:+.2},{:+.2}) s3=({:+.2},{:+.2}))",
-                            align_stats.aligned_shots,
-                            align_stats.max_shift_px,
-                            align_stats.shot_shifts_px[0].0, align_stats.shot_shifts_px[0].1,
-                            align_stats.shot_shifts_px[1].0, align_stats.shot_shifts_px[1].1,
-                            align_stats.shot_shifts_px[2].0, align_stats.shot_shifts_px[2].1,
-                            align_stats.shot_shifts_px[3].0, align_stats.shot_shifts_px[3].1,
-                        ));
-                    }
-                    if eff_ir != packed::IrScratchStrength::Off {
-                        s.c.log.note(format!(
-                            "Frame {frame} IR dust/scratch ({}): cleaned {} / {} px ({:.3}%)",
-                            eff_ir.label(), ir_stats.detected_pixels, ir_stats.total_pixels, ir_stats.fraction_pct
-                        ));
-                    }
-                    if cfg.auto_lightexp && !lightexp.is_zero() {
-                        if let Some(ref sig) = prescan_sig {
-                            let crop_frac = if cfg.mag_rate_pct <= 90 { 0.78 } else { 0.90 };
-                            let lut = crate::expcorr::PreFineLut::fit_with_crop(&f, sig, crop_frac);
-                            s.c.log.note(format!("Frame {frame} {}", lut.summary()));
-                            lut.apply(&mut f);
+            ExportJobPayload::Regular { blk } => {
+                match blk.decode_frame_full(eff_ir) {
+                    Some((mut f, ir_stats, align_stats)) => {
+                        if align_stats.aligned_shots > 0 {
+                            log.note(format!(
+                                "Frame {frame} sub-pixel shot alignment: corrected {} shot(s), max shift {:.2}px (s0=({:+.2},{:+.2}) s1=({:+.2},{:+.2}) s2=({:+.2},{:+.2}) s3=({:+.2},{:+.2}))",
+                                align_stats.aligned_shots,
+                                align_stats.max_shift_px,
+                                align_stats.shot_shifts_px[0].0, align_stats.shot_shifts_px[0].1,
+                                align_stats.shot_shifts_px[1].0, align_stats.shot_shifts_px[1].1,
+                                align_stats.shot_shifts_px[2].0, align_stats.shot_shifts_px[2].1,
+                                align_stats.shot_shifts_px[3].0, align_stats.shot_shifts_px[3].1,
+                            ));
                         }
+                        if eff_ir != packed::IrScratchStrength::Off {
+                            log.note(format!(
+                                "Frame {frame} IR dust/scratch ({}): cleaned {} / {} px ({:.3}%)",
+                                eff_ir.label(), ir_stats.detected_pixels, ir_stats.total_pixels, ir_stats.fraction_pct
+                            ));
+                        }
+                        if cfg.auto_lightexp && !lightexp.is_zero() {
+                            if let Some(ref sig) = prescan_sig {
+                                let crop_frac = if cfg.mag_rate_pct <= 90 { 0.78 } else { 0.90 };
+                                let lut = crate::expcorr::PreFineLut::fit_with_crop(&f, sig, crop_frac);
+                                log.note(format!("Frame {frame} {}", lut.summary()));
+                                lut.apply(&mut f);
+                            }
+                        }
+                        let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } });
+                        let (mut paths, preview) = export::write_frame_with_base_and_preview(&f, &cfg, &stem, &pi, frame, adjust, roll_base, Some(1440)).map_err(Error::Io)?;
+                        if cfg.also_raw && blk.finescan_ccd.is_some() {
+                            let raw_bin = stem.with_extension("bin");
+                            std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
+                            paths.push(raw_bin);
+                        }
+                        Ok((paths, preview))
                     }
-                    let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } });
-                    let mut frame_cfg = cfg.clone();
-                    if let Some(fp) = slot_frontier { frame_cfg.frontier = fp; }
-                    let roll_base = m.lock().unwrap().roll_base;
-                    let (mut paths, preview) = export::write_frame_with_base_and_preview(&f, &frame_cfg, &stem, &pi, frame, adjust, roll_base, Some(1440)).map_err(Error::Io)?;
-                    if cfg.also_raw && blk.finescan_ccd.is_some() {
-                        let raw_bin = stem.with_extension("bin");
-                        std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
-                        paths.push(raw_bin);
+                    None => {
+                        let p = stem.with_extension("bin");
+                        std::fs::write(&p, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
+                        warn = Some(format!("Frame {frame}: image geometry UNKNOWN; raw block ({} bytes) saved to {}", blk.bytes.len(), p.display()));
+                        Ok((vec![p], None))
                     }
-                    Ok((paths, preview))
-                }
-                None => {
-                    let p = stem.with_extension("bin");
-                    std::fs::write(&p, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
-                    emit(Event::Warn(format!("Frame {frame}: image geometry UNKNOWN; raw block ({} bytes) saved to {}", blk.bytes.len(), p.display())));
-                    Ok((vec![p], None))
                 }
             }
-        })();
-        let mut g = m.lock().unwrap();
+        }
+    })();
+
+    log.note(format!(
+        "Frame {frame} export complete ({} ms)",
+        t0.elapsed().as_millis()
+    ));
+    ExportOutcome { frame, res, warn }
+}
+
+#[cfg(feature = "export")]
+fn apply_export_outcome(
+    out: ExportOutcome,
+    sh: &Shared,
+    saved: &mut usize,
+    emit: &mut dyn FnMut(Event),
+) -> Result<()> {
+    let (m, _cv) = &**sh;
+    if let Some(w) = out.warn {
+        emit(Event::Warn(w));
+    }
+    let mut g = m.lock().unwrap();
+    if g.scanning == Some(out.frame) {
         g.scanning = None;
-        match res {
-            Ok((paths, preview)) => {
-                g.frames[frame as usize - 1].state = FrameState::Done;
-                g.frames[frame as usize - 1].outputs = paths.clone();
-                drop(g);
-                if let Some(pv) = preview {
-                    emit(Event::FinePreview { frame, full_w: pv.full_w, full_h: pv.full_h, w: pv.w, h: pv.h, rgb8: pv.rgb8 });
-                }
-                for p in paths { emit(Event::Saved { frame, path: p }); }
-                emit(Event::FrameDone { frame });
-                saved += 1;
+    }
+    match out.res {
+        Ok((paths, preview)) => {
+            g.frames[out.frame as usize - 1].state = FrameState::Done;
+            g.frames[out.frame as usize - 1].outputs = paths.clone();
+            drop(g);
+            if let Some(pv) = preview {
+                emit(Event::FinePreview {
+                    frame: out.frame,
+                    full_w: pv.full_w,
+                    full_h: pv.full_h,
+                    w: pv.w,
+                    h: pv.h,
+                    rgb8: pv.rgb8,
+                });
             }
-            Err(e) => {
-                g.frames[frame as usize - 1].state = FrameState::Failed;
-                g.frames[frame as usize - 1].error = Some(format!("{e:?}"));
-                g.finished = true;
-                return Err(e);
+            for p in paths {
+                emit(Event::Saved { frame: out.frame, path: p });
+            }
+            emit(Event::FrameDone { frame: out.frame });
+            *saved += 1;
+            Ok(())
+        }
+        Err(e) => {
+            g.frames[out.frame as usize - 1].state = FrameState::Failed;
+            g.frames[out.frame as usize - 1].error = Some(format!("{e:?}"));
+            g.finished = true;
+            drop(g);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(feature = "export")]
+fn try_drain_exports(
+    rx_done: &std::sync::mpsc::Receiver<ExportOutcome>,
+    in_flight: &mut usize,
+    sh: &Shared,
+    saved: &mut usize,
+    emit: &mut dyn FnMut(Event),
+) -> Result<()> {
+    while let Ok(out) = rx_done.try_recv() {
+        *in_flight = in_flight.saturating_sub(1);
+        apply_export_outcome(out, sh, saved, emit)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "export")]
+fn flush_in_flight_exports(
+    rx_done: &std::sync::mpsc::Receiver<ExportOutcome>,
+    in_flight: &mut usize,
+    sh: &Shared,
+    saved: &mut usize,
+    emit: &mut dyn FnMut(Event),
+) -> Result<()> {
+    while *in_flight > 0 {
+        match rx_done.recv() {
+            Ok(out) => {
+                *in_flight = in_flight.saturating_sub(1);
+                apply_export_outcome(out, sh, saved, emit)?;
+            }
+            Err(_) => {
+                *in_flight = 0;
+                return Err(Error::Io("background export worker stopped unexpectedly".into()));
             }
         }
     }
+    Ok(())
+}
+
+/// Phases 2+3 (scanner side): fine-scan confirmed frames in **reverse order** N..1, waiting for
+/// each frame to be confirmed, and hand raw captured blocks to a bounded FIFO background export
+/// worker so host decoding/rendering/JPEG encoding overlaps with the next frame's hardware capture.
+#[cfg(feature = "export")]
+pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: &Shared, emit: &mut dyn FnMut(Event)) -> Result<usize> {
+    use crate::export;
+    let date = export::local_date();
+    let goal_dir = cfg.effective_out_dir(&date);
+    std::fs::create_dir_all(&goal_dir).map_err(|e| Error::Io(e.to_string()))?;
+    let (m, cv) = &**sh;
+    let mut saved = 0usize;
+    // 0.2.13: the frames found by the whole-roll prescan (pipeline length), last first
+    let n_frames = m.lock().unwrap().frames.len() as u32;
+    let eff_af_mode = if !cfg.af_before_finescan { AfMode::Off } else { cfg.af_mode };
+    // 0.2.17 / 1.4.0: auto-focus on the last prescanned frame right before reverse-order fine scans
+    // (`docs/VMWARE_LOG_TRACE_DECODED.md` Cycle 11 #185) [DATA + CODE ScanMain 0x41e66a].
+    // In XPan mode, NEVER send an XPan frame index to `0x3106`; use a valid survey carrier slot.
+    let af_frame = if cfg.mask.is_xpan() {
+        m.lock().unwrap().frames.last()
+            .and_then(|f| f.xpan_geom.map(|g| g.slot_b.max(1)))
+            .unwrap_or(1)
+    } else {
+        n_frames
+    };
+    let mut af_focused_frame: Option<u32> = None;
+    if n_frames > 0 && eff_af_mode != AfMode::Off && cfg.s2_mode_init {
+        emit(Event::AfStatus { active: true, frame: af_frame });
+        emit(Event::Step(format!(
+            "AF_EXECUTION 0x3106: auto-focusing film plane on frame {af_frame} (offset {:+.2} mm) before reverse fine scans",
+            cfg.focus_offset_001mm as f32 * 0.01
+        )));
+        let af_res = s.af_execution_with_film_and_offset(af_frame, cfg.film.wire_mode(), cfg.focus_offset_001mm);
+        emit(Event::AfStatus { active: false, frame: af_frame });
+        af_res?;
+        af_focused_frame = Some(af_frame);
+    }
+
+    // Bounded FIFO background export worker (max 2 queued raw blocks ~97 MB in flight).
+    let (tx_job, rx_job) = std::sync::mpsc::sync_channel::<ExportJob>(2);
+    let (tx_done, rx_done) = std::sync::mpsc::channel::<ExportOutcome>();
+    let mut tx_job = Some(tx_job);
+    let export_log = s.c.log.clone();
+    let export_handle = std::thread::Builder::new()
+        .name("sp500-export".into())
+        .spawn(move || {
+            let mut xpan_stitch_history: Vec<(f64, f64)> = Vec::new();
+            while let Ok(job) = rx_job.recv() {
+                let out = run_export_job(job, &export_log, &mut xpan_stitch_history);
+                if tx_done.send(out).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| Error::Io(format!("failed to spawn export worker: {e}")))?;
+    let mut in_flight = 0usize;
+
+    let mut last_scanned_frame: Option<u32> = None;
+    let loop_res: Result<bool> = (|| -> Result<bool> {
+        for frame in (1..=n_frames).rev() {
+            try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+            // wait until this frame is confirmed or passed (skipped), servicing any queued per-frame
+            // `REPRESCAN_EXECUTION 0x310f` positioning requests immediately between scans!
+            let mut announced = false;
+            let step = loop {
+                let (maybe_represcan, should_flush_before_wait, cancelled) = {
+                    let mut g = m.lock().unwrap();
+                    if let Some(req) = g.pending_represcan.take() {
+                        (Some(req), in_flight > 0, false)
+                    } else if g.cancel {
+                        (None, in_flight > 0, true)
+                    } else {
+                        let st = g.frames[frame as usize - 1].state;
+                        if st == FrameState::Queued || st == FrameState::Passed {
+                            g.waiting_for = None;
+                            if st == FrameState::Passed {
+                                g.frames[frame as usize - 1].state = FrameState::Skipped;
+                                break None;
+                            } else {
+                                g.scanning = Some(frame);
+                                g.frames[frame as usize - 1].state = FrameState::Scanning;
+                                let slot = &g.frames[frame as usize - 1];
+                                break Some((
+                                    slot.adjust,
+                                    slot.frontier,
+                                    slot.prescan_sig.clone(),
+                                    slot.frame_shift,
+                                    slot.center_offset_ccd,
+                                    slot.xpan_geom,
+                                ));
+                            }
+                        }
+                        if !announced && in_flight > 0 {
+                            (None, true, false)
+                        } else {
+                            if !announced {
+                                g.waiting_for = Some(frame);
+                                announced = true;
+                                drop(g);
+                                emit(Event::Waiting { frame });
+                                let g2 = m.lock().unwrap();
+                                let _ = cv.wait_timeout(g2, std::time::Duration::from_millis(200)).unwrap();
+                            } else {
+                                let _ = cv.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap();
+                            }
+                            (None, false, false)
+                        }
+                    }
+                };
+                if cancelled {
+                    let _ = tx_job.take();
+                    if should_flush_before_wait {
+                        flush_in_flight_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                    }
+                    {
+                        let mut g = m.lock().unwrap();
+                        g.waiting_for = None;
+                        g.scanning = None;
+                        g.finished = true;
+                    }
+                    if let Some(info) = s.active_carrier_fault() {
+                        emit(Event::Warn("Cancelled — film carrier fault active; remove carrier tray to extract film.".into()));
+                        return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                    }
+                    if s.carrier_link_error_seen() {
+                        emit(Event::Warn("Cancelled — film carrier link lost; remove carrier tray to extract film.".into()));
+                        return Err(Error::Refused("Cancelled — carrier link error active; remove and reinstall the empty carrier tray.".into()));
+                    }
+                    emit(Event::Step("Cancelling — ejecting remaining film (FILMEJECT 0x3119)…".into()));
+                    if let Err(e) = s.eject() {
+                        if s.active_carrier_fault().is_some() {
+                            return Err(e);
+                        }
+                        emit(Event::Warn(format!("Cancel eject warning: {e:?}")));
+                    }
+                    emit(Event::Warn("Cancelled — remaining film ejected".into()));
+                    return Ok(true);
+                }
+                if should_flush_before_wait {
+                    flush_in_flight_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                }
+                if let Some((rp_frame, rp_shift)) = maybe_represcan {
+                    // Film carrier moves for re-prescan; invalidate initial AF focus slot.
+                    af_focused_frame = None;
+                    if cfg.mask.is_xpan() {
+                        let (maybe_geom, anchors) = {
+                            let g = m.lock().unwrap();
+                            (
+                                g.frames.get(rp_frame as usize - 1).and_then(|sl| sl.xpan_geom),
+                                g.xpan_slot_positions_001mm.clone(),
+                            )
+                        };
+                        if let Some(mut geom) = maybe_geom {
+                            let ((sa, sha), (sb, shb)) = if !anchors.is_empty() {
+                                crate::stitch::xpan_half_targets_from_anchors(
+                                    geom.center_pos_001mm,
+                                    rp_shift,
+                                    &anchors,
+                                )
+                            } else {
+                                crate::stitch::xpan_half_targets(
+                                    geom.center_pos_001mm,
+                                    rp_shift,
+                                    geom.survey_slots,
+                                    geom.survey_pitch_001mm,
+                                )
+                            };
+                            emit(Event::Step(format!(
+                                "XPan re-prescan frame {rp_frame} at {:+.2} mm (Half A slot {sa} {:+.2}mm, Half B slot {sb} {:+.2}mm)",
+                                rp_shift as f32 * 0.01,
+                                sha as f32 * 0.01,
+                                shb as f32 * 0.01,
+                            )));
+                            let rp_res = (|| -> Result<Frame10> {
+                                let ccd_rect = cfg.effective_ccd_rect_for_frame((0, 0));
+                                let ra = s.represcan_frame(cfg, sa, sha)?
+                                    .decode_frame()
+                                    .ok_or(Error::Refused("XPan Half A re-prescan geometry unknown".into()))?;
+                                let rb = s.represcan_frame(cfg, sb, shb)?
+                                    .decode_frame()
+                                    .ok_or(Error::Refused("XPan Half B re-prescan geometry unknown".into()))?;
+                                let half_a = ra.crop_xpan_prescan_half(ccd_rect);
+                                let half_b = rb.crop_xpan_prescan_half(ccd_rect);
+                                let prescan_y_px_per_mm =
+                                    crate::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG * cfg.effective_opt_mag();
+                                let step_mm = 2.0 * crate::stitch::XPAN_HALF_OFFSET_001MM as f64 / 100.0;
+                                let expected_ov = (half_a.h as f64 - step_mm * prescan_y_px_per_mm)
+                                    .clamp(4.0, (half_a.h.min(half_b.h).saturating_sub(2)).max(4) as f64);
+                                let search_dy = (1.25 * prescan_y_px_per_mm).round().clamp(6.0, 18.0) as i32;
+                                let stitched = crate::stitch::stitch_xpan_pair(
+                                    &half_a,
+                                    &half_b,
+                                    expected_ov,
+                                    0.0,
+                                    3,
+                                    search_dy,
+                                );
+                                geom.slot_a = sa;
+                                geom.shift_a_001mm = sha;
+                                geom.slot_b = sb;
+                                geom.shift_b_001mm = shb;
+                                geom.prescan_dx_px = stitched.dx_px.round() as i32;
+                                geom.prescan_overlap_y_px = stitched.overlap_y_px.round() as i32;
+                                geom.prescan_dims = (half_a.w, half_a.h);
+                                geom.reused_a = false;
+                                geom.reused_b = false;
+                                geom.prescan_step_001mm = 2 * crate::stitch::XPAN_HALF_OFFSET_001MM;
+                                let out_img = if cfg.mag_rate_pct >= 99 {
+                                    crate::stitch::crop_xpan_to_aspect(&stitched.frame, 65.0 / 24.0)
+                                } else {
+                                    stitched.frame
+                                };
+                                Ok(out_img)
+                            })();
+                            match rp_res {
+                                Ok(img) => {
+                                    let sig = crate::expcorr::compute_fine_exposure(&img);
+                                    {
+                                        let mut g = m.lock().unwrap();
+                                        if let Some(slot) = g.frames.get_mut(rp_frame as usize - 1) {
+                                            slot.prescan_sig = Some(sig);
+                                            slot.frame_shift = rp_shift;
+                                            slot.xpan_geom = Some(geom);
+                                        }
+                                        g.represcan_in_flight = false;
+                                    }
+                                    emit(Event::RePrescan { frame: rp_frame, img, shift_001mm: rp_shift });
+                                }
+                                Err(e) => {
+                                    m.lock().unwrap().represcan_in_flight = false;
+                                    let msg = format!("XPan re-prescan frame {rp_frame} failed: {e:?}");
+                                    emit(Event::Warn(msg.clone()));
+                                    emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
+                                }
+                            }
+                        } else {
+                            m.lock().unwrap().represcan_in_flight = false;
+                            let msg = format!("XPan re-prescan frame {rp_frame}: missing geometry");
+                            emit(Event::Warn(msg.clone()));
+                            emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
+                        }
+                        continue;
+                    }
+                    emit(Event::Step(format!(
+                        "Re-prescan frame {rp_frame} at {:+.2} mm (0x310f)",
+                        rp_shift as f32 * 0.01
+                    )));
+                    match s.represcan_frame(cfg, rp_frame, rp_shift) {
+                        Ok(blk) => match blk.decode_frame() {
+                            Some(img) => {
+                                let sig = crate::expcorr::compute_fine_exposure(&img);
+                                s.c.log.note(format!(
+                                    "Frame {rp_frame} Re-Prescan FineKoryo (shift {:+.2}mm): Lightexp R={} G={} B={}",
+                                    rp_shift as f32 * 0.01, sig.lightexp.r, sig.lightexp.g, sig.lightexp.b
+                                ));
+                                {
+                                    let mut g = m.lock().unwrap();
+                                    if let Some(slot) = g.frames.get_mut(rp_frame as usize - 1) {
+                                        slot.prescan_sig = Some(sig);
+                                        slot.frame_shift = rp_shift;
+                                    }
+                                    g.represcan_in_flight = false;
+                                }
+                                emit(Event::RePrescan { frame: rp_frame, img, shift_001mm: rp_shift });
+                            }
+                            None => {
+                                m.lock().unwrap().represcan_in_flight = false;
+                                let msg = format!("Frame {rp_frame}: re-prescan geometry unknown ({} bytes)", blk.bytes.len());
+                                emit(Event::Warn(msg.clone()));
+                                emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
+                            }
+                        },
+                        Err(e) => {
+                            m.lock().unwrap().represcan_in_flight = false;
+                            let msg = format!("Re-prescan frame {rp_frame} failed: {e:?}");
+                            emit(Event::Warn(msg.clone()));
+                            emit(Event::RePrescanFailed { frame: rp_frame, error: msg });
+                        }
+                    }
+                }
+            };
+            let Some((adjust, slot_frontier, prescan_sig, frame_shift, slot_center_offset, slot_xpan_geom)) = step else {
+                emit(Event::Step(format!("Frame {frame}: PASS (skipped)")));
+                emit(Event::FramePassed { frame });
+                continue;
+            };
+            let lightexp = if cfg.auto_lightexp {
+                prescan_sig.as_ref().map(|sig| sig.lightexp).unwrap_or(crate::expcorr::FineExposure::ZERO)
+            } else {
+                crate::expcorr::FineExposure::ZERO
+            };
+            let eff_ir = if cfg.film == FilmType::BwNeg { packed::IrScratchStrength::Off } else { cfg.ir_scratch };
+            emit(Event::FineStart { frame });
+            let eff_res = cfg.effective_resolution();
+            let ccd_rect = cfg.effective_ccd_rect_for_frame(slot_center_offset);
+            let frame_ccd_dims = cfg.payloads.get(&ec::FINESCAN_EXECUTION)
+                .and_then(|p| finescan::ccd_dims_from_payload(p))
+                .or_else(|| cfg.s2_mode_init.then_some((ccd_rect.2 as usize, ccd_rect.3 as usize)));
+            emit(Event::Step(format!(
+                "Fine scan frame {frame} ({} / {} / mag {}%), reverse order (shift {:+.2}mm, Lightexp R={} G={} B={}, IR {})",
+                cfg.output_def.label(), eff_res.label(), cfg.mag_rate_pct, frame_shift as f32 * 0.01,
+                lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
+            )));
+            let per_frame_af = match eff_af_mode {
+                AfMode::Off => false,
+                AfMode::EachFrame => true,
+                AfMode::EachFilm => match last_scanned_frame {
+                    None => {
+                        let target_slot = if cfg.mask.is_xpan() {
+                            slot_xpan_geom.map(|g| g.slot_b.max(1)).unwrap_or(frame)
+                        } else {
+                            frame
+                        };
+                        af_focused_frame != Some(target_slot)
+                    }
+                    Some(prev) => prev.saturating_sub(frame) > 1,
+                },
+            };
+            let stem = output_stem(&goal_dir, &cfg.roll, &date, frame, cfg.format.ext());
+            let mut frame_cfg = cfg.clone();
+            if let Some(fp) = slot_frontier { frame_cfg.frontier = fp; }
+            let roll_base = m.lock().unwrap().roll_base;
+
+            let capture_res: Result<ExportJobPayload> = (|| {
+                if cfg.mask.is_xpan() {
+                    let geom = slot_xpan_geom.ok_or_else(|| {
+                        Error::Refused(format!("XPan frame {frame}: missing two-half geometry"))
+                    })?;
+                    let anchors = m.lock().unwrap().xpan_slot_positions_001mm.clone();
+                    let ((sa, sha), (sb, shb)) = if !anchors.is_empty() {
+                        crate::stitch::xpan_half_targets_from_anchors(
+                            geom.center_pos_001mm,
+                            frame_shift,
+                            &anchors,
+                        )
+                    } else {
+                        crate::stitch::xpan_half_targets(
+                            geom.center_pos_001mm,
+                            frame_shift,
+                            geom.survey_slots,
+                            geom.survey_pitch_001mm,
+                        )
+                    };
+                    emit(Event::Step(format!(
+                        "XPan fine scan frame {frame}: Half B (slot {sb}, {:+.2}mm) then Half A (slot {sa}, {:+.2}mm) [unified Lightexp R={} G={} B={}]",
+                        shb as f32 * 0.01, sha as f32 * 0.01, lightexp.r, lightexp.g, lightexp.b
+                    )));
+                    // Capture Half B first (higher slot index >= slot_a) to respect reverse-order travel.
+                    if per_frame_af {
+                        emit(Event::AfStatus { active: true, frame: sb });
+                    }
+                    let rb_res = s.finescan_with_rect(
+                        cfg,
+                        sb,
+                        ccd_rect,
+                        lightexp,
+                        shb,
+                        per_frame_af,
+                        cfg.focus_offset_001mm,
+                    );
+                    if per_frame_af {
+                        emit(Event::AfStatus { active: false, frame: sb });
+                    }
+                    let rb = rb_res?;
+                    try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                    let blk_b = s.fetch_finescan(&rb, cfg, frame_ccd_dims, 300_000)?;
+                    try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                    // Identical unified Lightexp on Half A; AF disabled on second half of same frame plane.
+                    let ra = s.finescan_with_rect(
+                        cfg,
+                        sa,
+                        ccd_rect,
+                        lightexp,
+                        sha,
+                        false,
+                        cfg.focus_offset_001mm,
+                    )?;
+                    try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                    let blk_a = s.fetch_finescan(&ra, cfg, frame_ccd_dims, 300_000)?;
+                    try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                    last_scanned_frame = Some(frame);
+                    Ok(ExportJobPayload::XPan { blk_a, blk_b, sa, sha, sb, shb, anchors, geom })
+                } else {
+                    if per_frame_af {
+                        emit(Event::AfStatus { active: true, frame });
+                    }
+                    let r_res = s.finescan_with_rect(
+                        cfg,
+                        frame,
+                        ccd_rect,
+                        lightexp,
+                        frame_shift,
+                        per_frame_af,
+                        cfg.focus_offset_001mm,
+                    );
+                    if per_frame_af {
+                        emit(Event::AfStatus { active: false, frame });
+                    }
+                    let r = r_res?;
+                    try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                    last_scanned_frame = Some(frame);
+                    let blk = s.fetch_finescan(&r, cfg, frame_ccd_dims, 300_000)?;
+                    try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                    Ok(ExportJobPayload::Regular { blk })
+                }
+            })();
+
+            match capture_res {
+                Ok(payload) => {
+                    let job = ExportJob {
+                        frame,
+                        stem,
+                        cfg: frame_cfg,
+                        adjust,
+                        prescan_sig,
+                        lightexp,
+                        eff_ir,
+                        eff_res,
+                        roll_base,
+                        payload,
+                    };
+                    if let Some(ref tx) = tx_job {
+                        if tx.send(job).is_err() {
+                            return Err(Error::Io("background export worker stopped unexpectedly".into()));
+                        }
+                        in_flight += 1;
+                    }
+                }
+                Err(e) => {
+                    {
+                        let mut g = m.lock().unwrap();
+                        if g.scanning == Some(frame) {
+                            g.scanning = None;
+                        }
+                        g.frames[frame as usize - 1].state = FrameState::Failed;
+                        g.frames[frame as usize - 1].error = Some(format!("{e:?}"));
+                        g.finished = true;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(false)
+    })();
+
+    // Always close the job queue and wait for in-flight background exports before returning.
+    let _ = tx_job.take();
+    let cancelled = matches!(loop_res, Ok(true));
+    let eject_res = if matches!(loop_res, Ok(false)) && cfg.eject_at_end {
+        // Overlap mechanical rewind (~0.6 s) with the final frame's background export.
+        emit(Event::Step("Eject film (FILMEJECT)".into()));
+        s.eject().map(|_| ())
+    } else {
+        Ok(())
+    };
+    let flush_res = flush_in_flight_exports(&rx_done, &mut in_flight, sh, &mut saved, emit);
+    let _ = export_handle.join();
+
+    if cancelled {
+        flush_res?;
+        return Ok(saved);
+    }
+    loop_res?;
+    flush_res?;
+    eject_res?;
     m.lock().unwrap().finished = true;
-    if cfg.eject_at_end { emit(Event::Step("Eject film (FILMEJECT)".into())); s.eject()?; }
     emit(Event::Done { saved });
     Ok(saved)
 }

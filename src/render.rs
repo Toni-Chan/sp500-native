@@ -24,6 +24,29 @@
 //! 7. **Orientation (`ROTATE`):** Exact 0 / 90 CW / 180 / 270 CW rotation.
 use crate::packed::Frame10;
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FORCE_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Choose a bounded worker thread count for data-parallel image passes.
+/// Returns `1` for small images (e.g. prescans and unit tests) to avoid thread-spawn overhead.
+fn parallel_thread_count(total_work: usize, min_work_per_thread: usize) -> usize {
+    #[cfg(test)]
+    if TEST_FORCE_SERIAL.with(|c| c.get()) {
+        return 1;
+    }
+    let max_t = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if max_t <= 1 || total_work < min_work_per_thread * 2 {
+        1
+    } else {
+        (total_work / min_work_per_thread).clamp(1, max_t)
+    }
+}
+
 /// Per-frame operator corrections, the legacy C / M / Y / D keys. Each is a continuous value in
 /// -10.0..=10.0 (the legacy manual allows up to 20 colour and 50 density steps; the owner set the
 /// range to ±10). Keyboard/button steps stay integer ±1, while linear UI sliders send fractional
@@ -1191,50 +1214,68 @@ fn apply_hypertone(px: &mut [u16], w: usize, h: usize, shadow_lift: f32, hi_comp
     // Bilinearly sample blurred local luminance and apply smooth shadow lift / highlight compression
     let fx_scale = (sw - 1) as f32 / (w - 1).max(1) as f32;
     let fy_scale = (sh - 1) as f32 / (h - 1).max(1) as f32;
-    for y in 0..h {
-        let fy = y as f32 * fy_scale;
-        let y0 = (fy as usize).min(sh - 1);
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy = fy - y0 as f32;
-        let row0 = y0 * sw;
-        let row1 = y1 * sw;
-        let out_row = y * w;
-        for x in 0..w {
-            let fx = x as f32 * fx_scale;
-            let x0 = (fx as usize).min(sw - 1);
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = fx - x0 as f32;
-            let m0 = blur[row0 + x0] * (1.0 - wx) + blur[row0 + x1] * wx;
-            let m1 = blur[row1 + x0] * (1.0 - wx) + blur[row1 + x1] * wx;
-            let local_y = m0 * (1.0 - wy) + m1 * wy;
+    let apply_band = |band: &mut [u16], y_start: usize| {
+        let bh = band.len() / (w * 3);
+        for ly in 0..bh {
+            let y = y_start + ly;
+            let fy = y as f32 * fy_scale;
+            let y0 = (fy as usize).min(sh - 1);
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = fy - y0 as f32;
+            let row0 = y0 * sw;
+            let row1 = y1 * sw;
+            let out_row = ly * w;
+            for x in 0..w {
+                let fx = x as f32 * fx_scale;
+                let x0 = (fx as usize).min(sw - 1);
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx = fx - x0 as f32;
+                let m0 = blur[row0 + x0] * (1.0 - wx) + blur[row0 + x1] * wx;
+                let m1 = blur[row1 + x0] * (1.0 - wx) + blur[row1 + x1] * wx;
+                let local_y = m0 * (1.0 - wy) + m1 * wy;
 
-            let i = (out_row + x) * 3;
-            let r = px[i] as f32 * inv65535;
-            let g = px[i + 1] as f32 * inv65535;
-            let b = px[i + 2] as f32 * inv65535;
-            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            if lum <= 1e-5 { continue; }
+                let i = (out_row + x) * 3;
+                let r = band[i] as f32 * inv65535;
+                let g = band[i + 1] as f32 * inv65535;
+                let b = band[i + 2] as f32 * inv65535;
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                if lum <= 1e-5 { continue; }
 
-            // Shadow lift acts where local background is dark (< 0.45); protect true deep blacks (< 0.07)
-            // so Hyper-Tone opens shadow detail without lifting blacks into milky grey.
-            let sh_w = ((0.45 - local_y) / 0.45).clamp(0.0, 1.0);
-            let hi_w = ((local_y - 0.58) / 0.42).clamp(0.0, 1.0);
-            let black_protect = (lum / 0.08).clamp(0.0, 1.0);
-            let exp_bias = shadow_lift * sh_w * sh_w * (1.0 - lum) * black_protect * 0.65
-                - hi_compress * hi_w * hi_w * lum * 0.40;
-            if exp_bias.abs() < 1e-4 { continue; }
+                // Shadow lift acts where local background is dark (< 0.45); protect true deep blacks (< 0.07)
+                // so Hyper-Tone opens shadow detail without lifting blacks into milky grey.
+                let sh_w = ((0.45 - local_y) / 0.45).clamp(0.0, 1.0);
+                let hi_w = ((local_y - 0.58) / 0.42).clamp(0.0, 1.0);
+                let black_protect = (lum / 0.08).clamp(0.0, 1.0);
+                let exp_bias = shadow_lift * sh_w * sh_w * (1.0 - lum) * black_protect * 0.65
+                    - hi_compress * hi_w * hi_w * lum * 0.40;
+                if exp_bias.abs() < 1e-4 { continue; }
 
-            let new_lum = (lum + exp_bias).clamp(0.0, 1.0);
-            let ratio = new_lum / lum;
-            // Preserve natural saturation when lifting shadows or pulling down bright highlights
-            let chroma_damp = if ratio > 1.0 { 1.0 / (1.0 + 0.25 * (ratio - 1.0)) } else { 1.0 };
-            let r2 = (new_lum + (r * ratio - new_lum) * chroma_damp).clamp(0.0, 1.0);
-            let g2 = (new_lum + (g * ratio - new_lum) * chroma_damp).clamp(0.0, 1.0);
-            let b2 = (new_lum + (b * ratio - new_lum) * chroma_damp).clamp(0.0, 1.0);
-            px[i] = (r2 * 65535.0).round() as u16;
-            px[i + 1] = (g2 * 65535.0).round() as u16;
-            px[i + 2] = (b2 * 65535.0).round() as u16;
+                let new_lum = (lum + exp_bias).clamp(0.0, 1.0);
+                let ratio = new_lum / lum;
+                // Preserve natural saturation when lifting shadows or pulling down bright highlights
+                let chroma_damp = if ratio > 1.0 { 1.0 / (1.0 + 0.25 * (ratio - 1.0)) } else { 1.0 };
+                let r2 = (new_lum + (r * ratio - new_lum) * chroma_damp).clamp(0.0, 1.0);
+                let g2 = (new_lum + (g * ratio - new_lum) * chroma_damp).clamp(0.0, 1.0);
+                let b2 = (new_lum + (b * ratio - new_lum) * chroma_damp).clamp(0.0, 1.0);
+                band[i] = (r2 * 65535.0).round() as u16;
+                band[i + 1] = (g2 * 65535.0).round() as u16;
+                band[i + 2] = (b2 * 65535.0).round() as u16;
+            }
         }
+    };
+
+    let n_threads = parallel_thread_count(w * h, 100_000);
+    if n_threads <= 1 {
+        apply_band(px, 0);
+    } else {
+        let row_stride = w * 3;
+        let band_rows = h.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            for (bi, band) in px.chunks_mut(band_rows * row_stride).enumerate() {
+                let y_start = bi * band_rows;
+                s.spawn(move || apply_band(band, y_start));
+            }
+        });
     }
 }
 
@@ -1276,16 +1317,12 @@ fn apply_hyper_sharp(px: &mut [u16], w: usize, h: usize, sharpness: i8, grain_su
     let taps: usize = if w.max(h) >= 3000 { 9 } else if w.max(h) < 500 { 3 } else { 5 };
     let rad = taps / 2;
     let ring_len = 2 * rad + 1;
+    let row_stride = w * 3;
 
-    // Rolling horizontal-blurred luminance ring buffer (uses only ring_len * w * 4 bytes!)
-    let mut ring = vec![vec![0.0f32; w]; ring_len];
-    let mut raw_y = vec![0.0f32; w];
-
-    let fill_hblur = |row_y: usize, px_slice: &[u16], raw: &mut [f32], dst: &mut [f32]| {
-        let base = row_y * w * 3;
+    let fill_hblur_row = |row_in: &[u16], raw: &mut [f32], dst: &mut [f32]| {
         for x in 0..w {
-            let i = base + x * 3;
-            raw[x] = (0.299 * px_slice[i] as f32 + 0.587 * px_slice[i + 1] as f32 + 0.114 * px_slice[i + 2] as f32) * inv65535;
+            let i = x * 3;
+            raw[x] = (0.299 * row_in[i] as f32 + 0.587 * row_in[i + 1] as f32 + 0.114 * row_in[i + 2] as f32) * inv65535;
         }
         if taps == 3 {
             for x in 0..w {
@@ -1319,52 +1356,110 @@ fn apply_hyper_sharp(px: &mut [u16], w: usize, h: usize, sharpness: i8, grain_su
         }
     };
 
-    // Prime ring buffer for y = 0
-    for k in 0..ring_len {
-        let ry = (k as isize - rad as isize).clamp(0, (h - 1) as isize) as usize;
-        fill_hblur(ry, px, &mut raw_y, &mut ring[k]);
-    }
-
-    for y in 0..h {
-        let center_slot = (y + rad) % ring_len;
-        let lp_row = |offset: isize| -> &[f32] {
-            let slot = ((center_slot as isize + offset).rem_euclid(ring_len as isize)) as usize;
-            &ring[slot]
-        };
-
-        // Compute sharpened pixels for row y using the cached ring buffer
-        let base = y * w * 3;
-        for x in 0..w {
-            let i = base + x * 3;
-            let r = px[i] as f32 * inv65535;
-            let g = px[i + 1] as f32 * inv65535;
-            let b = px[i + 2] as f32 * inv65535;
-            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            let lp = if taps == 3 {
-                0.25 * lp_row(-1)[x] + 0.50 * lp_row(0)[x] + 0.25 * lp_row(1)[x]
-            } else if taps == 5 {
-                (lp_row(-2)[x] + 4.0 * lp_row(-1)[x] + 6.0 * lp_row(0)[x] + 4.0 * lp_row(1)[x] + lp_row(2)[x]) * (1.0 / 16.0)
+    let run_band = |band_px: &mut [u16], y0: usize, top_start: usize, top_halo: &[u16], bot_halo: &[u16]| {
+        let bh = band_px.len() / row_stride;
+        let y1 = y0 + bh;
+        fn row_slice<'a>(
+            band: &'a [u16],
+            top_halo: &'a [u16],
+            bot_halo: &'a [u16],
+            y0: usize,
+            y1: usize,
+            top_start: usize,
+            row_stride: usize,
+            ry: usize,
+        ) -> &'a [u16] {
+            if ry < y0 {
+                let o = (ry - top_start) * row_stride;
+                &top_halo[o..o + row_stride]
+            } else if ry >= y1 {
+                let o = (ry - y1) * row_stride;
+                &bot_halo[o..o + row_stride]
             } else {
-                (lp_row(-4)[x] + 8.0 * lp_row(-3)[x] + 28.0 * lp_row(-2)[x] + 56.0 * lp_row(-1)[x]
-                    + 70.0 * lp_row(0)[x]
-                    + 56.0 * lp_row(1)[x] + 28.0 * lp_row(2)[x] + 8.0 * lp_row(3)[x] + lp_row(4)[x]) * (1.0 / 256.0)
-            };
-            let d = lum - lp;
-            let ad = d.abs();
-            if ad <= thresh { continue; }
-            let cored = d.signum() * (ad - thresh);
-            let boost = (amount * cored).clamp(-max_delta, max_delta);
-            px[i] = ((r + boost).clamp(0.0, 1.0) * 65535.0).round() as u16;
-            px[i + 1] = ((g + boost).clamp(0.0, 1.0) * 65535.0).round() as u16;
-            px[i + 2] = ((b + boost).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                let o = (ry - y0) * row_stride;
+                &band[o..o + row_stride]
+            }
         }
 
-        // Advance ring buffer: overwrite the oldest row with y + rad + 1 (read before modification!)
-        if y + 1 < h {
-            let next_src = (y + rad + 1).min(h - 1);
-            let evict_slot = (y + ring_len) % ring_len;
-            fill_hblur(next_src, px, &mut raw_y, &mut ring[evict_slot]);
+        // Rolling horizontal-blurred luminance ring buffer (uses only ring_len * w * 4 bytes per thread!)
+        let mut ring = vec![vec![0.0f32; w]; ring_len];
+        let mut raw_y = vec![0.0f32; w];
+
+        // Prime ring buffer for row y0
+        for k in 0..ring_len {
+            let ry = (y0 as isize + k as isize - rad as isize).clamp(0, (h - 1) as isize) as usize;
+            fill_hblur_row(row_slice(band_px, top_halo, bot_halo, y0, y1, top_start, row_stride, ry), &mut raw_y, &mut ring[k]);
         }
+
+        for ly in 0..bh {
+            let center_slot = (ly + rad) % ring_len;
+            let lp_row = |offset: isize| -> &[f32] {
+                let slot = ((center_slot as isize + offset).rem_euclid(ring_len as isize)) as usize;
+                &ring[slot]
+            };
+
+            // Compute sharpened pixels for row (y0 + ly) using the cached ring buffer
+            let base = ly * row_stride;
+            for x in 0..w {
+                let i = base + x * 3;
+                let r = band_px[i] as f32 * inv65535;
+                let g = band_px[i + 1] as f32 * inv65535;
+                let b = band_px[i + 2] as f32 * inv65535;
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                let lp = if taps == 3 {
+                    0.25 * lp_row(-1)[x] + 0.50 * lp_row(0)[x] + 0.25 * lp_row(1)[x]
+                } else if taps == 5 {
+                    (lp_row(-2)[x] + 4.0 * lp_row(-1)[x] + 6.0 * lp_row(0)[x] + 4.0 * lp_row(1)[x] + lp_row(2)[x]) * (1.0 / 16.0)
+                } else {
+                    (lp_row(-4)[x] + 8.0 * lp_row(-3)[x] + 28.0 * lp_row(-2)[x] + 56.0 * lp_row(-1)[x]
+                        + 70.0 * lp_row(0)[x]
+                        + 56.0 * lp_row(1)[x] + 28.0 * lp_row(2)[x] + 8.0 * lp_row(3)[x] + lp_row(4)[x]) * (1.0 / 256.0)
+                };
+                let d = lum - lp;
+                let ad = d.abs();
+                if ad <= thresh { continue; }
+                let cored = d.signum() * (ad - thresh);
+                let boost = (amount * cored).clamp(-max_delta, max_delta);
+                band_px[i] = ((r + boost).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                band_px[i + 1] = ((g + boost).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                band_px[i + 2] = ((b + boost).clamp(0.0, 1.0) * 65535.0).round() as u16;
+            }
+
+            // Advance ring buffer: overwrite the oldest row with y + rad + 1 (read before modification!)
+            if ly + 1 < bh {
+                let next_src = (y0 + ly + rad + 1).min(h - 1);
+                let evict_slot = (ly + ring_len) % ring_len;
+                let next_slice = row_slice(band_px, top_halo, bot_halo, y0, y1, top_start, row_stride, next_src);
+                fill_hblur_row(next_slice, &mut raw_y, &mut ring[evict_slot]);
+            }
+        }
+    };
+
+    let n_threads = parallel_thread_count(w * h, 100_000);
+    if n_threads <= 1 || h < n_threads * (2 * rad + 2) {
+        run_band(px, 0, 0, &[], &[]);
+    } else {
+        let band_rows = h.div_ceil(n_threads);
+        // Snapshot boundary halo rows BEFORE splitting `px` mutably so bands never race at seams.
+        let mut halos: Vec<(usize, usize, Vec<u16>, Vec<u16>)> = Vec::with_capacity(n_threads);
+        let mut y0 = 0;
+        while y0 < h {
+            let y1 = (y0 + band_rows).min(h);
+            let top_start = y0.saturating_sub(rad);
+            let top_halo = px[top_start * row_stride..y0 * row_stride].to_vec();
+            let bot_end = (y1 + rad).min(h);
+            let bot_halo = px[y1 * row_stride..bot_end * row_stride].to_vec();
+            halos.push((y0, top_start, top_halo, bot_halo));
+            y0 = y1;
+        }
+        std::thread::scope(|s| {
+            for (band_px, (y0, top_start, top_halo, bot_halo)) in
+                px.chunks_mut(band_rows * row_stride).zip(halos.iter())
+            {
+                let (y0, top_start) = (*y0, *top_start);
+                s.spawn(move || run_band(band_px, y0, top_start, top_halo, bot_halo));
+            }
+        });
     }
 }
 
@@ -1449,125 +1544,174 @@ pub fn resize_aa_rgb16(src: &[u16], sw: usize, sh: usize, dw: usize, dh: usize) 
     let x_taps = build_bicubic_taps(sw, dw);
     let y_taps = build_bicubic_taps(sh, dh);
 
-    // Stage H: optional row LPF (reusing one row buffer) + 4-tap Catmull-Rom -> `htmp` (dw x sh x 3 f32).
+    // Stage H: optional row LPF (reusing one row buffer per thread) + 4-tap Catmull-Rom -> `htmp` (dw x sh x 3 f32).
     let mut htmp = vec![0.0f32; dw * sh * 3];
-    let mut hrow = if x_lpf.is_some() { vec![0.0f32; sw * 3] } else { Vec::new() };
     let sw_max = (sw - 1) as isize;
-    for y in 0..sh {
-        let srow = y * sw * 3;
-        let drow = y * dw * 3;
-        if let Some(ref k) = x_lpf {
-            let radius = (k.len() / 2) as isize;
-            for x in 0..sw {
-                let xi = x as isize;
-                let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
-                for (ki, &wt) in k.iter().enumerate() {
-                    let sx = (xi + ki as isize - radius).clamp(0, sw_max) as usize;
-                    let si = srow + sx * 3;
-                    ar += src[si] as f32 * wt;
-                    ag += src[si + 1] as f32 * wt;
-                    ab += src[si + 2] as f32 * wt;
+    let hstride = dw * 3;
+    let run_h_band = |hband: &mut [f32], y_start: usize| {
+        let bh = hband.len() / hstride;
+        let mut hrow = if x_lpf.is_some() { vec![0.0f32; sw * 3] } else { Vec::new() };
+        for ly in 0..bh {
+            let y = y_start + ly;
+            let srow = y * sw * 3;
+            let drow = ly * hstride;
+            if let Some(ref k) = x_lpf {
+                let radius = (k.len() / 2) as isize;
+                for x in 0..sw {
+                    let xi = x as isize;
+                    let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
+                    for (ki, &wt) in k.iter().enumerate() {
+                        let sx = (xi + ki as isize - radius).clamp(0, sw_max) as usize;
+                        let si = srow + sx * 3;
+                        ar += src[si] as f32 * wt;
+                        ag += src[si + 1] as f32 * wt;
+                        ab += src[si + 2] as f32 * wt;
+                    }
+                    let hi = x * 3;
+                    hrow[hi] = ar;
+                    hrow[hi + 1] = ag;
+                    hrow[hi + 2] = ab;
                 }
-                let hi = x * 3;
-                hrow[hi] = ar;
-                hrow[hi + 1] = ag;
-                hrow[hi + 2] = ab;
-            }
-            for (ox, (idx, w)) in x_taps.iter().enumerate() {
-                let (i0, i1, i2, i3) = (idx[0] * 3, idx[1] * 3, idx[2] * 3, idx[3] * 3);
-                let di = drow + ox * 3;
-                for c in 0..3 {
-                    htmp[di + c] = hrow[i0 + c] * w[0]
-                        + hrow[i1 + c] * w[1]
-                        + hrow[i2 + c] * w[2]
-                        + hrow[i3 + c] * w[3];
+                for (ox, (idx, w)) in x_taps.iter().enumerate() {
+                    let (i0, i1, i2, i3) = (idx[0] * 3, idx[1] * 3, idx[2] * 3, idx[3] * 3);
+                    let di = drow + ox * 3;
+                    for c in 0..3 {
+                        hband[di + c] = hrow[i0 + c] * w[0]
+                            + hrow[i1 + c] * w[1]
+                            + hrow[i2 + c] * w[2]
+                            + hrow[i3 + c] * w[3];
+                    }
                 }
-            }
-        } else {
-            for (ox, (idx, w)) in x_taps.iter().enumerate() {
-                let (i0, i1, i2, i3) = (srow + idx[0] * 3, srow + idx[1] * 3, srow + idx[2] * 3, srow + idx[3] * 3);
-                let di = drow + ox * 3;
-                for c in 0..3 {
-                    htmp[di + c] = src[i0 + c] as f32 * w[0]
-                        + src[i1 + c] as f32 * w[1]
-                        + src[i2 + c] as f32 * w[2]
-                        + src[i3 + c] as f32 * w[3];
+            } else {
+                for (ox, (idx, w)) in x_taps.iter().enumerate() {
+                    let (i0, i1, i2, i3) = (srow + idx[0] * 3, srow + idx[1] * 3, srow + idx[2] * 3, srow + idx[3] * 3);
+                    let di = drow + ox * 3;
+                    for c in 0..3 {
+                        hband[di + c] = src[i0 + c] as f32 * w[0]
+                            + src[i1 + c] as f32 * w[1]
+                            + src[i2 + c] as f32 * w[2]
+                            + src[i3 + c] as f32 * w[3];
+                    }
                 }
             }
         }
+    };
+    let nh_threads = parallel_thread_count(dw * sh, 100_000);
+    if nh_threads <= 1 {
+        run_h_band(&mut htmp, 0);
+    } else {
+        let band_rows = sh.div_ceil(nh_threads);
+        std::thread::scope(|s| {
+            for (bi, hband) in htmp.chunks_mut(band_rows * hstride).enumerate() {
+                let y_start = bi * band_rows;
+                s.spawn(move || run_h_band(hband, y_start));
+            }
+        });
     }
-    drop(hrow);
 
     // Stage V: tiled 64-column strips for optional vertical LPF + 4-tap Catmull-Rom -> RGB16.
     const TILE_W: usize = 64;
     let mut dst = vec![0u16; dw * dh * 3];
-    let hstride = dw * 3;
     let sh_max = (sh - 1) as isize;
-    let mut vtmp = if y_lpf.is_some() { vec![0.0f32; TILE_W * sh * 3] } else { Vec::new() };
-
-    let mut x0 = 0;
-    while x0 < dw {
-        let tw = (dw - x0).min(TILE_W);
-        let tstride = tw * 3;
-        if let Some(ref k) = y_lpf {
+    let htmp_ref = &htmp;
+    let y_lpf_ref = &y_lpf;
+    let y_taps_ref = &y_taps;
+    let run_v_band = |dband: &mut [u16], oy_start: usize| {
+        let bh = dband.len() / hstride;
+        if bh == 0 { return; }
+        let oy_end = oy_start + bh;
+        let band_taps = &y_taps_ref[oy_start..oy_end];
+        if let Some(ref k) = *y_lpf_ref {
+            // `y_taps` indices are monotonic, so the band only needs LPF output for `[in_y0..=in_y1]`.
+            let in_y0 = band_taps[0].0[0];
+            let in_y1 = band_taps[bh - 1].0[3];
+            let in_h = in_y1 - in_y0 + 1;
             let radius = (k.len() / 2) as isize;
-            for y in 0..sh {
-                let yi = y as isize;
-                let vrow = y * tstride;
-                for dx in 0..tw {
-                    let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
-                    let col = (x0 + dx) * 3;
-                    for (ki, &wt) in k.iter().enumerate() {
-                        let sy = (yi + ki as isize - radius).clamp(0, sh_max) as usize;
-                        let si = sy * hstride + col;
-                        ar += htmp[si] * wt;
-                        ag += htmp[si + 1] * wt;
-                        ab += htmp[si + 2] * wt;
-                    }
-                    let vi = vrow + dx * 3;
-                    vtmp[vi] = ar;
-                    vtmp[vi + 1] = ag;
-                    vtmp[vi + 2] = ab;
-                }
-            }
-            for (oy, (idx, w)) in y_taps.iter().enumerate() {
-                let (r0, r1, r2, r3) = (idx[0] * tstride, idx[1] * tstride, idx[2] * tstride, idx[3] * tstride);
-                let drow = oy * hstride + x0 * 3;
-                for dx in 0..tw {
-                    let o = dx * 3;
-                    let di = drow + o;
-                    for c in 0..3 {
-                        let val = vtmp[r0 + o + c] * w[0]
-                            + vtmp[r1 + o + c] * w[1]
-                            + vtmp[r2 + o + c] * w[2]
-                            + vtmp[r3 + o + c] * w[3];
-                        dst[di + c] = val.round().clamp(0.0, 65535.0) as u16;
+            let mut vtmp = vec![0.0f32; TILE_W * in_h * 3];
+            let mut x0 = 0;
+            while x0 < dw {
+                let tw = (dw - x0).min(TILE_W);
+                let tstride = tw * 3;
+                for y in in_y0..=in_y1 {
+                    let yi = y as isize;
+                    let vrow = (y - in_y0) * tstride;
+                    for dx in 0..tw {
+                        let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
+                        let col = (x0 + dx) * 3;
+                        for (ki, &wt) in k.iter().enumerate() {
+                            let sy = (yi + ki as isize - radius).clamp(0, sh_max) as usize;
+                            let si = sy * hstride + col;
+                            ar += htmp_ref[si] * wt;
+                            ag += htmp_ref[si + 1] * wt;
+                            ab += htmp_ref[si + 2] * wt;
+                        }
+                        let vi = vrow + dx * 3;
+                        vtmp[vi] = ar;
+                        vtmp[vi + 1] = ag;
+                        vtmp[vi + 2] = ab;
                     }
                 }
+                for (loy, (idx, w)) in band_taps.iter().enumerate() {
+                    let (r0, r1, r2, r3) = (
+                        (idx[0] - in_y0) * tstride,
+                        (idx[1] - in_y0) * tstride,
+                        (idx[2] - in_y0) * tstride,
+                        (idx[3] - in_y0) * tstride,
+                    );
+                    let drow = loy * hstride + x0 * 3;
+                    for dx in 0..tw {
+                        let o = dx * 3;
+                        let di = drow + o;
+                        for c in 0..3 {
+                            let val = vtmp[r0 + o + c] * w[0]
+                                + vtmp[r1 + o + c] * w[1]
+                                + vtmp[r2 + o + c] * w[2]
+                                + vtmp[r3 + o + c] * w[3];
+                            dband[di + c] = val.round().clamp(0.0, 65535.0) as u16;
+                        }
+                    }
+                }
+                x0 += tw;
             }
         } else {
-            for (oy, (idx, w)) in y_taps.iter().enumerate() {
-                let (r0, r1, r2, r3) = (
-                    idx[0] * hstride + x0 * 3,
-                    idx[1] * hstride + x0 * 3,
-                    idx[2] * hstride + x0 * 3,
-                    idx[3] * hstride + x0 * 3,
-                );
-                let drow = oy * hstride + x0 * 3;
-                for dx in 0..tw {
-                    let o = dx * 3;
-                    let di = drow + o;
-                    for c in 0..3 {
-                        let val = htmp[r0 + o + c] * w[0]
-                            + htmp[r1 + o + c] * w[1]
-                            + htmp[r2 + o + c] * w[2]
-                            + htmp[r3 + o + c] * w[3];
-                        dst[di + c] = val.round().clamp(0.0, 65535.0) as u16;
+            let mut x0 = 0;
+            while x0 < dw {
+                let tw = (dw - x0).min(TILE_W);
+                for (loy, (idx, w)) in band_taps.iter().enumerate() {
+                    let (r0, r1, r2, r3) = (
+                        idx[0] * hstride + x0 * 3,
+                        idx[1] * hstride + x0 * 3,
+                        idx[2] * hstride + x0 * 3,
+                        idx[3] * hstride + x0 * 3,
+                    );
+                    let drow = loy * hstride + x0 * 3;
+                    for dx in 0..tw {
+                        let o = dx * 3;
+                        let di = drow + o;
+                        for c in 0..3 {
+                            let val = htmp_ref[r0 + o + c] * w[0]
+                                + htmp_ref[r1 + o + c] * w[1]
+                                + htmp_ref[r2 + o + c] * w[2]
+                                + htmp_ref[r3 + o + c] * w[3];
+                            dband[di + c] = val.round().clamp(0.0, 65535.0) as u16;
+                        }
                     }
                 }
+                x0 += tw;
             }
         }
-        x0 += tw;
+    };
+    let nv_threads = parallel_thread_count(dw * dh, 100_000);
+    if nv_threads <= 1 {
+        run_v_band(&mut dst, 0);
+    } else {
+        let band_rows = dh.div_ceil(nv_threads);
+        std::thread::scope(|s| {
+            for (bi, dband) in dst.chunks_mut(band_rows * hstride).enumerate() {
+                let oy_start = bi * band_rows;
+                s.spawn(move || run_v_band(dband, oy_start));
+            }
+        });
     }
     dst
 }
@@ -1579,44 +1723,107 @@ pub fn rotate_rgb16(px: Vec<u16>, w: usize, h: usize, ori: Orientation) -> (usiz
         Orientation::Rot180 => {
             let n = w * h;
             let mut out = vec![0u16; n * 3];
-            for i in 0..n {
-                let di = (n - 1 - i) * 3;
-                let si = i * 3;
-                out[di] = px[si];
-                out[di + 1] = px[si + 1];
-                out[di + 2] = px[si + 2];
+            let n_threads = parallel_thread_count(n, 100_000);
+            let px_ref = &px;
+            let run_chunk = |band: &mut [u16], start_px: usize| {
+                let cnt = band.len() / 3;
+                for li in 0..cnt {
+                    let di_px = start_px + li;
+                    let si = (n - 1 - di_px) * 3;
+                    let di = li * 3;
+                    band[di] = px_ref[si];
+                    band[di + 1] = px_ref[si + 1];
+                    band[di + 2] = px_ref[si + 2];
+                }
+            };
+            if n_threads <= 1 {
+                run_chunk(&mut out, 0);
+            } else {
+                let chunk_px = n.div_ceil(n_threads);
+                std::thread::scope(|s| {
+                    for (bi, band) in out.chunks_mut(chunk_px * 3).enumerate() {
+                        let start_px = bi * chunk_px;
+                        s.spawn(move || run_chunk(band, start_px));
+                    }
+                });
             }
             (w, h, out)
         }
         Orientation::Rot90Cw => {
             let (ow, oh) = (h, w);
             let mut out = vec![0u16; ow * oh * 3];
-            for y in 0..h {
-                let row = y * w;
-                let ox = h - 1 - y;
-                for x in 0..w {
-                    let si = (row + x) * 3;
-                    let di = (x * ow + ox) * 3;
-                    out[di] = px[si];
-                    out[di + 1] = px[si + 1];
-                    out[di + 2] = px[si + 2];
+            let n_threads = parallel_thread_count(w * h, 100_000);
+            let px_ref = &px;
+            let row_stride = ow * 3;
+            let run_band = |band: &mut [u16], oy_start: usize| {
+                let bh = band.len() / row_stride;
+                let mut ox0 = 0;
+                while ox0 < ow {
+                    let ox1 = (ox0 + 32).min(ow);
+                    for loy in 0..bh {
+                        let sx = oy_start + loy;
+                        let drow = loy * ow;
+                        for ox in ox0..ox1 {
+                            let sy = h - 1 - ox;
+                            let si = (sy * w + sx) * 3;
+                            let di = (drow + ox) * 3;
+                            band[di] = px_ref[si];
+                            band[di + 1] = px_ref[si + 1];
+                            band[di + 2] = px_ref[si + 2];
+                        }
+                    }
+                    ox0 = ox1;
                 }
+            };
+            if n_threads <= 1 {
+                run_band(&mut out, 0);
+            } else {
+                let band_rows = oh.div_ceil(n_threads);
+                std::thread::scope(|s| {
+                    for (bi, band) in out.chunks_mut(band_rows * row_stride).enumerate() {
+                        let oy_start = bi * band_rows;
+                        s.spawn(move || run_band(band, oy_start));
+                    }
+                });
             }
             (ow, oh, out)
         }
         Orientation::Rot270Cw => {
             let (ow, oh) = (h, w);
             let mut out = vec![0u16; ow * oh * 3];
-            for y in 0..h {
-                let row = y * w;
-                let ox = y;
-                for x in 0..w {
-                    let si = (row + x) * 3;
-                    let di = ((w - 1 - x) * ow + ox) * 3;
-                    out[di] = px[si];
-                    out[di + 1] = px[si + 1];
-                    out[di + 2] = px[si + 2];
+            let n_threads = parallel_thread_count(w * h, 100_000);
+            let px_ref = &px;
+            let row_stride = ow * 3;
+            let run_band = |band: &mut [u16], oy_start: usize| {
+                let bh = band.len() / row_stride;
+                let mut ox0 = 0;
+                while ox0 < ow {
+                    let ox1 = (ox0 + 32).min(ow);
+                    for loy in 0..bh {
+                        let sx = w - 1 - (oy_start + loy);
+                        let drow = loy * ow;
+                        for ox in ox0..ox1 {
+                            let sy = ox;
+                            let si = (sy * w + sx) * 3;
+                            let di = (drow + ox) * 3;
+                            band[di] = px_ref[si];
+                            band[di + 1] = px_ref[si + 1];
+                            band[di + 2] = px_ref[si + 2];
+                        }
+                    }
+                    ox0 = ox1;
                 }
+            };
+            if n_threads <= 1 {
+                run_band(&mut out, 0);
+            } else {
+                let band_rows = oh.div_ceil(n_threads);
+                std::thread::scope(|s| {
+                    for (bi, band) in out.chunks_mut(band_rows * row_stride).enumerate() {
+                        let oy_start = bi * band_rows;
+                        s.spawn(move || run_band(band, oy_start));
+                    }
+                });
             }
             (ow, oh, out)
         }
@@ -2237,25 +2444,39 @@ impl Renderer for SimplePositive {
         // Pass 2: Single streaming pixel pass (`Input` -> fused `Setup+Tone` LUT -> `CHROMA` -> `COLOR3D` -> `MONOTONE`)
         let mut out = vec![0u16; n * 3];
         let lut_scale = (LUT_N - 1) as f32;
-        for i in 0..n {
-            let base = i * 3;
-            let r0 = (rf.rgb[base] & 0x3ff) as f32;
-            let g0 = (rf.rgb[base + 1] & 0x3ff) as f32;
-            let b0 = (rf.rgb[base + 2] & 0x3ff) as f32;
-            let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+        let run_px_chunk = |out_chunk: &mut [u16], src_chunk: &[u16]| {
+            let cnt = out_chunk.len() / 3;
+            for i in 0..cnt {
+                let base = i * 3;
+                let r0 = (src_chunk[base] & 0x3ff) as f32;
+                let g0 = (src_chunk[base + 1] & 0x3ff) as f32;
+                let b0 = (src_chunk[base + 2] & 0x3ff) as f32;
+                let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
 
-            let tr = ((dp[0] + off[0] - lo[0]) * inv_span[0]).clamp(0.0, 1.0);
-            let tg = ((dp[1] + off[1] - lo[1]) * inv_span[1]).clamp(0.0, 1.0);
-            let tb = ((dp[2] + off[2] - lo[2]) * inv_span[2]).clamp(0.0, 1.0);
+                let tr = ((dp[0] + off[0] - lo[0]) * inv_span[0]).clamp(0.0, 1.0);
+                let tg = ((dp[1] + off[1] - lo[1]) * inv_span[1]).clamp(0.0, 1.0);
+                let tb = ((dp[2] + off[2] - lo[2]) * inv_span[2]).clamp(0.0, 1.0);
 
-            let yr = luts[0][(tr * lut_scale).round() as usize];
-            let yg = luts[1][(tg * lut_scale).round() as usize];
-            let yb = luts[2][(tb * lut_scale).round() as usize];
+                let yr = luts[0][(tr * lut_scale).round() as usize];
+                let yg = luts[1][(tg * lut_scale).round() as usize];
+                let yb = luts[2][(tb * lut_scale).round() as usize];
 
-            let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg, use_pd_space);
-            out[base] = (rgb[0] * 65535.0).round() as u16;
-            out[base + 1] = (rgb[1] * 65535.0).round() as u16;
-            out[base + 2] = (rgb[2] * 65535.0).round() as u16;
+                let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg, use_pd_space);
+                out_chunk[base] = (rgb[0] * 65535.0).round() as u16;
+                out_chunk[base + 1] = (rgb[1] * 65535.0).round() as u16;
+                out_chunk[base + 2] = (rgb[2] * 65535.0).round() as u16;
+            }
+        };
+        let n_threads = parallel_thread_count(n, 65_536);
+        if n_threads <= 1 {
+            run_px_chunk(&mut out, &rf.rgb[..n * 3]);
+        } else {
+            let chunk_elems = n.div_ceil(n_threads) * 3;
+            std::thread::scope(|s| {
+                for (out_chunk, src_chunk) in out.chunks_mut(chunk_elems).zip(rf.rgb[..n * 3].chunks(chunk_elems)) {
+                    s.spawn(move || run_px_chunk(out_chunk, src_chunk));
+                }
+            });
         }
 
         // Anti-aliased Frontier-style output resize (before Hyper-Tone & Hyper-Sharpness,
@@ -3093,5 +3314,74 @@ mod tests {
         assert!(out_dark[mi + 1] < out[mi + 1], "+D must darken slide");
         assert!(out_bright[mi + 1] > out[mi + 1], "-D must brighten slide");
         assert!(out_cyan[mi] < out[mi], "+C must shift slide toward cyan (lower R)");
+    }
+
+    fn with_serial<R>(f: impl FnOnce() -> R) -> R {
+        TEST_FORCE_SERIAL.with(|c| c.set(true));
+        let r = f();
+        TEST_FORCE_SERIAL.with(|c| c.set(false));
+        r
+    }
+
+    #[test]
+    fn parallel_render_passes_match_serial_bit_for_bit() {
+        let (w, h) = (640, 480);
+        let mut rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let fx = x as f32 / (w - 1) as f32;
+                let fy = y as f32 / (h - 1) as f32;
+                let stripe = if ((x + y * 3) / 7) % 2 == 0 { 60.0 } else { 0.0 };
+                rgb[i] = (140.0 + fx * 420.0 + fy * 80.0 + stripe) as u16;
+                rgb[i + 1] = (210.0 + fy * 380.0 + (fx * 17.0).sin() * 40.0 + stripe * 0.5) as u16;
+                rgb[i + 2] = (290.0 + (1.0 - fx) * 350.0 + fy * 60.0) as u16;
+            }
+        }
+        let frame = Frame10 { w, h, rgb, ir: None };
+        let mut fp = FrontierParams::default();
+        fp.hypertone = HypertoneLevel::Normal;
+        fp.sharpness = 2;
+        fp.grain_suppress = 1;
+        fp.orientation = Orientation::Rot0;
+        let renderer = SimplePositive::for_negative().with_frontier(fp);
+
+        // Full render_with_dims (covers Pass 2 + apply_hypertone + apply_hyper_sharp)
+        let (sw, sh, ser_render) = with_serial(|| renderer.render_with_dims(&frame));
+        let (pw, ph, par_render) = renderer.render_with_dims(&frame);
+        assert_eq!((pw, ph), (sw, sh));
+        assert_eq!(par_render, ser_render, "parallel render_with_dims differed from serial");
+
+        // resize_aa_rgb16 downscale (exercises both x_lpf and y_lpf across band seams)
+        let ser_dn = with_serial(|| resize_aa_rgb16(&ser_render, w, h, 420, 315));
+        let par_dn = resize_aa_rgb16(&ser_render, w, h, 420, 315);
+        assert_eq!(par_dn, ser_dn, "parallel downscale resize_aa_rgb16 differed from serial");
+
+        // resize_aa_rgb16 upscale (exercises no-LPF path across band seams)
+        let ser_up = with_serial(|| resize_aa_rgb16(&ser_render, w, h, 720, 540));
+        let par_up = resize_aa_rgb16(&ser_render, w, h, 720, 540);
+        assert_eq!(par_up, ser_up, "parallel upscale resize_aa_rgb16 differed from serial");
+
+        // apply_hypertone directly
+        let mut ht_ser = ser_render.clone();
+        let mut ht_par = ser_render.clone();
+        with_serial(|| apply_hypertone(&mut ht_ser, w, h, 0.30, 0.25));
+        apply_hypertone(&mut ht_par, w, h, 0.30, 0.25);
+        assert_eq!(ht_par, ht_ser, "parallel apply_hypertone differed from serial");
+
+        // apply_hyper_sharp directly (exercises 5-tap ring buffer & halo snapshots across seams)
+        let mut sh_ser = ser_render.clone();
+        let mut sh_par = ser_render.clone();
+        with_serial(|| apply_hyper_sharp(&mut sh_ser, w, h, 2, 1));
+        apply_hyper_sharp(&mut sh_par, w, h, 2, 1);
+        assert_eq!(sh_par, sh_ser, "parallel apply_hyper_sharp differed from serial");
+
+        // rotate_rgb16 for Rot90Cw, Rot180, Rot270Cw
+        for ori in [Orientation::Rot90Cw, Orientation::Rot180, Orientation::Rot270Cw] {
+            let (srw, srh, ser_rot) = with_serial(|| rotate_rgb16(ser_render.clone(), w, h, ori));
+            let (prw, prh, par_rot) = rotate_rgb16(ser_render.clone(), w, h, ori);
+            assert_eq!((prw, prh), (srw, srh));
+            assert_eq!(par_rot, ser_rot, "parallel rotate_rgb16({ori:?}) differed from serial");
+        }
     }
 }

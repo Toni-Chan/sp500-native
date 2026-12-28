@@ -127,30 +127,46 @@ pub fn downsample_rgb16_to_rgb8(w: usize, h: usize, px16: &[u16], max_dim: usize
     let dw = ((w as f64 * scale).round() as usize).max(1);
     let dh = ((h as f64 * scale).round() as usize).max(1);
     let mut out = vec![0u8; dw * dh * 3];
-    for dy in 0..dh {
-        let sy0 = (dy * h) / dh;
-        let sy1 = (((dy + 1) * h) / dh).max(sy0 + 1).min(h);
-        for dx in 0..dw {
-            let sx0 = (dx * w) / dw;
-            let sx1 = (((dx + 1) * w) / dw).max(sx0 + 1).min(w);
-            let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
-            for sy in sy0..sy1 {
-                let row = sy * w;
-                for sx in sx0..sx1 {
-                    let i = (row + sx) * 3;
-                    sr += px16[i] as u64;
-                    sg += px16[i + 1] as u64;
-                    sb += px16[i + 2] as u64;
-                    cnt += 1;
+    let run_band = |band: &mut [u8], dy_start: usize| {
+        let bh = band.len() / (dw * 3);
+        for ly in 0..bh {
+            let dy = dy_start + ly;
+            let sy0 = (dy * h) / dh;
+            let sy1 = (((dy + 1) * h) / dh).max(sy0 + 1).min(h);
+            for dx in 0..dw {
+                let sx0 = (dx * w) / dw;
+                let sx1 = (((dx + 1) * w) / dw).max(sx0 + 1).min(w);
+                let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+                for sy in sy0..sy1 {
+                    let row = sy * w;
+                    for sx in sx0..sx1 {
+                        let i = (row + sx) * 3;
+                        sr += px16[i] as u64;
+                        sg += px16[i + 1] as u64;
+                        sb += px16[i + 2] as u64;
+                        cnt += 1;
+                    }
+                }
+                let di = (ly * dw + dx) * 3;
+                if cnt > 0 {
+                    band[di] = ((sr / cnt) >> 8) as u8;
+                    band[di + 1] = ((sg / cnt) >> 8) as u8;
+                    band[di + 2] = ((sb / cnt) >> 8) as u8;
                 }
             }
-            let di = (dy * dw + dx) * 3;
-            if cnt > 0 {
-                out[di] = ((sr / cnt) >> 8) as u8;
-                out[di + 1] = ((sg / cnt) >> 8) as u8;
-                out[di + 2] = ((sb / cnt) >> 8) as u8;
-            }
         }
+    };
+    let max_t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    if max_t <= 1 || dw * dh < 200_000 {
+        run_band(&mut out, 0);
+    } else {
+        let band_rows = dh.div_ceil(max_t);
+        std::thread::scope(|s| {
+            for (bi, band) in out.chunks_mut(band_rows * dw * 3).enumerate() {
+                let dy_start = bi * band_rows;
+                s.spawn(move || run_band(band, dy_start));
+            }
+        });
     }
     (dw, dh, out)
 }
@@ -187,10 +203,6 @@ pub fn write_frame_with_base_and_preview(
     let r = renderer_for_with_base_and_mag(cfg.film, adjust, cfg.frontier, roll_base, cfg.mag_rate_pct)
         .with_output_target(cfg.effective_output_target());
     let (out_w, out_h, px) = r.render_with_dims(f);
-    let preview = preview_max_dim.map(|md| {
-        let (pw, ph, rgb8) = downsample_rgb16_to_rgb8(out_w, out_h, &px, md);
-        FinePreview { full_w: out_w, full_h: out_h, w: pw, h: ph, rgb8 }
-    });
     let date = local_date();
     let dt = local_exif_datetime();
     let roll_folder = cfg.resolved_folder_name(&date);
@@ -210,16 +222,29 @@ pub fn write_frame_with_base_and_preview(
 
     let mut out = vec![];
     let main = stem.with_extension(cfg.format.ext());
-    write_image_with_exif(
-        &main,
-        out_w,
-        out_h,
-        &px,
-        cfg.format,
-        cfg.jpeg_quality,
-        &format!("sp500-native frame {frame}; renderer {} [ESTIMATE]", r.name()),
-        Some(&exif),
-    )?;
+    let comment = format!("sp500-native frame {frame}; renderer {} [ESTIMATE]", r.name());
+    let (preview, write_res) = std::thread::scope(|s| {
+        let pv_handle = preview_max_dim.map(|md| {
+            let px_ref = &px;
+            s.spawn(move || {
+                let (pw, ph, rgb8) = downsample_rgb16_to_rgb8(out_w, out_h, px_ref, md);
+                FinePreview { full_w: out_w, full_h: out_h, w: pw, h: ph, rgb8 }
+            })
+        });
+        let wr = write_image_with_exif(
+            &main,
+            out_w,
+            out_h,
+            &px,
+            cfg.format,
+            cfg.jpeg_quality,
+            &comment,
+            Some(&exif),
+        );
+        let pv = pv_handle.map(|h| h.join().unwrap());
+        (pv, wr)
+    });
+    write_res?;
     out.push(main.clone());
     let (ku, ho, dd) = (adjust.key_units_rgb(), adjust.hub_offset_rgb(), adjust.density_rgb());
     let mut raw_name = String::from("null");
@@ -283,4 +308,48 @@ pub fn write_frame_with_base_and_preview(
         out.push(json);
     }
     Ok((out, preview))
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_mode2_export_3502x5198() {
+        let (w, h) = (3502usize, 5198usize);
+        let mut rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            let fy = y as u32;
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let fx = x as u32;
+                rgb[i] = (140 + ((fx * 420) / w as u32) + ((fy * 60) / h as u32)) as u16;
+                rgb[i + 1] = (210 + ((fy * 380) / h as u32) + (((fx + fy) % 19) * 3)) as u16;
+                rgb[i + 2] = (290 + ((fx * 350) / w as u32)) as u16;
+            }
+        }
+        let frame = Frame10 { w, h, rgb, ir: None };
+        let pi = PackInfo { xsize: w, ysize: h, dummy: 0, planes: 3 };
+        let mut cfg = QuickScanConfig::default();
+        cfg.output_def = crate::scanflow::OutputDefinition::Max12x18;
+        cfg.write_sidecar = false;
+        let dir = std::env::temp_dir().join(format!("sp500-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = dir.join("bench_F01");
+
+        let t0 = std::time::Instant::now();
+        let (paths, pv) = write_frame_with_base_and_preview(
+            &frame, &cfg, &stem, &pi, 1, Adjust::default(), None, Some(1440),
+        ).unwrap();
+        let dt = t0.elapsed();
+        let pv = pv.unwrap();
+        println!(
+            "BENCH 3502x5198 -> {}x{} (12x18, JPEG q={}, preview {}x{}): {:.2} ms ({} file(s))",
+            pv.full_w, pv.full_h, cfg.jpeg_quality, pv.w, pv.h,
+            dt.as_secs_f64() * 1000.0, paths.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

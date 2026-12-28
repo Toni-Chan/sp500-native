@@ -972,3 +972,55 @@ fn roll_settings_locked_after_prescan_until_all_frames_exported() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn af_each_film_skips_duplicate_f3c_after_3106_and_refocuses_after_pass() {
+    use sp500_core::payload::{finescan, Reader};
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+
+    // Case 1: contiguous reverse scan 3 -> 2 -> 1 after AF_EXECUTION(3) => F3C = [0, 0, 0].
+    let mut c = prepared(late_film().with_frames_on_strip(3));
+    let dir = std::env::temp_dir().join(format!("sp500-af-dedup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.resolution = scanflow::Resolution::Mode0;
+    cf.af_before_finescan = true;
+    cf.af_mode = scanflow::AfMode::EachFilm;
+    c.configure(&cf).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh = scanflow::new_pipeline(3);
+    c.intake_prescan(&cf, &sh, &mut |_| {}).unwrap();
+    scanflow::confirm_all(&sh);
+    assert_eq!(c.fine_worker(&cf, &sh, &mut |_| {}).unwrap(), 3);
+    let mock = &c.scanner.c.link.t;
+    assert_eq!(mock.af_executions, vec![3]);
+    let f3c_flags: Vec<u32> = mock.finescan_payloads.iter()
+        .map(|p| Reader { b: p }.u32(finescan::F3C).unwrap())
+        .collect();
+    assert_eq!(f3c_flags, vec![0, 0, 0], "contiguous frames after 0x3106(3) must not repeat AF on frame 3");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Case 2: frame 2 PASSed (3 -> 1) => F3C = [0, 1].
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c2 = prepared(late_film().with_frames_on_strip(3));
+    let dir2 = std::env::temp_dir().join(format!("sp500-af-pass-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir2);
+    cf.out_dir = dir2.clone();
+    c2.configure(&cf).unwrap();
+    c2.await_film_insert(5000, &mut |_| {}).unwrap();
+    let sh2 = scanflow::new_pipeline(3);
+    c2.intake_prescan(&cf, &sh2, &mut |_| {}).unwrap();
+    scanflow::confirm(&sh2, 3, sp500_core::render::Adjust::default());
+    scanflow::pass_frame(&sh2, 2);
+    scanflow::confirm(&sh2, 1, sp500_core::render::Adjust::default());
+    assert_eq!(c2.fine_worker(&cf, &sh2, &mut |_| {}).unwrap(), 2);
+    let mock2 = &c2.scanner.c.link.t;
+    assert_eq!(mock2.af_executions, vec![3]);
+    let f3c_flags2: Vec<u32> = mock2.finescan_payloads.iter()
+        .map(|p| Reader { b: p }.u32(finescan::F3C).unwrap())
+        .collect();
+    assert_eq!(f3c_flags2, vec![0, 1], "frame 1 after PASSed frame 2 must request per-frame AF");
+    let _ = std::fs::remove_dir_all(&dir2);
+}
