@@ -185,6 +185,7 @@ pub fn write_frame_with_base_and_preview(
     preview_max_dim: Option<usize>,
 ) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
     let r = renderer_for_with_base_and_mag(cfg.film, adjust, cfg.frontier, roll_base, cfg.mag_rate_pct)
+        .with_nega_mtx(cfg.nega_mtx)
         .with_output_target(cfg.effective_output_target());
     let (out_w, out_h, px) = r.render_with_dims(f);
     let preview = preview_max_dim.map(|md| {
@@ -266,7 +267,7 @@ pub fn write_frame_with_base_and_preview(
             "  \"raw_channel_order\": \"R,G,B from planes 3,2,1 [ESTIMATE naming]\",\n  \"ir_plane\": {},\n  \"honeycomb_interpolated\": {},\n",
             "  \"exif\": {{\"make\": \"{}\", \"model\": \"{}\", \"lens_make\": {}, \"lens_model\": {}, \"camera\": \"{}\", \"lens\": \"{}\", \"film_stock\": \"{}\", \"roll_id\": {}, \"order_id\": \"{}\", \"request_user\": \"{}\", \"roll_folder\": \"{}\", \"datetime\": \"{}\", \"scanner\": \"FUJI PHOTO FILM CO., LTD. SP-500\"}},\n",
             "  \"adjust\": {{\"c\": {}, \"m\": {}, \"y\": {}, \"d\": {}, \"range\": [-10, 10], \"key_units_rgb\": [{}, {}, {}], \"hub_offset_codes_rgb\": [{:.2}, {:.2}, {:.2}], \"density_D_rgb\": [{:.4}, {:.4}, {:.4}], \"sent_to_scanner\": false}},\n",
-            "  \"frontier\": {{\"scene\": \"{}\", \"tone\": \"{}\", \"highlight\": {}, \"shadow\": {}, \"hypertone\": \"{}\", \"sharpness\": {}, \"grain_suppress\": {}, \"saturation\": {}, \"awb_high\": {}, \"skin_weight\": {}, \"green_shift\": {}, \"channel\": \"{}\", \"monotone\": \"{}\", \"rotate\": {}}},\n",
+            "  \"frontier\": {{\"scene\": \"{}\", \"tone\": \"{}\", \"highlight\": {}, \"shadow\": {}, \"hypertone\": \"{}\", \"sharpness\": {}, \"grain_suppress\": {}, \"saturation\": {}, \"awb_high\": {}, \"skin_weight\": {}, \"green_shift\": {}, \"channel\": \"{}\", \"monotone\": \"{}\", \"rotate\": {}, \"curves_rgb_r_g_b\": {:?}}},\n",
             "  \"renderer\": \"{}\",\n",
             "  \"output_definition\": \"{}\",\n  \"mag_rate_pct\": {},\n  \"effective_resolution\": \"{:?}\",\n",
             "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
@@ -277,7 +278,7 @@ pub fn write_frame_with_base_and_preview(
             json_esc(cfg.meta.camera.trim()), json_esc(cfg.meta.lens.trim()), json_esc(cfg.meta.film_stock.trim()),
             cfg.meta.roll_id % crate::scanflow::order_id_modulus(cfg.meta.order_id_digits), crate::scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits), json_esc(cfg.meta.request_user.trim()), json_esc(&roll_folder), json_esc(&exif.datetime),
             adjust.c, adjust.m, adjust.y, adjust.d, ku[0], ku[1], ku[2], ho[0], ho[1], ho[2], dd[0], dd[1], dd[2],
-            fp.scene.as_str(), fp.tone.as_str(), fp.highlight, fp.shadow, fp.hypertone.as_str(), fp.sharpness, fp.grain_suppress, fp.saturation, fp.awb_high, fp.skin_weight, fp.green_shift, fp.film_channel.as_str(), fp.monotone.as_str(), fp.orientation.degrees(),
+            fp.scene.as_str(), fp.tone.as_str(), fp.highlight, fp.shadow, fp.hypertone.as_str(), fp.sharpness, fp.grain_suppress, fp.saturation, fp.awb_high, fp.skin_weight, fp.green_shift, fp.film_channel.as_str(), fp.monotone.as_str(), fp.orientation.degrees(), fp.curves.0.map(|c| c.points().iter().map(|&(x, y)| [x, y]).collect::<Vec<_>>()),
             r.name().replace('"', "'"), cfg.output_def.code(), cfg.mag_rate_pct, cfg.effective_resolution(), cfg.film, cfg.carrier, cfg.resolution, cfg.roll.replace('"', "'"));
         std::fs::write(&json, j).map_err(|e| e.to_string())?;
         out.push(json);

@@ -30,6 +30,12 @@ pub struct MockScanner {
     pub film_jammed: bool,
     /// Carrier status block reported in 0xb105 (+4, 0x1c bytes). Zero until the host sends 0x3493.
     pub carrier_block: Vec<u8>,
+    /// Refuse the fine scan of this frame (for tests).
+    pub fail_finescan_of: Option<u32>,
+    /// The film sticks when this request comes (for tests).
+    pub jam_on: Option<u16>,
+    /// INITIALIZE payloads received (for tests).
+    pub init_payloads: Vec<Vec<u8>>,
     /// 0x3493 / 0x3440 requests received (for tests).
     pub carrier_requests: Vec<(u16, Vec<u8>)>,
     /// 0.2.10: the operator inserts film this long after INITIALIZE (mock of the insert slot): sends
@@ -208,7 +214,7 @@ impl MockScanner {
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
                upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, mock_xpan_strip: false, mock_xpan_frames: 3, mock_xpan_optical: true, mock_slot_positions_mm: vec![], mock_afc_feed_full: 3810, xpan_half_counter: 0, film_on_init: true,
-               carrier_link_error: false, film_jammed: false, carrier_block: vec![0; 0x1c], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
+               carrier_link_error: false, film_jammed: false, carrier_block: vec![0; 0x1c], fail_finescan_of: None, jam_on: None, init_payloads: vec![], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -679,6 +685,7 @@ impl MockScanner {
             (d, _) if d != ids::oid::GMB_MAIN => { return; }
             _ => {}
         }
+        if self.jam_on == Some(e.ec) { self.jam_on = None; self.film_jammed = true; }
         match e.ec {
             ec::POFFCHK => self.reply(&e, resp(e.ec), 8, |_| {}),
             ec::RUNNINGLOG => {
@@ -747,7 +754,12 @@ impl MockScanner {
             }
             ec::INITIALIZE if self.upload.is_some() => {
                 // hardware 0.2.3 order: IND_STATE, then the UPLOAD request; the reply waits for 0x7128 [DATA]
-                let (name, data) = self.upload.clone().unwrap();
+                self.init_payloads.push(e.payload.clone());
+                let (name, mut data) = self.upload.clone().unwrap();
+                // the uploaded file reports the SetDate that INITIALIZE just carried [DATA: hardware, zeros and real date]
+                if data.len() == crate::idfile::LEN && e.payload.len() == 0x24 {
+                    data[crate::idfile::off::SET_DATE..][..4].copy_from_slice(&e.payload[0x20..0x24]);
+                }
                 let tag = 0x0100_0001u32;
                 self.blocks.insert(tag, data.clone());
                 let cb = self.carrier_block.clone();
@@ -1047,6 +1059,7 @@ impl MockScanner {
                 let frame = rd(crate::payload::represcan::FRAME);
                 let shift_001mm = crate::payload::represcan::shift_from_payload(&e.payload).unwrap_or(0);
                 self.represcan_requests.push((frame, shift_001mm));
+                self.carrier_pos = self.carrier_pos.max(frame); // the film was moved back to it
                 if self.real_wire_prescan {
                     let (w, h) = crate::payload::represcan::dims_from_payload(&e.payload)
                         .unwrap_or((crate::payload::prescan::DEFAULT_WIDTH, crate::payload::prescan::DEFAULT_HEIGHT));
@@ -1097,6 +1110,10 @@ impl MockScanner {
                 let frame = rd(crate::payload::finescan::FRAME);
                 let shift_001mm = crate::payload::finescan::shift_from_payload(&e.payload).unwrap_or(0);
                 self.finescan_shifts.push((frame, shift_001mm));
+                if self.fail_finescan_of == Some(frame) {
+                    self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                    return;
+                }
                 if frame > self.carrier_pos { self.order_violations += 1; self.log.push(format!("MOCK order violation: fine {frame} > carrier {}", self.carrier_pos)); }
                 self.carrier_pos = frame;
                 self.fine_order.push(frame);

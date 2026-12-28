@@ -72,6 +72,11 @@
 }
 
 /* Calibrated viewing surround themes (default: 18% neutral gray) */
+body[data-surround="white"] {
+  --well-bg: #ffffff;
+  --well-border: rgba(0, 0, 0, 0.2);
+  --well-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+}
 body[data-surround="gray18"] {
   --well-bg: #777777;
   --well-border: rgba(0, 0, 0, 0.35);

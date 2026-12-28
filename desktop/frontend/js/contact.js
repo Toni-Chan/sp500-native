@@ -45,9 +45,7 @@ export function renderContactSheet({
   const slice = ordered.slice(clampedPage * pageSize, (clampedPage + 1) * pageSize);
 
   if (slice.length > 0) {
-    const hi = slice[0].frame;
-    const lo = slice[slice.length - 1].frame;
-    rangeEl.textContent = `Light Table — Frames F${String(hi).padStart(2, "0")} → F${String(lo).padStart(2, "0")} (reverse scan order)`;
+    rangeEl.textContent = `Light Table — Frames ${frameTag(slice[0])} → ${frameTag(slice[slice.length - 1])} (scan order)`;
   } else {
     rangeEl.textContent = "Light Table — No frames";
   }
@@ -80,7 +78,7 @@ export function renderContactSheet({
     } else {
       const ph = document.createElement("span");
       ph.className = "thumb-placeholder";
-      ph.textContent = f.has_image ? "Rendering…" : `F${String(f.frame).padStart(2, "0")} pending`;
+      ph.textContent = f.has_image ? "Rendering…" : `${frameTag(f)} pending`;
       media.appendChild(ph);
     }
 
@@ -111,7 +109,7 @@ export function renderContactSheet({
     const fLbl = document.createElement("span");
     fLbl.className = "mono";
     fLbl.style.fontWeight = "700";
-    fLbl.textContent = `F${String(f.frame).padStart(2, "0")}`;
+    fLbl.textContent = frameTag(f);
     const stLbl = document.createElement("span");
     stLbl.className = `pill pill-${isStagedPass ? "amber" : stateTone(f.state)}`;
     stLbl.textContent = isStagedPass ? "PASS*" : shortState(f.state);
@@ -193,6 +191,11 @@ export function stateTone(state) {
     default:
       return "muted";
   }
+}
+
+/** The number shown for a frame; `f.frame` is its position on the film. Unknown until a reversed roll is counted. */
+export function frameTag(f) {
+  return f?.number ? `F${String(f.number).padStart(2, "0")}` : "F--";
 }
 
 export function shortState(state) {

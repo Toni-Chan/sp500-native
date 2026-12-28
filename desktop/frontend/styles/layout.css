@@ -184,6 +184,9 @@
 .loupe-canvas-host.panning {
   cursor: grabbing;
 }
+.loupe-canvas-host.picking #loupe-canvas {
+  cursor: crosshair;
+}
 #loupe-canvas {
   display: block;
   box-shadow: var(--well-shadow), 0 0 0 1px var(--well-border);
@@ -361,4 +364,37 @@
 }
 .drawer-pane.active {
   display: flex;
+}
+
+/* Full view (F): only the picture. The adjustments wait behind the right edge */
+.full-view :is(.topbar, .stage-toolbar, .filmstrip-dock, .drawer),
+.full-view .worker-banner:not(.error),
+.full-view #loupe-status-pill,
+.full-view:not(.peek) #loupe-meta-pill {
+  display: none;
+}
+.full-view .app-shell {
+  grid-template-rows: minmax(0, 1fr);
+}
+.full-view .workbench {
+  grid-template-columns: minmax(0, 1fr);
+}
+.full-view .stage {
+  display: flex;
+  flex-direction: column;
+}
+.full-view .viewport-wrap {
+  flex: 1;
+}
+.full-view .inspector {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: var(--inspector-w);
+  z-index: 30;
+  transform: translateX(100%);
+  transition: transform 160ms ease;
+}
+.full-view.peek .inspector {
+  transform: none;
+  box-shadow: 0 0 32px rgba(0, 0, 0, 0.45);
 }

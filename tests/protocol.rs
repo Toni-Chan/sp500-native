@@ -375,9 +375,10 @@ fn idfile_like() -> Vec<u8> {
 fn mock_initialize_waits_for_upload_and_host_services_it() {
     let dir = std::env::temp_dir().join(format!("sp500-mock-upload-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let blob = idfile_like();
+    let mut blob = idfile_like();
     let mut m = mock::MockScanner::app();
     m.upload = Some(("Luke_U_idfile.bin".into(), blob.clone()));
+    blob[sp500_core::idfile::off::SET_DATE..][..4].fill(0); // `initialize(None)` sends zeros
     let mut s = scanflow::Scanner::new(session::EdbClient::new(m));
     s.c.upload_dir = Some(dir.clone());
     s.power_on().unwrap();
