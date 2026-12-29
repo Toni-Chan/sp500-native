@@ -186,7 +186,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
   <key>NSHumanReadableCopyright</key>
-  <string>MIT License — SP500 Native</string>
+  <string>MITNC-1.0 License (LicenseRef-MITNC-1.0) — SP500 Native</string>
 </dict>
 </plist>
 EOF

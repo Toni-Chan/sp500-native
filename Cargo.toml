@@ -3,7 +3,7 @@ name = "sp500-core"
 version = "1.6.1"
 edition = "2021"
 description = "Clean-room protocol core for the Fujifilm Frontier SP500 film scanner (USB VID 04CB / PID 6121)"
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 
 [lib]

@@ -1,5 +1,7 @@
 # SP500 Native
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 **Cross-platform native desktop app and host driver for the Fujifilm Frontier SP500 film scanner.**
 
 Scan 35mm film directly on modern **Windows 10/11** and **macOS 11+ (Apple Silicon & Intel)** computers — no Windows XP virtual machine, no legacy Fujifilm software, and no proprietary binaries required.
@@ -111,4 +113,4 @@ flowchart LR
 
 ## Clean-Room & License
 
-No Fujifilm binaries, firmware images, LUT files, or parameter files are included in this repository. All protocol constants, image processing models, and UI bindings are clean-room implementations created for hardware interoperability. Licensed under the [MIT License](LICENSE).
+No Fujifilm binaries, firmware images, LUT files, or parameter files are included in this repository. All protocol constants, image processing models, and UI bindings are clean-room implementations created for hardware interoperability. Licensed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) (`LicenseRef-MITNC-1.0`, source-available) — MIT-style permissions for all non-excluded parties; excludes Anthropic, PBC and its Affiliates, with text-and-data-mining rights reserved.

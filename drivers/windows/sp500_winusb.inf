@@ -3,7 +3,7 @@
 ; USB VID 04CB / PID 6121 (Vendor-Specific Class 0xFF, Bulk EP 01/82/03/84)
 ;
 ; Binds Microsoft's inbox winusb.sys directly (zero third-party kernel binaries).
-; License: MIT
+; License: MITNC-1.0 (LicenseRef-MITNC-1.0; see LICENSE)
 ; =============================================================================
 
 [Version]
