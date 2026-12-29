@@ -682,30 +682,48 @@ impl BridgeInner {
         else {
             return;
         };
-        if p.output_def == "custom" && p.target_short > 0 && p.target_long > 0 {
-            self.cfg.output_def = OutputDefinition::Native;
-            self.cfg.custom_target = Some(match self.cfg.mask {
-                sp500_core::payload::ScanMask::Full135 => sp500_core::render::OutputTarget::Exact {
-                    short: p.target_short,
-                    long: p.target_long,
-                },
-                sp500_core::payload::ScanMask::Half135 => {
-                    sp500_core::render::OutputTarget::LongEdge(p.target_long)
-                }
-                sp500_core::payload::ScanMask::XPan135 => {
-                    let xpan_long = ((p.target_short as f64 * 65.0 / 24.0).round() as usize).max(p.target_long);
-                    sp500_core::render::OutputTarget::Exact {
-                        short: p.target_short,
-                        long: xpan_long,
-                    }
-                }
-            });
-        } else {
-            self.cfg.output_def = parse_output_def(&p.output_def);
-            self.cfg.custom_target = None;
-        }
         if !p.scan_mode.trim().is_empty() {
             self.cfg.resolution = parse_resolution(&p.scan_mode);
+        }
+        let has_dims = p.target_short > 0 && p.target_long > 0;
+        if !has_dims {
+            self.cfg.output_def = OutputDefinition::Native;
+            self.cfg.custom_target = None;
+        } else {
+            let short = p.target_short.min(p.target_long);
+            let long = p.target_short.max(p.target_long);
+            let builtin_def = OutputDefinition::parse(&p.output_def)
+                .filter(|d| *d != OutputDefinition::Native);
+            let matches_builtin = builtin_def.map_or(false, |d| {
+                let dims_ok = d.target_dims(sp500_core::payload::ScanMask::Full135)
+                    == Some(sp500_core::render::OutputTarget::Exact { short, long });
+                let mode_ok = d.auto_resolution().map_or(true, |r| {
+                    p.scan_mode.trim().is_empty() || r == parse_resolution(&p.scan_mode)
+                });
+                dims_ok && mode_ok
+            });
+            if matches_builtin {
+                self.cfg.output_def = builtin_def.unwrap();
+                self.cfg.custom_target = None;
+            } else {
+                self.cfg.output_def = OutputDefinition::Native;
+                self.cfg.custom_target = Some(match self.cfg.mask {
+                    sp500_core::payload::ScanMask::Full135 => {
+                        sp500_core::render::OutputTarget::Exact { short, long }
+                    }
+                    sp500_core::payload::ScanMask::Half135 => {
+                        sp500_core::render::OutputTarget::LongEdge(long)
+                    }
+                    sp500_core::payload::ScanMask::XPan135 => {
+                        let xpan_long =
+                            ((short as f64 * 65.0 / 24.0).round() as usize).max(long);
+                        sp500_core::render::OutputTarget::Exact {
+                            short,
+                            long: xpan_long,
+                        }
+                    }
+                });
+            }
         }
         self.cfg.mag_rate_pct = if p.mag_rate_pct == 0 {
             100
@@ -3151,6 +3169,7 @@ impl AppState {
                         g.calib_requested = false;
                         g.active_mask = s.active_mask;
                         g.cfg.mask = s.active_mask;
+                        g.apply_active_format();
                         g.carrier_needs_reidentify = false;
                         g.status = format!(
                             "White calibration ({}, SCANNERCORRECT 0x311a mode {}) completed cleanly.",
@@ -3405,6 +3424,7 @@ impl AppState {
                     Ok(()) => {
                         g.active_mask = mask;
                         g.cfg.mask = mask;
+                        g.apply_active_format();
                         if calibrate {
                             g.calibrated_this_session = true;
                             g.calib_requested = false;
@@ -3503,6 +3523,7 @@ impl AppState {
                         g.film_detected = None;
                         g.active_mask = mask;
                         g.cfg.mask = mask;
+                        g.apply_active_format();
                         g.carrier_needs_reidentify = false;
                         g.ready_for_prescan = rd.ready_for_prescan();
                         if calibrate {
@@ -4146,6 +4167,93 @@ mod tests {
         let parsed: PersistentSettings = serde_json::from_str(legacy_json).expect("legacy full_gate JSON must parse");
         assert_eq!(parsed.settings_version, 0);
         assert_eq!(parsed.format_presets.len(), 2);
+    }
+
+    #[test]
+    fn apply_active_format_honors_custom_and_edited_presets() {
+        use sp500_core::payload::ScanMask;
+        use sp500_core::render::OutputTarget;
+
+        let state = AppState::new();
+        let mut g = state.inner.lock().unwrap();
+        g.cfg.mask = ScanMask::Full135;
+
+        // 1. Untouched built-in 4base keeps Base4 / Mode1 / 1840x1232
+        g.active_format_id = "4base".into();
+        g.apply_active_format();
+        assert_eq!(g.cfg.output_def, OutputDefinition::Base4);
+        assert_eq!(g.cfg.effective_resolution(), Resolution::Mode1);
+        assert_eq!(
+            g.cfg.effective_output_target(),
+            Some(OutputTarget::Exact { short: 1232, long: 1840 })
+        );
+
+        // 2. Edited built-in 4base with stale output_def: "4base" honors edited W/H/Mode
+        if let Some(p) = g.format_presets.iter_mut().find(|p| p.id == "4base") {
+            p.scan_mode = "Mode2".into();
+            p.target_short = 2400;
+            p.target_long = 3600;
+        }
+        g.active_format_id = "4base".into();
+        g.apply_active_format();
+        assert_eq!(g.cfg.output_def, OutputDefinition::Native);
+        assert_eq!(g.cfg.custom_target, Some(OutputTarget::Exact { short: 2400, long: 3600 }));
+        assert_eq!(g.cfg.effective_resolution(), Resolution::Mode2);
+        assert_eq!(
+            g.cfg.effective_output_target(),
+            Some(OutputTarget::Exact { short: 2400, long: 3600 })
+        );
+
+        // 3. Custom presets (2100x1400 Mode1/Mode2, 3600x2400 Mode2, 4500x3000 Mode2, swapped W<H)
+        let mk_custom = |id: &str, mode: &str, s: usize, l: usize| ScanFormatPresetDto {
+            id: id.into(),
+            label: id.into(),
+            output_def: "custom".into(),
+            scan_mode: mode.into(),
+            target_short: s,
+            target_long: l,
+            mag_rate_pct: 100,
+            auto_center: false,
+            visible: true,
+            builtin: false,
+        };
+        g.format_presets.push(mk_custom("c_2100_m1", "Mode1", 1400, 2100));
+        g.format_presets.push(mk_custom("c_2100_m2", "Mode2", 1400, 2100));
+        g.format_presets.push(mk_custom("c_3600", "Mode2", 2400, 3600));
+        g.format_presets.push(mk_custom("c_4500", "Mode2", 3000, 4500));
+        g.format_presets.push(mk_custom("c_swapped", "Mode2", 3600, 2400));
+        g.format_presets.push(mk_custom("c_zero", "Mode2", 0, 0));
+
+        for (id, exp_res, exp_target) in [
+            ("c_2100_m1", Resolution::Mode1, OutputTarget::Exact { short: 1400, long: 2100 }),
+            ("c_2100_m2", Resolution::Mode2, OutputTarget::Exact { short: 1400, long: 2100 }),
+            ("c_3600", Resolution::Mode2, OutputTarget::Exact { short: 2400, long: 3600 }),
+            ("c_4500", Resolution::Mode2, OutputTarget::Exact { short: 3000, long: 4500 }),
+            ("c_swapped", Resolution::Mode2, OutputTarget::Exact { short: 2400, long: 3600 }),
+        ] {
+            g.active_format_id = id.into();
+            g.apply_active_format();
+            assert_eq!(g.cfg.effective_resolution(), exp_res, "preset {id} mode");
+            assert_eq!(g.cfg.effective_output_target(), Some(exp_target), "preset {id} target");
+        }
+
+        // 4. Custom preset with 0x0 falls back to Native (not Base16)
+        g.active_format_id = "c_zero".into();
+        g.apply_active_format();
+        assert_eq!(g.cfg.output_def, OutputDefinition::Native);
+        assert_eq!(g.cfg.custom_target, None);
+        assert_eq!(g.cfg.effective_output_target(), None);
+        assert_eq!(g.cfg.effective_resolution(), Resolution::Mode2);
+
+        // 5. Switching mask updates custom_target cleanly
+        g.active_format_id = "c_3600".into();
+        g.cfg.mask = ScanMask::Half135;
+        g.apply_active_format();
+        assert_eq!(g.cfg.custom_target, Some(OutputTarget::LongEdge(3600)));
+
+        g.cfg.mask = ScanMask::XPan135;
+        g.apply_active_format();
+        assert_eq!(g.cfg.custom_target, Some(OutputTarget::Exact { short: 2400, long: 6500 }));
     }
 
     #[test]

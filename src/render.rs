@@ -3229,6 +3229,15 @@ mod tests {
             .with_output_target(Some(OutputTarget::Exact { short: 360, long: 540 }))
             .render_with_dims(&fg_ratio);
         assert_eq!((fw, fh), (540, 360));
+
+        // Custom targets scaled from Mode2 aspect (350x520 ~ 3502x5198) -> 210x140, 360x240, 450x300
+        for (short, long) in [(140, 210), (240, 360), (300, 450)] {
+            let (cw, ch, _) = SimplePositive::for_negative()
+                .with_frontier(fp)
+                .with_output_target(Some(OutputTarget::Exact { short, long }))
+                .render_with_dims(&std_ratio);
+            assert_eq!((cw, ch), (long, short), "target {long}x{short}");
+        }
     }
 
     #[test]

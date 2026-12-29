@@ -2359,6 +2359,7 @@ function updateRollSetupStage(snap) {
       btn.append(title, sub);
       btn.addEventListener("click", async () => {
         if (locked || !hasTauri()) return;
+        clearTimeout(configPatchTimer);
         try {
           const snap = await api.selectFormatPreset(p.id);
           applySnapshot(snap);
@@ -2374,7 +2375,10 @@ function updateRollSetupStage(snap) {
   renderSetupDefGrid(cfg, locked, selMask);
   const activePreset = (cfg.format_presets || []).find((p) => p.id === cfg.active_format_id);
   if (ui.setupNativeModeRow) {
-    ui.setupNativeModeRow.classList.toggle("hidden", (activePreset ? activePreset.output_def : selDef) !== "native");
+    const isNativePreset = activePreset
+      ? !(activePreset.target_long > 0 && activePreset.target_short > 0)
+      : selDef === "native";
+    ui.setupNativeModeRow.classList.toggle("hidden", !isNativePreset);
   }
   document.querySelectorAll("[data-setup-res]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.setupRes === nativeRes));
@@ -2476,8 +2480,24 @@ function updateRollSetupStage(snap) {
 
   ui.insertSummaryPills.innerHTML = "";
   const maskInsert = cfg.mask || "135f";
+  const insertDefText = (() => {
+    if (activePreset && activePreset.target_long > 0 && activePreset.target_short > 0) {
+      const shortEdge = Math.min(activePreset.target_short, activePreset.target_long);
+      const longEdge = Math.max(activePreset.target_short, activePreset.target_long);
+      const dimTxt = maskInsert === "135xpan"
+        ? `${Math.max(longEdge, Math.round((shortEdge * 65) / 24))} px`
+        : maskInsert === "135h"
+          ? `${longEdge} px`
+          : `${longEdge}×${shortEdge}`;
+      const magPct = activePreset.mag_rate_pct || cfg.mag_rate_pct || 100;
+      const magSuffix = magPct !== 100 ? ` · ${magPct}%` : "";
+      const modeTxt = activePreset.scan_mode || cfg.effective_resolution || cfg.resolution;
+      return `${activePreset.label || activePreset.id} (${dimTxt} · ${modeTxt}${magSuffix})`;
+    }
+    return outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, maskInsert, cfg.mag_rate_pct || 100);
+  })();
   const pills = [
-    outputDefLabel(cfg.output_def || "16base", cfg.effective_resolution || cfg.resolution, maskInsert, cfg.mag_rate_pct || 100),
+    insertDefText,
     filmLabel(cfg.film),
     cfg.format,
     cfg.roll || "roll",
@@ -4033,6 +4053,10 @@ function bindEvents() {
         inpLbl.value = p.label || "";
         inpLbl.addEventListener("input", () => { p.label = inpLbl.value; updateFormatSummary(); });
 
+        const syncPresetOutputDef = () => {
+          p.output_def = (p.target_long > 0 && p.target_short > 0) ? "custom" : "native";
+        };
+
         const selMode = document.createElement("select");
         ["Mode0", "Mode1", "Mode2"].forEach((m) => {
           const o = document.createElement("option");
@@ -4041,7 +4065,11 @@ function bindEvents() {
           if ((p.scan_mode || "Mode2") === m) o.selected = true;
           selMode.appendChild(o);
         });
-        selMode.addEventListener("change", () => { p.scan_mode = selMode.value; updateFormatSummary(); });
+        selMode.addEventListener("change", () => {
+          p.scan_mode = selMode.value;
+          syncPresetOutputDef();
+          updateFormatSummary();
+        });
 
         const inpW = document.createElement("input");
         inpW.type = "number";
@@ -4051,7 +4079,8 @@ function bindEvents() {
         inpW.title = "Long edge px (0 = native)";
         inpW.addEventListener("input", () => {
           p.target_long = Math.max(0, Number(inpW.value) || 0);
-          if (!p.builtin && p.target_long > 0 && p.target_short > 0) p.output_def = "custom";
+          syncPresetOutputDef();
+          updateFormatSummary();
         });
 
         const inpH = document.createElement("input");
@@ -4062,7 +4091,8 @@ function bindEvents() {
         inpH.title = "Short edge px (0 = native)";
         inpH.addEventListener("input", () => {
           p.target_short = Math.max(0, Number(inpH.value) || 0);
-          if (!p.builtin && p.target_long > 0 && p.target_short > 0) p.output_def = "custom";
+          syncPresetOutputDef();
+          updateFormatSummary();
         });
 
         const inpMag = document.createElement("input");

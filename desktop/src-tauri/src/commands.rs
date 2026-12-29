@@ -363,7 +363,10 @@ pub fn update_config(
         } else {
             g.cfg.carrier = parse_carrier(&cfg.carrier);
             if let Some(m) = sp500_core::payload::ScanMask::parse(&cfg.mask) {
-                g.cfg.mask = m;
+                if m != g.cfg.mask {
+                    g.cfg.mask = m;
+                    g.apply_active_format();
+                }
             }
             let next_film = parse_film(&cfg.film);
             let film_changed = next_film != g.cfg.film;
@@ -371,15 +374,12 @@ pub fn update_config(
             if film_changed && g.connected && g.initialized && !g.busy && !matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
                 film_sync = Some((g.active_mask, next_film));
             }
-            let next_res = parse_resolution(&cfg.resolution);
-            if next_res != g.cfg.resolution {
-                g.cfg.resolution = next_res;
-                persist_changed = true;
-            }
-            let next_def = parse_output_def(&cfg.output_def);
-            if next_def != g.cfg.output_def {
-                g.cfg.output_def = next_def;
-                persist_changed = true;
+            if g.cfg.custom_target.is_none() && g.cfg.output_def == scanflow::OutputDefinition::Native {
+                let next_res = parse_resolution(&cfg.resolution);
+                if next_res != g.cfg.resolution {
+                    g.cfg.resolution = next_res;
+                    persist_changed = true;
+                }
             }
             g.cfg.format = parse_format(&cfg.format);
             g.cfg.prescan_kind = parse_prescan_kind(&cfg.prescan_kind);
@@ -476,16 +476,6 @@ pub fn update_config(
             if mx != g.cfg.mask_offset_x_001mm || my != g.cfg.mask_offset_y_001mm {
                 g.cfg.mask_offset_x_001mm = mx;
                 g.cfg.mask_offset_y_001mm = my;
-                persist_changed = true;
-            }
-            if !cfg.active_format_id.trim().is_empty() && cfg.active_format_id != g.active_format_id {
-                g.active_format_id = cfg.active_format_id.clone();
-                g.apply_active_format();
-                persist_changed = true;
-            }
-            if !cfg.format_presets.is_empty() && cfg.format_presets != g.format_presets {
-                g.format_presets = cfg.format_presets.clone();
-                g.apply_active_format();
                 persist_changed = true;
             }
             let next_full = cfg.afc_feed_full.clamp(3600, 4000);
