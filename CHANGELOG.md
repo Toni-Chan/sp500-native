@@ -2,6 +2,23 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.6.1] — 2026-12-29
+
+Delivers nearly **2× faster fine scanning** by decoupling host post-processing from the SP-500 USB loop, parallelizing CPU rendering across cores, and removing a redundant first-frame Auto-Focus pass — reaching the SP-500's physical Mode 2 hardware+USB ceiling with zero protocol risk.
+
+### Performance Improvements
+- **Async FIFO Background Export Pipeline (`src/scanflow.rs`):**
+  - Decoupled raw frame decoding, shot alignment, IR dust/scratch removal, XPan two-half stitching, `PreFineLut`, Frontier v4 rendering, EXIF JPEG/TIFF encoding, preview downsampling, and optional raw dump onto a bounded 2-frame FIFO background worker (`sp500-export`), overlapping host work with the next frame's hardware capture and overlapping final-frame export with `FILMEJECT`.
+  - Flushes in-flight exports automatically before entering operator wait (`Event::Waiting`) or servicing `REPRESCAN_EXECUTION (0x310f)`, preserves exact reverse-order completion and lock discipline, and always joins the worker cleanly on completion, cancel, or error.
+- **Multi-Core Parallel Rendering & Export (`src/render.rs`, `src/export.rs`):**
+  - Parallelized Pass 2 color/tone render, 2-stage anti-aliased resizer (`resize_aa_rgb16` Stage H & monotonic-band Stage V), `apply_hypertone`, `apply_hyper_sharp` (with pre-split boundary halo snapshots), tiled `rotate_rgb16`, and `downsample_rgb16_to_rgb8` using `std::thread::scope` (capped at 8 threads, zero new dependencies, bit-for-bit identical output).
+  - Overlapped the 1440 px UI preview downsample with image encoding in `write_frame_with_base_and_preview` (both borrowing `&px` immutably).
+- **Deduplicated First-Frame Auto-Focus (`src/scanflow.rs`):**
+  - Tracks `af_focused_frame` so `AfMode::EachFilm` skips the redundant `+0x3c = 1` AF pass on the first fine-scan frame immediately after `AF_EXECUTION (0x3106)` focused that same slot (still refocuses if a frame is represcanned or skipped via PASS).
+- **Hardware-Verified Benchmarks (SP-500 Mode 2 + ICE):**
+  - **135F (`5400×3600`, 37 frames):** `12.61 s → 6.59 s/frame` median (`7.68 min → 3.94 min`, **1.95× faster** mean, `36/36` frames under `7 s`).
+  - **135 XPan (`9750×3600`, 35.1 MP, 20 frames):** `24.10 s → 13.10 s/frame` median (`7.62 min → 4.24 min`, **1.84× faster** even at **2.6× higher pixel count** than previous `6067×2240` scans).
+
 ## [1.6.0] — 2026-12-27
 
 Adds **135 XPan panoramic dual-scan stitching (`65×24 mm`)**, **4-step film-stuck / carrier-jam firmware recovery lockout**, **prominent optical / debris recalibration buttons**, and **configurable 3–6 digit Order IDs with shift-register / USB barcode input**.
