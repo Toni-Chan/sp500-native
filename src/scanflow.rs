@@ -729,6 +729,8 @@ pub struct QuickScanConfig {
     pub geom_override: Option<PackInfo>,
     /// Payloads captured from the XP software: ec -> full payload (see `load_payload_file`).
     pub payloads: HashMap<u16, Vec<u8>>,
+    /// Saved ID files (`idfile::load_unit_file`): INITIALIZE echoes this unit's counters and SetDate as ScanMain does.
+    pub unit_dir: Option<PathBuf>,
     /// After INITIALIZE OK: listen this long (read-only) for state / film / message indications.
     pub settle_ms: u32,
     /// Then wait up to this long for a film indication (0xb11e / 0xb11f) or a carrier status report.
@@ -908,7 +910,7 @@ impl Default for QuickScanConfig {
     fn default() -> Self {
         Self { carrier: Carrier::Strip135, mask: crate::payload::ScanMask::Full135, opt_mag: crate::payload::finescan::DEFAULT_OPT_MAG, film: FilmType::ColorNeg, resolution: Resolution::Mode1, output_def: OutputDefinition::Native, format: Format::Jpeg,
                jpeg_quality: 92, also_raw: false, prescan_kind: PrescanKind::FirstThenNormal, out_dir: PathBuf::from("scans"), roll: "roll".into(), frames: 6,
-               eject_at_end: false, geom_override: None, payloads: HashMap::new(), settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
+               eject_at_end: false, geom_override: None, payloads: HashMap::new(), unit_dir: None, settle_ms: 8_000, film_wait_ms: 30_000, prescan_force: false,
                carrier_init: true, afc_feed: (3810, 1940), carrier_timeout_ms: 60_000,
                exp_intake_first_prescan: false, rtscan_intake: true, s2_mode_init: true, af_before_finescan: true,
                af_mode: AfMode::EachFilm, focus_offset_001mm: 0, mag_rate_pct: 100, auto_center_frame: false,
@@ -1620,7 +1622,20 @@ impl<T: Transport> Scanner<T> {
         Ok(r)
     }
     pub fn initialize_raw(&mut self, cfg: Option<&QuickScanConfig>) -> Result<Edb> {
-        let p = self.payload(cfg, ec::INITIALIZE, 0x24);
+        let mut p = self.payload(cfg, ec::INITIALIZE, 0x24);
+        // PWRON has just reported the serial. Zeros here blank the unit's SetDate [DATA: hardware, v1.5.1].
+        let saved = cfg.filter(|c| !c.payloads.contains_key(&ec::INITIALIZE)).and_then(|c| c.unit_dir.as_deref()).zip(self.c.unit_id4);
+        if let Some((dir, id4)) = saved {
+            let serial = crate::idfile::serial_from_pwron_id4(id4);
+            match crate::idfile::load_unit_file(dir, serial) {
+                Ok(Some(f)) => {
+                    p[4..0x24].copy_from_slice(&f.initialize_params());
+                    self.c.log.note(format!("INITIALIZE: using the saved profile of unit {serial}"));
+                }
+                Ok(None) => self.c.log.warn(format!("INITIALIZE: no saved profile for unit {serial}; sending zeros, which blanks its setup date")),
+                Err(e) => return Err(Error::Refused(format!("INITIALIZE not sent: the saved scanner profile cannot be used ({e})"))),
+            }
+        }
         let r = self.req(ec::INITIALIZE, p, 60_000)?;
         // 0.2.19: Fujifilm S2 only sends 0xb38a (sk0 start) once the carrier is up without a link
         // error; if 0x14b4 is active, S2 waits for carrier re-seat uploads first and sends 0xb38a
@@ -2476,6 +2491,11 @@ impl<T: Transport> Scanner<T> {
             if drop_it { stale += 1; }
             !drop_it
         });
+        // Carrier messages read before now are in `state_history`. Left here, "carrier removed" from a finished
+        // jam recovery would stop the first roll after it.
+        if self.active_carrier_fault().is_none() {
+            self.c.inbox.retain(|m| m.ec != ec::IND_MSG_DISPLAY);
+        }
         if stale > 0 {
             self.c.log.note(format!("discarded {stale} stale prescan message(s) from inbox before {:#06x}", req));
         }

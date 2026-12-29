@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sp500_core::capture::{CaptureLog, Logged};
 use sp500_core::controller::{Arming, ScannerController, StartupOptions};
 use sp500_core::handshake::{Outcome, ProbeOptions, StepResult};
-use sp500_core::idfile::IdFile;
+use sp500_core::idfile::{self, IdFile};
 use sp500_core::nn::Stage;
 use sp500_core::packed::Frame10;
 use sp500_core::render::{Adjust, FrontierParams, RollBaseDensity};
@@ -411,6 +411,14 @@ pub struct UnitIdDto {
     pub summary_lines: Vec<String>,
 }
 
+/// The saved ID file of the connected scanner, and what differs in the one it just reported.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnitProfileDto {
+    pub serial: u32,
+    pub set_date: String,
+    pub changes: Vec<String>,
+}
+
 impl From<&IdFile> for UnitIdDto {
     fn from(f: &IdFile) -> Self {
         let g0 = f.gray_pix.first().map(|v| v.len()).unwrap_or(0);
@@ -538,6 +546,7 @@ pub struct SnapshotDto {
     pub active_errors: Vec<ScannerErrorDto>,
     pub film_detected: Option<String>,
     pub unit_id: Option<UnitIdDto>,
+    pub unit_profile: Option<UnitProfileDto>,
     pub watch_lines: Vec<String>,
     pub discovered_frames: Option<usize>,
     pub prescanned_count: usize,
@@ -614,6 +623,7 @@ pub struct BridgeInner {
     pub active_errors: Vec<ScannerErrorDto>,
     pub film_detected: Option<String>,
     pub unit_id: Option<UnitIdDto>,
+    pub unit_profile: Option<UnitProfileDto>,
     pub watch_lines: Vec<String>,
     pub shared: Option<Shared>,
     pub discovered_frames: Option<usize>,
@@ -637,6 +647,32 @@ pub struct BridgeInner {
 }
 
 impl BridgeInner {
+    /// Load the saved ID file of unit `serial`, if any, and note what differs in the one it just reported.
+    pub fn apply_unit_profile(&mut self, serial: u32, reported: Option<&IdFile>) {
+        let saved = self.cfg.unit_dir.as_deref().and_then(|d| idfile::load_unit_file(d, serial).ok().flatten());
+        self.unit_profile = saved.map(|f| UnitProfileDto {
+            serial,
+            set_date: f.set_date.show(),
+            changes: reported.map(|r| f.calibration_changes(r)).unwrap_or_default(),
+        });
+    }
+
+    pub fn import_unit_file(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.busy {
+            return Err("Wait until the scanner is idle, then import the profile.".into());
+        }
+        let f = IdFile::decode(bytes).map_err(|e| format!("Not a scanner ID file: {e}"))?;
+        if let Some(u) = self.unit_id.as_ref().filter(|u| u.serial != f.serial) {
+            return Err(format!("This profile is for scanner {}, but {} is connected.", f.serial, u.serial));
+        }
+        let dir = self.cfg.unit_dir.clone().ok_or("No folder for scanner profiles")?;
+        idfile::save_unit_file(&dir, bytes)?;
+        self.apply_unit_profile(f.serial, None);
+        self.status = format!("Saved the profile of scanner {} (setup date {}). It is used from the next connection.", f.serial, f.set_date.show());
+        self.status_kind = StatusKind::Ok;
+        Ok(())
+    }
+
     pub fn apply_active_format(&mut self) {
         let Some(p) = self
             .format_presets
@@ -931,6 +967,11 @@ pub fn settings_path() -> PathBuf {
     log_dir().join("settings.json")
 }
 
+/// Saved scanner ID files, `<serial>.bin`, next to the settings file.
+pub fn units_dir() -> PathBuf {
+    settings_path().with_file_name("units")
+}
+
 impl PersistentSettings {
     pub fn load_from(path: &std::path::Path) -> Self {
         std::fs::read_to_string(path)
@@ -1205,6 +1246,7 @@ impl AppState {
         cfg.af_mode = scanflow::AfMode::parse(&saved.af_mode).unwrap_or(scanflow::AfMode::EachFilm);
         cfg.af_before_finescan = cfg.af_mode != scanflow::AfMode::Off;
         cfg.focus_offset_001mm = saved.focus_offset_001mm.clamp(-200, 200);
+        cfg.unit_dir = Some(units_dir());
         cfg.mask_offset_x_001mm = saved.mask_offset_x_001mm.clamp(-200, 200);
         cfg.mask_offset_y_001mm = saved.mask_offset_y_001mm.clamp(-200, 200);
         cfg.afc_feed = (
@@ -1261,6 +1303,7 @@ impl AppState {
             active_errors: vec![],
             film_detected: None,
             unit_id: None,
+            unit_profile: None,
             watch_lines: vec![],
             shared: None,
             discovered_frames: None,
@@ -1547,6 +1590,7 @@ impl AppState {
             active_errors: g.active_errors.clone(),
             film_detected: g.film_detected.clone(),
             unit_id: g.unit_id.clone(),
+            unit_profile: g.unit_profile.clone(),
             watch_lines: g.watch_lines.clone(),
             discovered_frames: g.discovered_frames,
             prescanned_count,
@@ -1629,14 +1673,26 @@ impl AppState {
             inner.carrier_removed_seen = true;
         }
         // Inspect uploaded unit ID file (Luke_U_idfile.bin) if present
+        let mut reported = None;
         for u in &s.c.uploads {
             if let Ok(id) = IdFile::decode(&u.bytes) {
                 let dto = UnitIdDto::from(&id);
                 if dto.opt_mag.is_finite() && (0.40..=0.80).contains(&dto.opt_mag) {
                     inner.cfg.opt_mag = dto.opt_mag;
                 }
+                if inner.backend == BackendKind::Usb && id.set_date.is_set() {
+                    if let Some(dir) = inner.cfg.unit_dir.as_deref() {
+                        if matches!(idfile::load_unit_file(dir, id.serial), Ok(None)) {
+                            let _ = idfile::save_unit_file(dir, &u.bytes);
+                        }
+                    }
+                }
                 inner.unit_id = Some(dto);
+                reported = Some(id);
             }
+        }
+        if let Some(id) = reported {
+            inner.apply_unit_profile(id.serial, Some(&id));
         }
     }
 
@@ -1814,6 +1870,7 @@ impl AppState {
             g.carrier_link_error = false;
             g.film_detected = None;
             g.unit_id = None;
+            g.unit_profile = None;
             g.watch_lines.clear();
             g.usb_speed = None;
             g.stage = Stage::Unknown;
@@ -2053,6 +2110,12 @@ impl AppState {
                         if let Some(rd) = &rep.readiness {
                             Self::apply_readiness(&mut g, rd);
                         }
+                        if g.unit_id.is_none() && backend == BackendKind::Usb {
+                            // A resumed session never reports its serial; a single saved scanner is unambiguous.
+                            if let Some(serial) = idfile::only_saved_unit(&units_dir()) {
+                                g.apply_unit_profile(serial, None);
+                            }
+                        }
                         let link_err = rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error)
                             || g.carrier_link_error;
                         g.connected = rep.stage == Stage::Application;
@@ -2080,6 +2143,12 @@ impl AppState {
                             } else {
                                 g.status = rep.summary.clone();
                                 g.status_kind = StatusKind::Ok;
+                            }
+                            if let Some(p) = g.unit_profile.as_ref().filter(|p| !p.changes.is_empty()) {
+                                let msg = format!("Scanner {} no longer matches its saved profile: {}", p.serial, p.changes.join("; "));
+                                log.warn(&msg);
+                                g.status = msg;
+                                g.status_kind = StatusKind::Warn;
                             }
                             emit_ready = Some((rep.initialized, g.ready_for_prescan, rep.resumed, rep.calibrated));
                             should_auto_scan = auto_demo;
@@ -4195,5 +4264,42 @@ mod tests {
         g.carrier_removed_seen = false;
         g.carrier_needs_reidentify = false;
         assert_eq!(compute_carrier_recovery_stage(&g), CarrierRecoveryStage::None);
+    }
+
+    #[test]
+    fn imported_unit_profile_is_checked_and_saved() {
+        let dir = std::env::temp_dir().join(format!("sp500-desktop-units-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = AppState::new();
+        let mut g = st.inner.lock().unwrap();
+        g.cfg.unit_dir = Some(dir.clone());
+        let bytes = sp500_core::idfile::synthetic();
+        let file = IdFile::decode(&bytes).unwrap();
+
+        g.busy = true;
+        assert!(g.import_unit_file(&bytes).is_err(), "not during a roll");
+        g.busy = false;
+        assert!(g.import_unit_file(b"something else").is_err());
+        let mut other = UnitIdDto::from(&file);
+        other.serial = 7;
+        g.unit_id = Some(other);
+        assert!(g.import_unit_file(&bytes).is_err(), "another scanner is connected");
+        assert!(!dir.exists(), "refused imports write nothing");
+
+        g.unit_id = Some(UnitIdDto::from(&file));
+        g.import_unit_file(&bytes).unwrap();
+        assert!(g.unit_profile.as_ref().unwrap().changes.is_empty());
+
+        // the scanner later reports a blank setup date
+        let mut blank = bytes.clone();
+        blank[0x1c..0x20].fill(0);
+        g.apply_unit_profile(file.serial, Some(&IdFile::decode(&blank).unwrap()));
+        let changes = &g.unit_profile.as_ref().unwrap().changes;
+        assert!(changes.len() == 1 && changes[0].starts_with("SetDate"), "{changes:?}");
+
+        // an unknown scanner clears the active unit profile
+        g.apply_unit_profile(1, None);
+        assert!(g.unit_profile.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

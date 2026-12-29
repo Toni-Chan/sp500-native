@@ -11,6 +11,8 @@
 //! The header part is **big-endian**. The two FFPF colour profiles inside are **little-endian**.
 //! **The file holds unit-specific calibration. Never commit a real one; tests use synthetic files.**
 
+use std::path::Path;
+
 pub const LEN: usize = 0x1bc8;
 
 /// Field offsets inside the file. [CODE ScanMain object offset - 0x11c; DATA cross-check with per-unit files]
@@ -49,8 +51,11 @@ fn le32(b: &[u8], o: usize) -> Option<u32> { b.get(o..o + 4).map(|s| u32::from_l
 fn le_f64(b: &[u8], o: usize) -> Option<f64> { b.get(o..o + 8).map(|s| f64::from_le_bytes(s.try_into().unwrap())) }
 
 /// A date as stored: u16 year, u8 month, u8 day (big-endian). 0xffff.. = never set, 0 = cleared/unset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Date { pub y: u16, pub m: u8, pub d: u8 }
+impl std::fmt::Debug for Date {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.show()) }
+}
 impl Date {
     pub fn at(b: &[u8], o: usize) -> Self { Self { y: be16(b, o), m: b[o + 2], d: b[o + 3] } }
     pub fn is_set(&self) -> bool { self.y != 0xffff && self.y != 0 }
@@ -217,6 +222,11 @@ impl IdFile {
         p
     }
 
+    /// What differs in `now` compared with this saved file, ignoring the fields that change in normal use.
+    pub fn calibration_changes(&self, now: &IdFile) -> Vec<String> {
+        self.compare(now).into_iter().filter(|l| !l.starts_with("ScanOpeTime") && !l.starts_with("ErrorLog")).collect()
+    }
+
     pub fn describe(&self) -> Vec<String> {
         let mut o = vec![];
         o.push(format!("[0x0000] serial (u32 BE)            : {} ({:#010x})  = PWRON reply bytes +8..+12", self.serial, self.serial));
@@ -279,6 +289,40 @@ impl IdFile {
         if self.error_log != b.error_log { o.push(format!("ErrorLog: {} -> {} entries", self.error_log.len(), b.error_log.len())); }
         o
     }
+}
+
+/// Saved ID file of one unit: `<dir>/<serial>.bin`. `Ok(None)` = none saved; `Err` = unreadable or another unit's.
+pub fn load_unit_file(dir: &Path, serial: u32) -> Result<Option<IdFile>, String> {
+    let path = dir.join(format!("{serial}.bin"));
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let f = IdFile::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if f.serial != serial { return Err(format!("{} belongs to unit {}", path.display(), f.serial)); }
+    Ok(Some(f))
+}
+
+/// The serial of the saved unit, if exactly one is saved.
+pub fn only_saved_unit(dir: &Path) -> Option<u32> {
+    let mut serials = std::fs::read_dir(dir).ok()?.flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".bin")?.parse::<u32>().ok());
+    let first = serials.next()?;
+    serials.next().is_none().then_some(first)
+}
+
+/// Save an ID file for `load_unit_file`. Refuses to replace a saved setup date with a blank one.
+pub fn save_unit_file(dir: &Path, bytes: &[u8]) -> Result<IdFile, String> {
+    let f = IdFile::decode(bytes)?;
+    if let Ok(Some(old)) = load_unit_file(dir, f.serial) {
+        if old.set_date.is_set() && !f.set_date.is_set() {
+            return Err(format!("this file has no setup date, but the saved one for unit {} does ({})", f.serial, old.set_date.show()));
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(format!("{}.bin", f.serial)), bytes).map_err(|e| e.to_string())?;
+    Ok(f)
 }
 
 /// Build a synthetic ID file with the real layout and made-up values (tests / mock only).
@@ -381,5 +425,28 @@ mod tests {
         let mut b2 = b.clone(); b2[0x1ba7] += 1;
         assert_eq!(f.compare(&IdFile::decode(&b2).unwrap()).len(), 1);
         assert!(IdFile::decode(&b[..100]).is_err());
+    }
+    #[test]
+    fn saved_unit_files() {
+        let dir = std::env::temp_dir().join(format!("sp500-units-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = synthetic();
+        assert_eq!(load_unit_file(&dir, 3_100_001), Ok(None));
+        let saved = save_unit_file(&dir, &b).unwrap();
+        assert_eq!(load_unit_file(&dir, 3_100_001).unwrap().unwrap(), saved);
+        // normal use is not a change; a blank setup date is, and it must not replace the saved date
+        let mut used = b.clone(); used[0x1ba7] += 1; used[0x38 + 8 * 3..0x38 + 8 * 4].copy_from_slice(&[7, 0xd4, 1, 1, 1, 1, 0xf0, 0x27]);
+        assert!(saved.calibration_changes(&IdFile::decode(&used).unwrap()).is_empty());
+        let mut blank = b.clone(); blank[0x1c..0x20].fill(0);
+        assert_eq!(saved.calibration_changes(&IdFile::decode(&blank).unwrap()), ["SetDate: 2002-04-05 -> 0000-00-00 (zero)"]);
+        assert!(save_unit_file(&dir, &blank).is_err());
+        assert_eq!(load_unit_file(&dir, 3_100_001).unwrap().unwrap(), saved);
+        assert_eq!(only_saved_unit(&dir), Some(3_100_001));
+        std::fs::write(dir.join("42.bin"), &b).unwrap();
+        assert_eq!(only_saved_unit(&dir), None);
+        assert!(load_unit_file(&dir, 42).is_err());
+        std::fs::write(dir.join("3100001.bin"), &b[..99]).unwrap();
+        assert!(load_unit_file(&dir, 3_100_001).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

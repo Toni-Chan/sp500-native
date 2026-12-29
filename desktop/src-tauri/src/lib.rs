@@ -86,6 +86,7 @@ pub fn run() {
             commands::pick_output_folder,
             commands::pick_payload_file,
             commands::clear_payload_file,
+            commands::import_unit_profile,
             commands::open_folder,
             commands::get_backend_options,
         ])

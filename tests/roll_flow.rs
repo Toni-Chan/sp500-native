@@ -1024,3 +1024,21 @@ fn af_each_film_skips_duplicate_f3c_after_3106_and_refocuses_after_pass() {
     assert_eq!(f3c_flags2, vec![0, 1], "frame 1 after PASSed frame 2 must request per-frame AF");
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+#[test]
+fn first_roll_after_a_cleared_jam_is_not_refused() {
+    let _serial = serial();
+    *sp500_core::mock::MOCK_INSERT_PROMPT.lock().unwrap() = None;
+    let mut c = prepared(late_film());
+    let mask = c.active_mask;
+    c.scanner.c.link.t.simulate_film_jam(0x13ee);
+    c.poll_idle_film(60);
+    assert!(c.prescan_roll(&cfg(), &scanflow::new_pipeline(3), &mut |_| {}).is_err(), "locked while the film is stuck");
+    c.scanner.c.link.t.simulate_carrier_error(0x1388);
+    c.poll_idle_film(60);
+    c.scanner.c.link.t.simulate_carrier_reinstall();
+    c.reidentify_carrier(mask, false, 5000, &mut |_| {}).expect("recovered");
+    c.configure(&cfg()).unwrap();
+    c.await_film_insert(5000, &mut |_| {}).expect("film in");
+    c.intake_prescan(&cfg(), &scanflow::new_pipeline(3), &mut |_| {}).expect("first roll after the recovery");
+}

@@ -1433,7 +1433,8 @@ pub fn rotate_all_remaining(
 /// Fast binary frame render returning RGBA8 + 256-bin R/G/B/Luma histogram via `tauri::ipc::Response`.
 /// Once a frame's high-resolution fine scan has finished, returns the scanned high-res image instead
 /// of the low-resolution prescan preview (for graded viewing).
-#[tauri::command]
+/// `async`: a plain command runs on the window's own thread and would freeze it for the whole redraw.
+#[tauri::command(async)]
 pub fn render_frame_buffer(
     state: State<'_, AppState>,
     frame: u32,
@@ -1577,6 +1578,27 @@ pub async fn pick_payload_file(
         g.payload_file = Some(path.display().to_string());
         g.status = format!("Loaded {count} captured XP payload(s) from {}", path.display());
         g.status_kind = StatusKind::Ok;
+    }
+    let snap = state.snapshot();
+    state.emit_snapshot(&app);
+    Ok(Some(snap))
+}
+
+/// Save a scanner's ID file (`Luke_U_idfile.bin`), used from then on whenever that scanner connects.
+#[tauri::command]
+pub async fn import_unit_profile(app: AppHandle, state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
+    let Some(handle) = rfd::AsyncFileDialog::new()
+        .set_title("Import Scanner Profile (Luke_U_idfile.bin)")
+        .add_filter("Scanner ID file", &["bin"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(handle.path()).map_err(|e| format!("Failed to read file: {e}"))?;
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.import_unit_file(&bytes)?;
     }
     let snap = state.snapshot();
     state.emit_snapshot(&app);

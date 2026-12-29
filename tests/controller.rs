@@ -474,6 +474,11 @@ fn error_scn_table_decodes_carrier_jam_mask_and_sync_codes() {
     assert_eq!(lookup_error(0x1452).unwrap().category, ErrorCategory::MaskMismatch);
     assert_eq!(lookup_error(0x15ee).unwrap().category, ErrorCategory::CarrierSyncing);
     assert_eq!(lookup_error(0x3205).unwrap().category, ErrorCategory::Memory);
+    for (code, id) in [(0x0cf0, "E-SP-4112"), (0x0cf2, "E-SP-4114"), (0x0fc3, "W-SP-4435"), (0x0fc4, "W-SP-4436"),
+        (0x0fc5, "W-SP-4437"), (0x0fc6, "W-SP-4438"), (0x0fcc, "E-SP-4444")] {
+        let e = lookup_error(code).unwrap();
+        assert_eq!((e.error_id, e.category), (id, ErrorCategory::Fatal));
+    }
 
     // Firmware PPC25_vxworks.bin Cy_Cmn_ErrMsgView film-stuck classification
     for stuck in [0x13ee, 0x153a, 0x1567, 0x15e4, 0x15f0, 0x1408, 0x1406] {
@@ -1089,6 +1094,41 @@ fn film_stuck_mid_roll_blocks_next_roll_until_carrier_removed_cleared_and_reiden
     assert!(!final_rd.film_jam_active);
     let uploads = c.scanner.c.link.t.log.iter().filter(|l| l.contains("UPLOAD")).count();
     assert!(uploads >= 2, "expected both 0x3128 carrier uploads to be serviced, log count={uploads}");
+}
+
+/// 1.5.1 sent zeros here, and the scanner then reported a blank setup date.
+#[test]
+fn initialize_sends_the_saved_values_of_the_connected_unit() {
+    use sp500_core::idfile::{save_unit_file, synthetic, Date, IdFile};
+    let dir = std::env::temp_dir().join(format!("sp500-ctl-units-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |unit_dir: Option<&std::path::Path>| {
+        let mut c = ctl(MockScanner::app().with_upload_demo(), Arming { allow_hw: true, start_app: false });
+        let scan = QuickScanConfig { unit_dir: unit_dir.map(Into::into), ..cfg() };
+        let rep = c.startup(&StartupOptions { scan, calibrate: false, auto_start_app: false, listen_ms: 50 }, &mut |_| {});
+        (c, rep.initialized)
+    };
+    let reported = |c: &Ctl| IdFile::decode(&c.scanner.c.uploads.last().unwrap().bytes).unwrap().set_date;
+
+    let (c, ok) = run(None);
+    assert!(ok && !reported(&c).is_set(), "zeros blank the date");
+    let (c, ok) = run(Some(&dir));
+    assert!(ok && !reported(&c).is_set(), "nothing saved yet: unchanged behaviour");
+
+    save_unit_file(&dir, &synthetic()).unwrap();
+    let (c, ok) = run(Some(&dir));
+    assert!(ok);
+    assert_eq!(reported(&c), Date { y: 2002, m: 4, d: 5 });
+    // oids, A, B, counters 1000 / 800 / 10 / 50, flag 0, 2002-04-05: layout of docs/VMWARE_LOG_TRACE_DECODED.md #67
+    let words = [0x3101_3201u32, 0, 0, 1000, 800, 10, 50, 0, 0x07d2_0405];
+    assert_eq!(c.scanner.c.link.t.init_payloads, vec![words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>()]);
+
+    // a damaged file must stop startup, not fall back to zeros
+    std::fs::write(dir.join("3100001.bin"), b"damaged").unwrap();
+    let (c, ok) = run(Some(&dir));
+    assert!(!ok);
+    assert_eq!(count(&sent(&c), ec::INITIALIZE), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 

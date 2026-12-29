@@ -136,5 +136,6 @@ export const api = {
   pickOutputFolder: () => invoke("pick_output_folder"),
   pickPayloadFile: () => invoke("pick_payload_file"),
   clearPayloadFile: () => invoke("clear_payload_file"),
+  importUnitProfile: () => invoke("import_unit_profile"),
   openFolder: (path) => invoke("open_folder", { path }),
 };

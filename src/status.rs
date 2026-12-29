@@ -88,6 +88,8 @@ pub struct ErrorInfo {
     pub requires_carrier_reseat: bool,
 }
 
+const LED_ACTION: &str = "Do not scan or calibrate. Switch the scanner off, unplug it for a few minutes, and restart. If it returns, have the light source serviced.";
+
 impl ErrorInfo {
     /// True when film is mechanically jammed/stuck or remains in the carrier feeding lane
     /// and requires removing the entire carrier tray to extract the film before continuing.
@@ -145,6 +147,15 @@ pub fn lookup_error(id: u16) -> Option<ErrorInfo> {
         // Carrier data sync progress (non-button prompts cleared on completion)
         0x15ed => mk("I-SP-7213", ErrorCategory::CarrierSyncing, "Downloading calibration data to carrier", "Please wait (~40 s) while the carrier syncs.", false),
         0x15ee => mk("I-SP-7214", ErrorCategory::CarrierSyncing, "Uploading data from carrier", "Please wait while the carrier completes re-identification.", false),
+
+        // LED light source faults
+        0x0cf0 => mk("E-SP-4112", ErrorCategory::Fatal, "LED self-diagnosis failed", LED_ACTION, false),
+        0x0cf2 => mk("E-SP-4114", ErrorCategory::Fatal, "Scanner light source is in an abnormal state", LED_ACTION, false),
+        0x0fc3 => mk("W-SP-4435", ErrorCategory::Fatal, "Infrared LED is disconnected (all channels)", LED_ACTION, false),
+        0x0fc4 => mk("W-SP-4436", ErrorCategory::Fatal, "Blue LED is disconnected (all channels)", LED_ACTION, false),
+        0x0fc5 => mk("W-SP-4437", ErrorCategory::Fatal, "Green LED is disconnected (all channels)", LED_ACTION, false),
+        0x0fc6 => mk("W-SP-4438", ErrorCategory::Fatal, "Red LED is disconnected (all channels)", LED_ACTION, false),
+        0x0fcc => mk("E-SP-4444", ErrorCategory::Fatal, "Light source temperature is above the limit", "Switch the scanner off, let it cool, and check that its fans and vents are clear.", false),
 
         // Center memory / gmb protocol errors
         0x3201 => mk("I-SP-3201", ErrorCategory::Protocol, "Request not handled in current scanner state", "Wait for current operation to finish or re-sync carrier.", false),

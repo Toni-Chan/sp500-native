@@ -136,6 +136,8 @@ export class LoupeController {
   }
 
   setFrameData({ graded, neutral, frameMeta }) {
+    // The view rotation is only for looking at this locked frame; an editable one is shown the way it is saved
+    if (frameMeta?.frame !== this.frameMeta?.frame || ["prescanned", "adjusting"].includes(frameMeta?.state)) this.rotation = 0;
     this.graded = graded;
     this.neutral = neutral;
     this.frameMeta = frameMeta;

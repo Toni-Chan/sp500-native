@@ -347,6 +347,11 @@ const DICT = {
     "dlg.exit_cancel": "Cancel",
     "dlg.exit_keep_on": "Close App Only",
     "dlg.exit_power_off": "Power Off Sensor & Exit",
+    "btn.import_unit": "Import Scanner Profile…",
+    "unit.none": "No saved profile in use. Starting a scanner without one blanks its setup date.",
+    "unit.differs": "⚠ Scanner {serial} differs from its saved profile: {changes}",
+    "unit.using": "Using the saved profile of scanner {serial} (setup date {date}).",
+    "unit.import_failed": "Profile not imported: {err}",
   },
 
   "zh-CN": {
@@ -673,6 +678,11 @@ const DICT = {
     "dlg.exit_cancel": "取消",
     "dlg.exit_keep_on": "仅关闭软件",
     "dlg.exit_power_off": "关闭传感器并退出",
+    "btn.import_unit": "导入扫描仪配置文件…",
+    "unit.none": "未启用已保存的配置文件。未使用配置文件启动会清空扫描仪的设置日期。",
+    "unit.differs": "⚠ 扫描仪 {serial} 与已保存的配置文件不一致：{changes}",
+    "unit.using": "正在使用扫描仪 {serial} 的配置文件（设置日期 {date}）。",
+    "unit.import_failed": "配置文件导入失败：{err}",
   },
 
   ja: {
@@ -999,6 +1009,11 @@ const DICT = {
     "dlg.exit_cancel": "キャンセル",
     "dlg.exit_keep_on": "アプリのみ終了",
     "dlg.exit_power_off": "センサー電源OFFで終了",
+    "btn.import_unit": "スキャナープロファイルを読み込む…",
+    "unit.none": "保存済みプロファイル未使用。未設定で起動すると設置日が消去されます。",
+    "unit.differs": "⚠ スキャナー {serial} が保存済みプロファイルと異なります: {changes}",
+    "unit.using": "スキャナー {serial} の保存済みプロファイルを使用中（設置日 {date}）。",
+    "unit.import_failed": "プロファイルを読み込めませんでした: {err}",
   },
 
   es: {
@@ -1325,6 +1340,11 @@ const DICT = {
     "dlg.exit_cancel": "Cancelar",
     "dlg.exit_keep_on": "Solo cerrar app",
     "dlg.exit_power_off": "Apagar sensor y salir",
+    "btn.import_unit": "Importar perfil del escáner…",
+    "unit.none": "Sin perfil guardado. Iniciar sin perfil borra la fecha de configuración del escáner.",
+    "unit.differs": "⚠ El escáner {serial} difiere de su perfil guardado: {changes}",
+    "unit.using": "Usando el perfil guardado del escáner {serial} (fecha {date}).",
+    "unit.import_failed": "No se importó el perfil: {err}",
   },
 };
 

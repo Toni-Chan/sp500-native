@@ -321,6 +321,8 @@ const ui = {
   hwUsbSpeed: $("hw-usb-speed"),
   handshakeList: $("handshake-list"),
   unitIdBody: $("unit-id-body"),
+  btnImportUnit: $("btn-import-unit"),
+  lblUnitProfile: $("lbl-unit-profile"),
   outputsSummary: $("outputs-summary"),
   btnOutputsOpenDir: $("btn-outputs-open-dir"),
   outputsList: $("outputs-list"),
@@ -2829,6 +2831,15 @@ function updateHardwareTelemetry(snap) {
   }
 
   // Unit ID + Carrier + Watch lines
+  if (ui.btnImportUnit) ui.btnImportUnit.disabled = snap.busy;
+  if (ui.lblUnitProfile) {
+    const up = snap.unit_profile;
+    ui.lblUnitProfile.textContent = !up
+      ? t("unit.none")
+      : up.changes.length > 0
+        ? t("unit.differs", { serial: up.serial, changes: up.changes.join("; ") })
+        : t("unit.using", { serial: up.serial, date: up.set_date });
+  }
   ui.unitIdBody.innerHTML = "";
   if (snap.unit_id) {
     const u = snap.unit_id;
@@ -3894,6 +3905,16 @@ function bindEvents() {
       }
     });
   }
+  if (ui.btnImportUnit) {
+    ui.btnImportUnit.addEventListener("click", async () => {
+      try {
+        const snap = await api.importUnitProfile();
+        if (snap) applySnapshot(snap);
+      } catch (err) {
+        ui.statusText.textContent = t("unit.import_failed", { err: String(err) });
+      }
+    });
+  }
   if (ui.btnClearPayload) {
     ui.btnClearPayload.addEventListener("click", async () => {
       const snap = await api.clearPayloadFile();
@@ -4754,6 +4775,7 @@ function bindKeyboardShortcuts() {
         blurSidePanelControl(active);
         e.preventDefault();
         e.stopPropagation();
+        if (e.repeat) return; // held down: one frame only
         if (appState.viewMode === "contact") {
           if (e.shiftKey) {
             toggleBatchPassPage();
@@ -4808,6 +4830,7 @@ function bindKeyboardShortcuts() {
         blurSidePanelControl(active);
         e.preventDefault();
         e.stopPropagation();
+        if (e.repeat) return; // held down: one frame only
         if (appState.viewMode === "contact") {
           confirmCurrentContactBatch();
         } else if (appState.selectedFrame !== null) {
