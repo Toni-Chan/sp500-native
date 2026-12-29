@@ -10,11 +10,11 @@ Scan 35mm film directly on modern **Windows 10/11** and **macOS 11+ (Apple Silic
 
 ## Install & Quick Start
 
-Download the latest release (**`v1.6.1`**) from the **[GitHub Releases page](https://github.com/Toni-Chan/sp500-native/releases/latest)**:
+Download the latest release (**`v1.6.2`**) from the **[GitHub Releases page](https://github.com/Toni-Chan/sp500-native/releases/latest)**:
 
 | Platform | Download | How to Install |
 |---|---|---|
-| **Windows 10 / 11 (64-bit)** | `SP500-Native-v1.6.1-win64-setup.exe` *(or `SP500-Native-v1.6.1-win64-portable.zip`)* | Run the Setup Wizard — everything (including WinUSB support) is configured automatically. |
+| **Windows 10 / 11 (64-bit)** | `SP500-Native-v1.6.2-win64-setup.exe` *(or `SP500-Native-v1.6.2-win64-portable.zip`)* | Run the Setup Wizard — everything (including WinUSB support) is configured automatically. |
 | **macOS — Apple Silicon** *(M1 / M2 / M3 / M4)* | `SP500-Native-v1.6.0-macos-arm64.dmg` *(latest macOS build on Releases)* | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
 | **macOS — Intel 64-bit** *(macOS 11.0 Big Sur & newer)* | `SP500-Native-v1.6.0-macos-x64.dmg` *(latest macOS build on Releases)* | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
 
@@ -96,7 +96,7 @@ flowchart LR
 ### User Guides
 - **[Installation, Portable Packages & Troubleshooting](docs/INSTALLATION.md)** — Portable ZIP/tarball setup, file locations, macOS Gatekeeper & USB notes, Windows driver repair/uninstall, and Mock simulator mode
 - **[Frontier SP500 Keyboard Shortcuts](docs/KEYBOARD_SHORTCUTS.md)** — Complete Frontier ANSI grading, transport, Hold grading, and macOS key reference
-- **[Release Notes & Changelog](CHANGELOG.md)** — What's new in `v1.6.1` and full version history
+- **[Release Notes & Changelog](CHANGELOG.md)** — What's new in `v1.6.2` and full version history
 
 ### Developer & Technical Guides
 - **[Building & Packaging from Source](docs/BUILDING.md)** — Compiling, testing, and building installers for macOS and Windows (Rust only — no Node.js needed)

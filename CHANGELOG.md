@@ -2,6 +2,22 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.6.2] — 2026-12-29
+
+Fixes custom and edited output format sizing in Format Manager (`#2`), lands scanner initialization/recovery and UI fixes (`#1` Tier 1), and updates the repository license.
+
+### Fixes & Changes
+- **Format Management & Custom Output Sizing (`#2`):**
+  - Updated `BridgeInner::apply_active_format()` so every preset's `target_short`, `target_long`, and `scan_mode` are always honored — including custom presets (`2100×1400`, `3600×2400`, `4500×3000`, etc.) and built-in presets edited in Format Manager (such as `4-Base`) even if `output_def` still references a legacy built-in code.
+  - Normalized swapped `W < H` dimensions before `OutputTarget::Exact`, treated `0×0` custom presets as `Native` instead of falling back to `16-Base`, and re-applied `custom_target` whenever the scan mask changes (`135F` / `135H` / `XPan`).
+  - Removed the `!p.builtin` guard in Format Manager, cancelled pending debounced `update_config` calls when selecting a preset (and prevented `update_config` from overwriting active preset/mode state), and updated the Insert Film summary pill to display the active custom/edited preset label and dimensions.
+- **Scanner Init, Carrier Recovery & Darkroom UI Fixes (`#1` Tier 1):**
+  - Preserved scanner `SetDate` on `INITIALIZE (0x3107)` and added unit profile import/comparison (`src/idfile.rs`).
+  - Enabled Tauri `ipc:` / `http://ipc.localhost` CSP and async `render_frame_buffer`.
+  - Cleared stale `IND_MSG_DISPLAY (0xb129)` after film jams, decoded LED fault codes (`src/status.rs`), and fixed `Space` key-repeat and Loupe frame-switch rotation.
+- **License:**
+  - Adopted the MIT + NO CLAUDE License (`MITNC-1.0`).
+
 ## [1.6.1] — 2026-12-29
 
 Delivers nearly **2× faster fine scanning** by decoupling host post-processing from the SP-500 USB loop, parallelizing CPU rendering across cores, and removing a redundant first-frame Auto-Focus pass — reaching the SP-500's physical Mode 2 hardware+USB ceiling with zero protocol risk.
