@@ -7,12 +7,12 @@ Detailed setup notes for **SP500 Native** across **Windows** and **macOS**, incl
 ## Windows (Windows 10 / 11, 64-bit)
 
 ### Recommended: Setup Wizard
-1. Download **`SP500-Native-v1.2.0-win64-setup.exe`** from the [GitHub Releases page](https://github.com/Toni-Chan/sp500-native/releases/latest).
+1. Download **`SP500-Native-v1.6.1-win64-setup.exe`** from the [GitHub Releases page](https://github.com/Toni-Chan/sp500-native/releases/latest).
 2. Run the installer and accept the Windows Administrator prompt.
 3. The Setup Wizard installs **SP500 Native** and automatically configures Microsoft's built-in **WinUSB** driver for the Fujifilm Frontier SP500 (`USB\VID_04CB&PID_6121`), whether the scanner is plugged in now or connected later.
 
 ### Portable ZIP & Driver Repair
-If you prefer the portable archive (`SP500-Native-v1.2.0-win64-portable.zip`) or need to repair a driver conflict:
+If you prefer the portable archive (`SP500-Native-v1.6.1-win64-portable.zip`) or need to repair a driver conflict:
 1. Extract the entire ZIP archive, keeping `sp500-desktop.exe`, `WebView2Loader.dll`, and the `driver\` folder together.
 2. Launch `sp500-desktop.exe` and click the built-in **Install SP500 USB Driver** button on the start screen (also available anytime inside the **Safety** popover), **or** double-click `driver\Install-SP500-Driver.cmd` as Administrator.
 
@@ -33,8 +33,8 @@ If you prefer the portable archive (`SP500-Native-v1.2.0-win64-portable.zip`) or
 
 ### Choosing the Right Download
 Check *Apple menu → About This Mac* to pick your installer from the [GitHub Releases page](https://github.com/Toni-Chan/sp500-native/releases/latest):
-- **Apple Silicon (M1 / M2 / M3 / M4):** `SP500-Native-v1.2.0-macos-arm64.dmg` (or `SP500-Native-v1.2.0-macos-arm64.tar.gz`)
-- **Intel 64-bit Mac (macOS 11.0 Big Sur & newer):** `SP500-Native-v1.2.0-macos-x64.dmg` (or `SP500-Native-v1.2.0-macos-x64.tar.gz`)
+- **Apple Silicon (M1 / M2 / M3 / M4):** `SP500-Native-v1.6.0-macos-arm64.dmg` (or `SP500-Native-v1.6.0-macos-arm64.tar.gz`) *(latest available macOS build)*
+- **Intel 64-bit Mac (macOS 11.0 Big Sur & newer):** `SP500-Native-v1.6.0-macos-x64.dmg` (or `SP500-Native-v1.6.0-macos-x64.tar.gz`) *(latest available macOS build)*
 
 ### Installing & Clearing Gatekeeper Quarantine
 1. Open the `.dmg` file and drag **`SP500 Native.app`** into **`Applications`**.
