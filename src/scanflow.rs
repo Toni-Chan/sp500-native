@@ -2170,6 +2170,31 @@ impl<T: Transport> Scanner<T> {
                 if let Some(i) = self.c.inbox.iter().position(|e| e.ec == 0x711b) {
                     break self.c.inbox.remove(i).unwrap();
                 }
+                if let Some(i) = self.c.inbox.iter().position(|e| {
+                    e.ec == ec::IND_MSG_DISPLAY && Self::carrier_abort_fault(&e.payload).is_some()
+                }) {
+                    let fault_edb = self.c.inbox.remove(i).unwrap();
+                    let info = Self::carrier_abort_fault(&fault_edb.payload).unwrap();
+                    self.c.inbox.push_back(fault_edb);
+                    self.c.log.err(format!(
+                        "FRAME_EXECUTION 0x311b aborted by carrier fault: [{}] {} (0x{:04x}) — {}",
+                        info.error_id, info.title, info.code, info.action
+                    ));
+                    let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                    while std::time::Instant::now() < drain_until {
+                        if let Some(idx) = self.c.inbox.iter().position(|e| e.ec == 0x711b) {
+                            let _ = self.c.inbox.remove(idx);
+                            break;
+                        }
+                        match self.c.recv_timeout(150) {
+                            Ok(m) if m.ec == 0x711b => break,
+                            Ok(m) => self.c.inbox.push_back(m),
+                            Err(Error::Timeout) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                }
                 if std::time::Instant::now() > deadline {
                     self.c.log.err(format!(
                         "TIMEOUT waiting 180 s for FRAME_EXECUTION reply 0x711b (rt_pulled={rt_pulled}; {})",
@@ -2179,6 +2204,25 @@ impl<T: Transport> Scanner<T> {
                 }
                 match self.c.recv_timeout(40) {
                     Ok(e) if e.ec == 0x711b => break e,
+                    Ok(e) if e.ec == ec::IND_MSG_DISPLAY => {
+                        if let Some(info) = Self::carrier_abort_fault(&e.payload) {
+                            self.c.log.err(format!(
+                                "FRAME_EXECUTION 0x311b aborted by carrier fault: [{}] {} (0x{:04x}) — {}",
+                                info.error_id, info.title, info.code, info.action
+                            ));
+                            let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                            while std::time::Instant::now() < drain_until {
+                                match self.c.recv_timeout(150) {
+                                    Ok(m) if m.ec == 0x711b => break,
+                                    Ok(m) => self.c.inbox.push_back(m),
+                                    Err(Error::Timeout) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                        }
+                        self.c.inbox.push_back(e);
+                    }
                     Ok(e) => self.c.inbox.push_back(e),
                     Err(Error::Timeout) => {}
                     Err(e) => return Err(e),
@@ -2344,6 +2388,10 @@ impl<T: Transport> Scanner<T> {
                                 emit(Event::Warn("Scanner router rejected film adjust packet (NN_SEND_ERROR 0x8020).".into()));
                             } else if e.ec == ec::IND_MSG_DISPLAY {
                                 self.c.log.note(format!("align: IND_MSG_DISPLAY 0xb129 payload={:02x?}", e.payload));
+                                if let Some(info) = Self::carrier_abort_fault(&e.payload) {
+                                    al.0.lock().unwrap().active = false;
+                                    return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                                }
                                 self.c.inbox.push_back(e);
                             } else {
                                 self.c.inbox.push_back(e);
@@ -2394,6 +2442,20 @@ impl<T: Transport> Scanner<T> {
             self.frame_decision()?;
             Ok(())
         })();
+        // Drain any pending RTSCAN strip buffers in CMM memory on error/cancel before stopping RTSCAN
+        if res.is_err() {
+            let mut drained = 0u32;
+            let drain_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while drained < 8 && std::time::Instant::now() < drain_deadline {
+                match self.get_rtscan_and_pull() {
+                    Ok(Some(_)) => drained += 1,
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            if drained > 0 {
+                self.c.log.note(format!("drained {drained} pending RTSCAN strip buffer(s) on intake abort to free CMM buffer"));
+            }
+        }
         // Always stop RTSCAN so Gsgb_FlgRealTimeScan is never left set in firmware [CODE + DATA]
         emit(Event::Step("RTSCAN_COMPLETION 0x310a: stopping real-time strip scan".into()));
         let stop_res = self.rtscan_stop();
@@ -2481,16 +2543,29 @@ impl<T: Transport> Scanner<T> {
             self.c.log.note(format!("{} payload: all fields zero", ec::name(req)));
         }
         // Discard any stale prescan replies/completions left in inbox from an earlier cancelled/interrupted roll
-        // (e.g. a trailing 0x710c status 1 after PRESCAN_CANCEL 0x310d must never abort the next roll!).
+        // (e.g. a trailing 0x710c status 1 after PRESCAN_CANCEL 0x310d must never abort the next roll!),
+        // releasing any CMM TagAreas on discarded completions so scanner SDRAM never leaks across rolls.
         let mut stale = 0usize;
-        self.c.inbox.retain(|m| {
+        let mut dropped_prescans = Vec::new();
+        let mut kept = std::collections::VecDeque::with_capacity(self.c.inbox.len());
+        while let Some(m) = self.c.inbox.pop_front() {
             let drop_it = matches!(
                 m.ec,
                 0x710c | 0x7112 | ec::IND_PRESCAN_COMPLETION | ec::IND_FIRST_PRESCAN_COMPLETION | ec::IND_FIRST_BASEDENSITY
             );
-            if drop_it { stale += 1; }
-            !drop_it
-        });
+            if drop_it {
+                stale += 1;
+                if matches!(m.ec, ec::IND_PRESCAN_COMPLETION | ec::IND_FIRST_PRESCAN_COMPLETION) {
+                    dropped_prescans.push(m);
+                }
+            } else {
+                kept.push_back(m);
+            }
+        }
+        self.c.inbox = kept;
+        for m in dropped_prescans {
+            self.release_completion_buffers(&m);
+        }
         // Carrier messages read before now are in `state_history`. Left here, "carrier removed" from a finished
         // jam recovery would stop the first roll after it.
         if self.active_carrier_fault().is_none() {
@@ -2514,18 +2589,19 @@ impl<T: Transport> Scanner<T> {
                 Ok(r) => s.c.log.note(format!("{} reply status {}", ec::name(cancel), rd32(&r.payload, 4))),
                 Err(e2) => s.c.log.note(format!("{} failed: {e2:?}", ec::name(cancel))),
             }
-            // Drain the trailing cancelled PRESCAN_EXECUTION_RES (0x710c status 1) so it cannot linger in inbox
-            // and falsely abort the next roll's prescan!
+            // Drain the trailing cancelled PRESCAN_EXECUTION_RES (0x710c status 1) and release any buffered
+            // completions so CMM memory does not leak and stale replies cannot abort the next roll.
             let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-            let mut got_res = s.c.inbox.iter().any(|m| m.ec == resp_);
-            s.c.inbox.retain(|m| m.ec != resp_ && m.ec != ind);
+            let mut got_res = s.drain_inbox_prescan_completions(resp_, ind);
             while !got_res && std::time::Instant::now() < drain_until {
                 match s.c.recv_timeout(150) {
                     Ok(m) if m.ec == resp_ => {
                         s.c.log.note(format!("drained trailing cancelled {} status {}", ec::name(m.ec), rd32(&m.payload, 4)));
                         got_res = true;
                     }
-                    Ok(m) if m.ec == ind => {}
+                    Ok(m) if m.ec == ind => {
+                        s.release_completion_buffers(&m);
+                    }
                     Ok(m) => s.c.inbox.push_back(m),
                     Err(Error::Timeout) => {}
                     Err(_) => break,
@@ -2559,24 +2635,24 @@ impl<T: Transport> Scanner<T> {
             };
             if e.ec == ec::IND_STATE { self.note_calibration(&e, emit); continue; }
             if e.ec == ec::IND_MSG_DISPLAY {
-                if let Some(m) = crate::status::MsgDisplay::decode(&e.payload) {
-                    if let Some(info) = m.info() {
-                        if info.is_film_stuck() || info.category == crate::status::ErrorCategory::CarrierRemoved {
-                            self.c.log.err(format!("prescan aborted by carrier fault: [{}] {} (0x{:04x}) — {}", info.error_id, info.title, info.code, info.action));
-                            let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-                            while !reply_seen && std::time::Instant::now() < drain_until {
-                                match self.c.recv_timeout(150) {
-                                    Ok(m2) if m2.ec == resp_ => { reply_seen = true; }
-                                    Ok(m2) if m2.ec == ind => {}
-                                    Ok(m2) => self.others.push_back(m2),
-                                    Err(Error::Timeout) => {}
-                                    Err(_) => break,
-                                }
-                            }
-                            while let Some(o) = self.others.pop_front() { self.c.inbox.push_back(o); }
-                            return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                if let Some(info) = Self::carrier_abort_fault(&e.payload) {
+                    self.c.log.err(format!("prescan aborted by carrier fault: [{}] {} (0x{:04x}) — {}", info.error_id, info.title, info.code, info.action));
+                    if self.drain_inbox_prescan_completions(resp_, ind) {
+                        reply_seen = true;
+                    }
+                    if !reply_seen && self.drain_prescan_after_abort(resp_, ind, 1500) {
+                        reply_seen = true;
+                    }
+                    if !reply_seen {
+                        let cp = self.payload(None, cancel, 4);
+                        let _ = self.c.request_timeout(ids::oid::GMB_MAIN, cancel, cp, 3_000);
+                        if self.drain_prescan_after_abort(resp_, ind, 1000) {
+                            reply_seen = true;
                         }
                     }
+                    let _ = reply_seen;
+                    while let Some(o) = self.others.pop_front() { self.c.inbox.push_back(o); }
+                    return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
                 }
                 self.c.log.note(format!("during the whole-roll prescan: {}", crate::status::describe_ec(e.ec, &e.payload)
                     .unwrap_or_else(|| format!("{} {:04x}->{:04x} len {}", ec::name(e.ec), e.sid, e.did, e.payload.len()))));
@@ -2839,6 +2915,16 @@ impl<T: Transport> Scanner<T> {
                         if matches!(msg.msg, 0x15ed | 0x15ee) {
                             rd.carrier_syncing = false;
                         }
+                        if msg.info().map_or(msg.msg == 0x14b4, |i| {
+                            i.category == crate::status::ErrorCategory::CarrierRemoved
+                        }) && rd.carrier.map_or(false, |c| c.ready())
+                            && !rd
+                                .active_errors
+                                .iter()
+                                .any(|e| e.category == crate::status::ErrorCategory::CarrierRemoved)
+                        {
+                            rd.carrier_link_error = false;
+                        }
                     }
                 }
                 rd.notes.push(m.map(|m| format!("{} {}", ec::name(e.ec), m.describe())).unwrap_or_default());
@@ -2865,6 +2951,11 @@ impl<T: Transport> Scanner<T> {
         if !rd.ready_for_prescan() && !cfg.prescan_force {
             return Err(Error::Refused(format!("not prescanning: {}. Check that the film carrier is attached and film is loaded (see README_HARDWARE_TEST S8); \
                 override with --prescan-force only if the carrier is known to be ready", rd.summary())));
+        }
+        // Prior resolved carrier messages are preserved in `state_history`; clear them from `inbox`
+        // so finished jam/reseat recovery cannot abort the upcoming `FRAME_EXECUTION 0x311b` or `0x310c`.
+        if self.active_carrier_fault().is_none() {
+            self.c.inbox.retain(|m| m.ec != ec::IND_MSG_DISPLAY);
         }
         Ok(rd)
     }
@@ -3101,6 +3192,76 @@ impl<T: Transport> Scanner<T> {
         let _ = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 2000); // type 5
         if b.len() as u32 != size { self.c.log.note(format!("DTM block: got {} bytes, requested {size}", b.len())); }
         Ok(b)
+    }
+
+    fn carrier_abort_fault(payload: &[u8]) -> Option<crate::status::ErrorInfo> {
+        crate::status::MsgDisplay::decode(payload)
+            .and_then(|m| m.info())
+            .filter(|info| info.is_film_stuck() || info.category == crate::status::ErrorCategory::CarrierRemoved)
+    }
+
+    fn drain_inbox_prescan_completions(&mut self, resp_: u16, ind: u16) -> bool {
+        let mut got_res = false;
+        let mut dropped_inds = Vec::new();
+        let mut kept = std::collections::VecDeque::with_capacity(self.c.inbox.len());
+        while let Some(m) = self.c.inbox.pop_front() {
+            if m.ec == resp_ {
+                got_res = true;
+            } else if m.ec == ind {
+                dropped_inds.push(m);
+            } else {
+                kept.push_back(m);
+            }
+        }
+        self.c.inbox = kept;
+        for m in dropped_inds {
+            self.release_completion_buffers(&m);
+        }
+        got_res
+    }
+
+    fn drain_prescan_after_abort(&mut self, resp_: u16, ind: u16, ms: u64) -> bool {
+        let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < drain_until {
+            match self.c.recv_timeout(150) {
+                Ok(m2) if m2.ec == resp_ => return true,
+                Ok(m2) if m2.ec == ind => { self.release_completion_buffers(&m2); }
+                Ok(m2) => self.others.push_back(m2),
+                Err(Error::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
+    /// Release all plausible CMM tag areas announced in a discarded `0xb10e` / `0xb115` completion so
+    /// firmware SDRAM buffers never leak across cancelled/aborted rolls (`0x3205`).
+    pub fn release_completion_buffers(&mut self, e: &Edb) {
+        let Some(c) = crate::prescan::Completion::decode(e.ec, &e.payload) else { return; };
+        for (name, area) in &c.areas {
+            if !area.plausible() { continue; }
+            let n = area.nblocks.max(1);
+            let mut ok = true;
+            for i in 0..n {
+                if let Err(err) = self.pull_tagged(area.tag, area.size, n, i, 3_000) {
+                    self.c.log.warn(format!(
+                        "discarded {} area {name} pull_tagged failed (tag {:#010x}): {err:?}; sending best-effort DTM release",
+                        ec::name(e.ec), area.tag
+                    ));
+                    let tx = self.c.next_dtm_tx();
+                    let _ = self.c.link.send(ids::lch_index::DTM_CTRL, &dtm::release_req(tx, area.tag, n, n - 1));
+                    let _ = self.c.link.recv_timeout(ids::lch_index::DTM_CTRL, 500);
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                self.c.log.note(format!(
+                    "released discarded {} area {name} (tag {:#010x}, {n} block(s)) to free CMM buffer",
+                    ec::name(e.ec), area.tag
+                ));
+            }
+        }
     }
 
     /// Fetch the image belonging to a completion indication / scan reply.

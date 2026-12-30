@@ -493,14 +493,25 @@ pub(crate) fn compute_carrier_recovery_stage(g: &BridgeInner) -> CarrierRecovery
             return CarrierRecoveryStage::FilmStuck;
         }
         if g.film_detected.is_some()
-            || g.active_errors.iter().any(|e| e.requires_carrier_reseat)
+            || g.active_errors
+                .iter()
+                .any(|e| e.category == "film_jam" && e.requires_carrier_reseat)
         {
             return CarrierRecoveryStage::FilmStuck;
         }
+        if g.active_errors.iter().any(|e| e.requires_carrier_reseat) {
+            return CarrierRecoveryStage::CarrierRemoved;
+        }
         return CarrierRecoveryStage::ReadyToConfirm;
     }
-    if g.active_errors.iter().any(|e| e.requires_carrier_reseat) {
+    if g.active_errors
+        .iter()
+        .any(|e| e.category == "film_jam" && e.requires_carrier_reseat)
+    {
         return CarrierRecoveryStage::FilmStuck;
+    }
+    if g.active_errors.iter().any(|e| e.requires_carrier_reseat) {
+        return CarrierRecoveryStage::CarrierRemoved;
     }
     if g.carrier_needs_reidentify {
         return CarrierRecoveryStage::ReadyToConfirm;
@@ -1668,8 +1679,21 @@ impl AppState {
                 ec::IND_FILM_135 | ec::IND_FILM_240 => {
                     live_film = Some(ec::name(e.ec).to_string());
                 }
+                ec::IND_MSG_DISPLAY => {
+                    if let Some(msg) = sp500_core::status::MsgDisplay::decode(&e.payload) {
+                        let removed = msg.info().map_or(msg.msg == 0x14b4, |i| {
+                            i.category == sp500_core::status::ErrorCategory::CarrierRemoved
+                        });
+                        if removed {
+                            live_film = None;
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+        if rd.carrier_link_error {
+            live_film = None;
         }
         inner.carrier_link_error = rd.carrier_link_error;
         inner.carrier_syncing = rd.carrier_syncing;
@@ -1731,7 +1755,6 @@ impl AppState {
             let should_poll = {
                 let g = inner.lock().unwrap();
                 g.connected
-                    && g.initialized
                     && !g.busy
                     && !matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
             };
@@ -1748,7 +1771,7 @@ impl AppState {
             let mut changed = false;
             {
                 let mut g = inner.lock().unwrap();
-                if g.busy || !g.connected || !g.initialized {
+                if g.busy || !g.connected {
                     continue;
                 }
                 let prev_film = g.film_detected.clone();
@@ -1756,6 +1779,7 @@ impl AppState {
                 let prev_sync = g.carrier_syncing;
                 let prev_errors = g.active_errors.clone();
                 let prev_reid = g.carrier_needs_reidentify;
+                let prev_ready = g.ready_for_prescan;
                 let prev_stage = compute_carrier_recovery_stage(&g);
                 if let Some(ref r) = rd {
                     if let Some(c) = r.carrier {
@@ -1783,7 +1807,15 @@ impl AppState {
                             g.carrier_removed_seen = true;
                         }
                     }
-                    if prev_err && !g.carrier_link_error && r.carrier.map_or(false, |c| c.ready()) {
+                    let was_recovering = matches!(
+                        prev_stage,
+                        CarrierRecoveryStage::CarrierRemoved | CarrierRecoveryStage::Syncing
+                    ) || (prev_stage == CarrierRecoveryStage::FilmStuck && g.carrier_removed_seen);
+                    if was_recovering
+                        && !g.carrier_link_error
+                        && !g.carrier_syncing
+                        && r.carrier.map_or(false, |c| c.ready())
+                    {
                         if g.film_jam_locked && (film.is_some() || r.film_jam_active) {
                             // Put back WITH film still inside: require removing the tray again.
                             g.carrier_removed_seen = false;
@@ -1796,8 +1828,11 @@ impl AppState {
                         }
                     }
                 }
-                g.film_detected = film.clone();
+                g.film_detected = if g.carrier_link_error { None } else { film.clone() };
                 let next_stage = compute_carrier_recovery_stage(&g);
+                g.ready_for_prescan = g.initialized
+                    && rd.as_ref().map_or(false, |r| r.ready_for_prescan())
+                    && next_stage == CarrierRecoveryStage::None;
                 if next_stage != prev_stage {
                     match next_stage {
                         CarrierRecoveryStage::FilmStuck => {
@@ -1821,7 +1856,7 @@ impl AppState {
                             g.status_kind = StatusKind::Info;
                         }
                         CarrierRecoveryStage::ReadyToConfirm => {
-                            if g.status_kind == StatusKind::Error {
+                            if g.status_kind != StatusKind::Ok {
                                 g.status = "Film carrier reinstalled and confirmed empty — click Confirm Normal (or Re-identify & Calibrate) to unlock scanning.".into();
                                 g.status_kind = StatusKind::Ok;
                             }
@@ -1834,10 +1869,11 @@ impl AppState {
                     || g.carrier_syncing != prev_sync
                     || g.active_errors != prev_errors
                     || g.carrier_needs_reidentify != prev_reid
+                    || g.ready_for_prescan != prev_ready
                     || next_stage != prev_stage
                 {
                     changed = true;
-                    if next_stage == CarrierRecoveryStage::None {
+                    if g.initialized && next_stage == CarrierRecoveryStage::None {
                         if prev_film.is_none() && g.film_detected.is_some() && g.roll_stage == RollStageDto::Idle {
                             g.status = "Film inserted — starting scan automatically in 10 s (or click Start Scan Now)".into();
                             g.status_kind = StatusKind::Ok;
@@ -1862,8 +1898,12 @@ impl AppState {
         inner.carrier_link_error = rd.carrier_link_error;
         inner.carrier_syncing = rd.carrier_syncing;
         inner.active_errors = rd.active_errors.iter().copied().map(ScannerErrorDto::from).collect();
-        if let Some(f) = rd.film {
-            inner.film_detected = Some(ec::name(f).to_string());
+        if rd.carrier_link_error {
+            inner.film_detected = None;
+        } else if let Some(f) = rd.film {
+            if inner.film_detected.is_none() {
+                inner.film_detected = Some(ec::name(f).to_string());
+            }
         }
     }
 
@@ -1986,6 +2026,7 @@ impl AppState {
 
             let mut should_auto_scan = false;
             let mut emit_ready: Option<(bool, bool, bool, bool)> = None;
+            let mut connected_ok = false;
             match open_res {
                 Ok((t, speed)) => {
                     {
@@ -2137,6 +2178,7 @@ impl AppState {
                         let link_err = rep.readiness.as_ref().map_or(false, |r| r.carrier_link_error)
                             || g.carrier_link_error;
                         g.connected = rep.stage == Stage::Application;
+                        connected_ok = g.connected;
                         g.initialized = rep.initialized;
                         g.resumed_session = rep.resumed;
                         g.calibrated_this_session = rep.calibrated;
@@ -2151,7 +2193,11 @@ impl AppState {
                             .map(|st| st.detail.clone());
 
                         if link_err {
-                            g.status = "Carrier link error (0x14b4): remove and firmly re-seat the film carrier, then reconnect.".into();
+                            g.status = if rep.initialized {
+                                "Carrier link error (0x14b4): remove and firmly re-seat the empty film carrier (stay connected so carrier uploads finish), then click Wait & Re-sync or Confirm Normal.".into()
+                            } else {
+                                "Carrier link error (0x14b4): remove and firmly re-seat the film carrier, then reconnect.".into()
+                            };
                             g.status_kind = StatusKind::Error;
                         } else if rep.initialized {
                             if let Some(err_detail) = calib_failed_detail {
@@ -2214,7 +2260,7 @@ impl AppState {
                 );
             }
             state_for_auto.emit_snapshot(&app);
-            if emit_ready.is_some() {
+            if connected_ok || emit_ready.is_some() {
                 state_for_auto.ensure_idle_film_monitor(app.clone());
             }
             if should_auto_scan {
@@ -2979,8 +3025,10 @@ impl AppState {
                     s.scanner.c.policy.allow_hw = false;
                     s.arming.allow_hw = false;
                     let mut emit_ready = false;
+                    let connected_ok;
                     {
                         let mut g = inner.lock().unwrap();
+                        connected_ok = g.connected;
                         g.roll_stage = RollStageDto::Idle;
                         g.initialized = rep.initialized;
                         g.ready_for_prescan = rep.ready_for_prescan;
@@ -3029,6 +3077,8 @@ impl AppState {
                                 "ready_for_prescan": rep.ready_for_prescan,
                             }),
                         );
+                    }
+                    if connected_ok || emit_ready {
                         state_ref.ensure_idle_film_monitor(app.clone());
                     }
                 }
@@ -3530,10 +3580,15 @@ impl AppState {
                             g.calibrated_this_session = true;
                             g.calib_requested = false;
                         }
-                        if g.phase == Phase::Finished && g.last_roll_summary.is_none() {
+                        g.roll_stage = RollStageDto::Idle;
+                        g.insert_prompt = None;
+                        g.align_prompt = None;
+                        g.align_auto_failed = false;
+                        if g.last_roll_summary.is_none()
+                            && (g.phase == Phase::Finished || !g.frames.is_empty())
+                        {
                             g.frames.clear();
                             g.phase = Phase::Idle;
-                            g.roll_stage = RollStageDto::Idle;
                         }
                         g.status = format!(
                             "Carrier confirmed normal & ready for {} — you may insert film for the next roll.",
@@ -4409,5 +4464,54 @@ mod tests {
         g.apply_unit_profile(1, None);
         assert!(g.unit_profile.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn multi_tick_0x14b4_and_w_sp_7001_clear_film_and_recover() {
+        use sp500_core::capture::CaptureLog;
+        use sp500_core::edb::Edb;
+        use sp500_core::mock::MockScanner;
+        use sp500_core::safety::Policy;
+        use sp500_core::scanflow::Scanner;
+        use sp500_core::session::EdbClient;
+        use sp500_core::{ec, ids};
+
+        let mut s: Scanner<crate::bridge::Link> = Scanner::new(EdbClient::with(
+            Box::new(MockScanner::app()),
+            Policy { allow_hw: true, allow_boot: true, dry_run: false },
+            CaptureLog::memory(),
+        ));
+        // Film was loaded, then carrier pulled out (0x1388 W-SP-7001) -> stale film must clear
+        s.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_FILM_135, vec![]));
+        let mut msg = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x01, 0x13, 0x88];
+        s.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, msg.clone()));
+
+        let state = AppState::new();
+        let mut g = state.inner.lock().unwrap();
+        AppState::extract_telemetry_from_scanner(&mut g, &s);
+        assert!(g.carrier_link_error);
+        assert!(g.film_detected.is_none(), "W-SP-7001 must clear stale film_detected");
+
+        // Multi-tick: CarrierRemoved -> Syncing -> CarrierRemoved (even before 0xb105 ready clears 0x1388, never FilmStuck!)
+        g.carrier_needs_reidentify = true;
+        assert_eq!(compute_carrier_recovery_stage(&g), CarrierRecoveryStage::CarrierRemoved);
+        g.carrier_link_error = false;
+        g.carrier_syncing = true;
+        assert_eq!(compute_carrier_recovery_stage(&g), CarrierRecoveryStage::Syncing);
+        g.carrier_syncing = false;
+        assert_eq!(compute_carrier_recovery_stage(&g), CarrierRecoveryStage::CarrierRemoved);
+        // Once 0xb105 ready arrives, note_readiness clears CarrierRemoved active_errors -> ReadyToConfirm
+        g.active_errors.clear();
+        assert_eq!(compute_carrier_recovery_stage(&g), CarrierRecoveryStage::ReadyToConfirm);
+        g.carrier_needs_reidentify = false;
+        assert_eq!(compute_carrier_recovery_stage(&g), CarrierRecoveryStage::None);
+
+        // And apply_readiness never restores stale rd.film when carrier_link_error is true
+        msg[6..8].copy_from_slice(&0x14b4u16.to_be_bytes());
+        s.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, msg));
+        let rd = s.settle(10).unwrap();
+        assert!(rd.carrier_link_error);
+        AppState::apply_readiness(&mut g, &rd);
+        assert!(g.film_detected.is_none());
     }
 }

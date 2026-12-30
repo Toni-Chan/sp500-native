@@ -2147,7 +2147,7 @@ function updateInitScreen(snap) {
     ui.btnInitPrimary.disabled = true;
     ui.btnInitPrimaryLabel.textContent = t("stage1.btn_connecting");
   } else if (snap.connected && !snap.initialized && hwReady) {
-    ui.btnInitPrimary.disabled = snap.carrier_link_error;
+    ui.btnInitPrimary.disabled = false;
     ui.btnInitPrimaryLabel.textContent = t("stage1.btn_connect");
   } else {
     ui.btnInitPrimary.disabled = false;
@@ -2253,12 +2253,18 @@ function updateRollSetupStage(snap) {
         ui.carrierRecoveryTitle.textContent = topErr.title;
         ui.carrierRecoveryAction.textContent = topErr.action;
       }
+      const blockReidentify = snap.busy || Boolean(snap.film_detected) || recStage === "film_stuck" || recStage === "syncing";
       if (ui.btnReidentifyCalib) {
-        ui.btnReidentifyCalib.disabled = snap.busy || Boolean(snap.film_detected) || hardBlocked;
+        ui.btnReidentifyCalib.disabled = blockReidentify;
       }
       if (ui.btnReidentifyOnly) {
-        ui.btnReidentifyOnly.textContent = recStage !== "none" ? t("carrier.confirm_normal") : t("carrier.reidentify_only");
-        ui.btnReidentifyOnly.disabled = snap.busy || Boolean(snap.film_detected) || hardBlocked;
+        ui.btnReidentifyOnly.textContent =
+          recStage === "carrier_removed"
+            ? t("carrier.wait_reidentify")
+            : recStage !== "none"
+              ? t("carrier.confirm_normal")
+              : t("carrier.reidentify_only");
+        ui.btnReidentifyOnly.disabled = blockReidentify;
       }
       const mockDebug = cfg.backend === "mock" && Boolean(cfg.debug_mode);
       if (ui.btnRecoveryMockRemove) {
@@ -2620,6 +2626,20 @@ function updateWorkerBanner(snap) {
     ui.workerBannerText.textContent = err
       ? `[${code}] ${err.title} — ${t("carrier.removed_action")}`
       : `[${code}] ${t("carrier.removed_title")} — ${t("carrier.removed_action")}`;
+    if (snap.initialized && !snap.busy && !snap.film_detected) {
+      const waitBtn = document.createElement("button");
+      waitBtn.type = "button";
+      waitBtn.className = "btn btn-subtle btn-xs";
+      waitBtn.textContent = t("carrier.wait_reidentify");
+      waitBtn.addEventListener("click", () => api.reidentifyCarrier(snap.config.mask || "135f", false));
+      ui.workerBannerActions.appendChild(waitBtn);
+      const calibBtn = document.createElement("button");
+      calibBtn.type = "button";
+      calibBtn.className = "btn btn-primary btn-xs";
+      calibBtn.textContent = t("carrier.reidentify_calib");
+      calibBtn.addEventListener("click", () => api.reidentifyCarrier(snap.config.mask || "135f", true));
+      ui.workerBannerActions.appendChild(calibBtn);
+    }
     if (snap.config.backend === "mock" && snap.config.debug_mode && !snap.busy) {
       const btn = document.createElement("button");
       btn.type = "button";

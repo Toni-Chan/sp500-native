@@ -1131,6 +1131,127 @@ fn initialize_sends_the_saved_values_of_the_connected_unit() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+fn synthetic_b10e(tag_a: u32, tag_b: u32, size: u32, film_end: u32) -> sp500_core::edb::Edb {
+    use sp500_core::{ec, edb::Edb, ids};
+    let mut p = vec![0u8; 0x188];
+    p[0..2].copy_from_slice(&ids::oid::GMB_MAIN.to_be_bytes());
+    p[2..4].copy_from_slice(&ids::oid::PC_SCANMAIN.to_be_bytes());
+    p[0x0c..0x10].copy_from_slice(&1u32.to_be_bytes());
+    for (off, tag) in [(0x10usize, tag_a), (0x2cusize, tag_b)] {
+        if tag != 0 {
+            p[off..off + 4].copy_from_slice(&tag.to_be_bytes());
+            p[off + 4..off + 8].copy_from_slice(&1u32.to_be_bytes());
+            p[off + 8..off + 12].copy_from_slice(&size.to_be_bytes());
+        }
+    }
+    p[0x180..0x184].copy_from_slice(&film_end.to_be_bytes());
+    Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_PRESCAN_COMPLETION, p)
+}
+
+#[test]
+fn cmm_buffers_released_on_prescan_abort_and_stale_inbox() {
+    use sp500_core::edb::Edb;
+    use sp500_core::Error;
+    use sp500_core::ids;
+
+    let mut m = MockScanner::app().with_frames_on_strip(2);
+    let blk_sz = (241 * 384 * 6) as u32;
+    let tag_a = 0x0100_00a1;
+    let tag_b = 0x0100_00a2;
+    let tag_c = 0x0100_00a3;
+    m.blocks.insert(tag_a, vec![0u8; blk_sz as usize]);
+    m.blocks.insert(tag_b, vec![0u8; blk_sz as usize]);
+    m.blocks.insert(tag_c, vec![0u8; blk_sz as usize]);
+
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    assert!(c.startup(&StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 60 }, &mut |_| {}).initialized);
+
+    let mut cf = cfg();
+    cf.frames = 2;
+    c.scanner.c.policy.allow_hw = true;
+    c.scanner.intake_prepare_film(&cf, &mut |_| {}).unwrap();
+    let sh = sp500_core::scanflow::new_pipeline(2);
+
+    // 1. Stale 0xb10e completion (with Area A + Area B) in inbox must be pulled & released via DTM before next prescan
+    c.scanner.c.inbox.push_back(synthetic_b10e(tag_a, tag_b, blk_sz, 0));
+    c.scanner.prescan_whole_roll(&cf, false, &sh, &mut |_| {}).unwrap();
+    assert!(!c.scanner.c.link.t.blocks.contains_key(&tag_a), "stale Area A CMM block must be released");
+    assert!(!c.scanner.c.link.t.blocks.contains_key(&tag_b), "stale Area B CMM block must be released");
+
+    // 2. Carrier fault during prescan must release any remaining buffered 0xb10e completion arriving over the wire
+    let mut fault = vec![0u8; 8];
+    fault[0..2].copy_from_slice(&0x3401u16.to_be_bytes());
+    fault[2..4].copy_from_slice(&0x3101u16.to_be_bytes());
+    fault[4..6].copy_from_slice(&0x3401u16.to_be_bytes());
+    fault[6..8].copy_from_slice(&0x13eeu16.to_be_bytes());
+    c.scanner.c.link.t.send_edb(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, fault));
+    c.scanner.c.link.t.send_edb(synthetic_b10e(tag_c, 0, blk_sz, 1));
+    let err = c.scanner.prescan_whole_roll(&cf, false, &sh, &mut |_| {}).unwrap_err();
+    assert!(matches!(err, Error::Refused(ref s) if s.contains("W-SP-7040")), "expected W-SP-7040 abort, got {err:?}");
+    assert!(!c.scanner.c.link.t.blocks.contains_key(&tag_c), "aborted 0xb10e CMM block must be released");
+}
+
+#[test]
+fn w_sp_7001_clears_stale_film_and_b12a_clears_link_error_when_ready() {
+    use sp500_core::edb::Edb;
+    use sp500_core::ids;
+
+    let mut m = MockScanner::app();
+    m.film_on_init = false;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    assert!(c.startup(&StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 60 }, &mut |_| {}).initialized);
+
+    // Film was reported, then carrier tray was pulled (0xb129 0x1388 W-SP-7001)
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_FILM_135, vec![]));
+    assert!(c.film_present_now().is_some());
+    let disp_7001 = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x01, 0x13, 0x88];
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, disp_7001.clone()));
+    assert!(c.film_present_now().is_none(), "W-SP-7001 must clear stale film_present_now()");
+    assert!(c.readiness_now().unwrap().carrier_link_error);
+
+    // Carrier reports ready 0xb105 while 0x1388 display lingers, then 0xb12a clears 0x1388 -> carrier_link_error clears
+    let mut st = vec![0x32, 0x01, 0x31, 0x01];
+    st.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x00, 0x12, 0x01, 0x00, 0x14,
+        0x02, 0x10, 0x00, 0x00, 0xff, 0xff, 0x00, 0x0e,
+        0x10, 0x60, 0x50, 0x06, 0x00, 0x52, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ]);
+    st.resize(0x44, 0);
+    st[0x38..0x3c].copy_from_slice(&1u32.to_be_bytes());
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, st));
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, disp_7001.clone()));
+    assert!(c.readiness_now().unwrap().carrier_link_error);
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_CLEAR, disp_7001));
+    let rd = c.readiness_now().unwrap();
+    assert!(!rd.carrier_link_error, "0xb12a clear when carrier is ready must clear carrier_link_error");
+    assert!(rd.active_errors.is_empty());
+}
+
+#[test]
+fn frame_execution_aborts_immediately_on_carrier_fault_and_stops_rtscan() {
+    use sp500_core::edb::Edb;
+    use sp500_core::Error;
+    use sp500_core::ids;
+
+    let mut m = MockScanner::app();
+    m.film_on_init = false;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    assert!(c.startup(&StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 60 }, &mut |_| {}).initialized);
+
+    // Queue a carrier fault during FRAME_EXECUTION (0x311b) wait: must abort fast & still send RTSCAN_COMPLETION (0x310a)
+    let mut cf = cfg();
+    cf.frames = 2;
+    let fault = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x01, 0x13, 0xee];
+    c.scanner.c.inbox.push_back(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, fault));
+    c.scanner.c.policy.allow_hw = true;
+    let t0 = std::time::Instant::now();
+    let err = c.scanner.intake_prepare_film_with_align(&cf, None, &mut |_| {}).unwrap_err();
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "0x311b must abort promptly on carrier fault");
+    assert!(matches!(err, Error::Refused(ref s) if s.contains("W-SP-7040")), "expected W-SP-7040, got {err:?}");
+    assert_eq!(c.scanner.c.link.t.rtscan_stops, 1, "RTSCAN_COMPLETION 0x310a must always run on abort");
+}
+
 
 
 

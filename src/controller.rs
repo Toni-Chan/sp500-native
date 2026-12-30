@@ -1071,6 +1071,7 @@ impl<T: Transport> ScannerController<T> {
             return Err(Error::Refused("reidentify_carrier: scanner must be initialized first".into()));
         }
         let rd = self.await_carrier_ready(timeout_ms, false, prompt)?;
+        self.scanner.c.inbox.retain(|m| m.ec != ec::IND_MSG_DISPLAY);
         self.carrier_recovery_required = false;
         self.roll_stage = RollStage::Idle;
         self.apply_mask_and_calibrate(mask, calibrate)?;
@@ -1195,6 +1196,15 @@ impl<T: Transport> ScannerController<T> {
                         present = Some(format!("carrier block film status {}{}", c.film_status(),
                             if c.afc_film_loaded() { " (firmware film-loaded flag)" } else { "" }));
                     } else {
+                        present = None;
+                    }
+                }
+            } else if e.ec == ec::IND_MSG_DISPLAY {
+                if let Some(msg) = crate::status::MsgDisplay::decode(&e.payload) {
+                    let removed = msg.info().map_or(msg.msg == 0x14b4, |i| {
+                        i.category == crate::status::ErrorCategory::CarrierRemoved
+                    });
+                    if removed {
                         present = None;
                     }
                 }

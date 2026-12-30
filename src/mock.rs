@@ -122,7 +122,7 @@ pub struct MockScanner {
     pub frames_on_strip: u32,
     pub routes_known: bool,
     pub powered: bool,
-    blocks: HashMap<u32, Vec<u8>>,
+    pub blocks: HashMap<u32, Vec<u8>>,
     next_tag: u32,
     /// Simulated fine-scan duration (the real one is slow). Default 0.
     pub fine_delay_ms: u64,
@@ -432,7 +432,7 @@ impl MockScanner {
         self.send_edb(Edb::new(ids::oid::GMB_MAIN, 0, ec::IND_STATE, p));
         self.send_edb(Edb::new(ids::oid::GMB_MAIN, 0, ec::IND_FILM_135, vec![0x32, 0x01, 0x31, 0x01, 0, 0, 0, 0]));
     }
-    fn send_edb(&mut self, mut e: Edb) {
+    pub fn send_edb(&mut self, mut e: Edb) {
         if e.ec == ec::IND_STATE && e.payload.len() >= 0x44 {
             e.payload[0x2c..0x2e].copy_from_slice(&self.calib_words.0.to_be_bytes());
             e.payload[0x28..0x2a].copy_from_slice(&self.calib_words.1.to_be_bytes());
