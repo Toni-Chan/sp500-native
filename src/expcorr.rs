@@ -107,6 +107,10 @@ fn interior_histograms(frame: &Frame10, crop_frac: f64) -> ([[u32; 1024]; 3], [u
     } else {
         (0, w, 0, h)
     };
+    let filter_carrier = w >= 100 && h >= 100;
+    let mut raw_hist = [[0u32; 1024]; 3];
+    let mut raw_sum = [0u64; 3];
+    let mut raw_count = 0u64;
     let mut count = 0u64;
     for y in y0..y1 {
         let row = y * w;
@@ -115,6 +119,22 @@ fn interior_histograms(frame: &Frame10, crop_frac: f64) -> ([[u32; 1024]; 3], [u
             let r = (frame.rgb[p] & 0x3ff) as usize;
             let g = (frame.rgb[p + 1] & 0x3ff) as usize;
             let b = (frame.rgb[p + 2] & 0x3ff) as usize;
+            raw_hist[0][r] += 1;
+            raw_hist[1][g] += 1;
+            raw_hist[2][b] += 1;
+            raw_sum[0] += r as u64;
+            raw_sum[1] += g as u64;
+            raw_sum[2] += b as u64;
+            raw_count += 1;
+            if filter_carrier
+                && ((r < 22 && g < 22 && b < 22)
+                    || (r > 840 && g > 840 && b > 840)
+                    || r > 960
+                    || g > 960
+                    || b > 960)
+            {
+                continue;
+            }
             hist[0][r] += 1;
             hist[1][g] += 1;
             hist[2][b] += 1;
@@ -123,6 +143,11 @@ fn interior_histograms(frame: &Frame10, crop_frac: f64) -> ([[u32; 1024]; 3], [u
             sum[2] += b as u64;
             count += 1;
         }
+    }
+    if filter_carrier && (count as f64) < (raw_count as f64) * 0.15 {
+        hist = raw_hist;
+        sum = raw_sum;
+        count = raw_count;
     }
     let mean = if count > 0 {
         [
@@ -279,14 +304,14 @@ impl PreFineLut {
             // Mode 4 from ExpCorrUtil.dll (0x10001baf..0x10001c3e): average of (p1-p0)/(f1-f0) and (p2-p1)/(f2-f1)
             // when both spans are well-conditioned; otherwise fallback to outer span or unity slope + offset.
             let (slope, intercept) = if (f1 - f0) >= 8.0 && (f2 - f1) >= 8.0 {
-                let s1 = ((p1 - p0) / (f1 - f0)).clamp(0.75, 1.35);
-                let s2 = ((p2 - p1) / (f2 - f1)).clamp(0.75, 1.35);
+                let s1 = ((p1 - p0) / (f1 - f0)).clamp(0.85, 1.18);
+                let s2 = ((p2 - p1) / (f2 - f1)).clamp(0.85, 1.18);
                 let s = 0.5 * (s1 + s2);
                 let b1 = p1 - s1 * f1;
                 let b2 = p1 - s2 * f1;
                 (s, 0.5 * (b1 + b2))
             } else if (f2 - f0) >= 12.0 {
-                let s = ((p2 - p0) / (f2 - f0)).clamp(0.75, 1.35);
+                let s = ((p2 - p0) / (f2 - f0)).clamp(0.85, 1.18);
                 (s, p1 - s * f1)
             } else {
                 // Nearly flat frame: pure offset alignment using interior means

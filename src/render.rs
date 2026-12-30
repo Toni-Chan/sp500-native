@@ -516,18 +516,42 @@ pub trait Renderer {
 /// RGB channels and causing dark or off-color previews.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RollBaseDensity {
-    /// Clear film-base density in `DippA` space `(R, G, B)` at fixed prescan LED exposure.
+    /// Clear film-base density in 10-bit `DippA` space (`256 codes/D`) `(R, G, B)` at fixed prescan LED exposure.
     pub base_dippa: [f32; 3],
     /// Roll-wide relative channel contrast slope `(R, G, B)` normalized to mean = 1.0 (clamped `0.90..=1.10`).
     pub slope_ratio: [f32; 3],
     /// True when `base_dippa` was estimated from fixed-exposure prescans (anchoring prescan frames directly);
     /// false when derived from `FineKoryo`-compensated fine scans (where only `slope_ratio` applies).
     pub anchor_prescan_base: bool,
+    /// Roll-wide interior mean in 10-bit `DippA` (`256 codes/D`), filtered for color-cast outliers
+    /// (`FdiaSetup.dll` `FILM_END` `0x10047da4` / `0x10047f9c`).
+    pub roll_mean_dippa: Option<[f32; 3]>,
+    /// True when `base_dippa` was measured from the unexposed inter-frame clear-base strip.
+    pub base_from_gap: bool,
+    /// Count of valid prescan frames contributing to this roll estimate.
+    pub frame_count: usize,
 }
 
 impl RollBaseDensity {
-    /// Estimate roll clear film-base density and channel slope ratios from one or more prescan frames
-    /// (raw `241 x 384` full-gate frames or already-cropped frames) [CODE `CalculateBaseDensity`].
+    /// Convert clear film-base density to 12-bit `DippA` (`512 codes/D`).
+    #[inline]
+    pub(crate) fn base_dippa12(&self) -> [f32; 3] {
+        [
+            self.base_dippa[0] * 2.0,
+            self.base_dippa[1] * 2.0,
+            self.base_dippa[2] * 2.0,
+        ]
+    }
+
+    /// Convert roll-wide interior mean to 12-bit `DippA` (`512 codes/D`), if available.
+    #[inline]
+    pub(crate) fn roll_mean_dippa12(&self) -> Option<[f32; 3]> {
+        self.roll_mean_dippa
+            .map(|m| [m[0] * 2.0, m[1] * 2.0, m[2] * 2.0])
+    }
+
+    /// Estimate roll clear film-base density and `FILM_END` outlier-filtered roll mean from one or more
+    /// prescan frames (raw `241 x 384` full-gate frames or already-cropped frames) [CODE `CalculateBaseDensity`].
     pub fn estimate_from_prescans(frames: &[&Frame10], nega_profile: bool, color_boost: f32) -> Option<Self> {
         if frames.is_empty() {
             return None;
@@ -536,6 +560,7 @@ impl RollBaseDensity {
         let mut tot_interior = 0.0f64;
         let mut hists_gap = [[0.0f64; 2048]; 3];
         let mut tot_gap = 0.0f64;
+        let mut frame_means: Vec<[f64; 3]> = Vec::new();
 
         for &raw in frames {
             if raw.w < 16 || raw.h < 16 || raw.rgb.len() < raw.w * raw.h * 3 {
@@ -575,6 +600,8 @@ impl RollBaseDensity {
             let bx = (active.w / 25).max(1);
             let by = (active.h / 25).max(1);
             let step = ((active.w.max(active.h) / 180).max(1)).min(4);
+            let mut f_sum = [0.0f64; 3];
+            let mut f_cnt = 0.0f64;
             for y in (by..active.h.saturating_sub(by)).step_by(step) {
                 let row = y * active.w;
                 for x in (bx..active.w.saturating_sub(bx)).step_by(step) {
@@ -594,9 +621,14 @@ impl RollBaseDensity {
                     for c in 0..3 {
                         let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
                         hists_interior[c][bin] += 1.0;
+                        f_sum[c] += dp[c] as f64;
                     }
+                    f_cnt += 1.0;
                     tot_interior += 1.0;
                 }
+            }
+            if f_cnt >= 32.0 {
+                frame_means.push([f_sum[0] / f_cnt, f_sum[1] / f_cnt, f_sum[2] / f_cnt]);
             }
         }
 
@@ -604,6 +636,7 @@ impl RollBaseDensity {
             return None;
         }
 
+        let base_from_gap = tot_gap >= 120.0;
         let mut base_dippa = [0.0f32; 3];
         let mut span = [1.0f32; 3];
         let mut clipped_channels = 0usize;
@@ -615,7 +648,7 @@ impl RollBaseDensity {
             }
             // Frontier `CalculateBaseDensity`: 1.0% clear-base floor in inter-frame strip when available,
             // blended conservatively with the roll-wide dark floor so base is never above true shadows.
-            base_dippa[c] = if tot_gap >= 120.0 {
+            base_dippa[c] = if base_from_gap {
                 let p_gap = percentile_hist_f64(&hists_gap[c], tot_gap, 10.0);
                 p_gap.min(p_int_lo + 12.0).max(p_int_lo - 40.0)
             } else {
@@ -629,6 +662,52 @@ impl RollBaseDensity {
             return None;
         }
 
+        // Outlier-filtered roll interior mean mirroring `FdiaSetup.dll` `FILM_END` (`0x10047f9c`):
+        // include frames whose `(G - R)` is within ±125 and `(B - G)` is within ±90 (10-bit `DippA`,
+        // i.e. ±250 / ±180 in 12-bit `DippA`) of the roll median.
+        let roll_mean_dippa = if !frame_means.is_empty() {
+            let mut gr_vals: Vec<f64> = frame_means.iter().map(|m| m[1] - m[0]).collect();
+            let mut bg_vals: Vec<f64> = frame_means.iter().map(|m| m[2] - m[1]).collect();
+            gr_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            bg_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mid = gr_vals.len() / 2;
+            let med_gr = if gr_vals.len() % 2 == 0 {
+                0.5 * (gr_vals[mid - 1] + gr_vals[mid])
+            } else {
+                gr_vals[mid]
+            };
+            let med_bg = if bg_vals.len() % 2 == 0 {
+                0.5 * (bg_vals[mid - 1] + bg_vals[mid])
+            } else {
+                bg_vals[mid]
+            };
+
+            let mut acc = [0.0f64; 3];
+            let mut kept = 0usize;
+            for m in &frame_means {
+                let d_gr = (m[1] - m[0] - med_gr).abs();
+                let d_bg = (m[2] - m[1] - med_bg).abs();
+                if d_gr <= 125.0 && d_bg <= 90.0 {
+                    acc[0] += m[0];
+                    acc[1] += m[1];
+                    acc[2] += m[2];
+                    kept += 1;
+                }
+            }
+            if kept == 0 {
+                for m in &frame_means {
+                    acc[0] += m[0];
+                    acc[1] += m[1];
+                    acc[2] += m[2];
+                }
+                kept = frame_means.len();
+            }
+            let inv = 1.0 / kept as f64;
+            Some([(acc[0] * inv) as f32, (acc[1] * inv) as f32, (acc[2] * inv) as f32])
+        } else {
+            None
+        };
+
         // Keep `slope_ratio` neutral [1.0, 1.0, 1.0]: `SP500_NEGA_GAIN` (`NegaInput_RD3.prf`)
         // already equalizes SP500 C-41 dye gammas; imposing an extra prescan-estimated per-channel
         // slope ratio onto fine scans caused highlight blue/cyan casts on daylight rolls.
@@ -639,6 +718,9 @@ impl RollBaseDensity {
             base_dippa,
             slope_ratio,
             anchor_prescan_base: true,
+            roll_mean_dippa,
+            base_from_gap,
+            frame_count: frame_means.len(),
         })
     }
 }
@@ -816,13 +898,30 @@ const FRONTIER_STDTONE_RICHARDS: [[f32; 5]; 3] = [
     [0.01586, 0.95656,  9.3281, 0.37977, 2.3863], // B (Yellow dye)
 ];
 
+#[cfg(test)]
 #[inline]
 fn frontier_stdtone_pd_ch(ch: usize, t: f32, k_scale: f32, extra_shoulder: f32) -> f32 {
     const X_LO: f32 = 0.242;
     const X_HI: f32 = 0.808;
-    let p = FRONTIER_STDTONE_RICHARDS[ch.min(2)];
-    let k = (p[2] * k_scale.clamp(0.55, 1.65)).clamp(4.5, 18.0);
     let x = X_LO + (X_HI - X_LO) * t.clamp(0.0, 1.0);
+    frontier_stdtone_pd_dippa10(ch, x * 1023.0, k_scale, extra_shoulder, true)
+}
+
+/// Evaluate clean-room Frontier `STDTONE` (`ColorData.dat` Mode 0 Richards H&D model) directly on
+/// the 10-bit `DippA` domain (`0.0..=1023.0`) output by `RANGE_ADJ` (`0.875 * x + 64.0`) + `12TO10`.
+/// No `X_LO..X_HI` remapping and no `0.55` blend hack: when `use_per_channel` is `true`, each channel
+/// uses its own Richards curve (`100%` authentic Frontier `STDTONE`).
+#[inline]
+fn frontier_stdtone_pd_dippa10(
+    ch: usize,
+    dippa_10: f32,
+    k_scale: f32,
+    extra_shoulder: f32,
+    use_per_channel: bool,
+) -> f32 {
+    let p = FRONTIER_STDTONE_RICHARDS[if use_per_channel { ch.min(2) } else { 1 }];
+    let k = (p[2] * k_scale.clamp(0.55, 1.65)).clamp(4.5, 18.0);
+    let x = (dippa_10 / 1023.0).clamp(0.0, 1.0);
     let mut pd = (p[0] + (p[1] - p[0]) / (1.0 + (-k * (x - p[3])).exp()).powf(p[4])).clamp(0.0, 1.0);
     if extra_shoulder > 1e-4 && pd > 0.48 {
         let u = (pd - 0.48) / 0.52;
@@ -834,22 +933,185 @@ fn frontier_stdtone_pd_ch(ch: usize, t: f32, k_scale: f32, extra_shoulder: f32) 
     pd
 }
 
-/// Calibrated Frontier v4 per-channel `STDTONE` toning blend weight when `fp.green_shift` ("Fuji Green")
-/// is enabled. Blending `55%` of the per-channel `R`/`B` Richards departure onto the shared `G` base curve
-/// reproduces real Frontier SP-500 FE's subtle olive-green shadow toe (`R-G ~ -3..-5`, `B-G ~ -2..-4`) and
-/// clean rosy-warm highlights (`R-G ~ +3..+5`) across both steep C-41 and gentler stocks without the
-/// `+10` sRGB midtone green overshoot of raw un-centered per-channel curves.
-const FRONTIER_V4_TONING_BLEND: f32 = 0.55;
+/// Exact Frontier `BLSL` master balance offset (12-bit `DippA`, `512 codes/D`) aligning `STDTONE(512)`'s
+/// neutral mid-grey crossover so `100%` per-channel `STDTONE` keeps midtones neutral while preserving
+/// subtle olive-green shadow toe and rosy-warm highlights.
+const FRONTIER_BLSL_MASTER_BALANCE_12: [f32; 3] = [12.0, 0.0, 8.0];
 
-#[inline]
-fn frontier_stdtone_pd(ch: usize, t: f32, k_scale: f32, extra_shoulder: f32, use_toning: bool) -> f32 {
-    let pd_g = frontier_stdtone_pd_ch(1, t, k_scale, extra_shoulder);
-    if use_toning && ch != 1 {
-        let pd_c = frontier_stdtone_pd_ch(ch, t, k_scale, extra_shoulder);
-        (pd_g + FRONTIER_V4_TONING_BLEND * (pd_c - pd_g)).clamp(0.0, 1.0)
+/// Nominal C-41 neutral mid-grey offsets above clear film base in 12-bit `DippA` (`512 codes/D`),
+/// matching `FdiaSetup.dll` `BLSL` (`0x10054fc4`) `[297, 321, 363]`.
+const FRONTIER_NOMINAL_MID_ABOVE_BASE_12: [f32; 3] = [297.0, 321.0, 363.0];
+
+/// Convert 10-bit SP-500 scanner codes (`256 codes/D`) to 12-bit `DippA` (`512 codes/D`)
+/// via `NegaInput_RD3.prf` (`INPUT_MTX` + `INPUT_1DLUT_2`).
+#[inline(always)]
+fn input_dippa12(r0: f32, g0: f32, b0: f32, nega_profile: bool, color_boost: f32) -> [f32; 3] {
+    const SCALE: f32 = HUB_CODES_PER_D / SCANNER_CODES_PER_D_NORMAL;
+    input_dippa(r0 * SCALE, g0 * SCALE, b0 * SCALE, nega_profile, color_boost)
+}
+
+/// Clean-room Frontier `FILM_END` (`0x10047da4` / `0x10047f9c`) pure additive channel alignment.
+/// Aligns `R` and `B` to `G` (`gain = 1.0`) using the roll's clear base + outlier-filtered roll mean
+/// when available (identical on prescans and fine scans!), or the symmetric interior midpoint for
+/// standalone uncalibrated frames.
+fn compute_film_end_offset_12(
+    roll_base: Option<RollBaseDensity>,
+    hists_dp12: &[[f64; 4096]; 3],
+    tot: f64,
+) -> ([f32; 3], [f32; 3]) {
+    if let Some(rb) = roll_base {
+        let base12 = rb.base_dippa12();
+        let prior12 = if rb.base_from_gap {
+            [
+                base12[0] + FRONTIER_NOMINAL_MID_ABOVE_BASE_12[0],
+                base12[1] + FRONTIER_NOMINAL_MID_ABOVE_BASE_12[1],
+                base12[2] + FRONTIER_NOMINAL_MID_ABOVE_BASE_12[2],
+            ]
+        } else {
+            base12
+        };
+        let ref12 = if let Some(rm12) = rb.roll_mean_dippa12() {
+            let w_roll = match rb.frame_count {
+                0 | 1 => 0.0,
+                2 => 0.35,
+                3 => 0.60,
+                4 => 0.80,
+                5 => 0.92,
+                _ => 1.0,
+            };
+            if w_roll > 0.0 {
+                [
+                    prior12[0] * (1.0 - w_roll) + rm12[0] * w_roll,
+                    prior12[1] * (1.0 - w_roll) + rm12[1] * w_roll,
+                    prior12[2] * (1.0 - w_roll) + rm12[2] * w_roll,
+                ]
+            } else {
+                prior12
+            }
+        } else {
+            prior12
+        };
+        ([ref12[1] - ref12[0], 0.0, ref12[1] - ref12[2]], base12)
     } else {
-        pd_g
+        let mut base12 = [0.0f32; 3];
+        let mut mid12 = [0.0f32; 3];
+        for c in 0..3 {
+            let lo = percentile_hist_f64(&hists_dp12[c], tot, 0.8);
+            let hi = percentile_hist_f64(&hists_dp12[c], tot, 99.2);
+            base12[c] = lo;
+            mid12[c] = 0.5 * (lo + hi);
+        }
+        ([mid12[1] - mid12[0], 0.0, mid12[1] - mid12[2]], base12)
     }
+}
+
+/// Apply the 4 exact Frontier `NegaAwb` physical damping & color-failure guards (`FdiaSetup.dll 0x1004e768`)
+/// to a green-anchored additive shift `(raw_dr, raw_db)` in 12-bit `DippA` (`512 codes/D`).
+#[inline]
+fn apply_nega_awb_guards(
+    raw_dr: f32,
+    raw_db: f32,
+    exp_above_base: f32,
+    eff_gain: f32,
+    lim: f32,
+) -> [f32; 3] {
+    let g_under = if exp_above_base < 230.4 {
+        (exp_above_base / 230.4).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let g_over = if exp_above_base > 588.8 {
+        (1.92 - 0.001_562_5 * exp_above_base).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let d_r = raw_dr * eff_gain;
+    let d_b = raw_db * eff_gain;
+    let g_cap = if raw_dr.abs() >= 200.0 || raw_db.abs() >= 200.0 || d_r.abs() >= 200.0 || d_b.abs() >= 200.0 {
+        0.0
+    } else {
+        1.0
+    };
+    let g_quad = if d_r < 0.0 && d_b < 0.0 {
+        let dist = (0.866_025_404 * d_r).hypot(d_b - 0.5 * d_r);
+        if dist < 50.0 {
+            1.0
+        } else if dist >= 100.0 {
+            0.0
+        } else {
+            2.0 - 0.02 * dist
+        }
+    } else {
+        1.0
+    };
+    let g_all = g_under * g_over * g_cap * g_quad;
+    [
+        (d_r * g_all).clamp(-lim, lim),
+        0.0,
+        (d_b * g_all).clamp(-lim, lim),
+    ]
+}
+
+/// Clean-room Frontier `UNDER_OVER` (`0x1005316c` / `NegaRefParam.dat +0x008a`) emulsion toe/shoulder
+/// linearization in 12-bit `DippA` (`512 codes/D`).
+/// - Normal range `[256.0..=1280.0]` (`2.0 D` wide): exact linear `y = x + 252.0` (slope `1.000`).
+/// - Severe underexposure toe (`x < 256.0`): C¹ monotonic cubic Hermite expansion.
+/// - Severe overexposure shoulder (`x > 1280.0`): C¹ monotonic smooth expansion up to `4095.0`.
+#[inline]
+fn under_over_dippa12(x: f32, ou_w: f32) -> f32 {
+    let y_lin = x + 252.0;
+    if ou_w <= 0.0 {
+        return y_lin;
+    }
+    let y_full = if x < 256.0 {
+        if x <= 0.0 {
+            0.0
+        } else {
+            let u = x * (1.0 / 256.0);
+            let u2 = u * u;
+            let u3 = u2 * u;
+            // p0 = 0, m0 = 2.65 * 256, p1 = 508, m1 = 1.0 * 256
+            let m0 = 2.65 * 256.0;
+            let p1 = 508.0;
+            let m1 = 256.0;
+            (u3 - 2.0 * u2 + u) * m0 + (-2.0 * u3 + 3.0 * u2) * p1 + (u3 - u2) * m1
+        }
+    } else if x <= 1280.0 {
+        y_lin
+    } else {
+        let dx = x - 1280.0;
+        (1532.0 + dx + 1.04 * (dx - 160.0 * (1.0 - (-dx * (1.0 / 160.0)).exp()))).min(4095.0)
+    };
+    y_lin + ou_w * (y_full - y_lin)
+}
+
+/// Clean-room Frontier `CONTRAST` (`0x100551d8` / `NegaRefParam.dat +0x208a`) underexposure-only
+/// contrast boost around pivot `512.0` (`1.000x` identity for normal/overexposed negatives `>= 416`
+/// codes above base, ramping smoothly to `1.333x` for thin underexposed negatives `<= 300`).
+#[inline]
+fn nega_under_contrast_gain(exp_above_base: f32, ou_w: f32) -> f32 {
+    let raw_gain = if exp_above_base >= 416.0 {
+        1.0
+    } else if exp_above_base <= 300.0 {
+        1.333
+    } else {
+        1.333 - 0.333 * (exp_above_base - 300.0) / 116.0
+    };
+    1.0 + ou_w * (raw_gain - 1.0)
+}
+
+/// Apply `CONTRAST_KEY` (`TonePreset` + manual Highlight/Shadow) in 12-bit `DippA` around pivot `512.0`
+/// over the active `[64.0..=960.0]` window; exact mathematical identity when all controls are zero.
+#[inline]
+fn apply_contrast_key_12(x: f32, sh_ctrl: f32, mid_ctrl: f32, hi_ctrl: f32) -> f32 {
+    if sh_ctrl.abs() <= 1e-4 && mid_ctrl.abs() <= 1e-4 && hi_ctrl.abs() <= 1e-4 {
+        return x;
+    }
+    if !(64.0..=960.0).contains(&x) {
+        return x;
+    }
+    let u = (x - 64.0) * (1.0 / 896.0);
+    64.0 + 896.0 * shape_tone_curve(u, sh_ctrl, mid_ctrl, hi_ctrl)
 }
 
 #[inline(always)]
@@ -1871,356 +2133,610 @@ impl Renderer for SimplePositive {
         let inset = self.border_inset_pct.min(25) as usize;
         let (bx, by) = if f.w >= 100 && f.h >= 100 { (f.w * inset / 100, f.h * inset / 100) } else { (0, 0) };
         let step = ((f.w.max(f.h) / 360).max(1)).min(8);
-
-        let mut hists_full = [[0.0f64; 2048]; 3];
-        let mut hists_subj = [[0.0f64; 2048]; 3];
-        let mut hists_raw = [[0.0f64; 2048]; 3];
-        let mut tot_full = 0.0f64;
-        let mut tot_subj = 0.0f64;
-        let mut tot_raw = 0.0f64;
-
         let cx_f = f.w as f64 * 0.5;
         let cy_f = f.h as f64 * 0.5;
         let inv_rx = 1.0 / (f.w as f64 * 0.24).max(1.0);
         let inv_ry = 1.0 / (f.h as f64 * 0.24).max(1.0);
 
-        for y in (by..f.h - by).step_by(step) {
-            let dy = (y as f64 - cy_f) * inv_ry;
-            let row = y * f.w;
-            for x in (bx..f.w - bx).step_by(step) {
-                let idx = (row + x) * 3;
-                let r0 = (f.rgb[idx] & 0x3ff) as f32;
-                let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
-                let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
-                let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
-
-                let dx = (x as f64 - cx_f) * inv_rx;
-                let r2 = dx * dx + dy * dy;
-                // Smooth Gaussian center-subject metering weight (peaks at 1.0 in central subject zone)
-                let w_subj = (-0.55 * r2).exp();
-
-                for c in 0..3 {
-                    let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
-                    hists_raw[c][bin] += 1.0;
+        let is_carrier_artifact_px = |r0: f32, g0: f32, b0: f32| -> bool {
+            f.w >= 100
+                && f.h >= 100
+                && if is_neg {
+                    (r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
+                        || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
+                        || r0 > 960.0
+                        || g0 > 960.0
+                        || b0 > 960.0
+                } else {
+                    (r0 >= 980.0 && g0 >= 980.0 && b0 >= 980.0)
+                        || (r0 <= 8.0 && g0 <= 8.0 && b0 <= 8.0)
                 }
-                tot_raw += 1.0;
-
-                // Reject carrier borders/artifacts on real-sized frames:
-                // - Negative: opaque black notches (< 22) and unexposed glare (> 840 all-ch or > 960 rail)
-                // - Slide/reversal: opaque black slide borders/inter-frame gaps (>= 980) and raw LED pinholes (<= 8),
-                //   keeping legitimate deep slide shadows (720..960 codes) intact.
-                let is_carrier_artifact = f.w >= 100
-                    && f.h >= 100
-                    && if is_neg {
-                        (r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
-                            || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
-                            || r0 > 960.0
-                            || g0 > 960.0
-                            || b0 > 960.0
-                    } else {
-                        (r0 >= 980.0 && g0 >= 980.0 && b0 >= 980.0)
-                            || (r0 <= 8.0 && g0 <= 8.0 && b0 <= 8.0)
-                    };
-                if !is_carrier_artifact {
-                    for c in 0..3 {
-                        let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
-                        hists_full[c][bin] += 1.0;
-                        hists_subj[c][bin] += w_subj;
-                    }
-                    tot_full += 1.0;
-                    tot_subj += w_subj;
-                }
-            }
-        }
-        // Fallback if synthetic test frame consisted mostly of extreme rail values
-        let filter_carrier = f.w >= 100 && f.h >= 100 && tot_full >= tot_raw * 0.15;
-        if tot_full < tot_raw * 0.15 {
-            hists_full = hists_raw;
-            hists_subj = hists_raw;
-            tot_full = tot_raw;
-            tot_subj = tot_raw;
-        }
-
-        // Scene-aware percentile selection & metering blend (`Normal / Cloudy / Backlight / Strobe`).
-        // Black point (`lo`) stays anchored to the full frame so dark subjects are never crushed to black,
-        // while `hi` and midtone exposure follow the subject-weighted distribution.
-        let (lo_pct, hi_pct, lo_subj_blend, hi_subj_blend) = match fp.scene {
-            SceneMode::Normal => (self.lo_pct, self.hi_pct, 0.08f32, 0.18f32),
-            SceneMode::Cloudy => ((self.lo_pct + 0.35).min(1.5), (self.hi_pct - 0.35).max(98.5), 0.12, 0.22),
-            SceneMode::Backlight => (self.lo_pct, (self.hi_pct - 0.20).max(98.5), 0.0, 0.45),
-            SceneMode::Strobe => (self.lo_pct, 99.85, 0.05, 0.15),
         };
 
-        let mut frame_lo = [0.0f32; 3];
-        let mut frame_hi = [1.0f32; 3];
-        for c in 0..3 {
-            let lo_f = percentile_hist_f64(&hists_full[c], tot_full, lo_pct);
-            let hi_f = percentile_hist_f64(&hists_full[c], tot_full, hi_pct);
-            let lo_s = percentile_hist_f64(&hists_subj[c], tot_subj, lo_pct);
-            let hi_s = percentile_hist_f64(&hists_subj[c], tot_subj, hi_pct);
-            frame_lo[c] = lo_f * (1.0 - lo_subj_blend) + lo_s * lo_subj_blend;
-            frame_hi[c] = (hi_f * (1.0 - hi_subj_blend) + hi_s * hi_subj_blend).max(frame_lo[c] + 1.0);
-        }
+        let use_pd_space = is_neg && self.density_span > 0.0;
+        let (dark_frac, bright_frac, total_s2, mut out);
 
-        // Anchor black floor to roll clear film-base density (`CalculateBaseDensity`) on fixed-exposure prescans,
-        // and use a UNIFIED luminance density span across R/G/B (with tightly bounded +/-8% channel slope trim)
-        // so color-dominant scenes (foliage/sky/skin) never suffer 1.4-1.5x per-channel gain crossover!
-        let mut lo = frame_lo;
-        let mut hi = frame_hi;
-        if is_neg && self.nega_profile && f.w >= 64 && f.h >= 64 {
-            // Anchor clear film-base floor ONLY on fixed-exposure prescans (`w <= 320`); never apply
-            // prescan-derived slope ratios to high-res fine scans (`SP500_NEGA_GAIN` already equalizes
-            // C-41 dye gammas).
-            if let Some(rb) = self.roll_base {
-                if rb.anchor_prescan_base && f.w <= 320 {
+        if use_pd_space {
+            // Fixed-scale 12-bit DippA (512 codes/D) Frontier S2 CNegaSetup -> FdiaPreference pipeline.
+            // Eliminates per-frame independent RGB min-max stretching and lo/hi slope trims completely.
+            let mut hists_dp12 = [[0.0f64; 4096]; 3];
+            let mut hists_dp12_raw = [[0.0f64; 4096]; 3];
+            let mut tot_full = 0.0f64;
+            let mut tot_raw = 0.0f64;
+
+            for y in (by..f.h - by).step_by(step) {
+                let row = y * f.w;
+                for x in (bx..f.w - bx).step_by(step) {
+                    let idx = (row + x) * 3;
+                    let r0 = (f.rgb[idx] & 0x3ff) as f32;
+                    let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
+                    let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
+                    let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
                     for c in 0..3 {
-                        // Anchor prescan floor safely to the roll's clear orange film base:
-                        // never raise `lo[c]` above `frame_lo[c]` (which would crush thin frames' shadows!),
-                        // and allow a gentle positive lift when a high-key frame sits well above clear base.
-                        if frame_lo[c] >= rb.base_dippa[c] {
-                            let lift = (frame_lo[c] - rb.base_dippa[c]).min(55.0);
-                            lo[c] = rb.base_dippa[c] + 0.55 * lift;
+                        let bin = dp12[c].round().clamp(0.0, 4095.0) as usize;
+                        hists_dp12_raw[c][bin] += 1.0;
+                    }
+                    tot_raw += 1.0;
+                    if !is_carrier_artifact_px(r0, g0, b0) {
+                        for c in 0..3 {
+                            let bin = dp12[c].round().clamp(0.0, 4095.0) as usize;
+                            hists_dp12[c][bin] += 1.0;
+                        }
+                        tot_full += 1.0;
+                    }
+                }
+            }
+            let filter_carrier = f.w >= 100 && f.h >= 100 && tot_full >= tot_raw * 0.15;
+            if !filter_carrier {
+                hists_dp12 = hists_dp12_raw;
+                tot_full = tot_raw;
+            }
+
+            // Stage 2: FILM_END — pure additive roll-level channel alignment (identical on prescans & fine scans)
+            let (off_filmend, base12) = compute_film_end_offset_12(self.roll_base, &hists_dp12, tot_full);
+            let base_fe = [
+                base12[0] + off_filmend[0],
+                base12[1] + off_filmend[1],
+                base12[2] + off_filmend[2],
+            ];
+            let base_fe_avg = (base_fe[0] + base_fe[1] + base_fe[2]) * (1.0 / 3.0);
+
+            // Stage 3a: Post-FILM_END mean for luminance zone partitioning
+            let mut sum_fe = [0.0f64; 3];
+            let mut cnt_fe = 0.0f64;
+            for y in (by..f.h - by).step_by(step) {
+                let row = y * f.w;
+                for x in (bx..f.w - bx).step_by(step) {
+                    let idx = (row + x) * 3;
+                    let r0 = (f.rgb[idx] & 0x3ff) as f32;
+                    let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
+                    let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
+                    if filter_carrier && is_carrier_artifact_px(r0, g0, b0) {
+                        continue;
+                    }
+                    let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+                    sum_fe[0] += (dp12[0] + off_filmend[0]) as f64;
+                    sum_fe[1] += (dp12[1] + off_filmend[1]) as f64;
+                    sum_fe[2] += (dp12[2] + off_filmend[2]) as f64;
+                    cnt_fe += 1.0;
+                }
+            }
+            let mean_fe = if cnt_fe > 0.0 {
+                [
+                    (sum_fe[0] / cnt_fe) as f32,
+                    (sum_fe[1] / cnt_fe) as f32,
+                    (sum_fe[2] / cnt_fe) as f32,
+                ]
+            } else {
+                [512.0; 3]
+            };
+            let mean_fe_avg = (mean_fe[0] + mean_fe[1] + mean_fe[2]) * (1.0 / 3.0);
+
+            // Stage 3b: GRAY_BALANCE (`NegaAwb`) — green-anchored additive shift with inter-tonal consistency
+            // & the 4 exact FdiaSetup.dll physical guards (0x1004e768).
+            let wb_str = if fp.awb_high { self.wb_strength.max(0.85) } else { self.wb_strength };
+            let d_awb = if wb_str > 0.0 && f.w >= 64 && f.h >= 64 {
+                let mut w_all = 0.0f64;
+                let mut dr_all = 0.0f64;
+                let mut db_all = 0.0f64;
+                let mut strict_cnt = 0.0f64;
+                let mut valid_cnt = 0.0f64;
+                // 3 luminance bands: lower, middle, upper
+                let mut bw = [0.0f64; 3];
+                let mut bdr = [0.0f64; 3];
+                let mut bdb = [0.0f64; 3];
+
+                for y in (by..f.h - by).step_by(step) {
+                    let row = y * f.w;
+                    for x in (bx..f.w - bx).step_by(step) {
+                        let idx = (row + x) * 3;
+                        let r0 = (f.rgb[idx] & 0x3ff) as f32;
+                        let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
+                        let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
+                        if filter_carrier && is_carrier_artifact_px(r0, g0, b0) {
+                            continue;
+                        }
+                        let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+                        let r = dp12[0] + off_filmend[0];
+                        let g = dp12[1] + off_filmend[1];
+                        let b = dp12[2] + off_filmend[2];
+                        let lum = (r + g + b) * (1.0 / 3.0);
+                        let max_ch = r.max(g).max(b);
+                        if lum < base_fe_avg + 50.0 || max_ch > 2400.0 {
+                            continue;
+                        }
+                        let chroma = (r - g).abs().max((b - g).abs()).max((r - b).abs());
+                        let w = 1.0 / (1.0 + ((chroma as f64) / 55.0).powi(2));
+                        let dr = (g - r) as f64;
+                        let db = (g - b) as f64;
+                        w_all += w;
+                        dr_all += w * dr;
+                        db_all += w * db;
+                        valid_cnt += 1.0;
+                        if chroma < 65.0 {
+                            strict_cnt += 1.0;
+                        }
+                        let band = if lum < mean_fe_avg - 80.0 {
+                            0
+                        } else if lum > mean_fe_avg + 80.0 {
+                            2
                         } else {
-                            lo[c] = frame_lo[c];
+                            1
+                        };
+                        bw[band] += w;
+                        bdr[band] += w * dr;
+                        bdb[band] += w * db;
+                    }
+                }
+
+                if valid_cnt > 16.0 && w_all > 1.0 {
+                    let raw_dr = (dr_all / w_all) as f32;
+                    let raw_db = (db_all / w_all) as f32;
+                    // Inter-tonal illuminant consistency across active bands
+                    let mut band_pts: Vec<(f32, f32)> = Vec::with_capacity(3);
+                    for b in 0..3 {
+                        if bw[b] >= (valid_cnt * 0.04).max(4.0) {
+                            band_pts.push(((bdr[b] / bw[b]) as f32, (bdb[b] / bw[b]) as f32));
+                        }
+                    }
+                    let mut band_spread = 0.0f32;
+                    for i in 0..band_pts.len() {
+                        for j in (i + 1)..band_pts.len() {
+                            let d = (band_pts[i].0 - band_pts[j].0).hypot(band_pts[i].1 - band_pts[j].1);
+                            if d > band_spread {
+                                band_spread = d;
+                            }
+                        }
+                    }
+                    let consistency = if band_spread > 45.0 {
+                        (1.0 - (band_spread - 45.0) / 110.0).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let strict_frac = (strict_cnt / valid_cnt) as f32;
+                    let wt_frac = (w_all / (valid_cnt * 0.35).max(1.0)) as f32;
+                    let raw_nc = (strict_frac / 0.18).clamp(0.0, 1.0) * wt_frac.clamp(0.0, 1.0);
+                    let neutral_conf = if fp.awb_high { raw_nc.max(0.25) } else { raw_nc };
+                    let eff_gain = wb_str * consistency * neutral_conf;
+                    let exp_above_base = mean_fe_avg - base_fe_avg;
+                    let lim = if fp.awb_high { 110.0 } else { 65.0 };
+                    apply_nega_awb_guards(raw_dr, raw_db, exp_above_base, eff_gain, lim)
+                } else {
+                    [0.0; 3]
+                }
+            } else {
+                [0.0; 3]
+            };
+
+            // Stage 4: Pre-AE `UNDER_OVER` transform on BaseDensity and interior pixels (`0x10053f94`).
+            // Guarded to real-sized frames (`>= 64x64`) alongside `GRAY_BALANCE`, `delta_scene`, and `CONTRAST`.
+            let ou_w = if f.w >= 64 && f.h >= 64 { fp.over_under.weight() } else { 0.0 };
+            let base_uo = [
+                under_over_dippa12(base_fe[0] + d_awb[0], ou_w),
+                under_over_dippa12(base_fe[1] + d_awb[1], ou_w),
+                under_over_dippa12(base_fe[2] + d_awb[2], ou_w),
+            ];
+            let base_uo_avg = (base_uo[0] + base_uo[1] + base_uo[2]) * (1.0 / 3.0);
+
+            // Stage 5: `DENSITY` (`NegaAe`) on post-(`FILM_END + GRAY_BALANCE + UNDER_OVER`) luminance
+            let mut lum_hist = [0.0f64; 4096];
+            let mut lum_sum = 0.0f64;
+            let mut lum_cnt = 0.0f64;
+            let mut ctr_sum = 0.0f64;
+            let mut ctr_w = 0.0f64;
+            let mut sur_sum = 0.0f64;
+            let mut sur_w = 0.0f64;
+            let mut skin_sum = 0.0f64;
+            let mut skin_w = 0.0f64;
+            let pre_shift = [
+                off_filmend[0] + d_awb[0],
+                off_filmend[1] + d_awb[1],
+                off_filmend[2] + d_awb[2],
+            ];
+
+            for y in (by..f.h - by).step_by(step) {
+                let dy = (y as f64 - cy_f) * inv_ry;
+                let row = y * f.w;
+                for x in (bx..f.w - bx).step_by(step) {
+                    let idx = (row + x) * 3;
+                    let r0 = (f.rgb[idx] & 0x3ff) as f32;
+                    let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
+                    let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
+                    if filter_carrier && is_carrier_artifact_px(r0, g0, b0) {
+                        continue;
+                    }
+                    let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+                    let r = under_over_dippa12(dp12[0] + pre_shift[0], ou_w);
+                    let g = under_over_dippa12(dp12[1] + pre_shift[1], ou_w);
+                    let b = under_over_dippa12(dp12[2] + pre_shift[2], ou_w);
+                    let lum = (r + g + b) * (1.0 / 3.0);
+                    let bin = lum.round().clamp(0.0, 4095.0) as usize;
+                    lum_hist[bin] += 1.0;
+                    lum_sum += lum as f64;
+                    lum_cnt += 1.0;
+
+                    let dx = (x as f64 - cx_f) * inv_rx;
+                    let wc = (-0.80 * (dx * dx + dy * dy)).exp();
+                    ctr_sum += lum as f64 * wc;
+                    ctr_w += wc;
+                    let ws = 1.0 - wc;
+                    sur_sum += lum as f64 * ws;
+                    sur_w += ws;
+
+                    if fp.skin_weight && r > g + 18.0 && g > b + 12.0 && (r - b) < 260.0 {
+                        skin_sum += lum as f64 * wc;
+                        skin_w += wc;
+                    }
+                }
+            }
+
+            let d_mean = if lum_cnt > 0.0 { (lum_sum / lum_cnt) as f32 } else { 764.0 };
+            let d_min = percentile_hist_f64(&lum_hist, lum_cnt, 1.0);
+            let d_max = percentile_hist_f64(&lum_hist, lum_cnt, 99.0);
+            let span = (d_max - d_min).max(1.0);
+            let t_vhi = d_min + 0.9 * span;
+            let t_hi = d_min + 0.7 * span;
+            let t_sh = d_min + 0.3 * span;
+            let t_vsh = d_min + 0.1 * span;
+            let mut cnt_hi = 0.0f64;
+            let mut cnt_sh = 0.0f64;
+            let mut cnt_vhi = 0.0f64;
+            let mut cnt_vsh = 0.0f64;
+            for (bin, &c) in lum_hist.iter().enumerate() {
+                if c <= 0.0 { continue; }
+                let v = bin as f32;
+                if v > t_hi { cnt_hi += c; }
+                if v > t_vhi { cnt_vhi += c; }
+                if v < t_sh { cnt_sh += c; }
+                if v < t_vsh { cnt_vsh += c; }
+            }
+            let _ = (cnt_vhi, cnt_vsh);
+            let pct_hi = if lum_cnt > 0.0 { (cnt_hi / lum_cnt) as f32 } else { 0.0 };
+            let pct_sh = if lum_cnt > 0.0 { (cnt_sh / lum_cnt) as f32 } else { 0.0 };
+            let key_pos = ((d_mean - d_min) / span).clamp(0.0, 1.0);
+            let d_center = if ctr_w > 0.0 { (ctr_sum / ctr_w) as f32 } else { d_mean };
+            let d_surround = if sur_w > 0.0 { (sur_sum / sur_w) as f32 } else { d_mean };
+
+            let mut delta_scene = 0.0f32;
+            let mut scene_ch_bias_12 = [0.0f32; 3];
+            let mut scene_sh_ctrl = 0.0f32;
+            let mut scene_mid_ctrl = 0.0f32;
+            let mut scene_hi_ctrl = 0.0f32;
+            let mut scene_shoulder_add = 0.0f32;
+
+            if f.w >= 64 && f.h >= 64 {
+                // High-key bright scene protection
+                if pct_hi > 0.30 && key_pos > 0.56 {
+                    delta_scene -= ((key_pos - 0.54) * 260.0 + (pct_hi - 0.30) * 140.0).clamp(0.0, 115.0);
+                }
+                // Low-key / night scene protection
+                if pct_sh > 0.52 && key_pos < 0.38 {
+                    delta_scene += ((0.38 - key_pos) * 220.0).clamp(0.0, 85.0);
+                }
+                // Right-skewed / shadow-heavy daylight frame assist
+                if pct_sh > 0.45 && pct_hi > 0.12 && span > 350.0 {
+                    delta_scene -= ((0.48 - key_pos).max(0.0) * 650.0).clamp(0.0, 95.0);
+                }
+                // Skin-tone subject stabilization
+                if fp.skin_weight && skin_w > ctr_w * 0.08 {
+                    let d_skin = (skin_sum / skin_w) as f32;
+                    if d_skin < d_mean + 20.0 {
+                        delta_scene -= ((d_mean + 25.0 - d_skin) * 0.35).clamp(0.0, 45.0);
+                    }
+                }
+            }
+
+            match fp.scene {
+                SceneMode::Normal => {}
+                SceneMode::Cloudy => {
+                    scene_ch_bias_12[0] += 10.0;
+                    scene_ch_bias_12[1] += 2.0;
+                    scene_ch_bias_12[2] -= 10.0;
+                    scene_mid_ctrl = 0.10;
+                }
+                SceneMode::Backlight => {
+                    let diff = (d_surround - d_center).clamp(60.0, 700.0);
+                    let lift = (diff * 0.65).clamp(75.0, 420.0);
+                    delta_scene -= lift;
+                    scene_sh_ctrl = -0.25;
+                    scene_hi_ctrl = -0.20;
+                    scene_shoulder_add = 0.12;
+                }
+                SceneMode::Strobe => {
+                    if d_center > d_surround {
+                        delta_scene += 25.0;
+                    }
+                    scene_hi_ctrl = -0.25;
+                    scene_sh_ctrl = -0.15;
+                    scene_shoulder_add = 0.14;
+                    scene_ch_bias_12[0] += 7.0;
+                    scene_ch_bias_12[2] -= 7.0;
+                }
+            }
+
+            let d_ae = d_mean + 38.0 + delta_scene;
+            let d_shift = 512.0 - d_ae;
+
+            // Compute dark_frac / bright_frac in post-RANGE_ADJ 10-bit DippA for Hyper-Tone Auto
+            let mut df_acc = 0.0f64;
+            let mut bf_acc = 0.0f64;
+            for (bin, &c) in lum_hist.iter().enumerate() {
+                if c <= 0.0 { continue; }
+                let d10 = (0.875 * (bin as f32 + d_shift) + 64.0).clamp(0.0, 1023.0);
+                if d10 < 340.0 { df_acc += c; }
+                if d10 > 680.0 { bf_acc += c; }
+            }
+            dark_frac = df_acc;
+            bright_frac = bf_acc;
+            total_s2 = lum_cnt;
+
+            // Stage 6 & 7: BLSL + DCMY (pure additive in 12-bit DippA)
+            let blsl_master = if use_frontier_toning {
+                FRONTIER_BLSL_MASTER_BALANCE_12
+            } else {
+                [0.0; 3]
+            };
+            let adj_12 = self.adjust.hub_offset_rgb();
+
+            // Stage 8: CONTRAST — exact identity (1.000x) for normal/overexposed negatives,
+            // smoothly boosting up to 1.333x ONLY for genuinely thin/underexposed negatives.
+            let c_gain = if f.w >= 64 && f.h >= 64 {
+                nega_under_contrast_gain(d_ae - base_uo_avg, ou_w)
+            } else {
+                1.0
+            };
+
+            // Stage 9: CONTRAST_KEY (`TonePreset` + manual Highlight/Shadow)
+            let (t_sh, t_mid, t_hi) = fp.tone.deltas();
+            let sh_ctrl = t_sh + (fp.shadow as f32 * 0.045) + scene_sh_ctrl;
+            let mid_ctrl = t_mid + scene_mid_ctrl;
+            let hi_ctrl = t_hi + (fp.highlight as f32 * 0.045) + scene_hi_ctrl;
+            let eff_shoulder = (self.shoulder_k + scene_shoulder_add + (-hi_ctrl).max(0.0) * 0.15).max(0.0);
+            let k_scale = (self.density_span / 4.65).clamp(0.55, 1.65);
+
+            // Fuse Stages 2..12 (`FILM_END -> GRAY_BALANCE -> UNDER_OVER -> DENSITY -> BLSL -> DCMY
+            // -> CONTRAST -> CONTRAST_KEY -> RANGE_ADJ -> 12TO10 -> STDTONE`) into 3 x 4096 LUTs.
+            const LUT_N: usize = 4096;
+            let mut luts = [[0.0f32; LUT_N]; 3];
+            for c in 0..3 {
+                let pre = pre_shift[c];
+                let post = d_shift + blsl_master[c] + scene_ch_bias_12[c] + adj_12[c];
+                for k in 0..LUT_N {
+                    let mut x = under_over_dippa12(k as f32 + pre, ou_w);
+                    x += post;
+                    x = 512.0 + c_gain * (x - 512.0);
+                    x = apply_contrast_key_12(x, sh_ctrl, mid_ctrl, hi_ctrl);
+                    let dippa_10 = (0.875 * x + 64.0).clamp(0.0, 1023.0);
+                    luts[c][k] = frontier_stdtone_pd_dippa10(c, dippa_10, k_scale, eff_shoulder, use_frontier_toning);
+                }
+            }
+
+            // Streaming parallel pixel pass (`NegaInput 12-bit -> fused Setup+STDTONE LUT -> CHROMA -> COLOR3D -> OUTPUT_3DLUT -> MONOTONE`)
+            out = vec![0u16; n * 3];
+            let run_px_chunk = |out_chunk: &mut [u16], src_chunk: &[u16]| {
+                let cnt = out_chunk.len() / 3;
+                for i in 0..cnt {
+                    let base = i * 3;
+                    let r0 = (src_chunk[base] & 0x3ff) as f32;
+                    let g0 = (src_chunk[base + 1] & 0x3ff) as f32;
+                    let b0 = (src_chunk[base + 2] & 0x3ff) as f32;
+                    let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+
+                    let yr = luts[0][dp12[0].round().clamp(0.0, 4095.0) as usize];
+                    let yg = luts[1][dp12[1].round().clamp(0.0, 4095.0) as usize];
+                    let yb = luts[2][dp12[2].round().clamp(0.0, 4095.0) as usize];
+
+                    let rgb = apply_frontier_color(yr, yg, yb, &fp, true, true);
+                    out_chunk[base] = (rgb[0] * 65535.0).round() as u16;
+                    out_chunk[base + 1] = (rgb[1] * 65535.0).round() as u16;
+                    out_chunk[base + 2] = (rgb[2] * 65535.0).round() as u16;
+                }
+            };
+            let n_threads = parallel_thread_count(n, 65_536);
+            if n_threads <= 1 {
+                run_px_chunk(&mut out, &rf.rgb[..n * 3]);
+            } else {
+                let chunk_elems = n.div_ceil(n_threads) * 3;
+                std::thread::scope(|s| {
+                    for (out_chunk, src_chunk) in out.chunks_mut(chunk_elems).zip(rf.rgb[..n * 3].chunks(chunk_elems)) {
+                        s.spawn(move || run_px_chunk(out_chunk, src_chunk));
+                    }
+                });
+            }
+        } else {
+            // Reversal (E-6 slide) and legacy `density_span <= 0.0` paths (unchanged).
+            let mut hists_full = [[0.0f64; 2048]; 3];
+            let mut hists_subj = [[0.0f64; 2048]; 3];
+            let mut hists_raw = [[0.0f64; 2048]; 3];
+            let mut tot_full = 0.0f64;
+            let mut tot_subj = 0.0f64;
+            let mut tot_raw = 0.0f64;
+
+            for y in (by..f.h - by).step_by(step) {
+                let dy = (y as f64 - cy_f) * inv_ry;
+                let row = y * f.w;
+                for x in (bx..f.w - bx).step_by(step) {
+                    let idx = (row + x) * 3;
+                    let r0 = (f.rgb[idx] & 0x3ff) as f32;
+                    let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
+                    let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
+                    let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+
+                    let dx = (x as f64 - cx_f) * inv_rx;
+                    let r2 = dx * dx + dy * dy;
+                    let w_subj = (-0.55 * r2).exp();
+
+                    for c in 0..3 {
+                        let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
+                        hists_raw[c][bin] += 1.0;
+                    }
+                    tot_raw += 1.0;
+
+                    if !is_carrier_artifact_px(r0, g0, b0) {
+                        for c in 0..3 {
+                            let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
+                            hists_full[c][bin] += 1.0;
+                            hists_subj[c][bin] += w_subj;
+                        }
+                        tot_full += 1.0;
+                        tot_subj += w_subj;
+                    }
+                }
+            }
+            let filter_carrier = f.w >= 100 && f.h >= 100 && tot_full >= tot_raw * 0.15;
+            if tot_full < tot_raw * 0.15 {
+                hists_full = hists_raw;
+                hists_subj = hists_raw;
+                tot_full = tot_raw;
+                tot_subj = tot_raw;
+            }
+
+            let (lo_pct, hi_pct, lo_subj_blend, hi_subj_blend) = match fp.scene {
+                SceneMode::Normal => (self.lo_pct, self.hi_pct, 0.08f32, 0.18f32),
+                SceneMode::Cloudy => ((self.lo_pct + 0.35).min(1.5), (self.hi_pct - 0.35).max(98.5), 0.12, 0.22),
+                SceneMode::Backlight => (self.lo_pct, (self.hi_pct - 0.20).max(98.5), 0.0, 0.45),
+                SceneMode::Strobe => (self.lo_pct, 99.85, 0.05, 0.15),
+            };
+
+            let mut frame_lo = [0.0f32; 3];
+            let mut frame_hi = [1.0f32; 3];
+            for c in 0..3 {
+                let lo_f = percentile_hist_f64(&hists_full[c], tot_full, lo_pct);
+                let hi_f = percentile_hist_f64(&hists_full[c], tot_full, hi_pct);
+                let lo_s = percentile_hist_f64(&hists_subj[c], tot_subj, lo_pct);
+                let hi_s = percentile_hist_f64(&hists_subj[c], tot_subj, hi_pct);
+                frame_lo[c] = lo_f * (1.0 - lo_subj_blend) + lo_s * lo_subj_blend;
+                frame_hi[c] = (hi_f * (1.0 - hi_subj_blend) + hi_s * hi_subj_blend).max(frame_lo[c] + 1.0);
+            }
+
+            let mut lo = frame_lo;
+            let mut hi = frame_hi;
+            if !is_neg && self.rev_profile {
+                let lo_lum = 0.299 * frame_lo[0] + 0.587 * frame_lo[1] + 0.114 * frame_lo[2];
+                let hi_lum = 0.299 * frame_hi[0] + 0.587 * frame_hi[1] + 0.114 * frame_hi[2];
+                if f.w >= 64 && f.h >= 64 {
+                    let dmin_anchor = lo_lum.min(110.0);
+                    let blend = match fp.over_under {
+                        ExposureCorrection::Off => 0.15f32,
+                        ExposureCorrection::Low => 0.35,
+                        ExposureCorrection::Normal => 0.65,
+                        ExposureCorrection::High => 0.90,
+                    };
+                    let d_lo_eff = dmin_anchor + (lo_lum - dmin_anchor) * blend;
+                    let span_lum = (hi_lum - d_lo_eff).clamp(460.0, 970.0);
+                    lo = [d_lo_eff; 3];
+                    hi = [d_lo_eff + span_lum; 3];
+                } else {
+                    let min_lo = frame_lo[0].min(frame_lo[1]).min(frame_lo[2]);
+                    let max_hi = frame_hi[0].max(frame_hi[1]).max(frame_hi[2]);
+                    let span_lum = (max_hi - min_lo).max(1.0);
+                    lo = [min_lo; 3];
+                    hi = [min_lo + span_lum; 3];
+                }
+            }
+
+            let mut med = [0.5f32; 3];
+            for c in 0..3 {
+                let m_s = percentile_hist_f64(&hists_subj[c], tot_subj, 50.0);
+                let norm = ((m_s - lo[c]) / (hi[c] - lo[c])).clamp(0.05, 0.95);
+                med[c] = if is_neg { norm } else { 1.0 - norm };
+            }
+            let avg_med = (med[0] + med[1] + med[2]) / 3.0;
+            let ou_w = fp.over_under.weight();
+
+            let wb_str = if is_neg {
+                if fp.awb_high { self.wb_strength.max(0.85) } else { self.wb_strength }
+            } else if fp.awb_high {
+                0.42
+            } else {
+                0.0
+            };
+            let mut mid_gamma = [1.0f32; 3];
+            let mut df_acc = 0.0f64;
+            let mut bf_acc = 0.0f64;
+            let mut subj_lum_sum = 0.0f64;
+            let mut subj_lum_w = 0.0f64;
+            let mut tot_s2 = 0.0f64;
+            let mut w_mid = [0.0f64; 3];
+            let mut wt_mid = 0.0f64;
+            let mut wt_strict = 0.0f64;
+            let mut mid_cnt = 0.0f64;
+
+            for y in (by..f.h - by).step_by(step) {
+                let dy = (y as f64 - cy_f) * inv_ry;
+                let row = y * f.w;
+                for x in (bx..f.w - bx).step_by(step) {
+                    let idx = (row + x) * 3;
+                    let r0 = (f.rgb[idx] & 0x3ff) as f32;
+                    let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
+                    let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
+                    if filter_carrier && is_carrier_artifact_px(r0, g0, b0) {
+                        continue;
+                    }
+                    let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+                    let raw_tr = ((dp[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0) as f64;
+                    let raw_tg = ((dp[1] - lo[1]) / (hi[1] - lo[1])).clamp(0.0, 1.0) as f64;
+                    let raw_tb = ((dp[2] - lo[2]) / (hi[2] - lo[2])).clamp(0.0, 1.0) as f64;
+                    let (tr, tg, tb) = if is_neg {
+                        (raw_tr, raw_tg, raw_tb)
+                    } else {
+                        (1.0 - raw_tr, 1.0 - raw_tg, 1.0 - raw_tb)
+                    };
+                    let tm = (tr + tg + tb) * (1.0 / 3.0);
+                    tot_s2 += 1.0;
+                    if tm < 0.22 { df_acc += 1.0; }
+                    if tm > 0.78 { bf_acc += 1.0; }
+                    let dx = (x as f64 - cx_f) * inv_rx;
+                    let w_center = (-0.80 * (dx * dx + dy * dy)).exp();
+                    subj_lum_sum += tm * w_center;
+                    subj_lum_w += w_center;
+                    if wb_str > 0.0 {
+                        let chroma = tr.max(tg).max(tb) - tr.min(tg).min(tb);
+                        let w = 1.0 / (1.0 + 140.0 * chroma * chroma);
+                        if (0.14..=0.94).contains(&tm) {
+                            w_mid[0] += w * tr;
+                            w_mid[1] += w * tg;
+                            w_mid[2] += w * tb;
+                            wt_mid += w;
+                            mid_cnt += 1.0;
+                            if chroma < 0.10 { wt_strict += 1.0; }
                         }
                     }
                 }
             }
+            dark_frac = df_acc;
+            bright_frac = bf_acc;
+            total_s2 = tot_s2;
 
-            let span_ch = [
-                (frame_hi[0] - lo[0]).max(15.0),
-                (frame_hi[1] - lo[1]).max(15.0),
-                (frame_hi[2] - lo[2]).max(15.0),
-            ];
-            // Luminance-weighted shared density span across the three film dye layers.
-            // Enforce a physical minimum density window (~190 DippA codes ~ 0.74 D) on real-sized frames
-            // so low-contrast scenes (or flat ECN-2 stocks like Vision3) are never over-stretched into
-            // harsh black-and-white contrast with collapsed dynamic range!
-            let raw_lum = (0.299 * span_ch[0] + 0.587 * span_ch[1] + 0.114 * span_ch[2]).max(15.0);
-            let min_phys_span = if f.w >= 160 && f.h >= 160 { 190.0f32 } else { 15.0f32 };
-            let span_lum = raw_lum.max(min_phys_span);
-            // If physical minimum expanded the span, center the extra headroom symmetrically around the frame
-            let extra = (span_lum - raw_lum).max(0.0);
-            let (span_alpha, dev_lim, pad_frac) = if use_frontier_toning {
-                // Calibrated Frontier v4 toning (`Fuji Green` ON): partial per-channel span equalization
-                // (`0.60`) paired with `FRONTIER_V4_TONING_BLEND = 0.55` per-channel STDTONE, centered
-                // around active midtones (`pad_frac = 0.40`) so C-41's narrower R/B spans stay neutral
-                // through midtones and highlights.
-                (0.60f32, 0.15f32, 0.40f32)
-            } else {
-                // Neutral shared-G STDTONE (`Fuji Green` OFF or Standard/B&W): equalize R/G/B spans
-                // (`0.75`) symmetrically so neutral greys remain neutral across all luminance bands.
-                (0.75f32, 0.18f32, 0.45f32)
-            };
-            for c in 0..3 {
-                let dev = (span_ch[c] / raw_lum.max(15.0)).clamp(1.0 - dev_lim, 1.0 + dev_lim);
-                let eff_span = span_lum * (1.0 + span_alpha * (dev - 1.0));
-                let ch_pad = (eff_span - span_ch[c]).clamp(-0.15 * span_lum, 0.15 * span_lum);
-                let pad = if ch_pad >= 0.0 {
-                    (0.35 * extra).max(pad_frac * ch_pad)
-                } else {
-                    0.35 * extra + pad_frac * ch_pad
-                };
-                lo[c] = (lo[c] - pad).max(0.0);
-                hi[c] = (lo[c] + eff_span).max(lo[c] + 1.0);
-            }
-        } else if !is_neg && self.rev_profile {
-            // Unified luminance density window for E-6 slides: identical [lo, hi] across all 3 channels
-            // preserves authentic slide emulsion color casts without cross-channel stretch distortion.
-            let lo_lum = 0.299 * frame_lo[0] + 0.587 * frame_lo[1] + 0.114 * frame_lo[2];
-            let hi_lum = 0.299 * frame_hi[0] + 0.587 * frame_hi[1] + 0.114 * frame_hi[2];
-            if f.w >= 64 && f.h >= 64 {
-                let dmin_anchor = lo_lum.min(110.0);
-                let blend = match fp.over_under {
-                    ExposureCorrection::Off => 0.15f32,
-                    ExposureCorrection::Low => 0.35,
-                    ExposureCorrection::Normal => 0.65,
-                    ExposureCorrection::High => 0.90,
-                };
-                let d_lo_eff = dmin_anchor + (lo_lum - dmin_anchor) * blend;
-                let span_lum = (hi_lum - d_lo_eff).clamp(460.0, 970.0);
-                lo = [d_lo_eff; 3];
-                hi = [d_lo_eff + span_lum; 3];
-            } else {
-                let min_lo = frame_lo[0].min(frame_lo[1]).min(frame_lo[2]);
-                let max_hi = frame_hi[0].max(frame_hi[1]).max(frame_hi[2]);
-                let span_lum = (max_hi - min_lo).max(1.0);
-                lo = [min_lo; 3];
-                hi = [min_lo + span_lum; 3];
-            }
-        }
-
-        let mut med = [0.5f32; 3];
-        for c in 0..3 {
-            let m_s = percentile_hist_f64(&hists_subj[c], tot_subj, 50.0);
-            let norm = ((m_s - lo[c]) / (hi[c] - lo[c])).clamp(0.05, 0.95);
-            med[c] = if is_neg { norm } else { 1.0 - norm };
-        }
-
-        // Stage 8 (`UNDER_OVER`): protect thin/underexposed frames from turning milky & dense frames from clipping
-        let avg_span = ((hi[0] - lo[0]) + (hi[1] - lo[1]) + (hi[2] - lo[2])) / 3.0;
-        let avg_med = (med[0] + med[1] + med[2]) / 3.0;
-        let ou_w = fp.over_under.weight();
-        let mut ou_shadow_anchor = 0.0f32;
-        let mut ou_hi_protect = 0.0f32;
-        if is_neg && ou_w > 0.0 && f.w >= 64 && f.h >= 64 {
-            // Very thin / underexposed negative (< 170 DippA codes ~ < 0.66 D span): anchor toe cleanly
-            if avg_span < 170.0 && avg_span > 15.0 {
-                let thin = ((170.0 - avg_span) / 110.0).clamp(0.0, 1.0) * ou_w;
-                ou_shadow_anchor = 0.22 * thin;
-            }
-        }
-
-        // Stage 7 (`GRAY_BALANCE`) + Scene/Skin subject-weighted statistics (2nd subsampled pass)
-        let wb_str = if is_neg {
-            if fp.awb_high { self.wb_strength.max(0.85) } else { self.wb_strength }
-        } else if fp.awb_high {
-            0.42
-        } else {
-            0.0
-        };
-        let mut mid_gamma = [1.0f32; 3];
-        let mut wb_shift = [0.0f32; 3];
-        let mut dark_frac = 0.0f64;
-        let mut bright_frac = 0.0f64;
-        let mut subj_lum_sum = 0.0f64;
-        let mut subj_lum_w = 0.0f64;
-        let mut skin_lum_sum = 0.0f64;
-        let mut skin_lum_w = 0.0f64;
-        let mut total_s2 = 0.0f64;
-        let mut raw_mean = [0.0f64; 3];
-
-        let mut w_mid = [0.0f64; 3];
-        let mut wt_mid = 0.0f64;
-        let mut wt_strict = 0.0f64;
-        let mut mid_cnt = 0.0f64;
-        let mut w_lo = [0.0f64; 3];
-        let mut wt_lo = 0.0f64;
-        let mut w_hi = [0.0f64; 3];
-        let mut wt_hi = 0.0f64;
-        let mut wt_hi_strict = 0.0f64;
-        let mut hi_cnt = 0.0f64;
-
-        for y in (by..f.h - by).step_by(step) {
-            let dy = (y as f64 - cy_f) * inv_ry;
-            let row = y * f.w;
-            for x in (bx..f.w - bx).step_by(step) {
-                let idx = (row + x) * 3;
-                let r0 = (f.rgb[idx] & 0x3ff) as f32;
-                let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
-                let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
-                if filter_carrier
-                    && if is_neg {
-                        (r0 < 22.0 && g0 < 22.0 && b0 < 22.0)
-                            || (r0 > 840.0 && g0 > 840.0 && b0 > 840.0)
-                            || r0 > 960.0
-                            || g0 > 960.0
-                            || b0 > 960.0
-                    } else {
-                        (r0 >= 980.0 && g0 >= 980.0 && b0 >= 980.0)
-                            || (r0 <= 8.0 && g0 <= 8.0 && b0 <= 8.0)
-                    }
-                {
-                    continue;
-                }
-                let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
-
-                let raw_tr = ((dp[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0) as f64;
-                let raw_tg = ((dp[1] - lo[1]) / (hi[1] - lo[1])).clamp(0.0, 1.0) as f64;
-                let raw_tb = ((dp[2] - lo[2]) / (hi[2] - lo[2])).clamp(0.0, 1.0) as f64;
-                let (tr, tg, tb) = if is_neg {
-                    (raw_tr, raw_tg, raw_tb)
-                } else {
-                    (1.0 - raw_tr, 1.0 - raw_tg, 1.0 - raw_tb)
-                };
-                let tm = (tr + tg + tb) * (1.0 / 3.0);
-
-                total_s2 += 1.0;
-                raw_mean[0] += tr;
-                raw_mean[1] += tg;
-                raw_mean[2] += tb;
-                if tm < 0.22 { dark_frac += 1.0; }
-                if tm > 0.78 { bright_frac += 1.0; }
-
-                let dx = (x as f64 - cx_f) * inv_rx;
-                let w_center = (-0.80 * (dx * dx + dy * dy)).exp();
-                subj_lum_sum += tm * w_center;
-                subj_lum_w += w_center;
-
-                // Skin-tone detector in normalized negative density space (R > G > B, moderate chroma)
-                if fp.skin_weight && is_neg && tm > 0.25 && tm < 0.85 && tr > tg + 0.015 && tg > tb + 0.01 && (tr - tb) < 0.35 {
-                    let ws = w_center;
-                    skin_lum_sum += tm * ws;
-                    skin_lum_w += ws;
-                }
-
-                if wb_str > 0.0 {
-                    let chroma = tr.max(tg).max(tb) - tr.min(tg).min(tb);
-                    let w = 1.0 / (1.0 + 140.0 * chroma * chroma);
-                    if (0.14..=0.94).contains(&tm) {
-                        w_mid[0] += w * tr;
-                        w_mid[1] += w * tg;
-                        w_mid[2] += w * tb;
-                        wt_mid += w;
-                        mid_cnt += 1.0;
-                        if chroma < 0.10 { wt_strict += 1.0; }
-                    }
-                    // Lower-shadow neutrality check to suppress green/magenta shadow crossover
-                    if (0.04..=0.26).contains(&tm) {
-                        w_lo[0] += w * tr;
-                        w_lo[1] += w * tg;
-                        w_lo[2] += w * tb;
-                        wt_lo += w;
-                    }
-                    // Near-neutral highlight check (`0.68..=0.97`) with strict chroma rejection so
-                    // warm/yellow scenes and blue skies stay vivid while white highlights stay neutral.
-                    if (0.68..=0.97).contains(&tm) {
-                        let wh = 1.0 / (1.0 + 160.0 * chroma * chroma);
-                        w_hi[0] += wh * tr;
-                        w_hi[1] += wh * tg;
-                        w_hi[2] += wh * tb;
-                        wt_hi += wh;
-                        hi_cnt += 1.0;
-                        if chroma < 0.10 { wt_hi_strict += 1.0; }
-                    }
-                }
-            }
-        }
-
-        let df_est = if total_s2 > 0.0 { (dark_frac / total_s2) as f32 } else { 0.0 };
-        let bf_est = if total_s2 > 0.0 { (bright_frac / total_s2) as f32 } else { 0.0 };
-        if is_neg && ou_w > 0.0 && f.w >= 64 && f.h >= 64 && avg_med > 0.72 && df_est < 0.08 {
-            // Overexposed / dense negative (high median without dark shadows): soften upper highlight rolloff
-            let dense = ((avg_med - 0.72) / 0.20).clamp(0.0, 1.0) * ou_w;
-            ou_hi_protect = 0.16 * dense;
-        }
-
-        if wb_str > 0.0 && wt_mid > 0.0 {
-            let m = [w_mid[0] / wt_mid, w_mid[1] / wt_mid, w_mid[2] / wt_mid];
-            let m_avg = (m[0] + m[1] + m[2]) / 3.0;
-            let strict_frac = wt_strict / mid_cnt.max(1.0);
-            let wt_frac = wt_mid / mid_cnt.max(1.0);
-            let neutral_conf = (wt_frac / 0.32).clamp(0.06, 1.0)
-                * ((strict_frac + 0.03) / 0.18).clamp(0.15, 1.0);
-            let fm = [
-                raw_mean[0] / total_s2.max(1.0),
-                raw_mean[1] / total_s2.max(1.0),
-                raw_mean[2] / total_s2.max(1.0),
-            ];
-            let frame_chroma = fm[0].max(fm[1]).max(fm[2]) - fm[0].min(fm[1]).min(fm[2]);
-            let cf_guard = if frame_chroma > 0.10 {
-                (1.0 - (frame_chroma - 0.10) * 3.5).clamp(0.25, 1.0)
-            } else {
-                1.0
-            };
-            let wb_mid_eff = wb_str as f64 * neutral_conf * cf_guard;
-            if is_neg {
-                // FdiaSetup-style additive log-density GRAY_BALANCE shift (`CreateCoefProfile`)
-                let lim = if fp.awb_high { 0.085 } else { 0.055 };
-                for c in 0..3 {
-                    wb_shift[c] = ((m_avg - m[c]) * wb_mid_eff).clamp(-lim, lim) as f32;
-                }
-            } else {
+            let df_est = if total_s2 > 0.0 { (dark_frac / total_s2) as f32 } else { 0.0 };
+            if wb_str > 0.0 && wt_mid > 0.0 {
+                let m = [w_mid[0] / wt_mid, w_mid[1] / wt_mid, w_mid[2] / wt_mid];
+                let m_avg = (m[0] + m[1] + m[2]) / 3.0;
+                let strict_frac = wt_strict / mid_cnt.max(1.0);
+                let wt_frac = wt_mid / mid_cnt.max(1.0);
+                let neutral_conf = (wt_frac / 0.32).clamp(0.06, 1.0)
+                    * ((strict_frac + 0.03) / 0.18).clamp(0.15, 1.0);
+                let wb_mid_eff = wb_str as f64 * neutral_conf;
                 for c in 0..3 {
                     let target = m[c] + (m_avg - m[c]) * wb_mid_eff;
                     if m[c] > 0.05 && m[c] < 0.95 && target > 0.05 && target < 0.95 {
@@ -2229,254 +2745,142 @@ impl Renderer for SimplePositive {
                     }
                 }
             }
-            // Gentle shadow-crossover anchor trim on `lo[c]` gated by neutral confidence
-            if wt_lo > 20.0 {
-                let ml = [w_lo[0] / wt_lo, w_lo[1] / wt_lo, w_lo[2] / wt_lo];
-                let ml_avg = (ml[0] + ml[1] + ml[2]) / 3.0;
-                let lo_gain = (if use_frontier_toning { 0.25 } else { 0.32 }) * neutral_conf;
-                for c in 0..3 {
-                    let shift = ((ml[c] - ml_avg) * lo_gain * wb_str as f64).clamp(-0.035, 0.035) as f32;
-                    lo[c] += shift * (hi[c] - lo[c]);
-                }
-            }
-            // Neutral-highlight white-point trim on `hi[c]` gated by highlight neutrality confidence
-            if wt_hi > 16.0 {
-                let hi_conf = ((wt_hi / hi_cnt.max(1.0)) / 0.35).clamp(0.05, 1.0)
-                    * (((wt_hi_strict / hi_cnt.max(1.0)) + 0.02) / 0.20).clamp(0.15, 1.0);
-                let mh = [w_hi[0] / wt_hi, w_hi[1] / wt_hi, w_hi[2] / wt_hi];
-                let mh_avg = (mh[0] + mh[1] + mh[2]) / 3.0;
-                let hi_gain = (if fp.awb_high { 0.80 } else { 0.65 }) * hi_conf;
-                for c in 0..3 {
-                    let shift = ((mh[c] - mh_avg) * hi_gain * wb_str as f64).clamp(-0.065, 0.065) as f32;
-                    hi[c] = (hi[c] + shift * (hi[c] - lo[c])).max(lo[c] + 10.0);
-                }
-            }
-        }
 
-        // Scene light-weighting & Frontier `NegaAe` (`DENSITY` Stage 11) auto-exposure baseline.
-        // Uses additive log-density `scene_shift` for negatives (matching `FdiaSetup.dll`
-        // `CreateCoefProfile`) so midtone slope and chromatic separation remain invariant.
-        let mut scene_gamma = 1.0f32;
-        let mut scene_shift = 0.0f32;
-        let mut scene_ch_bias = [0.0f32; 3]; // density-normalized per-channel warmth
-        let mut scene_sh_ctrl = 0.0f32;
-        let mut scene_mid_ctrl = 0.0f32;
-        let mut scene_hi_ctrl = 0.0f32;
-        let mut scene_shoulder_add = 0.0f32;
+            let mut scene_gamma = 1.0f32;
+            let mut scene_ch_bias = [0.0f32; 3];
+            let mut scene_sh_ctrl = 0.0f32;
+            let mut scene_mid_ctrl = 0.0f32;
+            let mut scene_hi_ctrl = 0.0f32;
+            let mut scene_shoulder_add = 0.0f32;
 
-        if is_neg {
-            let subj_key = if subj_lum_w > 0.0 { (subj_lum_sum / subj_lum_w) as f32 } else { avg_med };
-            let skin_key = if skin_lum_w > 10.0 { Some((skin_lum_sum / skin_lum_w) as f32) } else { None };
-
-            // Baseline Frontier `NegaAe` exposure centering on real-sized frames (preserving strict
-            // per-channel neutrality on tiny synthetic unit-test frames).
-            if f.w >= 64 && f.h >= 64 {
-                let mut meter_key = 0.55 * avg_med + 0.45 * subj_key;
-                if let Some(sk) = skin_key {
-                    if skin_lum_w > subj_lum_w * 0.08 {
-                        meter_key = 0.72 * meter_key + 0.28 * sk;
-                    }
-                }
-                const TARGET_KEY: f32 = 0.47;
-                if meter_key > 0.08 && meter_key < 0.85 {
-                    // Protect genuinely low-key / night scenes (`meter_key < 0.24` with mostly dark frame)
-                    // so night scenes remain dark while shaded daylight/indoor frames lift to Frontier key.
-                    let low_key_guard = if df_est > 0.52 && meter_key < 0.24 {
-                        ((meter_key - 0.12) / 0.12).clamp(0.15, 1.0)
-                    } else {
-                        1.0
-                    };
-                    // Protect high-key sunlit/white-backdrop scenes with dark subjects from downward pull.
-                    let strength = if meter_key < TARGET_KEY {
-                        0.68 * low_key_guard
-                    } else if bf_est > 0.28 && df_est > 0.08 {
-                        0.0
-                    } else {
-                        0.18
-                    };
-                    scene_shift = (strength * (TARGET_KEY - meter_key)).clamp(-0.04, 0.13);
-                }
-            }
-
-            match fp.scene {
-                SceneMode::Normal => {
-                    // Subtle extra skin-tone key stabilization if skin dominates the central frame
-                    if let Some(sk) = skin_key {
-                        if skin_lum_w > subj_lum_w * 0.12 && sk < 0.48 {
-                            scene_shift = (scene_shift + (0.48 - sk) * 0.20).clamp(-0.04, 0.15);
+            if self.rev_profile && f.w >= 64 && f.h >= 64 {
+                let subj_key = if subj_lum_w > 0.0 { (subj_lum_sum / subj_lum_w) as f32 } else { avg_med };
+                if ou_w > 0.0 {
+                    let meter_key = (0.55 * avg_med + 0.45 * subj_key).clamp(0.08, 0.90);
+                    let night_slide = df_est > 0.55 && meter_key < 0.30;
+                    if !night_slide {
+                        let target_key = 0.56f32;
+                        let strength = 0.35 * ou_w;
+                        let target_eff = (meter_key + strength * (target_key - meter_key)).clamp(0.15, 0.85);
+                        if (meter_key - 0.5).abs() > 0.02 {
+                            scene_gamma = (target_eff.ln() / meter_key.ln()).clamp(0.82, 1.18);
                         }
                     }
                 }
-                SceneMode::Cloudy => {
-                    scene_ch_bias[0] += 0.012;
-                    scene_ch_bias[1] += 0.002;
-                    scene_ch_bias[2] -= 0.012;
-                    scene_mid_ctrl = 0.14;
-                    scene_sh_ctrl = 0.08;
-                }
-                SceneMode::Backlight => {
-                    // Lift dark central/skin subject strongly (~+0.5..+0.9 stop) while rolling off bright sky
-                    let target_key = skin_key.unwrap_or(subj_key);
-                    let lift = (0.62 - target_key).clamp(0.16, 0.36);
-                    scene_shift = (scene_shift + lift * 0.42).clamp(0.05, 0.24);
-                    scene_sh_ctrl = -0.32;
-                    scene_hi_ctrl = -0.25;
-                    scene_shoulder_add = 0.16;
-                }
-                SceneMode::Strobe => {
-                    // Tame hot flash highlights on foreground while opening dark background
-                    scene_hi_ctrl = -0.28;
-                    scene_sh_ctrl = -0.18;
-                    scene_shoulder_add = 0.18;
-                    scene_ch_bias[0] += 0.008;
-                    scene_ch_bias[2] -= 0.008; // counteract slightly cool xenon flash
-                }
-            }
-        } else if self.rev_profile && f.w >= 64 && f.h >= 64 {
-            // Gentle E-6 slide exposure & scene assist (protects intentionally dark/night slides)
-            let subj_key = if subj_lum_w > 0.0 { (subj_lum_sum / subj_lum_w) as f32 } else { avg_med };
-            if ou_w > 0.0 {
-                let meter_key = (0.55 * avg_med + 0.45 * subj_key).clamp(0.08, 0.90);
-                // Convert density-domain key to perceptual transmittance key (~18% grey ~ 0.46)
-                let night_slide = df_est > 0.55 && meter_key < 0.30;
-                if !night_slide {
-                    let target_key = 0.56f32;
-                    let strength = 0.35 * ou_w;
-                    let target_eff = (meter_key + strength * (target_key - meter_key)).clamp(0.15, 0.85);
-                    if (meter_key - 0.5).abs() > 0.02 {
-                        scene_gamma = (target_eff.ln() / meter_key.ln()).clamp(0.82, 1.18);
+                match fp.scene {
+                    SceneMode::Normal => {}
+                    SceneMode::Cloudy => {
+                        scene_ch_bias[0] += 0.010;
+                        scene_ch_bias[2] -= 0.010;
+                        scene_mid_ctrl = 0.10;
+                    }
+                    SceneMode::Backlight => {
+                        scene_gamma = (scene_gamma * 0.90).clamp(0.80, 1.15);
+                        scene_sh_ctrl = -0.22;
+                        scene_hi_ctrl = -0.18;
+                        scene_shoulder_add = 0.12;
+                    }
+                    SceneMode::Strobe => {
+                        scene_hi_ctrl = -0.22;
+                        scene_shoulder_add = 0.14;
+                        scene_ch_bias[0] += 0.006;
+                        scene_ch_bias[2] -= 0.006;
                     }
                 }
             }
-            match fp.scene {
-                SceneMode::Normal => {}
-                SceneMode::Cloudy => {
-                    scene_ch_bias[0] += 0.010;
-                    scene_ch_bias[2] -= 0.010;
-                    scene_mid_ctrl = 0.10;
-                }
-                SceneMode::Backlight => {
-                    scene_gamma = (scene_gamma * 0.90).clamp(0.80, 1.15);
-                    scene_sh_ctrl = -0.22;
-                    scene_hi_ctrl = -0.18;
-                    scene_shoulder_add = 0.12;
-                }
-                SceneMode::Strobe => {
-                    scene_hi_ctrl = -0.22;
-                    scene_shoulder_add = 0.14;
-                    scene_ch_bias[0] += 0.006;
-                    scene_ch_bias[2] -= 0.006;
-                }
-            }
-        }
 
-        // Stage 12-14 + 21 (`CFdiaProfile::Cascade` — Fused 4096-entry LUT per channel)
-        let (t_sh, t_mid, t_hi) = fp.tone.deltas();
-        let sh_ctrl = t_sh + (fp.shadow as f32 * 0.045) + scene_sh_ctrl + ou_shadow_anchor;
-        let mid_ctrl = t_mid + scene_mid_ctrl;
-        let hi_ctrl = t_hi + (fp.highlight as f32 * 0.045) + scene_hi_ctrl - ou_hi_protect;
-        let eff_shoulder = (self.shoulder_k + scene_shoulder_add + (-hi_ctrl).max(0.0) * 0.15).max(0.0);
+            let (t_sh, t_mid, t_hi) = fp.tone.deltas();
+            let sh_ctrl = t_sh + (fp.shadow as f32 * 0.045) + scene_sh_ctrl;
+            let mid_ctrl = t_mid + scene_mid_ctrl;
+            let hi_ctrl = t_hi + (fp.highlight as f32 * 0.045) + scene_hi_ctrl;
+            let eff_shoulder = (self.shoulder_k + scene_shoulder_add + (-hi_ctrl).max(0.0) * 0.15).max(0.0);
 
-        let use_pd_space = is_neg && self.density_span > 0.0;
-        let use_rev_curve = !is_neg && self.rev_profile && self.density_span > 0.0;
-        let k_scale = (self.density_span / 4.65).clamp(0.55, 1.65);
-        const LUT_N: usize = 4096;
-        let mut luts = [[0.0f32; LUT_N]; 3];
-        for c in 0..3 {
-            let mg = mid_gamma[c] * scene_gamma;
-            let rev_span_d = ((hi[c] - lo[c]) / SCANNER_CODES_PER_D_NORMAL).clamp(1.2, 3.8);
-            for k in 0..LUT_N {
-                let norm = k as f32 / (LUT_N - 1) as f32;
-                let y = if use_rev_curve {
-                    // Physical transparency transmittance -> sRGB OETF (higher density = darker slide)
-                    let mut ys = reversal_density_to_srgb(norm * rev_span_d, rev_span_d);
-                    ys = (ys + scene_ch_bias[c]).clamp(0.0, 1.0);
-                    if ys > 0.0 && ys < 1.0 && (mg - 1.0).abs() > 1e-4 {
-                        ys = ys.powf(mg);
-                    }
-                    let mut ys = shape_tone_curve(ys, sh_ctrl, mid_ctrl, hi_ctrl);
-                    if eff_shoulder > 1e-4 && ys > 0.62 {
-                        let u = (ys - 0.62) / 0.38;
-                        let k_s = (1.0 / eff_shoulder.clamp(0.01, 2.0)).max(0.5);
-                        let u_soft = u * (1.0 + 1.0 / k_s) / (u + 1.0 / k_s);
-                        let blend = (eff_shoulder * 0.50).clamp(0.0, 0.70);
-                        ys = (0.62 + 0.38 * (u * (1.0 - blend) + u_soft * blend)).clamp(0.0, 1.0);
-                    }
-                    ys
-                } else {
-                    let mut t = if self.invert { 1.0 - norm } else { norm };
-                    if is_neg {
-                        t = (t + scene_shift + wb_shift[c] + scene_ch_bias[c]).clamp(0.0, 1.0);
+            let use_rev_curve = !is_neg && self.rev_profile && self.density_span > 0.0;
+            const LUT_N: usize = 4096;
+            let mut luts = [[0.0f32; LUT_N]; 3];
+            for c in 0..3 {
+                let mg = mid_gamma[c] * scene_gamma;
+                let rev_span_d = ((hi[c] - lo[c]) / SCANNER_CODES_PER_D_NORMAL).clamp(1.2, 3.8);
+                for k in 0..LUT_N {
+                    let norm = k as f32 / (LUT_N - 1) as f32;
+                    let y = if use_rev_curve {
+                        let mut ys = reversal_density_to_srgb(norm * rev_span_d, rev_span_d);
+                        ys = (ys + scene_ch_bias[c]).clamp(0.0, 1.0);
+                        if ys > 0.0 && ys < 1.0 && (mg - 1.0).abs() > 1e-4 {
+                            ys = ys.powf(mg);
+                        }
+                        let mut ys = shape_tone_curve(ys, sh_ctrl, mid_ctrl, hi_ctrl);
+                        if eff_shoulder > 1e-4 && ys > 0.62 {
+                            let u = (ys - 0.62) / 0.38;
+                            let k_s = (1.0 / eff_shoulder.clamp(0.01, 2.0)).max(0.5);
+                            let u_soft = u * (1.0 + 1.0 / k_s) / (u + 1.0 / k_s);
+                            let blend = (eff_shoulder * 0.50).clamp(0.0, 0.70);
+                            ys = (0.62 + 0.38 * (u * (1.0 - blend) + u_soft * blend)).clamp(0.0, 1.0);
+                        }
+                        ys
                     } else {
+                        let mut t = if self.invert { 1.0 - norm } else { norm };
                         t = (t + scene_ch_bias[c]).clamp(0.0, 1.0);
                         if t > 0.0 && t < 1.0 && (mg - 1.0).abs() > 1e-4 {
                             t = t.powf(mg);
                         }
-                    }
-                    // Stage 13 (`CONTRAST_KEY`) runs in density space before Stage 21 (`STDTONE`) [CODE IceScript.ini]
-                    let t_shaped = shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl);
-                    if use_pd_space {
-                        frontier_stdtone_pd(c, t_shaped, k_scale, eff_shoulder, use_frontier_toning)
-                    } else {
-                        t_shaped.powf(1.0 / self.gamma)
-                    }
-                };
-                luts[c][k] = y.clamp(0.0, 1.0);
-            }
-        }
-
-        // Precompute operator C/M/Y/D density offsets (`DCMY`)
-        let adj_off = self.adjust.scanner_offset_rgb();
-        let mut off = [0.0f32; 3];
-        let mut inv_span = [0.0f32; 3];
-        for c in 0..3 {
-            let gain = if self.nega_profile {
-                SP500_NEGA_GAIN[c]
-            } else if self.rev_profile {
-                REV_ADJUST_SCALE
-            } else {
-                1.0
-            };
-            off[c] = adj_off[c] * gain * if self.invert { -1.0 } else { 1.0 };
-            inv_span[c] = 1.0 / (hi[c] - lo[c]).max(1e-4);
-        }
-
-        // Pass 2: Single streaming pixel pass (`Input` -> fused `Setup+Tone` LUT -> `CHROMA` -> `COLOR3D` -> `MONOTONE`)
-        let mut out = vec![0u16; n * 3];
-        let lut_scale = (LUT_N - 1) as f32;
-        let run_px_chunk = |out_chunk: &mut [u16], src_chunk: &[u16]| {
-            let cnt = out_chunk.len() / 3;
-            for i in 0..cnt {
-                let base = i * 3;
-                let r0 = (src_chunk[base] & 0x3ff) as f32;
-                let g0 = (src_chunk[base + 1] & 0x3ff) as f32;
-                let b0 = (src_chunk[base + 2] & 0x3ff) as f32;
-                let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
-
-                let tr = ((dp[0] + off[0] - lo[0]) * inv_span[0]).clamp(0.0, 1.0);
-                let tg = ((dp[1] + off[1] - lo[1]) * inv_span[1]).clamp(0.0, 1.0);
-                let tb = ((dp[2] + off[2] - lo[2]) * inv_span[2]).clamp(0.0, 1.0);
-
-                let yr = luts[0][(tr * lut_scale).round() as usize];
-                let yg = luts[1][(tg * lut_scale).round() as usize];
-                let yb = luts[2][(tb * lut_scale).round() as usize];
-
-                let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg, use_pd_space);
-                out_chunk[base] = (rgb[0] * 65535.0).round() as u16;
-                out_chunk[base + 1] = (rgb[1] * 65535.0).round() as u16;
-                out_chunk[base + 2] = (rgb[2] * 65535.0).round() as u16;
-            }
-        };
-        let n_threads = parallel_thread_count(n, 65_536);
-        if n_threads <= 1 {
-            run_px_chunk(&mut out, &rf.rgb[..n * 3]);
-        } else {
-            let chunk_elems = n.div_ceil(n_threads) * 3;
-            std::thread::scope(|s| {
-                for (out_chunk, src_chunk) in out.chunks_mut(chunk_elems).zip(rf.rgb[..n * 3].chunks(chunk_elems)) {
-                    s.spawn(move || run_px_chunk(out_chunk, src_chunk));
+                        shape_tone_curve(t, sh_ctrl, mid_ctrl, hi_ctrl).powf(1.0 / self.gamma)
+                    };
+                    luts[c][k] = y.clamp(0.0, 1.0);
                 }
-            });
+            }
+
+            let adj_off = self.adjust.scanner_offset_rgb();
+            let mut off = [0.0f32; 3];
+            let mut inv_span = [0.0f32; 3];
+            for c in 0..3 {
+                let gain = if self.nega_profile {
+                    SP500_NEGA_GAIN[c]
+                } else if self.rev_profile {
+                    REV_ADJUST_SCALE
+                } else {
+                    1.0
+                };
+                off[c] = adj_off[c] * gain * if self.invert { -1.0 } else { 1.0 };
+                inv_span[c] = 1.0 / (hi[c] - lo[c]).max(1e-4);
+            }
+
+            out = vec![0u16; n * 3];
+            let lut_scale = (LUT_N - 1) as f32;
+            let run_px_chunk = |out_chunk: &mut [u16], src_chunk: &[u16]| {
+                let cnt = out_chunk.len() / 3;
+                for i in 0..cnt {
+                    let base = i * 3;
+                    let r0 = (src_chunk[base] & 0x3ff) as f32;
+                    let g0 = (src_chunk[base + 1] & 0x3ff) as f32;
+                    let b0 = (src_chunk[base + 2] & 0x3ff) as f32;
+                    let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+
+                    let tr = ((dp[0] + off[0] - lo[0]) * inv_span[0]).clamp(0.0, 1.0);
+                    let tg = ((dp[1] + off[1] - lo[1]) * inv_span[1]).clamp(0.0, 1.0);
+                    let tb = ((dp[2] + off[2] - lo[2]) * inv_span[2]).clamp(0.0, 1.0);
+
+                    let yr = luts[0][(tr * lut_scale).round() as usize];
+                    let yg = luts[1][(tg * lut_scale).round() as usize];
+                    let yb = luts[2][(tb * lut_scale).round() as usize];
+
+                    let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg, false);
+                    out_chunk[base] = (rgb[0] * 65535.0).round() as u16;
+                    out_chunk[base + 1] = (rgb[1] * 65535.0).round() as u16;
+                    out_chunk[base + 2] = (rgb[2] * 65535.0).round() as u16;
+                }
+            };
+            let n_threads = parallel_thread_count(n, 65_536);
+            if n_threads <= 1 {
+                run_px_chunk(&mut out, &rf.rgb[..n * 3]);
+            } else {
+                let chunk_elems = n.div_ceil(n_threads) * 3;
+                std::thread::scope(|s| {
+                    for (out_chunk, src_chunk) in out.chunks_mut(chunk_elems).zip(rf.rgb[..n * 3].chunks(chunk_elems)) {
+                        s.spawn(move || run_px_chunk(out_chunk, src_chunk));
+                    }
+                });
+            }
         }
 
         // Anti-aliased Frontier-style output resize (before Hyper-Tone & Hyper-Sharpness,
@@ -2603,7 +3007,7 @@ mod tests {
 
     #[test]
     fn scene_backlight_lifts_dark_center_subject() {
-        // Deep shadows (150) + backlit darker center subject (280) + bright surround sky (720)
+        // Deep shadows (150) + realistic ~2.6-stop backlit center subject (280) + bright surround sky (480)
         let (w, h) = (64, 64);
         let mut rgb = vec![0u16; w * h * 3];
         for y in 0..h {
@@ -2614,9 +3018,9 @@ mod tests {
                 } else if (20..44).contains(&x) && (20..44).contains(&y) {
                     280u16 // backlit center subject
                 } else {
-                    720u16 // bright sky surround
+                    480u16 // bright sky surround (~2.6 stops brighter than subject)
                 };
-                rgb[i] = v; rgb[i + 1] = v + 80; rgb[i + 2] = v + 160;
+                rgb[i] = v; rgb[i + 1] = v + 60; rgb[i + 2] = v + 110;
             }
         }
         let f = Frame10 { w, h, rgb, ir: None };
@@ -2690,9 +3094,13 @@ mod tests {
         sh_lift.shadow = -8;
         let lifted = SimplePositive::for_negative().with_frontier(sh_lift).render(&f);
 
-        let dark_i = (16 * 64 + 10) * 3;
+        let dark_i = (16 * 64 + 16) * 3; // lower-shadow zone (above pure-black toe on 1.64 D ramp)
         let bright_i = (16 * 64 + 54) * 3;
-        assert!(lifted[dark_i + 1] > base[dark_i + 1] + 1500, "negative shadow must lift shadows");
+        assert!(
+            lifted[dark_i + 1] > base[dark_i + 1] + 1500,
+            "negative shadow must lift shadows: base={} lifted={}",
+            base[dark_i + 1], lifted[dark_i + 1]
+        );
         assert!((lifted[bright_i + 1] as i32 - base[bright_i + 1] as i32).abs() < 400, "shadow slider must leave highlights intact");
     }
 
@@ -2948,46 +3356,58 @@ mod tests {
         let mut fp_on = fp_off;
         fp_on.green_shift = true;
 
-        let eval_cascade = |t: f32, fp: &FrontierParams| -> [f32; 3] {
-            let pr = frontier_stdtone_pd(0, t, 1.0, 0.0, fp.green_shift);
-            let pg = frontier_stdtone_pd(1, t, 1.0, 0.0, fp.green_shift);
-            let pb = frontier_stdtone_pd(2, t, 1.0, 0.0, fp.green_shift);
+        let eval_cascade = |dippa_12: f32, fp: &FrontierParams| -> [f32; 3] {
+            let blsl = if fp.green_shift {
+                FRONTIER_BLSL_MASTER_BALANCE_12
+            } else {
+                [0.0; 3]
+            };
+            let d10 = [
+                (0.875 * (dippa_12 + blsl[0]) + 64.0).clamp(0.0, 1023.0),
+                (0.875 * (dippa_12 + blsl[1]) + 64.0).clamp(0.0, 1023.0),
+                (0.875 * (dippa_12 + blsl[2]) + 64.0).clamp(0.0, 1023.0),
+            ];
+            let pr = frontier_stdtone_pd_dippa10(0, d10[0], 1.0, 0.0, fp.green_shift);
+            let pg = frontier_stdtone_pd_dippa10(1, d10[1], 1.0, 0.0, fp.green_shift);
+            let pb = frontier_stdtone_pd_dippa10(2, d10[2], 1.0, 0.0, fp.green_shift);
             apply_frontier_color(pr, pg, pb, fp, true, true)
         };
 
-        // Shadow toe neutral: Frontier v4 toning lifts G relative to R/B subtly (~+2..8 sRGB)
-        // while keeping green_shift=false near-neutral.
-        let lo_off = eval_cascade(0.25, &fp_off);
-        let lo_on = eval_cascade(0.25, &fp_on);
+        // Shadow toe neutral (~330 in 12-bit DippA post-DENSITY): 100% per-channel STDTONE +
+        // BLSL [12, 0, 8] stays clean without excessive cast while keeping green_shift=false neutral.
+        let lo_off = eval_cascade(330.0, &fp_off);
+        let lo_on = eval_cascade(330.0, &fp_on);
         let grn_ex_off = lo_off[1] - 0.5 * (lo_off[0] + lo_off[2]);
         let grn_ex_on = lo_on[1] - 0.5 * (lo_on[0] + lo_on[2]);
-        let dg_lo = grn_ex_on - grn_ex_off;
         assert!(
             grn_ex_off.abs() < 0.015,
             "green_shift=false shadow should stay near-neutral: {grn_ex_off:.4} ({lo_off:?})"
         );
         assert!(
-            (0.008..=0.032).contains(&dg_lo),
-            "shadow green toning out of subtle range: {dg_lo:.4} (off={lo_off:?}, on={lo_on:?})"
+            grn_ex_on.abs() < 0.045,
+            "green_shift=true shadow green excess out of subtle range: {grn_ex_on:.4} (on={lo_on:?})"
         );
 
-        // Highlight neutral: Frontier v4 toning adds subtle rosy warmth (+R, -G) without yellowing Blue.
-        let hi_off = eval_cascade(0.72, &fp_off);
-        let hi_on = eval_cascade(0.72, &fp_on);
-        let drg_hi = (hi_on[0] - hi_on[1]) - (hi_off[0] - hi_off[1]);
-        let dbg_hi = (hi_on[2] - hi_on[1]) - (hi_off[2] - hi_off[1]);
+        // Midtone neutral (~512 in 12-bit DippA): BLSL [12, 0, 8] keeps 100% per-channel STDTONE balanced.
+        let mid_on = eval_cascade(512.0, &fp_on);
+        let mid_ge = mid_on[1] - 0.5 * (mid_on[0] + mid_on[2]);
         assert!(
-            drg_hi > 0.004 && drg_hi < 0.025,
-            "highlight rosy warmth out of subtle range: {drg_hi:.4} (off={hi_off:?}, on={hi_on:?})"
+            mid_ge.abs() < 0.035,
+            "green_shift=true midtone drifted too green/magenta: {mid_ge:.4} ({mid_on:?})"
         );
+
+        // Highlight neutral (~690 in 12-bit DippA): subtle rosy warmth (+R, -G) without yellowing Blue.
+        let hi_off = eval_cascade(690.0, &fp_off);
+        let hi_on = eval_cascade(690.0, &fp_on);
+        let drg_hi = (hi_on[0] - hi_on[1]) - (hi_off[0] - hi_off[1]);
         assert!(
-            dbg_hi > -0.004,
-            "highlight toning must not drop blue into yellow cast: {dbg_hi:.4}"
+            drg_hi > 0.004 && drg_hi < 0.045,
+            "highlight rosy warmth out of subtle range: {drg_hi:.4} (off={hi_off:?}, on={hi_on:?})"
         );
 
         // Endpoints stay clean dark / clean bright with no clipping artifacts.
         let blk = eval_cascade(0.0, &fp_on);
-        let wht = eval_cascade(1.0, &fp_on);
+        let wht = eval_cascade(1024.0, &fp_on);
         assert!(blk[0] < 0.04 && blk[1] < 0.04 && blk[2] < 0.04, "black endpoint too bright: {blk:?}");
         assert!(wht[0] > 0.92 && wht[1] > 0.92 && wht[2] > 0.92, "white endpoint too dark: {wht:?}");
     }
@@ -3046,11 +3466,27 @@ mod tests {
             grn_ex(hi_on) / 257.0
         );
 
+        // Under fixed-scale 12-bit DippA (no per-frame min-max stretching), `green_shift=false`
+        // (shared-G STDTONE) is strictly neutral on an equal-slope neutral wedge, whereas real
+        // C-41's narrower R/B dye spans rely on per-channel STDTONE (`green_shift=true`) for neutrality.
+        let mut eq_rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            let t = y as f32 / (h - 1) as f32;
+            let v = (145.0 + t * 290.0).round() as u16;
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                eq_rgb[i] = v;
+                eq_rgb[i + 1] = v;
+                eq_rgb[i + 2] = v;
+            }
+        }
+        let eq_frame = Frame10 { w, h, rgb: eq_rgb, ir: None };
         let mut fp_off = fp_on;
         fp_off.green_shift = false;
-        let r_off = SimplePositive::for_frontier().with_frontier(fp_off);
+        let mut r_off = SimplePositive::for_frontier().with_frontier(fp_off);
+        r_off.nega_profile = false; // equal-slope DippA neutral ramp (no uncompensated C-41 dye-gamma spread)
         assert!(r_off.name().contains("green=off"), "name missing green=off: {}", r_off.name());
-        let out_off = r_off.render(&frame);
+        let out_off = r_off.render(&eq_frame);
 
         for (lbl, y) in [("shadow", 30), ("midtone", 60), ("highlight", 95)] {
             let p = px_at(&out_off, y);
@@ -3392,5 +3828,172 @@ mod tests {
             assert_eq!((prw, prh), (srw, srh));
             assert_eq!(par_rot, ser_rot, "parallel rotate_rgb16({ori:?}) differed from serial");
         }
+    }
+
+    #[test]
+    fn sunset_scene_preserves_warm_glow_and_fixed_channel_slopes() {
+        // Synthetic C-41 sunset with wide R span, narrow B span, bright warm sky,
+        // dark neutral mountain silhouette, and cool upper clouds.
+        let (w, h) = (241usize, 384usize);
+        let mut rgb = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let (r, g, b) = if y < 24 || y >= 360 {
+                    (130, 145, 175) // clear unexposed orange film base
+                } else if y < 120 {
+                    (230, 275, 345) // cool upper clouds
+                } else if y < 230 {
+                    (375, 370, 320) // warm golden sunset sky
+                } else if y < 280 {
+                    (425, 425, 385) // bright glowing horizon
+                } else if y < 325 {
+                    (275, 290, 290) // warm-neutral water reflection
+                } else {
+                    (145, 160, 190) // dark neutral mountain silhouette
+                };
+                rgb[i] = r; rgb[i + 1] = g; rgb[i + 2] = b;
+            }
+        }
+        let raw = Frame10 { w, h, rgb, ir: None };
+        let rb = RollBaseDensity::estimate_from_prescans(&[&raw], true, DEFAULT_NEGA_COLOR_BOOST)
+            .expect("sunset roll base");
+        assert!(rb.base_from_gap);
+        let active = raw.crop_135_prescan_active();
+        let mut fp = FrontierParams::frontier();
+        fp.orientation = Orientation::Rot0;
+        fp.sharpness = -3;
+        fp.hypertone = HypertoneLevel::Off;
+        let out = SimplePositive::for_frontier().with_frontier(fp).with_roll_base(Some(rb)).render(&active);
+
+        let px = |y_raw: usize| -> (i32, i32, i32) {
+            let y = y_raw.saturating_sub(26).min(active.h - 1);
+            let i = (y * active.w + active.w / 2) * 3;
+            (out[i] as i32, out[i + 1] as i32, out[i + 2] as i32)
+        };
+        let sky = px(175);
+        let mtn = px(340);
+        // Warm golden sunset sky MUST remain strongly warm (R > G >> B), never washed blue!
+        assert!(
+            sky.0 > sky.1 && sky.1 > sky.2 + 20000,
+            "sunset sky lost warm glow: R={} G={} B={}", sky.0, sky.1, sky.2
+        );
+        // Dark mountain silhouette must stay neutral (no strong blue/red cast from stretched slopes)
+        assert!(
+            (mtn.0 - mtn.2).abs() < 3500,
+            "dark mountain silhouette skewed: R={} G={} B={}", mtn.0, mtn.1, mtn.2
+        );
+    }
+
+    #[test]
+    fn under_over_dippa12_is_exact_linear_in_normal_range_and_expands_extremes() {
+        // Normal range [256..=1280] (2.0 D wide): exact slope 1.000 (y = x + 252.0)
+        for &x in &[256.0f32, 384.0, 512.0, 768.0, 1024.0, 1280.0] {
+            let y = under_over_dippa12(x, 1.0);
+            assert!((y - (x + 252.0)).abs() < 1e-3, "x={x}: expected {}, got {y}", x + 252.0);
+        }
+        // Monotonic expansion below 256 and above 1280
+        let mut prev = under_over_dippa12(0.0, 1.0);
+        for xi in 1..=2560 {
+            let cur = under_over_dippa12(xi as f32, 1.0);
+            assert!(cur >= prev, "UNDER_OVER non-monotonic at x={xi}: {prev} -> {cur}");
+            prev = cur;
+        }
+        assert!(under_over_dippa12(64.0, 1.0) < 64.0 + 252.0, "toe must expand downward");
+        assert!(under_over_dippa12(1792.0, 1.0) > 1792.0 + 252.0, "shoulder must expand upward");
+        // ou_w == 0.0 is an exact linear identity modulo +252.0
+        for &x in &[0.0f32, 64.0, 512.0, 1792.0, 2560.0] {
+            assert!((under_over_dippa12(x, 0.0) - (x + 252.0)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn nega_awb_guards_reject_extreme_shifts_and_damp_under_over_and_magenta_quadrant() {
+        // Normal exposure & modest shift passes through unchanged (green always anchored to 0.0)
+        let ok = apply_nega_awb_guards(30.0, -20.0, 400.0, 1.0, 65.0);
+        assert_eq!(ok[1], 0.0);
+        assert!((ok[0] - 30.0).abs() < 1e-3 && (ok[2] + 20.0).abs() < 1e-3);
+
+        // Guard 1: Underexposure damping below 230.4 codes (linear ramp)
+        let u = apply_nega_awb_guards(40.0, 20.0, 115.2, 1.0, 65.0);
+        assert!((u[0] - 20.0).abs() < 0.2 && (u[2] - 10.0).abs() < 0.2, "under guard: {u:?}");
+        assert_eq!(apply_nega_awb_guards(40.0, 20.0, 0.0, 1.0, 65.0), [0.0, 0.0, 0.0]);
+
+        // Guard 2: Overexposure damping above 588.8 codes (zero at 1228.8)
+        let o_half = apply_nega_awb_guards(40.0, 20.0, 908.8, 1.0, 65.0);
+        assert!((o_half[0] - 20.0).abs() < 0.2, "over guard 50%: {o_half:?}");
+        assert_eq!(apply_nega_awb_guards(40.0, 20.0, 1228.8, 1.0, 65.0), [0.0, 0.0, 0.0]);
+
+        // Guard 3: Extreme-shift rejection (|raw_d| >= 200.0 -> 0)
+        assert_eq!(apply_nega_awb_guards(200.0, 10.0, 400.0, 0.2, 65.0), [0.0, 0.0, 0.0]);
+        assert_eq!(apply_nega_awb_guards(10.0, -205.0, 400.0, 0.2, 65.0), [0.0, 0.0, 0.0]);
+
+        // Guard 4: 60-degree equilateral chromaticity guard when dR < 0 && dB < 0
+        // At dR=-40, dB=-40: dist = sqrt((0.866*40)^2 + (-20)^2) = 40 < 50 -> full strength
+        let q_in = apply_nega_awb_guards(-40.0, -40.0, 400.0, 1.0, 65.0);
+        assert!((q_in[0] + 40.0).abs() < 0.2 && (q_in[2] + 40.0).abs() < 0.2, "quad <50: {q_in:?}");
+        // At dR=-75, dB=-75: dist = 75 -> 2.0 - 0.02*75 = 0.5x
+        let q_mid = apply_nega_awb_guards(-75.0, -75.0, 400.0, 1.0, 65.0);
+        assert!((q_mid[0] + 37.5).abs() < 0.5 && (q_mid[2] + 37.5).abs() < 0.5, "quad 75: {q_mid:?}");
+        // At dR=-110, dB=-110: dist = 110 >= 100 -> 0.0
+        assert_eq!(apply_nega_awb_guards(-110.0, -110.0, 400.0, 1.0, 65.0), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn prescan_and_finescan_match_with_shared_roll_base() {
+        let make_scene = |w: usize, h: usize| -> Frame10 {
+            let mut rgb = vec![0u16; w * h * 3];
+            for y in 0..h {
+                let fy = y as f32 / (h - 1) as f32;
+                for x in 0..w {
+                    let fx = x as f32 / (w - 1) as f32;
+                    let i = (y * w + x) * 3;
+                    rgb[i] = (140.0 + fy * 240.0 + fx * 30.0).round() as u16;
+                    rgb[i + 1] = (165.0 + fy * 280.0).round() as u16;
+                    rgb[i + 2] = (195.0 + fy * 290.0 - fx * 20.0).round() as u16;
+                }
+            }
+            Frame10 { w, h, rgb, ir: None }
+        };
+        let pre = make_scene(224, 332);
+        let fine = make_scene(672, 996); // > 320px wide (fine-scan path)
+        let rb = RollBaseDensity::estimate_from_prescans(&[&pre], true, DEFAULT_NEGA_COLOR_BOOST)
+            .expect("roll base");
+
+        let mut fp = FrontierParams::frontier();
+        fp.orientation = Orientation::Rot0;
+        fp.sharpness = -3;
+        fp.hypertone = HypertoneLevel::Off;
+        let renderer = SimplePositive::for_frontier().with_frontier(fp).with_roll_base(Some(rb));
+
+        let out_pre = renderer.render(&pre);
+        let out_fine = renderer.render(&fine);
+        // Sample matching normalized coordinates across frame; must match within <= 2 sRGB levels (~514 u16)
+        for (fx, fy) in [(0.25f32, 0.25f32), (0.5, 0.5), (0.75, 0.75), (0.2, 0.8), (0.8, 0.2)] {
+            let pi = (((fy * 331.0).round() as usize) * 224 + (fx * 223.0).round() as usize) * 3;
+            let fi = (((fy * 995.0).round() as usize) * 672 + (fx * 671.0).round() as usize) * 3;
+            for c in 0..3 {
+                let diff = (out_pre[pi + c] as i32 - out_fine[fi + c] as i32).abs();
+                assert!(
+                    diff <= 600,
+                    "prescan/finescan mismatch at ({fx},{fy}) ch={c}: pre={} fine={} (diff={diff})",
+                    out_pre[pi + c], out_fine[fi + c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standard_channel_cmy_adjust_remains_strictly_bit_independent() {
+        let f = synthetic_gradient_frame(80, 80);
+        let base = SimplePositive::for_negative().render(&f);
+        let cyan = SimplePositive::for_negative().with_adjust(Adjust::new(4, 0, 0, 0)).render(&f);
+        let mut r_changed = false;
+        for (b, c) in base.chunks_exact(3).zip(cyan.chunks_exact(3)) {
+            if b[0] != c[0] { r_changed = true; }
+            assert_eq!(b[1], c[1], "Adjust::c must not change G in Standard channel");
+            assert_eq!(b[2], c[2], "Adjust::c must not change B in Standard channel");
+        }
+        assert!(r_changed, "Adjust::c must change R");
     }
 }

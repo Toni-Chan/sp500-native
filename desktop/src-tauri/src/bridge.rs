@@ -2445,6 +2445,10 @@ impl AppState {
                                         });
                                         g.frames.sort_by_key(|s| s.frame);
                                     }
+                                    if g.cfg.film == FilmType::ColorNeg {
+                                        let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
+                                    }
                                     frame_ready = Some(frame);
                                 }
                                 Event::RePrescan { frame, img, shift_001mm } => {
