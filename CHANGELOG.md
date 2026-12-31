@@ -2,6 +2,26 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.7.0] — 2026-12-31
+
+Adds **MFC-10AR manual film carrier** support with bidirectional hot-swap recovery, aligns C-41 color science with the Frontier S2 12-bit DippA pipeline, and fixes resumed-session white calibration and CMM buffer cleanup.
+
+### Features & Improvements
+- **Frontier S2 Color Science Overhaul (`af12e5a`, `648e365`):**
+  - Aligned the C-41 negative pipeline with Frontier S2 12-bit DippA `CNegaSetup` / `FdiaSetup` / `IceScript`.
+  - Recalibrated `DENSITY` target offset (`+10` vs `+38`) and right-skew/high-key clamps to stop midtone darkening on bright outdoor frames.
+  - Tightened underexposure `CONTRAST` boost to genuinely thin frames (`<250` DippA above base) with extreme-pixel scene-contrast damping.
+  - Moved `HYPER_TONE` into 10-bit DippA density space before `STDTONE` with base/highlight protection and shared additive `delta_d10`, preserving pure blacks and chromatic hue without halo or banding.
+  - Parsed per-unit negative input matrix and gain (`NegaInputProfile`) from `IdFile` (`0x18..0x1f`) and threaded it through prescan base estimation, preview, fine export, and contact sheet rendering (also fixing contact-sheet `border_inset_pct` parity).
+- **MFC-10AR Manual Film Carrier Support (`a15bef4`):**
+  - Added 5-bit optical mask detection (`135F`, `135H`, `135 Mount`, `Calibration Plate`, `none`) and automatic `NoticeMask2Gmb (0xb38a)` / `WRT_MODE (0x3130)` synchronization while skipping AFC-only `CY_AFC_FEED (0x3440)`.
+  - Implemented the manual multi-frame capture loop (`RTSCAN` live gate → `FRAME_DECISION 0x311D` → `PRESCAN` → `AF` → `FINESCAN`), matching `PPC25_vxworks.bin` so `Gsgb_FirstKomaID` initializes cleanly before prescan.
+  - Locked NC-100AR mask selection controls when an MFC-10AR carrier is attached, gated mode-2 white calibration on holder removal or calibration plate insertion, and added bidirectional `MFC-10AR ↔ NC-100AR` hot-swap handling with automatic scan finish and return to the Start Scanning screen.
+- **Session Resume & Carrier Recovery (`c7bc670`, `a15bef4`):**
+  - Added non-invasive live carrier status querying via all-zero `CY_VERSION_TABLE (0x3493)` on resumed sessions (`0x7493` decoded in core and desktop UI).
+  - Automatically resets stuck `gmb_main` states (`m0_3`/`m0_4 → m0_2`) via `FILMEJECT (0x3119)` on fallback resume and `0x3201` calibration rejection, surfacing decoded `0xb129` fault descriptions instead of raw `Device(1)`.
+  - Released leaked CMM buffers on prescan abort and unblocked `0x14b4` / `W-SP-7001` carrier recovery.
+
 ## [1.6.2] — 2026-12-29
 
 Fixes custom and edited output format sizing in Format Manager (`#2`), lands scanner initialization/recovery and UI fixes (`#1` Tier 1), and updates the repository license.
