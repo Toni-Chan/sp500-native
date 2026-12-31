@@ -798,6 +798,10 @@ pub struct QuickScanConfig {
     pub manual_first_frame: bool,
     /// Write per-frame `.json` metadata sidecar next to each exported scan (enabled in CLI & Desktop Debug Mode).
     pub write_sidecar: bool,
+    /// Optional scanner-specific 10-bit negative input calibration (`NegaInputProfile`) parsed
+    /// from the connected unit's `IdFile` (`0x18..0x1b` / `0x1c..0x1f`). When `None`, falls back
+    /// to the generic SP-500 negative input profile (`NegaInputProfile::GENERIC`).
+    pub unit_nega_input: Option<crate::render::NegaInputProfile>,
 }
 impl QuickScanConfig {
     /// Resolved roll subfolder name using `meta.folder_override` / `meta.folder_template` (with all
@@ -919,7 +923,8 @@ impl Default for QuickScanConfig {
                frontier: crate::render::FrontierParams::default(),
                meta: RollMeta::default(),
                manual_first_frame: false,
-               write_sidecar: true }
+               write_sidecar: true,
+               unit_nega_input: None }
     }
 }
 
@@ -3493,7 +3498,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     // 0.3.3: Estimate roll-level clear film-base density & channel gamma balance (`CalculateBaseDensity`)
     if cfg.film == FilmType::ColorNeg && !decoded_prescans.is_empty() {
         let refs: Vec<&Frame10> = decoded_prescans.iter().collect();
-        if let Some(rb) = crate::render::RollBaseDensity::estimate_from_prescans(&refs, true, crate::render::DEFAULT_NEGA_COLOR_BOOST) {
+        if let Some(rb) = crate::render::RollBaseDensity::estimate_from_prescans_with_profile(&refs, true, crate::render::DEFAULT_NEGA_COLOR_BOOST, cfg.unit_nega_input) {
             s.c.log.note(format!(
                 "Roll BaseDensity (CalculateBaseDensity, {} frame(s)): base_dippa=[{:.1}, {:.1}, {:.1}] slope_ratio=[{:.3}, {:.3}, {:.3}]",
                 refs.len(), rb.base_dippa[0], rb.base_dippa[1], rb.base_dippa[2],
@@ -3821,7 +3826,7 @@ fn whole_roll_pass_xpan<T: Transport>(
 
     if cfg.film == FilmType::ColorNeg && !decoded_prescans.is_empty() {
         let refs: Vec<&Frame10> = decoded_prescans.iter().collect();
-        if let Some(rb) = crate::render::RollBaseDensity::estimate_from_prescans(&refs, true, crate::render::DEFAULT_NEGA_COLOR_BOOST) {
+        if let Some(rb) = crate::render::RollBaseDensity::estimate_from_prescans_with_profile(&refs, true, crate::render::DEFAULT_NEGA_COLOR_BOOST, cfg.unit_nega_input) {
             s.c.log.note(format!(
                 "Roll BaseDensity (XPan, {} frame(s)): base_dippa=[{:.1}, {:.1}, {:.1}] slope_ratio=[{:.3}, {:.3}, {:.3}]",
                 refs.len(), rb.base_dippa[0], rb.base_dippa[1], rb.base_dippa[2],

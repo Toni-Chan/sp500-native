@@ -222,6 +222,30 @@ impl IdFile {
         p
     }
 
+    /// Extract a validated per-unit C-41 negative input profile (`INPUT_MTX` linear 3x3 + `INPUT_1DLUT_2`
+    /// linear channel gain) from this scanner's `Luke_U_idfile.bin`.
+    pub fn nega_input_profile(&self) -> Option<crate::render::NegaInputProfile> {
+        let nega = self.nega.as_ref()?;
+        let mtx_stage = nega.stage("INPUT_MTX")?;
+        let lut2_stage = nega.stage("INPUT_1DLUT_2")?;
+        if mtx_stage.rows.len() != 3 || lut2_stage.rows.len() != 3 {
+            return None;
+        }
+        let mut mtx = [[0.0f32; 3]; 3];
+        let mut gain = [0.0f32; 3];
+        for r in 0..3 {
+            if mtx_stage.rows[r].len() < 3 || lut2_stage.rows[r].len() < 2 {
+                return None;
+            }
+            for c in 0..3 {
+                mtx[r][c] = mtx_stage.rows[r][c] as f32;
+            }
+            gain[r] = lut2_stage.rows[r][1] as f32;
+        }
+        let prof = crate::render::NegaInputProfile { mtx, gain };
+        prof.is_valid().then_some(prof)
+    }
+
     /// What differs in `now` compared with this saved file, ignoring the fields that change in normal use.
     pub fn calibration_changes(&self, now: &IdFile) -> Vec<String> {
         self.compare(now).into_iter().filter(|l| !l.starts_with("ScanOpeTime") && !l.starts_with("ErrorLog")).collect()
@@ -448,5 +472,28 @@ mod tests {
         std::fs::write(dir.join("3100001.bin"), &b[..99]).unwrap();
         assert!(load_unit_file(&dir, 3_100_001).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nega_input_profile_extracts_valid_and_rejects_invalid() {
+        let b = synthetic();
+        let f = IdFile::decode(&b).unwrap();
+        let p = f.nega_input_profile().expect("synthetic nega profile must be valid");
+        assert!((p.mtx[0][0] - 1.05).abs() < 1e-5);
+        assert!((p.mtx[0][1] + 0.02).abs() < 1e-5);
+        assert!((p.mtx[1][1] - 1.05).abs() < 1e-5);
+        assert!((p.gain[0] - 1.00).abs() < 1e-5);
+        assert!((p.gain[1] - 1.05).abs() < 1e-5);
+        assert!((p.gain[2] - 1.10).abs() < 1e-5);
+
+        let mut bad = f.clone();
+        bad.nega.as_mut().unwrap().stages.iter_mut()
+            .find(|s| s.name == "INPUT_MTX").unwrap().rows[0][0] = f64::NAN;
+        assert!(bad.nega_input_profile().is_none());
+
+        let mut bad2 = f;
+        bad2.nega.as_mut().unwrap().stages.iter_mut()
+            .find(|s| s.name == "INPUT_1DLUT_2").unwrap().rows[1][1] = 3.5;
+        assert!(bad2.nega_input_profile().is_none());
     }
 }

@@ -250,6 +250,37 @@ pub fn render_binary_with_ccd_rect(
     ccd_rect: (u32, u32, u32, u32),
     opt_mag: f64,
 ) -> Vec<u8> {
+    render_binary_with_ccd_rect_and_unit(
+        frame,
+        film,
+        adjust,
+        frontier,
+        roll_base,
+        neutral,
+        shift_001mm,
+        mask,
+        mag_rate_pct,
+        ccd_rect,
+        opt_mag,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_binary_with_ccd_rect_and_unit(
+    frame: &Frame10,
+    film: FilmType,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    neutral: bool,
+    shift_001mm: i32,
+    mask: sp500_core::payload::ScanMask,
+    mag_rate_pct: u16,
+    ccd_rect: (u32, u32, u32, u32),
+    opt_mag: f64,
+    unit_nega: Option<sp500_core::render::NegaInputProfile>,
+) -> Vec<u8> {
     let is_raw = match mask {
         sp500_core::payload::ScanMask::Full135 => frame.is_raw_135_full_prescan(),
         sp500_core::payload::ScanMask::Half135 => frame.is_raw_135_half_prescan(),
@@ -284,13 +315,13 @@ pub fn render_binary_with_ccd_rect(
             eff_opt_mag * sp500_core::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG;
         let dy_px = (shift_001mm as f64 * 0.01 * px_per_mm).round() as i32;
         if dy_px == 0 {
-            let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct);
+            let r = export::renderer_for_with_base_mag_and_unit(film, eff_adj, eff_fp, roll_base, mag_rate_pct, unit_nega);
             r.render_with_dims(&active)
         } else {
             let (shifted_raw, valid_rows) = frame.crop_with_y_shift_mask(px0, py0, pw, ph, dy_px);
             let mut unrot_fp = eff_fp;
             unrot_fp.orientation = Orientation::Rot0;
-            let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct);
+            let r = export::renderer_for_with_base_mag_and_unit(film, eff_adj, unrot_fp, roll_base, mag_rate_pct, unit_nega);
             let (sw, sh, mut base_px) = r.render_with_dims_using_stats(&active, &shifted_raw);
             // Subtle dark film-gate matte (#14161a) only for rows genuinely outside the physical prescan.
             let matte = [0x1400u16, 0x1600u16, 0x1a00u16];
@@ -305,13 +336,13 @@ pub fn render_binary_with_ccd_rect(
             sp500_core::render::rotate_rgb16(base_px, sw, sh, eff_fp.orientation)
         }
     } else if shift_001mm == 0 {
-        let r = export::renderer_for_with_base_and_mag(film, eff_adj, eff_fp, roll_base, mag_rate_pct);
+        let r = export::renderer_for_with_base_mag_and_unit(film, eff_adj, eff_fp, roll_base, mag_rate_pct, unit_nega);
         r.render_with_dims(frame)
     } else {
         // Non-raw fallback (e.g. synthetic mock frames): render in unrotated space then shift rows.
         let mut unrot_fp = eff_fp;
         unrot_fp.orientation = Orientation::Rot0;
-        let r = export::renderer_for_with_base_and_mag(film, eff_adj, unrot_fp, roll_base, mag_rate_pct);
+        let r = export::renderer_for_with_base_mag_and_unit(film, eff_adj, unrot_fp, roll_base, mag_rate_pct, unit_nega);
         let (sw, sh, base_px) = r.render_with_dims(frame);
         let px_per_mm = if mask.is_xpan() {
             eff_opt_mag * sp500_core::payload::finescan::PRESCAN_Y_PX_PER_MM_AT_UNIT_MAG

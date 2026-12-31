@@ -661,6 +661,14 @@ impl BridgeInner {
     /// Load the saved ID file of unit `serial`, if any, and note what differs in the one it just reported.
     pub fn apply_unit_profile(&mut self, serial: u32, reported: Option<&IdFile>) {
         let saved = self.cfg.unit_dir.as_deref().and_then(|d| idfile::load_unit_file(d, serial).ok().flatten());
+        if let Some(prof) = reported
+            .and_then(IdFile::nega_input_profile)
+            .or_else(|| saved.as_ref().and_then(IdFile::nega_input_profile))
+        {
+            self.cfg.unit_nega_input = Some(prof);
+        } else {
+            self.cfg.unit_nega_input = None;
+        }
         self.unit_profile = saved.map(|f| UnitProfileDto {
             serial,
             set_date: f.set_date.show(),
@@ -2447,7 +2455,7 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_profile(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input);
                                     }
                                     frame_ready = Some(frame);
                                 }
@@ -2464,7 +2472,7 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_profile(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input);
                                     }
                                     g.status = format!(
                                         "Frame F{frame:02} positioned to {:+.2} mm",
@@ -2492,7 +2500,7 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST);
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_profile(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input);
                                     }
                                     let found = if g.frames.is_empty() {
                                         frames as usize
@@ -2624,7 +2632,7 @@ impl AppState {
                                                     sp500_core::payload::ScanMask::Full135 | sp500_core::payload::ScanMask::XPan135 => sp500_core::render::Orientation::Rot90Cw,
                                                     sp500_core::payload::ScanMask::Half135 => sp500_core::render::Orientation::Rot0,
                                                 };
-                                                let rend = sp500_core::export::renderer_for_with_base(cfg.film, s.adjust, fp, g.roll_base);
+                                                let rend = sp500_core::export::renderer_for_with_base_mag_and_unit(cfg.film, s.adjust, fp, g.roll_base, cfg.mag_rate_pct, g.cfg.unit_nega_input);
                                                 let px16 = sp500_core::render::Renderer::render(&rend, &active);
                                                 let (ow, oh) = fp.orientation.output_dims(active.w, active.h);
                                                 cs_frames.push(sp500_core::contact_sheet::ContactFrame {
@@ -4517,5 +4525,25 @@ mod tests {
         assert!(rd.carrier_link_error);
         AppState::apply_readiness(&mut g, &rd);
         assert!(g.film_detected.is_none());
+    }
+
+    #[test]
+    fn apply_unit_profile_loads_nega_input_profile_from_saved_idfile() {
+        let dir = std::env::temp_dir().join(format!("sp500-bridge-unit-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = sp500_core::idfile::synthetic();
+        let file = IdFile::decode(&bytes).unwrap();
+        let expected = file.nega_input_profile().expect("synthetic profile");
+        idfile::save_unit_file(&dir, &bytes).unwrap();
+
+        let state = AppState::new();
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.unit_dir = Some(dir.clone());
+            assert!(g.cfg.unit_nega_input.is_none());
+            g.apply_unit_profile(file.serial, None);
+            assert_eq!(g.cfg.unit_nega_input, Some(expected));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

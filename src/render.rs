@@ -553,6 +553,18 @@ impl RollBaseDensity {
     /// Estimate roll clear film-base density and `FILM_END` outlier-filtered roll mean from one or more
     /// prescan frames (raw `241 x 384` full-gate frames or already-cropped frames) [CODE `CalculateBaseDensity`].
     pub fn estimate_from_prescans(frames: &[&Frame10], nega_profile: bool, color_boost: f32) -> Option<Self> {
+        Self::estimate_from_prescans_with_profile(frames, nega_profile, color_boost, None)
+    }
+
+    /// Like [`Self::estimate_from_prescans`], applying a validated per-unit [`NegaInputProfile`]
+    /// from the connected scanner's `Luke_U_idfile.bin` when provided.
+    pub fn estimate_from_prescans_with_profile(
+        frames: &[&Frame10],
+        nega_profile: bool,
+        color_boost: f32,
+        profile: Option<NegaInputProfile>,
+    ) -> Option<Self> {
+        let prof = profile.filter(|p| p.is_valid()).unwrap_or(NegaInputProfile::GENERIC);
         if frames.is_empty() {
             return None;
         }
@@ -586,7 +598,7 @@ impl RollBaseDensity {
                         if r0 < 28.0 || g0 < 28.0 || b0 < 28.0 || r0 > 460.0 || g0 > 460.0 || b0 > 460.0 {
                             continue;
                         }
-                        let dp = input_dippa(r0, g0, b0, nega_profile, color_boost);
+                        let dp = input_dippa_with(r0, g0, b0, nega_profile, color_boost, &prof);
                         for c in 0..3 {
                             let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
                             hists_gap[c][bin] += 1.0;
@@ -617,7 +629,7 @@ impl RollBaseDensity {
                     {
                         continue;
                     }
-                    let dp = input_dippa(r0, g0, b0, nega_profile, color_boost);
+                    let dp = input_dippa_with(r0, g0, b0, nega_profile, color_boost, &prof);
                     for c in 0..3 {
                         let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
                         hists_interior[c][bin] += 1.0;
@@ -741,6 +753,8 @@ pub struct SimplePositive {
     pub wb_strength: f32,
     /// Apply generic SP500 Nega FFPF density matrix (`INPUT_MTX` + `INPUT_1DLUT_2`) [CODE NegaInput_RD3.prf].
     pub nega_profile: bool,
+    /// Per-unit or generic SP500 C-41 negative input profile (`INPUT_MTX` + `INPUT_1DLUT_2`).
+    pub nega_input: NegaInputProfile,
     /// Apply clean-room SP500 Reversal (`ColorPos` / E-6 slide) dye-crosstalk matrix & physical log-density
     /// transmittance tone reproduction (`RevInput_RD3.prf` / `StatusM` -> `sRGB` architectural equivalent).
     pub rev_profile: bool,
@@ -789,6 +803,51 @@ const SP500_NEGA_MTX: [[f32; 3]; 3] = [
 ];
 const SP500_NEGA_GAIN: [f32; 3] = [1.108_398, 1.052_734, 0.892_578];
 
+/// Per-scanner C-41 negative input profile (`INPUT_MTX` 3x3 dye-crosstalk matrix + `INPUT_1DLUT_2`
+/// linear channel gain) decoded from `Luke_U_idfile.bin` or `NegaInput_RD3.prf`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NegaInputProfile {
+    pub mtx: [[f32; 3]; 3],
+    pub gain: [f32; 3],
+}
+
+impl NegaInputProfile {
+    /// Generic factory SP-500 (`LUKE`) `NegaInput_RD3.prf` baseline.
+    pub const GENERIC: Self = Self {
+        mtx: SP500_NEGA_MTX,
+        gain: SP500_NEGA_GAIN,
+    };
+
+    /// Validate that all matrix and gain entries are finite and physically plausible for SP-500.
+    pub fn is_valid(&self) -> bool {
+        for i in 0..3 {
+            if !self.gain[i].is_finite() || !(0.60..=1.50).contains(&self.gain[i]) {
+                return false;
+            }
+            for j in 0..3 {
+                let v = self.mtx[i][j];
+                if !v.is_finite() {
+                    return false;
+                }
+                if i == j {
+                    if !(0.70..=1.40).contains(&v) {
+                        return false;
+                    }
+                } else if !(-0.45..=0.45).contains(&v) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Default for NegaInputProfile {
+    fn default() -> Self {
+        Self::GENERIC
+    }
+}
+
 /// Default density-space chroma separation for C-41 negatives (`1.0` = exact `NegaInput_RD3.prf`
 /// `DippA` space; Frontier's signature chroma sculpting is performed downstream by per-channel
 /// `STDTONE`, Stage 23 `COLOR3D`, and Stage 25 `OUTPUT_3DLUT`).
@@ -822,6 +881,7 @@ impl SimplePositive {
             shoulder_k: 0.0,
             wb_strength: 0.55,
             nega_profile: true,
+            nega_input: NegaInputProfile::GENERIC,
             rev_profile: false,
             color_boost: DEFAULT_NEGA_COLOR_BOOST,
             roll_base: None,
@@ -854,6 +914,7 @@ impl SimplePositive {
             shoulder_k: 0.0,
             wb_strength: 0.0,
             nega_profile: false,
+            nega_input: NegaInputProfile::GENERIC,
             rev_profile: true,
             color_boost: 1.03,
             roll_base: None,
@@ -874,6 +935,12 @@ impl SimplePositive {
     pub fn with_adjust(mut self, a: Adjust) -> Self { self.adjust = a; self }
     pub fn with_frontier(mut self, fp: FrontierParams) -> Self { self.frontier = fp.clamped(); self }
     pub fn with_roll_base(mut self, rb: Option<RollBaseDensity>) -> Self { self.roll_base = rb; self }
+    pub fn with_nega_input(mut self, profile: Option<NegaInputProfile>) -> Self {
+        if let Some(p) = profile.filter(|p| p.is_valid()) {
+            self.nega_input = p;
+        }
+        self
+    }
     pub fn with_output_target(mut self, target: Option<OutputTarget>) -> Self {
         self.output_target = target;
         self
@@ -945,9 +1012,16 @@ const FRONTIER_NOMINAL_MID_ABOVE_BASE_12: [f32; 3] = [297.0, 321.0, 363.0];
 /// Convert 10-bit SP-500 scanner codes (`256 codes/D`) to 12-bit `DippA` (`512 codes/D`)
 /// via `NegaInput_RD3.prf` (`INPUT_MTX` + `INPUT_1DLUT_2`).
 #[inline(always)]
-fn input_dippa12(r0: f32, g0: f32, b0: f32, nega_profile: bool, color_boost: f32) -> [f32; 3] {
+fn input_dippa12_with(
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    nega_profile: bool,
+    color_boost: f32,
+    prof: &NegaInputProfile,
+) -> [f32; 3] {
     const SCALE: f32 = HUB_CODES_PER_D / SCANNER_CODES_PER_D_NORMAL;
-    input_dippa(r0 * SCALE, g0 * SCALE, b0 * SCALE, nega_profile, color_boost)
+    input_dippa_with(r0 * SCALE, g0 * SCALE, b0 * SCALE, nega_profile, color_boost, prof)
 }
 
 /// Clean-room Frontier `FILM_END` (`0x10047da4` / `0x10047f9c`) pure additive channel alignment.
@@ -1086,18 +1160,23 @@ fn under_over_dippa12(x: f32, ou_w: f32) -> f32 {
 }
 
 /// Clean-room Frontier `CONTRAST` (`0x100551d8` / `NegaRefParam.dat +0x208a`) underexposure-only
-/// contrast boost around pivot `512.0` (`1.000x` identity for normal/overexposed negatives `>= 416`
-/// codes above base, ramping smoothly to `1.333x` for thin underexposed negatives `<= 300`).
+/// contrast boost around pivot `512.0`:
+/// - `1.000x` identity for normal/overexposed negatives (`>= 250` 12-bit codes above base),
+///   ramping smoothly to `1.333x` only for genuinely thin/underexposed negatives (`<= 130`).
+/// - Multiplied by Frontier `0x100551d8`'s scene-contrast damping factor
+///   `clamp(133 - 100 * extreme_pct / 15, 0, 100) / 100` so normal high-contrast daylight scenes
+///   always stay at `1.000x`.
 #[inline]
-fn nega_under_contrast_gain(exp_above_base: f32, ou_w: f32) -> f32 {
-    let raw_gain = if exp_above_base >= 416.0 {
+fn nega_under_contrast_gain(exp_above_base: f32, extreme_pct: f32, ou_w: f32) -> f32 {
+    let raw_gain = if exp_above_base >= 250.0 {
         1.0
-    } else if exp_above_base <= 300.0 {
+    } else if exp_above_base <= 130.0 {
         1.333
     } else {
-        1.333 - 0.333 * (exp_above_base - 300.0) / 116.0
+        1.333 - 0.333 * (exp_above_base - 130.0) / 120.0
     };
-    1.0 + ou_w * (raw_gain - 1.0)
+    let damp = ((133.0 - (100.0 * extreme_pct.max(0.0)) / 15.0) / 100.0).clamp(0.0, 1.0);
+    1.0 + ou_w * damp * (raw_gain - 1.0)
 }
 
 /// Apply `CONTRAST_KEY` (`TonePreset` + manual Highlight/Shadow) in 12-bit `DippA` around pivot `512.0`
@@ -1235,17 +1314,34 @@ fn reversal_density_to_srgb(delta_d: f32, d_span: f32) -> f32 {
 }
 
 #[inline(always)]
-fn input_dippa(r0: f32, g0: f32, b0: f32, nega_profile: bool, color_boost: f32) -> [f32; 3] {
-    input_density(r0, g0, b0, nega_profile, false, color_boost)
+fn input_dippa_with(
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    nega_profile: bool,
+    color_boost: f32,
+    prof: &NegaInputProfile,
+) -> [f32; 3] {
+    input_density_with(r0, g0, b0, nega_profile, false, color_boost, prof)
 }
 
 #[inline(always)]
-fn input_density(r0: f32, g0: f32, b0: f32, nega_profile: bool, rev_profile: bool, color_boost: f32) -> [f32; 3] {
+fn input_density_with(
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    nega_profile: bool,
+    rev_profile: bool,
+    color_boost: f32,
+    prof: &NegaInputProfile,
+) -> [f32; 3] {
     let (mut r, mut g, mut b) = if nega_profile {
-        let r1 = SP500_NEGA_MTX[0][0] * r0 + SP500_NEGA_MTX[0][1] * g0 + SP500_NEGA_MTX[0][2] * b0;
-        let g1 = SP500_NEGA_MTX[1][0] * r0 + SP500_NEGA_MTX[1][1] * g0 + SP500_NEGA_MTX[1][2] * b0;
-        let b1 = SP500_NEGA_MTX[2][0] * r0 + SP500_NEGA_MTX[2][1] * g0 + SP500_NEGA_MTX[2][2] * b0;
-        (r1 * SP500_NEGA_GAIN[0], g1 * SP500_NEGA_GAIN[1], b1 * SP500_NEGA_GAIN[2])
+        let m = &prof.mtx;
+        let gn = &prof.gain;
+        let r1 = m[0][0] * r0 + m[0][1] * g0 + m[0][2] * b0;
+        let g1 = m[1][0] * r0 + m[1][1] * g0 + m[1][2] * b0;
+        let b1 = m[2][0] * r0 + m[2][1] * g0 + m[2][2] * b0;
+        (r1 * gn[0], g1 * gn[1], b1 * gn[2])
     } else if rev_profile {
         let r1 = (SP500_REV_MTX[0][0] * r0 + SP500_REV_MTX[0][1] * g0 + SP500_REV_MTX[0][2] * b0).max(0.0);
         let g1 = (SP500_REV_MTX[1][0] * r0 + SP500_REV_MTX[1][1] * g0 + SP500_REV_MTX[1][2] * b0).max(0.0);
@@ -2171,7 +2267,7 @@ impl Renderer for SimplePositive {
                     let r0 = (f.rgb[idx] & 0x3ff) as f32;
                     let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
                     let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
-                    let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+                    let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
                     for c in 0..3 {
                         let bin = dp12[c].round().clamp(0.0, 4095.0) as usize;
                         hists_dp12_raw[c][bin] += 1.0;
@@ -2214,7 +2310,7 @@ impl Renderer for SimplePositive {
                     if filter_carrier && is_carrier_artifact_px(r0, g0, b0) {
                         continue;
                     }
-                    let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+                    let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
                     sum_fe[0] += (dp12[0] + off_filmend[0]) as f64;
                     sum_fe[1] += (dp12[1] + off_filmend[1]) as f64;
                     sum_fe[2] += (dp12[2] + off_filmend[2]) as f64;
@@ -2256,7 +2352,7 @@ impl Renderer for SimplePositive {
                         if filter_carrier && is_carrier_artifact_px(r0, g0, b0) {
                             continue;
                         }
-                        let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+                        let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
                         let r = dp12[0] + off_filmend[0];
                         let g = dp12[1] + off_filmend[1];
                         let b = dp12[2] + off_filmend[2];
@@ -2365,7 +2461,7 @@ impl Renderer for SimplePositive {
                     if filter_carrier && is_carrier_artifact_px(r0, g0, b0) {
                         continue;
                     }
-                    let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+                    let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
                     let r = under_over_dippa12(dp12[0] + pre_shift[0], ou_w);
                     let g = under_over_dippa12(dp12[1] + pre_shift[1], ou_w);
                     let b = under_over_dippa12(dp12[2] + pre_shift[2], ou_w);
@@ -2402,6 +2498,7 @@ impl Renderer for SimplePositive {
             let mut cnt_sh = 0.0f64;
             let mut cnt_vhi = 0.0f64;
             let mut cnt_vsh = 0.0f64;
+            let mut cnt_ext = 0.0f64;
             for (bin, &c) in lum_hist.iter().enumerate() {
                 if c <= 0.0 { continue; }
                 let v = bin as f32;
@@ -2409,10 +2506,12 @@ impl Renderer for SimplePositive {
                 if v > t_vhi { cnt_vhi += c; }
                 if v < t_sh { cnt_sh += c; }
                 if v < t_vsh { cnt_vsh += c; }
+                if (v - d_mean).abs() > 220.0 { cnt_ext += c; }
             }
             let _ = (cnt_vhi, cnt_vsh);
             let pct_hi = if lum_cnt > 0.0 { (cnt_hi / lum_cnt) as f32 } else { 0.0 };
             let pct_sh = if lum_cnt > 0.0 { (cnt_sh / lum_cnt) as f32 } else { 0.0 };
+            let extreme_pct = if lum_cnt > 0.0 { (100.0 * cnt_ext / lum_cnt) as f32 } else { 0.0 };
             let key_pos = ((d_mean - d_min) / span).clamp(0.0, 1.0);
             let d_center = if ctr_w > 0.0 { (ctr_sum / ctr_w) as f32 } else { d_mean };
             let d_surround = if sur_w > 0.0 { (sur_sum / sur_w) as f32 } else { d_mean };
@@ -2427,7 +2526,7 @@ impl Renderer for SimplePositive {
             if f.w >= 64 && f.h >= 64 {
                 // High-key bright scene protection
                 if pct_hi > 0.30 && key_pos > 0.56 {
-                    delta_scene -= ((key_pos - 0.54) * 260.0 + (pct_hi - 0.30) * 140.0).clamp(0.0, 115.0);
+                    delta_scene -= ((key_pos - 0.54) * 260.0 + (pct_hi - 0.30) * 140.0).clamp(0.0, 85.0);
                 }
                 // Low-key / night scene protection
                 if pct_sh > 0.52 && key_pos < 0.38 {
@@ -2435,7 +2534,7 @@ impl Renderer for SimplePositive {
                 }
                 // Right-skewed / shadow-heavy daylight frame assist
                 if pct_sh > 0.45 && pct_hi > 0.12 && span > 350.0 {
-                    delta_scene -= ((0.48 - key_pos).max(0.0) * 650.0).clamp(0.0, 95.0);
+                    delta_scene -= ((0.48 - key_pos).max(0.0) * 450.0).clamp(0.0, 55.0);
                 }
                 // Skin-tone subject stabilization
                 if fp.skin_weight && skin_w > ctr_w * 0.08 {
@@ -2474,7 +2573,7 @@ impl Renderer for SimplePositive {
                 }
             }
 
-            let d_ae = d_mean + 38.0 + delta_scene;
+            let d_ae = d_mean + 10.0 + delta_scene;
             let d_shift = 512.0 - d_ae;
 
             // Compute dark_frac / bright_frac in post-RANGE_ADJ 10-bit DippA for Hyper-Tone Auto
@@ -2498,10 +2597,10 @@ impl Renderer for SimplePositive {
             };
             let adj_12 = self.adjust.hub_offset_rgb();
 
-            // Stage 8: CONTRAST — exact identity (1.000x) for normal/overexposed negatives,
-            // smoothly boosting up to 1.333x ONLY for genuinely thin/underexposed negatives.
+            // Stage 8: CONTRAST — exact identity (1.000x) for normal/overexposed or high-contrast
+            // daylight negatives, smoothly boosting up to 1.333x ONLY for genuinely thin/flat negatives.
             let c_gain = if f.w >= 64 && f.h >= 64 {
-                nega_under_contrast_gain(d_ae - base_uo_avg, ou_w)
+                nega_under_contrast_gain(d_ae - base_uo_avg, extreme_pct, ou_w)
             } else {
                 1.0
             };
@@ -2514,10 +2613,14 @@ impl Renderer for SimplePositive {
             let eff_shoulder = (self.shoulder_k + scene_shoulder_add + (-hi_ctrl).max(0.0) * 0.15).max(0.0);
             let k_scale = (self.density_span / 4.65).clamp(0.55, 1.65);
 
-            // Fuse Stages 2..12 (`FILM_END -> GRAY_BALANCE -> UNDER_OVER -> DENSITY -> BLSL -> DCMY
-            // -> CONTRAST -> CONTRAST_KEY -> RANGE_ADJ -> 12TO10 -> STDTONE`) into 3 x 4096 LUTs.
+            // Split Stages 2..12 into:
+            //   - `d10_luts`: 12-bit DippA -> post-RANGE_ADJ / 12TO10 10-bit DippA (`0..=1023`)
+            //   - `stdtone_luts`: 10-bit DippA (`0..1023`) -> EZ2PD
+            // so `HYPER_TONE` runs in 10-bit DippA log-density space *before* `STDTONE` (matching `IceScript.ini`).
             const LUT_N: usize = 4096;
-            let mut luts = [[0.0f32; LUT_N]; 3];
+            const ST_N: usize = 1024;
+            let mut d10_luts = [[0.0f32; LUT_N]; 3];
+            let mut stdtone_luts = [[0.0f32; ST_N]; 3];
             for c in 0..3 {
                 let pre = pre_shift[c];
                 let post = d_shift + blsl_master[c] + scene_ch_bias_12[c] + adj_12[c];
@@ -2526,40 +2629,199 @@ impl Renderer for SimplePositive {
                     x += post;
                     x = 512.0 + c_gain * (x - 512.0);
                     x = apply_contrast_key_12(x, sh_ctrl, mid_ctrl, hi_ctrl);
-                    let dippa_10 = (0.875 * x + 64.0).clamp(0.0, 1023.0);
-                    luts[c][k] = frontier_stdtone_pd_dippa10(c, dippa_10, k_scale, eff_shoulder, use_frontier_toning);
+                    d10_luts[c][k] = (0.875 * x + 64.0).clamp(0.0, 1023.0);
+                }
+                for k in 0..ST_N {
+                    stdtone_luts[c][k] = frontier_stdtone_pd_dippa10(c, k as f32, k_scale, eff_shoulder, use_frontier_toning);
                 }
             }
 
-            // Streaming parallel pixel pass (`NegaInput 12-bit -> fused Setup+STDTONE LUT -> CHROMA -> COLOR3D -> OUTPUT_3DLUT -> MONOTONE`)
+            // Stage 17 (`HYPER_TONE`, IceScript.ini order: pre-STDTONE in 10-bit DippA log-density space)
+            let (ht_sh_codes, ht_hi_codes) = if rf.w >= 16 && rf.h >= 16 && fp.hypertone != HypertoneLevel::Off {
+                let df = if total_s2 > 0.0 { (dark_frac / total_s2) as f32 } else { 0.0 };
+                let bf = if total_s2 > 0.0 { (bright_frac / total_s2) as f32 } else { 0.0 };
+                let span_d10 = 0.875 * c_gain * span;
+                let dr_excess = ((span_d10 - 330.0) / 230.0).clamp(0.0, 1.0);
+                let bimodal = ((df.min(bf) - 0.14) * 3.0).clamp(0.0, 1.0);
+                let auto_drive = dr_excess.max(bimodal);
+                let (eff_sh, eff_hi) = match fp.hypertone {
+                    HypertoneLevel::Off => (0.0f32, 0.0f32),
+                    HypertoneLevel::Low => (0.35, 0.28),
+                    HypertoneLevel::Normal => (0.68, 0.55),
+                    HypertoneLevel::High => (1.00, 0.88),
+                    HypertoneLevel::Auto => {
+                        let base_sh = 0.72 * auto_drive;
+                        let base_hi = 0.55 * auto_drive;
+                        match fp.scene {
+                            SceneMode::Backlight => (base_sh.max(0.70), base_hi.max(0.55)),
+                            SceneMode::Strobe => (base_sh.max(0.55), base_hi.max(0.75)),
+                            _ => (base_sh, base_hi),
+                        }
+                    }
+                };
+                (135.0 * eff_sh, 85.0 * eff_hi)
+            } else {
+                (0.0f32, 0.0f32)
+            };
+
+            let ht_map = if ht_sh_codes > 0.5 || ht_hi_codes > 0.5 {
+                let scale = ((rf.w.max(rf.h) as f32) / 160.0).ceil().max(1.0) as usize;
+                let sw = rf.w.div_ceil(scale);
+                let sh = rf.h.div_ceil(scale);
+                let mut small = vec![0.0f32; sw * sh];
+                for sy in 0..sh {
+                    let y0 = sy * scale;
+                    let y1 = (y0 + scale).min(rf.h);
+                    let y_step = ((y1 - y0) / 2).max(1);
+                    for sx in 0..sw {
+                        let x0 = sx * scale;
+                        let x1 = (x0 + scale).min(rf.w);
+                        let x_step = ((x1 - x0) / 2).max(1);
+                        let mut acc = 0.0f32;
+                        let mut cnt = 0u32;
+                        let mut y = y0;
+                        while y < y1 {
+                            let row = y * rf.w;
+                            let mut x = x0;
+                            while x < x1 {
+                                let i = (row + x) * 3;
+                                let r0 = (rf.rgb[i] & 0x3ff) as f32;
+                                let g0 = (rf.rgb[i + 1] & 0x3ff) as f32;
+                                let b0 = (rf.rgb[i + 2] & 0x3ff) as f32;
+                                let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
+                                let l0 = d10_luts[0][dp12[0].round().clamp(0.0, 4095.0) as usize];
+                                let l1 = d10_luts[1][dp12[1].round().clamp(0.0, 4095.0) as usize];
+                                let l2 = d10_luts[2][dp12[2].round().clamp(0.0, 4095.0) as usize];
+                                acc += (l0 + l1 + l2) * (1.0 / 3.0);
+                                cnt += 1;
+                                x += x_step;
+                            }
+                            y += y_step;
+                        }
+                        small[sy * sw + sx] = if cnt > 0 { acc / cnt as f32 } else { 512.0 };
+                    }
+                }
+                let radius = (sw.min(sh) / 18).clamp(3, 14);
+                Some((sw, sh, blur_grid(&small, sw, sh, radius)))
+            } else {
+                None
+            };
+
+            #[inline(always)]
+            fn eval_stdtone_lerp(lut: &[f32; 1024], d10: f32) -> f32 {
+                let d = d10.clamp(0.0, 1023.0);
+                let i0 = d.floor() as usize;
+                let i1 = (i0 + 1).min(1023);
+                let frac = d - i0 as f32;
+                lut[i0] + (lut[i1] - lut[i0]) * frac
+            }
+
+            // Streaming parallel pixel pass aligned on exact full-row boundaries for bit-identical
+            // serial vs parallel output with density-domain HYPER_TONE.
             out = vec![0u16; n * 3];
-            let run_px_chunk = |out_chunk: &mut [u16], src_chunk: &[u16]| {
-                let cnt = out_chunk.len() / 3;
-                for i in 0..cnt {
-                    let base = i * 3;
-                    let r0 = (src_chunk[base] & 0x3ff) as f32;
-                    let g0 = (src_chunk[base + 1] & 0x3ff) as f32;
-                    let b0 = (src_chunk[base + 2] & 0x3ff) as f32;
-                    let dp12 = input_dippa12(r0, g0, b0, self.nega_profile, self.color_boost);
+            let rw = rf.w;
+            let rh = rf.h;
+            let row_stride = rw * 3;
+            let prof_ref = &self.nega_input;
+            let d10_ref = &d10_luts;
+            let st_ref = &stdtone_luts;
+            let run_px_band = |out_band: &mut [u16], src_band: &[u16], y_start: usize| {
+                let bh = out_band.len() / row_stride;
+                if let Some((sw, sh, ref blur)) = ht_map {
+                    let fx_scale = (sw - 1) as f32 / (rw - 1).max(1) as f32;
+                    let fy_scale = (sh - 1) as f32 / (rh - 1).max(1) as f32;
+                    for ly in 0..bh {
+                        let y = y_start + ly;
+                        let fy = y as f32 * fy_scale;
+                        let y0 = (fy as usize).min(sh - 1);
+                        let y1 = (y0 + 1).min(sh - 1);
+                        let wy = fy - y0 as f32;
+                        let row0 = y0 * sw;
+                        let row1 = y1 * sw;
+                        let rb = ly * row_stride;
+                        for x in 0..rw {
+                            let base = rb + x * 3;
+                            let r0 = (src_band[base] & 0x3ff) as f32;
+                            let g0 = (src_band[base + 1] & 0x3ff) as f32;
+                            let b0 = (src_band[base + 2] & 0x3ff) as f32;
+                            let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, prof_ref);
 
-                    let yr = luts[0][dp12[0].round().clamp(0.0, 4095.0) as usize];
-                    let yg = luts[1][dp12[1].round().clamp(0.0, 4095.0) as usize];
-                    let yb = luts[2][dp12[2].round().clamp(0.0, 4095.0) as usize];
+                            let mut d0 = d10_ref[0][dp12[0].round().clamp(0.0, 4095.0) as usize];
+                            let mut d1 = d10_ref[1][dp12[1].round().clamp(0.0, 4095.0) as usize];
+                            let mut d2 = d10_ref[2][dp12[2].round().clamp(0.0, 4095.0) as usize];
 
-                    let rgb = apply_frontier_color(yr, yg, yb, &fp, true, true);
-                    out_chunk[base] = (rgb[0] * 65535.0).round() as u16;
-                    out_chunk[base + 1] = (rgb[1] * 65535.0).round() as u16;
-                    out_chunk[base + 2] = (rgb[2] * 65535.0).round() as u16;
+                            let fx = x as f32 * fx_scale;
+                            let x0 = (fx as usize).min(sw - 1);
+                            let x1 = (x0 + 1).min(sw - 1);
+                            let wx = fx - x0 as f32;
+                            let m0 = blur[row0 + x0] * (1.0 - wx) + blur[row0 + x1] * wx;
+                            let m1 = blur[row1 + x0] * (1.0 - wx) + blur[row1 + x1] * wx;
+                            let local_d10 = m0 * (1.0 - wy) + m1 * wy;
+
+                            let pix_d10 = (d0 + d1 + d2) * (1.0 / 3.0);
+                            let eff_sh_d = 0.68 * local_d10 + 0.32 * pix_d10;
+                            let sh_t = ((500.0 - eff_sh_d) / 300.0).clamp(0.0, 1.0);
+                            let sh_curve = sh_t * (0.45 + 0.55 * sh_t);
+                            let base_protect = ((pix_d10 - 160.0) / 110.0).clamp(0.0, 1.0);
+
+                            let hi_t = ((local_d10 - 540.0) / 280.0).clamp(0.0, 1.0);
+                            let hi_curve = hi_t * (0.45 + 0.55 * hi_t);
+                            let hi_protect = ((pix_d10 - 500.0) / 200.0).clamp(0.0, 1.0);
+
+                            let delta_d10 = ht_sh_codes * sh_curve * base_protect
+                                - ht_hi_codes * hi_curve * hi_protect;
+                            d0 = (d0 + delta_d10).clamp(0.0, 1023.0);
+                            d1 = (d1 + delta_d10).clamp(0.0, 1023.0);
+                            d2 = (d2 + delta_d10).clamp(0.0, 1023.0);
+
+                            let yr = eval_stdtone_lerp(&st_ref[0], d0);
+                            let yg = eval_stdtone_lerp(&st_ref[1], d1);
+                            let yb = eval_stdtone_lerp(&st_ref[2], d2);
+
+                            let rgb = apply_frontier_color(yr, yg, yb, &fp, true, true);
+                            out_band[base] = (rgb[0] * 65535.0).round() as u16;
+                            out_band[base + 1] = (rgb[1] * 65535.0).round() as u16;
+                            out_band[base + 2] = (rgb[2] * 65535.0).round() as u16;
+                        }
+                    }
+                } else {
+                    let cnt = out_band.len() / 3;
+                    for i in 0..cnt {
+                        let base = i * 3;
+                        let r0 = (src_band[base] & 0x3ff) as f32;
+                        let g0 = (src_band[base + 1] & 0x3ff) as f32;
+                        let b0 = (src_band[base + 2] & 0x3ff) as f32;
+                        let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, prof_ref);
+
+                        let d0 = d10_ref[0][dp12[0].round().clamp(0.0, 4095.0) as usize];
+                        let d1 = d10_ref[1][dp12[1].round().clamp(0.0, 4095.0) as usize];
+                        let d2 = d10_ref[2][dp12[2].round().clamp(0.0, 4095.0) as usize];
+
+                        let yr = eval_stdtone_lerp(&st_ref[0], d0);
+                        let yg = eval_stdtone_lerp(&st_ref[1], d1);
+                        let yb = eval_stdtone_lerp(&st_ref[2], d2);
+
+                        let rgb = apply_frontier_color(yr, yg, yb, &fp, true, true);
+                        out_band[base] = (rgb[0] * 65535.0).round() as u16;
+                        out_band[base + 1] = (rgb[1] * 65535.0).round() as u16;
+                        out_band[base + 2] = (rgb[2] * 65535.0).round() as u16;
+                    }
                 }
             };
             let n_threads = parallel_thread_count(n, 65_536);
             if n_threads <= 1 {
-                run_px_chunk(&mut out, &rf.rgb[..n * 3]);
+                run_px_band(&mut out, &rf.rgb[..n * 3], 0);
             } else {
-                let chunk_elems = n.div_ceil(n_threads) * 3;
+                let band_rows = rh.div_ceil(n_threads);
+                let chunk_elems = band_rows * row_stride;
                 std::thread::scope(|s| {
-                    for (out_chunk, src_chunk) in out.chunks_mut(chunk_elems).zip(rf.rgb[..n * 3].chunks(chunk_elems)) {
-                        s.spawn(move || run_px_chunk(out_chunk, src_chunk));
+                    for (bi, (out_band, src_band)) in out
+                        .chunks_mut(chunk_elems)
+                        .zip(rf.rgb[..n * 3].chunks(chunk_elems))
+                        .enumerate()
+                    {
+                        let y_start = bi * band_rows;
+                        s.spawn(move || run_px_band(out_band, src_band, y_start));
                     }
                 });
             }
@@ -2580,7 +2842,7 @@ impl Renderer for SimplePositive {
                     let r0 = (f.rgb[idx] & 0x3ff) as f32;
                     let g0 = (f.rgb[idx + 1] & 0x3ff) as f32;
                     let b0 = (f.rgb[idx + 2] & 0x3ff) as f32;
-                    let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+                    let dp = input_density_with(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost, &self.nega_input);
 
                     let dx = (x as f64 - cx_f) * inv_rx;
                     let r2 = dx * dx + dy * dy;
@@ -2693,7 +2955,7 @@ impl Renderer for SimplePositive {
                     if filter_carrier && is_carrier_artifact_px(r0, g0, b0) {
                         continue;
                     }
-                    let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+                    let dp = input_density_with(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost, &self.nega_input);
                     let raw_tr = ((dp[0] - lo[0]) / (hi[0] - lo[0])).clamp(0.0, 1.0) as f64;
                     let raw_tg = ((dp[1] - lo[1]) / (hi[1] - lo[1])).clamp(0.0, 1.0) as f64;
                     let raw_tb = ((dp[2] - lo[2]) / (hi[2] - lo[2])).clamp(0.0, 1.0) as f64;
@@ -2854,7 +3116,7 @@ impl Renderer for SimplePositive {
                     let r0 = (src_chunk[base] & 0x3ff) as f32;
                     let g0 = (src_chunk[base + 1] & 0x3ff) as f32;
                     let b0 = (src_chunk[base + 2] & 0x3ff) as f32;
-                    let dp = input_density(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost);
+                    let dp = input_density_with(r0, g0, b0, self.nega_profile, self.rev_profile, self.color_boost, &self.nega_input);
 
                     let tr = ((dp[0] + off[0] - lo[0]) * inv_span[0]).clamp(0.0, 1.0);
                     let tg = ((dp[1] + off[1] - lo[1]) * inv_span[1]).clamp(0.0, 1.0);
@@ -2933,29 +3195,31 @@ impl Renderer for SimplePositive {
             }
         }
 
-        // Stage 17 (`HYPER_TONE`): local luminance shadow lift & highlight recovery
-        let df = if total_s2 > 0.0 { (dark_frac / total_s2) as f32 } else { 0.0 };
-        let bf = if total_s2 > 0.0 { (bright_frac / total_s2) as f32 } else { 0.0 };
-        let (ht_sh, ht_hi) = match fp.hypertone {
-            HypertoneLevel::Off => (0.0f32, 0.0f32),
-            HypertoneLevel::Low => (0.16, 0.14),
-            HypertoneLevel::Normal => (0.28, 0.24),
-            HypertoneLevel::High => (0.42, 0.36),
-            HypertoneLevel::Auto => {
-                // Engage gently on high-dynamic-range bimodal scenes (shaded subjects against bright
-                // skies/highlights), opening shadows smoothly like Frontier Image Intelligence.
-                let extreme = ((df.min(bf) - 0.24) * 2.8).clamp(0.0, 1.0);
-                let base_sh = 0.10 * extreme;
-                let base_hi = 0.05 * extreme;
-                match fp.scene {
-                    SceneMode::Backlight => (base_sh.max(0.26), base_hi.max(0.20)),
-                    SceneMode::Strobe => (base_sh.max(0.20), base_hi.max(0.28)),
-                    _ => (base_sh, base_hi),
+        // Stage 17 (`HYPER_TONE`) for non-PD paths (E-6 slides & legacy `density_span <= 0.0`).
+        // C-41 negatives (`use_pd_space`) already executed Hyper-Tone in 10-bit `DippA` log-density
+        // space before `STDTONE`, matching `IceScript.ini`.
+        if !use_pd_space {
+            let df = if total_s2 > 0.0 { (dark_frac / total_s2) as f32 } else { 0.0 };
+            let bf = if total_s2 > 0.0 { (bright_frac / total_s2) as f32 } else { 0.0 };
+            let (ht_sh, ht_hi) = match fp.hypertone {
+                HypertoneLevel::Off => (0.0f32, 0.0f32),
+                HypertoneLevel::Low => (0.16, 0.14),
+                HypertoneLevel::Normal => (0.28, 0.24),
+                HypertoneLevel::High => (0.42, 0.36),
+                HypertoneLevel::Auto => {
+                    let extreme = ((df.min(bf) - 0.24) * 2.8).clamp(0.0, 1.0);
+                    let base_sh = 0.10 * extreme;
+                    let base_hi = 0.05 * extreme;
+                    match fp.scene {
+                        SceneMode::Backlight => (base_sh.max(0.26), base_hi.max(0.20)),
+                        SceneMode::Strobe => (base_sh.max(0.20), base_hi.max(0.28)),
+                        _ => (base_sh, base_hi),
+                    }
                 }
+            };
+            if ht_sh > 0.01 || ht_hi > 0.01 {
+                apply_hypertone(&mut out, cur_w, cur_h, ht_sh, ht_hi);
             }
-        };
-        if ht_sh > 0.01 || ht_hi > 0.01 {
-            apply_hypertone(&mut out, cur_w, cur_h, ht_sh, ht_hi);
         }
 
         // Stage 18 (`YMIX_HYPER_SHARP`): luminance-only grain-protected sharpening
@@ -3995,5 +4259,121 @@ mod tests {
             assert_eq!(b[2], c[2], "Adjust::c must not change B in Standard channel");
         }
         assert!(r_changed, "Adjust::c must change R");
+    }
+
+    #[test]
+    fn nega_under_contrast_gain_stays_unity_on_normal_and_high_contrast_daylight_frames() {
+        // Normal/well-exposed negatives (>= 250 codes above base) stay strictly 1.000x
+        assert_eq!(nega_under_contrast_gain(250.0, 0.0, 0.80), 1.0);
+        assert_eq!(nega_under_contrast_gain(321.0, 5.0, 0.80), 1.0);
+        // High-contrast daylight frames (extreme_pct >= 20%) damp boost back to 1.000x even if mean is low
+        assert_eq!(nega_under_contrast_gain(150.0, 20.0, 0.80), 1.0);
+        assert_eq!(nega_under_contrast_gain(130.0, 25.0, 1.0), 1.0);
+        // Genuinely thin, flat, underexposed negative ramps smoothly up to 1.0 + ou_w * 0.333
+        let thin = nega_under_contrast_gain(130.0, 0.0, 0.80);
+        assert!((thin - (1.0 + 0.80 * 0.333)).abs() < 1e-3, "got {thin}");
+        let mid = nega_under_contrast_gain(190.0, 0.0, 1.0);
+        assert!(mid > 1.15 && mid < 1.18, "got {mid}");
+    }
+
+    #[test]
+    fn density_hypertone_opens_high_dr_shadows_preserves_pure_blacks_and_hue() {
+        let make = |w: usize, h: usize| -> Frame10 {
+            let mut rgb = vec![0u16; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    let (r, g, b) = if y < h / 12 {
+                        (45, 45, 45) // pure black film rebate / deep shadow <= 160 d10
+                    } else if y < h / 2 {
+                        // dark shadow pocket with warm/amber hue
+                        (185, 175, 155)
+                    } else if y < (h * 3) / 4 {
+                        // bright sunlit sky/highlight
+                        (440, 490, 530)
+                    } else {
+                        // vivid warm-orange midtone patch
+                        (390, 320, 250)
+                    };
+                    rgb[i] = r; rgb[i + 1] = g; rgb[i + 2] = b;
+                }
+            }
+            Frame10 { w, h, rgb, ir: None }
+        };
+        let f_pre = make(120, 180);
+        let f_fine = make(360, 540);
+        let mut fp_off = FrontierParams::frontier();
+        fp_off.orientation = Orientation::Rot0;
+        fp_off.sharpness = -3;
+        fp_off.hypertone = HypertoneLevel::Off;
+        let mut fp_auto = fp_off;
+        fp_auto.hypertone = HypertoneLevel::Auto;
+
+        let out_off = SimplePositive::for_frontier().with_frontier(fp_off).render(&f_pre);
+        let out_auto = SimplePositive::for_frontier().with_frontier(fp_auto).render(&f_pre);
+        let out_fine = SimplePositive::for_frontier().with_frontier(fp_auto).render(&f_fine);
+
+        let px = |buf: &[u16], w: usize, h: usize, fy: f32| -> (i32, i32, i32) {
+            let y = ((h as f32 * fy).round() as usize).min(h - 1);
+            let i = (y * w + w / 2) * 3;
+            (buf[i] as i32, buf[i + 1] as i32, buf[i + 2] as i32)
+        };
+        let blk_auto = px(&out_auto, 120, 180, 0.04);
+        assert!(blk_auto.1 < 5000, "pure black border must stay crisp dark: {blk_auto:?}");
+
+        let sh_off = px(&out_off, 120, 180, 0.28);
+        let sh_auto = px(&out_auto, 120, 180, 0.28);
+        assert!(
+            sh_auto.1 > sh_off.1 + 1200,
+            "Auto density Hyper-Tone must lift high-DR shadows: off={} auto={}",
+            sh_off.1, sh_auto.1
+        );
+
+        let hi_off = px(&out_off, 120, 180, 0.62);
+        let hi_auto = px(&out_auto, 120, 180, 0.62);
+        assert!(
+            hi_auto.1 < hi_off.1,
+            "Auto density Hyper-Tone must soften bright highlights: off={} auto={}",
+            hi_off.1, hi_auto.1
+        );
+
+        // Warm patch hue ordering (R > G > B) preserved
+        let wm_auto = px(&out_auto, 120, 180, 0.88);
+        assert!(wm_auto.0 > wm_auto.1 && wm_auto.1 > wm_auto.2, "warm hue skewed: {wm_auto:?}");
+
+        // Scale invariance: prescan and 3x fine scan match closely
+        let sh_fine = px(&out_fine, 360, 540, 0.28);
+        assert!(
+            (sh_auto.1 - sh_fine.1).abs() < 1200,
+            "density Hyper-Tone must be scale invariant: pre={} fine={}",
+            sh_auto.1, sh_fine.1
+        );
+    }
+
+    #[test]
+    fn unit_nega_input_profile_overrides_generic_matrix() {
+        let f = synthetic_gradient_frame(80, 80);
+        let base = SimplePositive::for_frontier().render(&f);
+
+        let custom = NegaInputProfile {
+            mtx: [
+                [1.18, -0.04, 0.01],
+                [-0.02, 1.08, -0.02],
+                [0.08, -0.06, 1.06],
+            ],
+            gain: [1.14, 1.04, 0.88],
+        };
+        assert!(custom.is_valid());
+        let with_custom = SimplePositive::for_frontier().with_nega_input(Some(custom)).render(&f);
+        assert_ne!(base, with_custom, "valid per-unit NegaInputProfile must affect output");
+
+        // Invalid profile (NaN / out-of-range) must be ignored safely
+        let invalid = NegaInputProfile {
+            mtx: [[f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            gain: [1.0, 1.0, 1.0],
+        };
+        assert!(!invalid.is_valid());
+        let with_invalid = SimplePositive::for_frontier().with_nega_input(Some(invalid)).render(&f);
+        assert_eq!(base, with_invalid, "invalid NegaInputProfile must fall back to generic");
     }
 }

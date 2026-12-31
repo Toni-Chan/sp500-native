@@ -3,7 +3,7 @@
 //! Written straight to the roll's chosen goal folder; no temp job folder, no print job.
 use crate::exif::{inject_jpeg_exif, ExifInfo};
 use crate::packed::{Frame10, PackInfo};
-use crate::render::{Adjust, FrontierParams, MonotoneMode, Renderer, RollBaseDensity, SimplePositive};
+use crate::render::{Adjust, FrontierParams, MonotoneMode, NegaInputProfile, Renderer, RollBaseDensity, SimplePositive};
 use crate::scanflow::{FilmType, Format, QuickScanConfig};
 use std::path::{Path, PathBuf};
 
@@ -30,9 +30,20 @@ pub fn renderer_for_with_base(
 pub fn renderer_for_with_base_and_mag(
     film: FilmType,
     adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    mag_rate_pct: u16,
+) -> SimplePositive {
+    renderer_for_with_base_mag_and_unit(film, adjust, frontier, roll_base, mag_rate_pct, None)
+}
+
+pub fn renderer_for_with_base_mag_and_unit(
+    film: FilmType,
+    adjust: Adjust,
     mut frontier: FrontierParams,
     roll_base: Option<RollBaseDensity>,
     mag_rate_pct: u16,
+    unit_nega: Option<NegaInputProfile>,
 ) -> SimplePositive {
     let base = match film {
         FilmType::ColorPos => {
@@ -54,6 +65,7 @@ pub fn renderer_for_with_base_and_mag(
         .with_frontier(frontier)
         .with_roll_base(roll_base)
         .with_border_inset(crate::render::border_inset_for_mag(mag_rate_pct))
+        .with_nega_input(unit_nega)
 }
 
 pub fn to8(px16: &[u16]) -> Vec<u8> { px16.iter().map(|&v| (v >> 8) as u8).collect() }
@@ -200,7 +212,7 @@ pub fn write_frame_with_base_and_preview(
     roll_base: Option<RollBaseDensity>,
     preview_max_dim: Option<usize>,
 ) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
-    let r = renderer_for_with_base_and_mag(cfg.film, adjust, cfg.frontier, roll_base, cfg.mag_rate_pct)
+    let r = renderer_for_with_base_mag_and_unit(cfg.film, adjust, cfg.frontier, roll_base, cfg.mag_rate_pct, cfg.unit_nega_input)
         .with_output_target(cfg.effective_output_target());
     let (out_w, out_h, px) = r.render_with_dims(f);
     let date = local_date();

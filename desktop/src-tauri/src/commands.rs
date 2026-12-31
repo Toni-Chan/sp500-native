@@ -1434,7 +1434,7 @@ pub fn render_frame_buffer(
     frame_shift: Option<i32>,
 ) -> Result<Response, String> {
     let want_neutral = neutral.unwrap_or(false);
-    let (fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, mask, mag_rate_pct, ccd_rect, opt_mag) = {
+    let (fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, mask, mag_rate_pct, ccd_rect, opt_mag, unit_nega) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
@@ -1450,7 +1450,7 @@ pub fn render_frame_buffer(
         let img_opt = if fine_opt.is_none() { slot.img.clone() } else { None };
         let center_off = if g.cfg.auto_center_frame { slot.center_offset_ccd } else { (0, 0) };
         let ccd_rect = g.cfg.effective_ccd_rect_for_frame(center_off);
-        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag())
+        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag(), g.cfg.unit_nega_input)
     };
     if let Some((fw, fh, rgb8)) = fine_opt {
         let is_bw = film == sp500_core::scanflow::FilmType::BwNeg
@@ -1459,7 +1459,7 @@ pub fn render_frame_buffer(
         return Ok(Response::new(bytes));
     }
     let img = img_opt.ok_or("Frame not prescanned yet")?;
-    let bytes = imaging::render_binary_with_ccd_rect(
+    let bytes = imaging::render_binary_with_ccd_rect_and_unit(
         &img,
         film,
         eff_adj,
@@ -1471,6 +1471,7 @@ pub fn render_frame_buffer(
         mag_rate_pct,
         ccd_rect,
         opt_mag,
+        unit_nega,
     );
     Ok(Response::new(bytes))
 }
