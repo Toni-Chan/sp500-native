@@ -158,6 +158,7 @@ const ui = {
   initLedLink: $("init-led-link"),
   initDescLink: $("init-desc-link"),
   initBadgeLink: $("init-badge-link"),
+  initMaskRow: $("init-mask-row"),
   initLedPrep: $("init-led-prep"),
   initDescPrep: $("init-desc-prep"),
   initBadgePrep: $("init-badge-prep"),
@@ -186,6 +187,7 @@ const ui = {
   btnMockCarrierJam: $("btn-mock-carrier-jam"),
   btnMockCarrierReinstall: $("btn-mock-carrier-reinstall"),
   setupMaskActivePill: $("setup-mask-active-pill"),
+  setupMaskGrid: $("setup-mask-grid"),
   setupMaskNote: $("setup-mask-note"),
   lblMaskFullDims: $("lbl-mask-full-dims"),
   lblMaskHalfDims: $("lbl-mask-half-dims"),
@@ -233,7 +235,10 @@ const ui = {
   btnAlignPauseAuto: $("btn-align-pause-auto"),
   btnAlignConfirm: $("btn-align-confirm"),
   btnAlignConfirmLabel: $("btn-align-confirm-label"),
+  btnFinishMfcRoll: $("btn-finish-mfc-roll"),
   btnAlignCancel: $("btn-align-cancel"),
+  alignEyebrow: $("align-eyebrow"),
+  alignTransport: document.querySelector(".align-transport"),
 
   loupeView: $("loupe-view"),
   contactView: $("contact-view"),
@@ -694,7 +699,8 @@ function formatShiftMm(shift001) {
 
 function updateFramePosControls(f = getSelectedFrameDto()) {
   const snap = appState.snap;
-  const editable = Boolean(snap?.phase === "adjusting" && isFrameEditable(f));
+  const isMfc = Boolean(snap?.carrier?.is_mfc);
+  const editable = Boolean(!isMfc && snap?.phase === "adjusting" && isFrameEditable(f));
   const shiftVal = f ? (f.frame_shift || 0) : 0;
   if (ui.lblFrPos) {
     ui.lblFrPos.textContent = formatShiftMm(shiftVal);
@@ -858,6 +864,11 @@ function startAlignAutoConfirm(seconds = ALIGN_AUTO_START_SECONDS) {
 }
 
 function updateAlignAutoUi(snap) {
+  if (snap?.carrier?.is_mfc) {
+    if (ui.btnAlignConfirmLabel) ui.btnAlignConfirmLabel.textContent = "Capture Frame";
+    if (ui.btnAlignPauseAuto) ui.btnAlignPauseAuto.classList.add("hidden");
+    return;
+  }
   const isAlign = Boolean(snap && snap.roll_stage === "aligning_frame");
   const canAuto = isAlign && !snap.align_auto_failed;
   const countdownActive = canAuto && appState.alignAutoSec !== null && !appState.alignAutoPaused;
@@ -887,7 +898,9 @@ function updateAutoStartUi(snap) {
     snap.roll_stage === "idle" &&
     !carrierLocked;
   const hwReady = cfg.backend === "mock" || cfg.allow_hw;
-  const canStartNow = onSetupIdle && hwReady && hasFilm;
+  const isMfc = Boolean(snap.carrier?.is_mfc);
+  const mfcReady = isMfc && Boolean(snap.carrier?.mfc_scan_ready);
+  const canStartNow = onSetupIdle && hwReady && (isMfc ? mfcReady : hasFilm);
 
   if (ui.btnSetupStart) {
     ui.btnSetupStart.disabled = !canStartNow;
@@ -895,6 +908,8 @@ function updateAutoStartUi(snap) {
   if (ui.btnSetupStartLabel) {
     if (carrierLocked) {
       ui.btnSetupStartLabel.textContent = t("stage2.btn_insert_to_scan");
+    } else if (isMfc) {
+      ui.btnSetupStartLabel.textContent = mfcReady ? "Start Manual Scan (MFC-10AR)" : "Seat MFC Stage & Mask";
     } else if (!hasFilm) {
       ui.btnSetupStartLabel.textContent = t("stage2.btn_insert_to_scan");
     } else if (appState.autoStartSec !== null && !appState.autoStartPaused) {
@@ -908,6 +923,14 @@ function updateAutoStartUi(snap) {
       ui.setupFilmBar.classList.remove("film-in");
       ui.setupFilmLed.className = "led led-warn led-pulse";
       ui.setupFilmText.textContent = t("carrier.locked_bar");
+    } else if (isMfc) {
+      ui.setupFilmBar.classList.toggle("film-in", mfcReady);
+      ui.setupFilmLed.className = mfcReady ? "led led-ok" : "led led-warn led-pulse";
+      const maskTxt = snap.carrier?.mfc_mask_name || "No mask";
+      const stageTxt = snap.carrier?.mfc_stage_seated ? "Stage Seated" : "Stage Pulled Out";
+      ui.setupFilmText.textContent = mfcReady
+        ? `MFC-10AR ready · ${maskTxt} · ${stageTxt} — click Start to open live gate.`
+        : `MFC-10AR · ${maskTxt} · ${stageTxt} — install a valid mask and push stage in.`;
     } else {
       ui.setupFilmBar.classList.toggle("film-in", hasFilm);
       ui.setupFilmLed.className = hasFilm ? "led led-ok led-pulse" : "led led-off";
@@ -1001,11 +1024,12 @@ function readConfigFromDom() {
   const parsedOrderId = ui.inpSetupOrderId
     ? parseOrderIdInput(ui.inpSetupOrderId.value, cur.roll_id ?? 1, orderDigits)
     : (cur.roll_id ?? 1);
-  const activeMask =
-    document.querySelector('[data-setup-mask][aria-checked="true"]')?.dataset.setupMask ||
-    document.querySelector('[data-init-mask][aria-checked="true"]')?.dataset.initMask ||
-    cur.mask ||
-    "135f";
+  const activeMask = appState.snap?.carrier?.is_mfc
+    ? (cur.mask || "135f")
+    : (document.querySelector('[data-setup-mask][aria-checked="true"]')?.dataset.setupMask ||
+      document.querySelector('[data-init-mask][aria-checked="true"]')?.dataset.initMask ||
+      cur.mask ||
+      "135f");
   const activeFilm =
     document.querySelector('[data-setup-film][aria-checked="true"]')?.dataset.setupFilm ||
     cur.film;
@@ -1733,13 +1757,14 @@ function setViewMode(mode) {
 function updateViewportVisibility() {
   const snap = appState.snap;
   const hasFrames = Boolean(snap && snap.frames.length > 0 && snap.prescanned_count > 0);
+  const isAligningNow = Boolean(snap && snap.roll_stage === "aligning_frame");
   const showInit = Boolean(!snap || (!snap.initialized && !hasFrames));
-  const showSetup = Boolean(snap && snap.initialized && !hasFrames);
+  const showSetup = Boolean(snap && snap.initialized && (!hasFrames || isAligningNow));
 
   ui.initScreen.classList.toggle("hidden", !showInit);
   ui.rollSetupStage.classList.toggle("hidden", !showSetup);
-  ui.loupeView.classList.toggle("hidden", !hasFrames || appState.viewMode !== "loupe");
-  ui.contactView.classList.toggle("hidden", !hasFrames || appState.viewMode !== "contact");
+  ui.loupeView.classList.toggle("hidden", !hasFrames || isAligningNow || appState.viewMode !== "loupe");
+  ui.contactView.classList.toggle("hidden", !hasFrames || isAligningNow || appState.viewMode !== "contact");
 
   if (showSetup && snap) {
     const isAligning = snap.roll_stage === "aligning_frame";
@@ -2058,6 +2083,9 @@ function updateInitScreen(snap) {
     }
   }
 
+  if (ui.initMaskRow) {
+    ui.initMaskRow.classList.toggle("hidden", Boolean(snap?.carrier?.is_mfc));
+  }
   // Row 1: Link & State Check
   if (snap.connected) {
     ui.initLedLink.className = "led led-ok";
@@ -2172,6 +2200,11 @@ function updateRollSetupStage(snap) {
   } else if (snap.calib_requested) {
     ui.setupReadyPill.className = "pill pill-amber";
     ui.setupReadyPill.textContent = "Ready (Calibration Suggested)";
+  } else if (snap.carrier?.is_mfc) {
+    const mName = snap.carrier.mfc_mask_name || "No mask";
+    const sTxt = snap.carrier.mfc_stage_seated ? "Stage Seated" : "Stage Pulled Out";
+    ui.setupReadyPill.className = snap.carrier.mfc_scan_ready ? "pill pill-emerald" : "pill pill-amber";
+    ui.setupReadyPill.textContent = `MFC-10AR · ${mName} · ${sTxt}`;
   } else if (snap.carrier?.ready) {
     ui.setupReadyPill.className = "pill pill-emerald";
     ui.setupReadyPill.textContent = `${snap.carrier.kind_name} Ready`;
@@ -2253,9 +2286,10 @@ function updateRollSetupStage(snap) {
         ui.carrierRecoveryTitle.textContent = topErr.title;
         ui.carrierRecoveryAction.textContent = topErr.action;
       }
+      const isMfcRec = Boolean(snap.carrier?.is_mfc);
       const blockReidentify = snap.busy || Boolean(snap.film_detected) || recStage === "film_stuck" || recStage === "syncing";
       if (ui.btnReidentifyCalib) {
-        ui.btnReidentifyCalib.disabled = blockReidentify;
+        ui.btnReidentifyCalib.disabled = blockReidentify || (isMfcRec && !snap.carrier?.mfc_calib_ready);
       }
       if (ui.btnReidentifyOnly) {
         ui.btnReidentifyOnly.textContent =
@@ -2279,33 +2313,55 @@ function updateRollSetupStage(snap) {
   }
 
   // Sync Stage 2 Scanning Mask tiles + dynamic resolution labels
+  const isMfc = Boolean(snap.carrier?.is_mfc);
   const selMask = cfg.mask || "135f";
   const activeMask = snap.active_mask || "135f";
   const isHalf = selMask === "135h";
   const isXpan = selMask === "135xpan";
-  const maskNeedsApply = physicalMask(selMask) !== physicalMask(activeMask);
+  const maskNeedsApply = !isMfc && physicalMask(selMask) !== physicalMask(activeMask);
+  if (ui.setupMaskGrid) {
+    ui.setupMaskGrid.classList.toggle("hidden", isMfc);
+  }
   document.querySelectorAll("[data-setup-mask]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.setupMask === selMask));
-    b.disabled = locked;
+    b.disabled = locked || isMfc;
   });
   if (ui.setupMaskActivePill) {
-    ui.setupMaskActivePill.textContent = `Scanner: ${maskShortLabel(activeMask)}`;
-    ui.setupMaskActivePill.className = maskNeedsApply ? "pill pill-amber mono" : "pill pill-emerald mono";
+    if (isMfc) {
+      ui.setupMaskActivePill.textContent = `MFC-10AR: ${snap.carrier.mfc_mask_name || "No mask"}`;
+      ui.setupMaskActivePill.className = snap.carrier.mfc_scan_ready ? "pill pill-emerald mono" : "pill pill-amber mono";
+    } else {
+      ui.setupMaskActivePill.textContent = `Scanner: ${maskShortLabel(activeMask)}`;
+      ui.setupMaskActivePill.className = maskNeedsApply ? "pill pill-amber mono" : "pill pill-emerald mono";
+    }
   }
   if (ui.setupMaskNote) {
-    ui.setupMaskNote.textContent = maskNeedsApply
-      ? `Selected ${maskShortLabel(selMask)} requires physical ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} mask (scanner calibrated for ${maskShortLabel(activeMask)}). Keep carrier empty and click Apply Mask & Calibrate.`
-      : isXpan
-        ? "Active mode: 135 XPan (65×24 mm, 2× 135F stitched) using calibrated 135F physical mask."
-        : `Active mask: ${isHalf ? "135 Half" : "135 Full"}`;
+    if (snap.carrier?.is_mfc) {
+      ui.setupMaskNote.textContent = snap.carrier.mfc_calib_ready
+        ? `MFC-10AR ready for white calibration (mode 2, holder removed / cal plate installed).`
+        : `MFC-10AR auto-detects mask (${snap.carrier.mfc_mask_name || "unknown"}). To calibrate, remove the film holder (or insert the calibration plate).`;
+    } else {
+      ui.setupMaskNote.textContent = maskNeedsApply
+        ? `Selected ${maskShortLabel(selMask)} requires physical ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} mask (scanner calibrated for ${maskShortLabel(activeMask)}). Keep carrier empty and click Apply Mask & Calibrate.`
+        : isXpan
+          ? "Active mode: 135 XPan (65×24 mm, 2× 135F stitched) using calibrated 135F physical mask."
+          : `Active mask: ${isHalf ? "135 Half" : "135 Full"}`;
+    }
   }
   if (ui.btnApplyMask) {
-    ui.btnApplyMask.disabled = locked || snap.busy || Boolean(snap.film_detected) || isCarrierHardBlocked(snap);
-    ui.btnApplyMask.classList.toggle("btn-primary", maskNeedsApply);
-    ui.btnApplyMask.classList.toggle("btn-subtle", !maskNeedsApply);
-    ui.btnApplyMask.textContent = maskNeedsApply
-      ? `Apply ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} & Calibrate`
-      : t("btn.calibrate");
+    if (snap.carrier?.is_mfc) {
+      ui.btnApplyMask.disabled = locked || snap.busy || !snap.carrier.mfc_calib_ready || isCarrierHardBlocked(snap);
+      ui.btnApplyMask.classList.toggle("btn-primary", false);
+      ui.btnApplyMask.classList.toggle("btn-subtle", true);
+      ui.btnApplyMask.textContent = t("btn.calibrate");
+    } else {
+      ui.btnApplyMask.disabled = locked || snap.busy || Boolean(snap.film_detected) || isCarrierHardBlocked(snap);
+      ui.btnApplyMask.classList.toggle("btn-primary", maskNeedsApply);
+      ui.btnApplyMask.classList.toggle("btn-subtle", !maskNeedsApply);
+      ui.btnApplyMask.textContent = maskNeedsApply
+        ? `Apply ${physicalMask(selMask) === "135h" ? "135 Half" : "135 Full"} & Calibrate`
+        : t("btn.calibrate");
+    }
   }
   const selDef = cfg.output_def || "16base";
   const nativeRes = cfg.resolution || "Mode1";
@@ -2515,13 +2571,37 @@ function updateRollSetupStage(snap) {
     ui.insertSummaryPills.appendChild(p);
   }
 
-  // Manual First-Frame Alignment sub-card (0xb440 + live RTSCAN)
+  // Manual First-Frame Alignment sub-card (0xb440 + live RTSCAN, or MFC-10AR live gate)
   if (snap.roll_stage === "aligning_frame" && ui.alignPromptText) {
+    const isMfcAlign = Boolean(snap.carrier?.is_mfc);
+    if (ui.alignTransport) {
+      ui.alignTransport.classList.toggle("hidden", isMfcAlign);
+    }
+    if (ui.btnFinishMfcRoll) {
+      ui.btnFinishMfcRoll.classList.toggle("hidden", !isMfcAlign);
+    }
+    if (ui.btnAlignConfirm) {
+      ui.btnAlignConfirm.disabled = Boolean(isMfcAlign && !snap.carrier?.mfc_scan_ready);
+    }
+    if (ui.alignEyebrow) {
+      ui.alignEyebrow.textContent = isMfcAlign
+        ? "MFC-10AR LIVE GATE • MANUAL TRANSPORT"
+        : t("align.eyebrow");
+    }
+    const alignHeading = ui.alignFrameCard?.querySelector("h2");
+    if (alignHeading) {
+      alignHeading.textContent = isMfcAlign ? "Position Frame in Gate" : t("align.title");
+    }
     ui.alignPromptText.textContent =
       snap.align_prompt ||
-      "Inspect Frame 1 in the live horizontal gate. Adjust with SP500 keys Z / X / C / V (or arrow keys), or press Enter to start prescan.";
+      (isMfcAlign
+        ? "Slide the film frame into the MFC-10AR gate, then press Enter to capture (or Finish Roll when done)."
+        : "Inspect Frame 1 in the live horizontal gate. Adjust with SP500 keys Z / X / C / V (or arrow keys), or press Enter to start prescan.");
     if (ui.alignStatusPill) {
-      if (snap.align_auto_failed) {
+      if (isMfcAlign) {
+        ui.alignStatusPill.textContent = snap.carrier?.mfc_mask_name || "MFC-10AR";
+        ui.alignStatusPill.className = snap.carrier?.mfc_scan_ready ? "pill pill-emerald" : "pill pill-amber";
+      } else if (snap.align_auto_failed) {
         ui.alignStatusPill.textContent = "Auto-Find Missed";
         ui.alignStatusPill.className = "pill pill-warn";
       } else if (appState.alignAutoSec !== null && !appState.alignAutoPaused) {
@@ -2777,16 +2857,19 @@ function updateCalibrateButtons(snap) {
   const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
   const hardBlocked = isCarrierHardBlocked(snap);
   const hasFilm = Boolean(snap.film_detected);
+  const mfcBlocksCalib = Boolean(snap.carrier?.is_mfc && !snap.carrier.mfc_calib_ready);
   const calibDisabled =
-    !snap.connected || !snap.initialized || snap.busy || !hwAllowed || hardBlocked || hasFilm;
+    !snap.connected || !snap.initialized || snap.busy || !hwAllowed || hardBlocked || hasFilm || mfcBlocksCalib;
   const recStage = snap.carrier_recovery_stage || "none";
   const calibAttention =
     !calibDisabled && (Boolean(snap.calib_requested) || recStage === "ready_to_confirm");
   const calibTip = hardBlocked
     ? t("btn.calibrate_tip_locked")
-    : hasFilm
-      ? t("btn.calibrate_tip_film")
-      : t("btn.calibrate_tip_ready");
+    : mfcBlocksCalib
+      ? "Remove MFC-10AR film mask holder (or insert calibration plate) to calibrate."
+      : hasFilm
+        ? t("btn.calibrate_tip_film")
+        : t("btn.calibrate_tip_ready");
   const suffix = snap.calibrated_this_session ? " ✓" : snap.calib_requested ? " *" : "";
 
   if (ui.btnTopbarCalibrate) {
@@ -2824,6 +2907,11 @@ function updateHardwareTelemetry(snap) {
     if (snap.carrier_link_error) {
       ui.hwCarrier.textContent = "Link Error (0x14b4)";
       ui.hwCarrier.style.color = "#fca5a5";
+    } else if (snap.carrier?.is_mfc) {
+      const mName = snap.carrier.mfc_mask_name || "No mask";
+      const sTxt = snap.carrier.mfc_stage_seated ? "Stage Seated" : "Stage Pulled Out";
+      ui.hwCarrier.textContent = `MFC-10AR · ${mName} (${sTxt})`;
+      ui.hwCarrier.style.color = snap.carrier.mfc_scan_ready ? "var(--accent-emerald)" : "#fbbf24";
     } else if (snap.carrier?.ready) {
       ui.hwCarrier.textContent = snap.carrier.kind_name;
       ui.hwCarrier.style.color = "var(--accent-emerald)";
@@ -3148,7 +3236,9 @@ function applySnapshot(snap) {
   }
   const isAlignNow = snap.roll_stage === "aligning_frame";
   if (isAlignNow) {
-    if (!appState.prevAlignStage && !snap.align_auto_failed) {
+    if (snap.carrier?.is_mfc) {
+      stopAlignAutoConfirm();
+    } else if (!appState.prevAlignStage && !snap.align_auto_failed) {
       startAlignAutoConfirm(ALIGN_AUTO_START_SECONDS);
     } else if (snap.align_auto_failed) {
       stopAlignAutoConfirm();
@@ -3495,6 +3585,7 @@ function bindEvents() {
   });
   document.querySelectorAll("[data-setup-mask]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (appState.snap?.carrier?.is_mfc) return;
       const val = btn.dataset.setupMask;
       document.querySelectorAll("[data-setup-mask]").forEach((b) =>
         b.setAttribute("aria-checked", String(b.dataset.setupMask === val))
@@ -3505,11 +3596,12 @@ function bindEvents() {
       pushConfigUpdate(true);
     });
   });
-  const activeMaskVal = () =>
-    document.querySelector('[data-setup-mask][aria-checked="true"]')?.dataset.setupMask ||
-    document.querySelector('[data-init-mask][aria-checked="true"]')?.dataset.initMask ||
-    appState.snap?.config.mask ||
-    "135f";
+  const activeMaskVal = () => appState.snap?.carrier?.is_mfc
+    ? (appState.snap.config.mask || "135f")
+    : (document.querySelector('[data-setup-mask][aria-checked="true"]')?.dataset.setupMask ||
+      document.querySelector('[data-init-mask][aria-checked="true"]')?.dataset.initMask ||
+      appState.snap?.config.mask ||
+      "135f");
   if (ui.btnApplyMask) {
     ui.btnApplyMask.addEventListener("click", () => api.applyScanMask(activeMaskVal(), true));
   }
@@ -3888,6 +3980,12 @@ function bindEvents() {
     ui.btnAlignCancel.addEventListener("click", () => {
       stopAlignAutoConfirm();
       api.cancelFirstFrame();
+    });
+  }
+  if (ui.btnFinishMfcRoll) {
+    ui.btnFinishMfcRoll.addEventListener("click", () => {
+      stopAlignAutoConfirm();
+      api.finishMfcRoll();
     });
   }
 
@@ -4686,6 +4784,39 @@ function bindKeyboardShortcuts() {
     //    Authentic SP500 ANSI bindings from ShOpKeyEvent.dll: Z/X/C/V = Frame-/Micro-/Micro+/Frame+
     if (appState.snap?.roll_stage === "aligning_frame") {
       const kAlign = e.key.toLowerCase();
+      const isMfcAlignKey = Boolean(appState.snap?.carrier?.is_mfc);
+      if (isMfcAlignKey) {
+        if (e.key === "Enter" || e.code === "NumpadEnter") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!appState.snap?.carrier?.mfc_scan_ready) return;
+          stopAlignAutoConfirm();
+          if (ui.alignFrameCard) ui.alignFrameCard.classList.add("hidden");
+          api.confirmFirstFrame();
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          stopAlignAutoConfirm();
+          api.cancelFirstFrame();
+          return;
+        }
+        if (
+          kAlign === "z" ||
+          kAlign === "x" ||
+          kAlign === "c" ||
+          kAlign === "v" ||
+          kAlign === "s" ||
+          e.code === "Space" ||
+          e.key === "ArrowLeft" ||
+          e.key === "ArrowRight" ||
+          e.key === "PageUp" ||
+          e.key === "PageDown"
+        ) {
+          return;
+        }
+      }
       if (kAlign === "z" || e.key === "PageUp" || (e.key === "ArrowLeft" && e.shiftKey)) {
         e.preventDefault();
         e.stopPropagation();
@@ -4983,7 +5114,7 @@ async function init() {
     await refreshRtScanCanvas();
   });
   await listen("sp500:prescan-frame", async (frameNum) => {
-    if (appState.snap?.phase === "prescanning") {
+    if (appState.snap?.phase === "prescanning" || appState.snap?.carrier?.is_mfc) {
       appState.selectedFrame = frameNum;
     }
     // Only fetch/render once if not already up-to-date (avoids double-fetching 5.5 MB hi-res frames!)

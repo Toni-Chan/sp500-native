@@ -665,6 +665,53 @@ fn main() {
                 });
             }
             let mut ok = true;
+            if ctl.scanner.is_mfc() {
+                let date = sp500_core::export::local_date();
+                let goal_dir = scan_cfg.effective_out_dir(&date);
+                println!("\n=== MFC-10AR Manual Film Carrier Mode -> {} ===", goal_dir.display());
+                if let Err(e) = ctl.configure(&scan_cfg) {
+                    println!("configure failed: {e:?}");
+                    drop(ctl);
+                    finish(&log, false);
+                }
+                let sh = scanflow::new_pipeline(scan_cfg.frames);
+                let align = scanflow::new_frame_align();
+                let al_in = align.clone();
+                std::thread::spawn(move || {
+                    use std::io::BufRead;
+                    let stdin = std::io::stdin();
+                    for line in stdin.lock().lines() {
+                        let Ok(s) = line else { break; };
+                        let t = s.trim();
+                        if t.eq_ignore_ascii_case("q") || t.eq_ignore_ascii_case("done") || t.eq_ignore_ascii_case("finish") {
+                            scanflow::align_finish_roll(&al_in);
+                            break;
+                        }
+                        scanflow::align_confirm(&al_in);
+                    }
+                });
+                let emit = &mut |e: Event| match e {
+                    Event::Step(m) => println!("  {m}"),
+                    Event::Warn(m) => println!("  WARNING: {m}"),
+                    Event::FrameAlignRequired { reason, .. } => {
+                        println!("  >>> {reason} (press Enter to capture, or type 'q' + Enter to finish roll) <<<");
+                        let _ = std::io::stdout().flush();
+                    }
+                    Event::RtScan { .. } => {}
+                    Event::Prescan { frame, img } => println!("  frame {frame}: MFC prescan {}x{}", img.w, img.h),
+                    Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
+                    Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
+                    Event::Done { saved } => println!("done: {saved} frame(s) saved to {}", goal_dir.display()),
+                    Event::Failed(m) => println!("FAILED: {m}"),
+                    _ => {}
+                };
+                if let Err(e) = ctl.run_mfc_roll(&scan_cfg, &sh, Some(&align), true, emit) {
+                    println!("MFC-10AR roll stopped: {e:?}");
+                    ok = false;
+                }
+                drop(ctl);
+                finish(&log, ok);
+            }
             loop {
                 let date = sp500_core::export::local_date();
                 let goal_dir = scan_cfg.effective_out_dir(&date);
@@ -711,7 +758,7 @@ fn main() {
                     Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                     Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                     Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                    Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::AfStatus { .. } => {}
+                    Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::AfStatus { .. } | Event::CarrierStatus(_) => {}
                     Event::Done { saved } => println!("done: {saved} frame(s) saved to {}", pre_dir.display()), Event::Failed(m) => println!("FAILED: {m}"),
                 };
                 match ctl.intake_prescan(&cur_cfg, &sh, emit) {
@@ -859,7 +906,7 @@ fn main() {
                 Event::Waiting { frame } => println!("  waiting for frame {frame} to be confirmed"),
                 Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                 Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
-                Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::AfStatus { .. } => {}
+                Event::FrameDone { .. } | Event::FramePassed { .. } | Event::FinePreview { .. } | Event::AfStatus { .. } | Event::CarrierStatus(_) => {}
                 Event::Done { saved } => println!("done: {saved} frame(s) saved"), Event::Failed(m) => println!("FAILED: {m}"),
             });
             if let Err(e) = &r { println!("scan stopped: {e:?}"); log.err(format!("scan stopped: {e:?}")); }

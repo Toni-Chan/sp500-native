@@ -1252,6 +1252,316 @@ fn frame_execution_aborts_immediately_on_carrier_fault_and_stops_rtscan() {
     assert_eq!(c.scanner.c.link.t.rtscan_stops, 1, "RTSCAN_COMPLETION 0x310a must always run on abort");
 }
 
+#[test]
+fn mfc_10ar_startup_skips_afc_feed_and_sends_mfc_mask_id() {
+    let mut m = MockScanner::mfc_10ar();
+    m.mfc_mask_raw = 0x08; // 135 Mount -> 0x000c
+    m.carrier_block = m.build_mfc_carrier_block(false);
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let opts = StartupOptions { scan: cfg(), calibrate: true, auto_start_app: true, listen_ms: 60 };
+    let rep = c.startup(&opts, &mut |_| {});
+    assert!(rep.initialized);
+    assert!(!rep.calibrated, "startup calibration must be skipped while MFC holder is installed");
+    assert!(c.scanner.is_mfc());
+    assert!(c.scanner.c.link.t.carrier_requests.iter().all(|(ec, _)| *ec != ec::CY_AFC_FEED), "MFC startup must skip 0x3440");
+    assert!(c.scanner.c.link.t.sk_mask_ids.contains(&0x000c), "expected MFC Mount 0xb38a mask ID 0x000c");
+    assert!(c.scanner.c.link.t.scanner_correct.is_empty(), "must not send 0x311a with MFC holder installed");
+}
+
+#[test]
+fn mfc_10ar_calibration_requires_holder_removed_and_uses_mode_2() {
+    use sp500_core::edb::Edb;
+    use sp500_core::ids;
+
+    let mut m = MockScanner::mfc_10ar();
+    m.mfc_mask_raw = 0x10; // 135F holder installed -> refuse calibration
+    m.carrier_block = m.build_mfc_carrier_block(false);
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let opts = StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 60 };
+    assert!(c.startup(&opts, &mut |_| {}).initialized);
+    assert!(c.calibrate_for_mask(sp500_core::payload::ScanMask::Full135).is_err());
+
+    // Remove film holder (raw 0x00) -> mode 2 allowed
+    let mut st = vec![0u8; 0x44];
+    st[4..0x20].copy_from_slice(&[
+        0, 0, 0, 0, 0x22, 0x01, 0, 0, 0, 0, 0x00, 0x50, 0xff, 0xff, 0x00, 0x0e,
+        0x80, 0x80, 0x17, 0x09, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    c.scanner.c.link.t.mfc_mask_raw = 0x00;
+    c.scanner.c.link.t.carrier_block = c.scanner.c.link.t.build_mfc_carrier_block(false);
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, st));
+    c.calibrate_for_mask(sp500_core::payload::ScanMask::Full135).unwrap();
+
+    // Calibration plate (raw 0x0c) -> mode 2 allowed
+    let mut st2 = vec![0u8; 0x44];
+    st2[4..0x20].copy_from_slice(&[
+        0, 0, 0, 0, 0x22, 0x01, 0, 0, 0, 0, 0x60, 0x40, 0xff, 0xff, 0x00, 0x0e,
+        0x80, 0x80, 0x17, 0x09, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    c.scanner.c.link.t.mfc_mask_raw = 0x0c;
+    c.scanner.c.link.t.carrier_block = c.scanner.c.link.t.build_mfc_carrier_block(false);
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, st2));
+    c.calibrate_for_mask(sp500_core::payload::ScanMask::Half135).unwrap();
+    assert_eq!(c.scanner.c.link.t.scanner_correct, vec![2, 2]);
+}
+
+#[cfg(feature = "export")]
+#[test]
+fn mfc_10ar_manual_multi_frame_roll_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("sp500_mfc_roll_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let m = MockScanner::mfc_10ar();
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.settle_ms = 40;
+    cf.af_mode = scanflow::AfMode::EachFilm;
+    let opts = StartupOptions { scan: cf.clone(), calibrate: false, auto_start_app: true, listen_ms: 60 };
+    assert!(c.startup(&opts, &mut |_| {}).initialized);
+
+    let sh = scanflow::new_pipeline(0);
+    let align = scanflow::new_frame_align();
+    let sh_op = sh.clone();
+    let al_op = align.clone();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<String>();
+
+    let op = std::thread::spawn(move || {
+        for step in 0..3 {
+            while !al_op.0.lock().unwrap().active {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            scanflow::align_confirm(&al_op);
+            let target = step + 1;
+            loop {
+                if sh_op.0.lock().unwrap().waiting_for == Some(target) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if target == 2 {
+                assert!(scanflow::pass_frame(&sh_op, target));
+            } else {
+                assert!(scanflow::confirm(&sh_op, target, sp500_core::render::Adjust::default()));
+            }
+        }
+        while !al_op.0.lock().unwrap().active {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        scanflow::align_finish_roll(&al_op);
+    });
+
+    let saved = c
+        .run_mfc_roll(&cf, &sh, Some(&align), false, &mut |e| {
+            if let scanflow::Event::Saved { frame, .. } = e {
+                let _ = ev_tx.send(format!("saved:{frame}"));
+            }
+        })
+        .unwrap();
+    op.join().unwrap();
+
+    assert_eq!(saved, 2);
+    assert_eq!(c.scanner.c.link.t.frame_executions, 0, "MFC must never send 0x311B");
+    assert_eq!(c.scanner.c.link.t.frame_decisions, 3, "MFC must send 0x311D before each 0x310C prescan");
+    assert!(c.scanner.c.link.t.rtscan_starts >= 4, "expected live view for F1..F4");
+    assert!(c.scanner.c.link.t.rtscan_stops >= 4, "expected 0x310A after each live view");
+    assert_eq!(c.scanner.c.link.t.prescan_requests, vec![ec::PRESCAN_EXECUTION; 3]);
+    assert_eq!(c.scanner.c.link.t.af_executions, vec![0], "MFC EachFilm AF must pass frame=0 once");
+    assert_eq!(c.scanner.c.link.t.finescan_shifts, vec![(1, 0), (1, 0)], "MFC fine scans must use firmware slot=1 shift=0");
+    let saved_msgs: Vec<String> = ev_rx.try_iter().collect();
+    assert!(saved_msgs.iter().any(|s| s == "saved:1"));
+    assert!(saved_msgs.iter().any(|s| s == "saved:3"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "export")]
+#[test]
+fn mfc_10ar_carrier_removed_auto_finishes_roll_and_preserves_saved_frames() {
+    use sp500_core::edb::Edb;
+    use sp500_core::ids;
+
+    let dir = std::env::temp_dir().join(format!("sp500_mfc_remove_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let m = MockScanner::mfc_10ar();
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.settle_ms = 40;
+    cf.af_mode = scanflow::AfMode::EachFilm;
+    let opts = StartupOptions { scan: cf.clone(), calibrate: false, auto_start_app: true, listen_ms: 60 };
+    assert!(c.startup(&opts, &mut |_| {}).initialized);
+
+    let sh = scanflow::new_pipeline(0);
+    let align = scanflow::new_frame_align();
+    let sh_op = sh.clone();
+    let al_op = align.clone();
+
+    let op = std::thread::spawn(move || {
+        while !al_op.0.lock().unwrap().active {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        scanflow::align_confirm(&al_op);
+        while sh_op.0.lock().unwrap().waiting_for != Some(1) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(scanflow::confirm(&sh_op, 1, sp500_core::render::Adjust::default()));
+    });
+
+    let mut saw_removed_warn = false;
+    let mut saved_frames = Vec::new();
+    let saved = {
+        c.run_mfc_roll(&cf, &sh, Some(&align), false, &mut |e| {
+            match &e {
+                scanflow::Event::Saved { frame, .. } => saved_frames.push(*frame),
+                scanflow::Event::Warn(msg) if msg.contains("carrier removed") => saw_removed_warn = true,
+                scanflow::Event::FrameAlignRequired { reason, .. } if reason.contains("F02") => {
+                    scanflow::request_cancel(&sh);
+                }
+                _ => {}
+            }
+        })
+        .unwrap()
+    };
+    op.join().unwrap();
+    assert_eq!(saved, 1);
+    assert!(!saved_frames.is_empty() && saved_frames.iter().all(|&f| f == 1));
+
+    // Queue carrier-removed fault in state_history and verify worker exits cleanly with Ok(0) and warning.
+    let mut msg = vec![0x34, 0x01, 0x31, 0x01, 0x34, 0x01];
+    msg.extend_from_slice(&0x14b4u16.to_be_bytes());
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_MSG_DISPLAY, msg));
+    let mut st = vec![0u8; 0x44];
+    st[4..0x20].copy_from_slice(&[
+        0, 0, 0, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    c.scanner.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, st));
+    let sh2 = scanflow::new_pipeline(0);
+    let align2 = scanflow::new_frame_align();
+    let res2 = scanflow::mfc_manual_roll_worker(&mut c.scanner, &cf, &sh2, Some(&align2), false, &mut |e| {
+        if let scanflow::Event::Warn(msg) = e {
+            if msg.contains("carrier removed") { saw_removed_warn = true; }
+        }
+    });
+    assert_eq!(res2.unwrap(), 0);
+    assert!(saw_removed_warn, "expected carrier-removed auto-finish warning");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "export")]
+#[test]
+fn nc100ar_carrier_removed_during_grading_auto_finishes_fine_worker() {
+    let dir = std::env::temp_dir().join(format!("sp500_nc100ar_remove_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let m = MockScanner::app().with_frames_on_strip(1);
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: true });
+    let mut cf = cfg();
+    cf.out_dir = dir.clone();
+    cf.settle_ms = 40;
+    let opts = StartupOptions { scan: cf.clone(), calibrate: false, auto_start_app: true, listen_ms: 60 };
+    assert!(c.startup(&opts, &mut |_| {}).initialized);
+
+    let sh = scanflow::new_pipeline(1);
+    sh.0.lock().unwrap().prescan_done = true;
+    sh.0.lock().unwrap().frames[0].state = scanflow::FrameState::Prescanned;
+
+    // Emit carrier removal (0xb105 uninitialized+comm_error + 0xb129 0x14b4) before entering fine_worker.
+    c.scanner.c.link.t.simulate_carrier_error(0x14b4);
+
+    let mut saw_warn = false;
+    let mut saw_done = false;
+    let saved = scanflow::fine_worker(&mut c.scanner, &cf, &sh, &mut |e| match e {
+        scanflow::Event::Warn(w) if w.contains("carrier removed") => saw_warn = true,
+        scanflow::Event::Done { .. } => saw_done = true,
+        _ => {}
+    })
+    .unwrap();
+
+    assert_eq!(saved, 0);
+    assert!(saw_warn, "expected fine_worker to auto-finish on 0x14b4 carrier removal");
+    assert!(!saw_done, "fine_worker must not emit Done when aborted by carrier removal");
+    assert!(sh.0.lock().unwrap().finished);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mfc_10ar_resumed_session_queries_carrier_status_and_calibrates_with_mode_2() {
+    // Case 1: holder removed (0x00) -> resumes, queries 0x3493 (no 0x3440), detects MFC, calibrates mode 2.
+    let mut m1 = MockScanner::mfc_already_initialized();
+    m1.mfc_mask_raw = 0x00;
+    m1.carrier_block = m1.build_mfc_carrier_block(false);
+    let mut c1 = ctl(m1, Arming { allow_hw: true, start_app: true });
+    let rep1 = c1.startup(
+        &StartupOptions { scan: cfg(), calibrate: true, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep1.initialized && rep1.resumed && rep1.calibrated, "{}", rep1.summary);
+    assert!(c1.scanner.is_mfc(), "expected resumed MFC session to detect MFC via 0x3493");
+    assert_eq!(c1.scanner.c.link.t.scanner_correct, vec![2], "expected MFC calibration mode 2");
+    assert!(
+        c1.scanner.c.link.t.carrier_requests.iter().any(|(ec_, _)| *ec_ == ec::CY_VERSION_TABLE),
+        "expected non-invasive 0x3493 carrier status query on resumed startup"
+    );
+    assert!(
+        c1.scanner.c.link.t.carrier_requests.iter().all(|(ec_, _)| *ec_ != ec::CY_AFC_FEED),
+        "must not send AFC 0x3440 on MFC-10AR"
+    );
+
+    // Case 2: 135F holder installed (0x10) -> detects MFC via 0x3493 and skips calibration cleanly.
+    let mut m2 = MockScanner::mfc_already_initialized();
+    m2.mfc_mask_raw = 0x10;
+    m2.carrier_block = m2.build_mfc_carrier_block(false);
+    let mut c2 = ctl(m2, Arming { allow_hw: true, start_app: true });
+    let rep2 = c2.startup(
+        &StartupOptions { scan: cfg(), calibrate: true, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep2.initialized && rep2.resumed && !rep2.calibrated, "{}", rep2.summary);
+    assert!(c2.scanner.is_mfc());
+    assert!(c2.scanner.c.link.t.scanner_correct.is_empty(), "must skip calibration when MFC holder installed");
+    let calib_step = rep2.steps.iter().find(|s| s.id == "CALIB").expect("expected CALIB step");
+    assert_eq!(calib_step.outcome, sp500_core::handshake::Outcome::Skipped);
+    assert!(calib_step.detail.contains("MFC-10AR"), "{}", calib_step.detail);
+}
+
+#[test]
+fn calibrate_recovers_from_stuck_m0_4_state_via_filmeject() {
+    // Case 1: fallback resume (RUNNINGLOG & PWRON return 0x3201 while gmb_main stuck in m0_4).
+    let mut m1 = MockScanner::mfc_already_initialized();
+    m1.mfc_mask_raw = 0x00;
+    m1.carrier_block = m1.build_mfc_carrier_block(false);
+    m1.gmb_stuck_in_m0_4 = true;
+    let mut c1 = ctl(m1, Arming { allow_hw: true, start_app: true });
+    let rep1 = c1.startup(
+        &StartupOptions { scan: cfg(), calibrate: true, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep1.initialized && rep1.resumed && rep1.calibrated, "{}", rep1.summary);
+    assert_eq!(count(&sent(&c1), ec::FILMEJECT), 1, "fallback resume must send FILMEJECT 0x3119");
+    assert_eq!(c1.scanner.c.link.t.scanner_correct, vec![2]);
+
+    // Case 2: direct apply_mask_and_calibrate when gmb_main becomes stuck in m0_4.
+    let mut m2 = MockScanner::mfc_already_initialized();
+    m2.mfc_mask_raw = 0x00;
+    m2.carrier_block = m2.build_mfc_carrier_block(false);
+    let mut c2 = ctl(m2, Arming { allow_hw: true, start_app: true });
+    let rep2 = c2.startup(
+        &StartupOptions { scan: cfg(), calibrate: false, auto_start_app: true, listen_ms: 50 },
+        &mut |_| {},
+    );
+    assert!(rep2.initialized && rep2.resumed);
+    c2.scanner.c.link.t.gmb_stuck_in_m0_4 = true;
+    c2.apply_mask_and_calibrate(sp500_core::payload::ScanMask::Full135, true)
+        .expect("calibrate should recover from 0x3201 stuck m0_4 via FILMEJECT");
+    assert_eq!(count(&sent(&c2), ec::FILMEJECT), 1);
+    assert_eq!(c2.scanner.c.link.t.scanner_correct, vec![2, 2]);
+}
+
 
 
 

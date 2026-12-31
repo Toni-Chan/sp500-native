@@ -76,11 +76,35 @@ impl ScanMask {
         }
     }
 
+    /// `WRT_MODE (0x3130)` `+0x04` u16 overlap-mask selector for a given carrier kind (`2` = MFC-10AR).
+    pub fn wrt_mode_mask_word_for_carrier(&self, carrier_kind: u16) -> u16 {
+        if carrier_kind == 2 { 0x0000 } else { self.wrt_mode_mask_word() }
+    }
+
     /// `NoticeMask2Gmb (0xb38a)` `+0x04` u16 mask ID sent to `sk0` [CODE ScanMain 0x44cc4f + 0x45ece0].
     pub fn gmb_mask_id(&self) -> u16 {
         match self {
             Self::Full135 | Self::XPan135 => 0x0001,
             Self::Half135 => 0x0002,
+        }
+    }
+
+    /// `NoticeMask2Gmb (0xb38a)` `+0x04` u16 mask ID for AFC (`1`) or MFC-10AR (`2`).
+    pub fn gmb_mask_id_for_carrier(&self, carrier_kind: u16, mfc_mask_raw: Option<u8>) -> u16 {
+        if carrier_kind == 2 {
+            match mfc_mask_raw {
+                Some(0x02) => 0x0009,
+                Some(0x04) => 0x000e,
+                Some(0x08) => 0x000c,
+                Some(0x10) => 0x0008,
+                Some(0x18) => 0x0017,
+                _ => match self {
+                    Self::Half135 => 0x0009,
+                    Self::Full135 | Self::XPan135 => 0x0008,
+                },
+            }
+        } else {
+            self.gmb_mask_id()
         }
     }
 
@@ -90,6 +114,11 @@ impl ScanMask {
             Self::Full135 | Self::XPan135 => 0x0001,
             Self::Half135 => 0x0003,
         }
+    }
+
+    /// `SCANNERCORRECT (0x311a)` `+0x04` u16 calibration mode for AFC (`1`) or MFC-10AR (`2`).
+    pub fn calibrate_mode_for_carrier(&self, carrier_kind: u16) -> u16 {
+        if carrier_kind == 2 { 0x0002 } else { self.calibrate_mode() }
     }
 
     /// Prescan (`0x310c`) output `(width, height)` in pixels [CODE ScanMain 0x457d15 + PARAM-NC100AY-135-{F,Half}.ini].
@@ -737,10 +766,15 @@ pub mod s2 {
     /// and `FrmDtc135` frame-advance mode (`+0x08`: `0` = auto optical border detect, `1` = fixed-pitch
     /// feed using `CY_AFC_FEED 0x3440` -> `Cy_Z35ModeInf.FixPls`) [CODE ScanMain 0x4483f5..0x4485a3, CYA25 0x020ac2].
     pub fn wrt_mode_for_mask_and_feed(mask: super::ScanMask, film_mode: u16, fixed_feed: bool) -> Vec<u8> {
+        wrt_mode_for_carrier(1, mask, film_mode, fixed_feed)
+    }
+
+    /// WRT_MODE (0x3130, 16 bytes) for AFC (`carrier_kind = 1`) or MFC-10AR (`carrier_kind = 2`).
+    pub fn wrt_mode_for_carrier(carrier_kind: u16, mask: super::ScanMask, film_mode: u16, fixed_feed: bool) -> Vec<u8> {
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, ids::oid::GMB_MAIN);
-        b.u16(mask.wrt_mode_mask_word())
+        b.u16(mask.wrt_mode_mask_word_for_carrier(carrier_kind))
          .u16(film_mode)
-         .u16(if fixed_feed { 1 } else { 0 })
+         .u16(if carrier_kind == 2 || !fixed_feed { 0 } else { 1 })
          .u16(1)
          .u16(1)
          .u16(0);
@@ -755,8 +789,13 @@ pub mod s2 {
 
     /// NoticeMask2Gmb (0xb38a, 8 bytes) for a specific [`ScanMask`] [CODE ScanMain 0x44cc4f + 0x45ece0].
     pub fn sk_notice_mask(mask: super::ScanMask) -> Vec<u8> {
+        sk_notice_mask_id(mask.gmb_mask_id())
+    }
+
+    /// NoticeMask2Gmb (0xb38a, 8 bytes) with explicit wire mask ID (`0x0001`/`0x0002` AFC, `0x0008`/`0x0009`/`0x000c`/... MFC).
+    pub fn sk_notice_mask_id(mask_id: u16) -> Vec<u8> {
         let mut b = Builder::new(ids::oid::PC_SCANMAIN, 0x3301);
-        b.u16(mask.gmb_mask_id()).u16(0);
+        b.u16(mask_id).u16(0);
         b.finish()
     }
 
@@ -867,5 +906,32 @@ mod tests {
         let r_af = super::Reader { b: &p_af };
         assert_eq!(r_af.u32(finescan::F3C), Some(1));
         assert_eq!(r_af.u32(finescan::FRAME), Some(29));
+    }
+
+    #[test]
+    fn carrier_aware_mfc_payloads() {
+        assert_eq!(ScanMask::Full135.gmb_mask_id_for_carrier(1, None), 0x0001);
+        assert_eq!(ScanMask::Half135.gmb_mask_id_for_carrier(1, None), 0x0002);
+        assert_eq!(ScanMask::Full135.gmb_mask_id_for_carrier(2, Some(0x10)), 0x0008);
+        assert_eq!(ScanMask::Half135.gmb_mask_id_for_carrier(2, Some(0x02)), 0x0009);
+        assert_eq!(ScanMask::Full135.gmb_mask_id_for_carrier(2, Some(0x08)), 0x000c);
+        assert_eq!(ScanMask::Full135.gmb_mask_id_for_carrier(2, Some(0x04)), 0x000e);
+        assert_eq!(ScanMask::Full135.gmb_mask_id_for_carrier(2, Some(0x18)), 0x0017);
+        assert_eq!(ScanMask::Half135.gmb_mask_id_for_carrier(2, None), 0x0009);
+        assert_eq!(ScanMask::Full135.gmb_mask_id_for_carrier(2, None), 0x0008);
+
+        assert_eq!(ScanMask::Full135.calibrate_mode_for_carrier(1), 1);
+        assert_eq!(ScanMask::Half135.calibrate_mode_for_carrier(1), 3);
+        assert_eq!(ScanMask::Full135.calibrate_mode_for_carrier(2), 2);
+        assert_eq!(ScanMask::Half135.calibrate_mode_for_carrier(2), 2);
+
+        let wm = super::s2::wrt_mode_for_carrier(2, ScanMask::Half135, 1, true);
+        let r = super::Reader { b: &wm };
+        assert_eq!(r.u16(0x04), Some(0x0000));
+        assert_eq!(r.u16(0x06), Some(1));
+        assert_eq!(r.u16(0x08), Some(0));
+
+        let sk = super::s2::sk_notice_mask_id(0x000c);
+        assert_eq!(sk, vec![0x31, 0x01, 0x33, 0x01, 0x00, 0x0c, 0x00, 0x00]);
     }
 }

@@ -61,6 +61,9 @@ pub struct MockScanner {
     /// 0.2.14 MOCK of the 0.2.13 hardware run: after FRAME_EXECUTION the prescan request is answered with
     /// status 1 and NO 0xb129 (explicit refusal, not "request not handled"). Default false.
     pub refuse_prescan_status1_no_b129: bool,
+    /// When true, `gmb_main` models being stuck in `m0_3`/`m0_4` across restarts: `RUNNINGLOG`,
+    /// `PWRON`, and `SCANNERCORRECT` return status `1` + `0xb129 0x3201` until `FILMEJECT 0x3119`.
+    pub gmb_stuck_in_m0_4: bool,
     /// FRAME_DECISION 0x311d requests received.
     pub frame_decisions: usize,
     /// 0.2.16: WRT_MODE 0x3130 mode words received (0 before INITIALIZE, 1 before scan).
@@ -179,6 +182,16 @@ pub struct MockScanner {
     /// (one slot per XPan frame at Half A `leading_edge + 17.5 mm`, `66.50 mm` apart, with exact
     /// `0xb10e` `+0x184` `FrmPos`, `+0x168` `Pas=1`, `+0x164` `DX`).
     pub mock_xpan_optical: bool,
+    /// When true, simulates a Fujifilm **MFC-10AR** manual film carrier (`kind == 2`).
+    pub mfc_mode: bool,
+    /// Simulated 5-bit optical mask ID on MFC-10AR (`0x10` = 135F, `0x02` = 135H, `0x08` = Mount, `0x0C` = cal plate, `0x00` = none).
+    pub mfc_mask_raw: u8,
+    /// Simulated MFC-10AR sliding stage position (`true` = seated in gate, `false` = pulled out).
+    pub mfc_stage_seated: bool,
+    /// MFC-10AR: set by `FRAME_DECISION 0x311d`, cleared by `RTSCAN_EXECUTION 0x3107` / `FILMEJECT 0x3119`.
+    /// Matches PPC25 `Gsgb_FirstKomaID` (`0x1EDA82`): `PRESCAN_EXECUTION 0x310c` fails with status 1
+    /// (no `0xb129`) if `0x311d` has not been called first.
+    pub mfc_frame_decided: bool,
     /// Physical strip positions (mm) recorded per 1-based slot during `0x310c`, used by `0x310f`/`0x3110`.
     pub mock_slot_positions_mm: Vec<f64>,
     /// Current `135AfcFeedFull` (`0.01 mm`) updated whenever `CY_AFC_FEED 0x3440` arrives (default `3810`).
@@ -209,8 +222,8 @@ impl MockScanner {
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
-               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, mock_xpan_strip: false, mock_xpan_frames: 3, mock_xpan_optical: true, mock_slot_positions_mm: vec![], mock_afc_feed_full: 3810, xpan_half_counter: 0, film_on_init: true,
-               carrier_link_error: false, film_jammed: false, carrier_block: vec![0; 0x1c], init_payloads: vec![], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false }
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, mock_xpan_strip: false, mock_xpan_frames: 3, mock_xpan_optical: true, mfc_mode: false, mfc_mask_raw: 0x10, mfc_stage_seated: true, mfc_frame_decided: false, mock_slot_positions_mm: vec![], mock_afc_feed_full: 3810, xpan_half_counter: 0, film_on_init: true,
+               carrier_link_error: false, film_jammed: false, carrier_block: vec![0; 0x1c], init_payloads: vec![], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false, gmb_stuck_in_m0_4: false }
     }
 
     /// Scanner as seen on the first hardware run: powered up in the loader, announcing
@@ -236,6 +249,49 @@ impl MockScanner {
         self.send_edb(Edb::new(crate::nn::ROUTER, ids::oid::USB_GWAY, ec::NN_RESOLVE_ROUTE_IND, crate::nn::encode_list(&[oid])));
     }
 
+    /// Application stage with a simulated **MFC-10AR** manual film carrier (`kind == 2`,
+    /// 135F mask `0x10`, stage seated, version `0x8080/0x1709`, 48-byte `CyM80801709Aj.dat` upload).
+    pub fn mfc_10ar() -> Self {
+        let mut m = Self::app().with_upload_demo();
+        m.mfc_mode = true;
+        m.mfc_mask_raw = 0x10;
+        m.mfc_stage_seated = true;
+        m.film_on_init = false;
+        m.carrier_block = m.build_mfc_carrier_block(false);
+        m
+    }
+
+    pub fn mfc_already_initialized() -> Self {
+        let mut m = Self::mfc_10ar();
+        m.powered = true;
+        m.init_at = Some(std::time::Instant::now());
+        m.refuse_pwron_when_init = true;
+        m
+    }
+
+    pub fn build_mfc_carrier_block(&self, uninit: bool) -> Vec<u8> {
+        let mut cb = vec![0u8; 0x1c];
+        cb[4] = 0x22;
+        cb[5] = if uninit { 0x41 } else { 0x01 };
+        let w5 = ((self.mfc_mask_raw as u16) << 11)
+            | (if self.mfc_stage_seated { 0x0040 } else { 0 })
+            | 0x0010;
+        cb[10..12].copy_from_slice(&w5.to_be_bytes());
+        cb[12..16].copy_from_slice(&[0xff, 0xff, 0x00, 0x0e]);
+        cb[0x10..0x14].copy_from_slice(&[0x80, 0x80, 0x17, 0x09]);
+        cb
+    }
+
+    fn synthetic_mfc_aj_dat() -> Vec<u8> {
+        let mut b = vec![0u8; 48];
+        b[0..4].copy_from_slice(&48u32.to_be_bytes());
+        b[4..6].copy_from_slice(&0x0020u16.to_be_bytes());
+        b[6..8].copy_from_slice(&0x1600u16.to_be_bytes());
+        b[8..10].copy_from_slice(b"Aj");
+        b[0x20..0x24].copy_from_slice(&[0x80, 0x80, 0x17, 0x09]);
+        b
+    }
+
     /// Simulate an SP500 that is ALREADY powered on and initialized (gmb root state 1, carrier ready),
     /// as happens when the host app is accidentally closed and restarted without power-cycling the scanner.
     pub fn app_already_initialized() -> Self {
@@ -245,9 +301,8 @@ impl MockScanner {
         m.refuse_pwron_when_init = true;
         m.film_on_init = false;
         m.carrier_block = vec![0; 0x1c];
-        m.carrier_block[0] = 0x10; // type 1 = 135 AFC
-        m.carrier_block[13] = 0x01; // carrier ver 0x0001
-        m.carrier_block[15] = 0x02; // carrier ver 0x0002
+        m.carrier_block[4] = 0x10; // type 1 = 135 AFC (w[2])
+        m.carrier_block[0x10..0x14].copy_from_slice(&[0x00, 0x01, 0x00, 0x02]); // carrier ver 0x0001/0x0002
         m
     }
 
@@ -690,13 +745,21 @@ impl MockScanner {
                 }
                 // Real firmware [CODE Gsgb_SendSpRes_RUNNINGLOG]: returns status 1 (error-responder)
                 // in root state 0 (before INITIALIZE) and status 0 (normal) in root state >= 1.
-                let st: u32 = if self.init_at.is_some() { 0 } else { 1 };
+                let st: u32 = if self.gmb_stuck_in_m0_4 || self.init_at.is_none() { 1 } else { 0 };
                 self.reply(&e, resp(e.ec), 0xb0, |p| {
                     p[4..8].copy_from_slice(&st.to_be_bytes());
                     p[8..16].copy_from_slice(b"MOCKLOG\0");
                 });
+                if self.gmb_stuck_in_m0_4 {
+                    self.send_edb(Edb::new(
+                        ids::oid::GMB_MAIN,
+                        e.sid,
+                        ec::IND_MSG_DISPLAY,
+                        [0x3201u16, 0x3101, 0x3201, 0x3201].iter().flat_map(|x| x.to_be_bytes()).collect(),
+                    ));
+                }
             }
-            ec::PWRON if self.refuse_pwron_when_init && self.init_at.is_some() => {
+            ec::PWRON if self.gmb_stuck_in_m0_4 || (self.refuse_pwron_when_init && self.init_at.is_some()) => {
                 // Already initialized (state >= 1): firmware error-responder returns status 1 + 0xb129 0x3201.
                 self.reply(&e, resp(e.ec), 0x4c, |p| {
                     p[4..8].copy_from_slice(&1u32.to_be_bytes());
@@ -726,14 +789,23 @@ impl MockScanner {
                 });
                 let cb = self.carrier_block.clone();
                 self.reply(&e, ec::IND_STATE, 0x44, |p| p[4..0x20].copy_from_slice(&cb));
+                if self.mfc_mode {
+                    self.pending_carrier_uploads.push_back(("CyM80801709Aj.dat".into(), Self::synthetic_mfc_aj_dat()));
+                    self.start_next_carrier_upload();
+                }
             }
             ec::CY_VERSION_TABLE => {
                 // fw zCyMan_0_m0_1e12s1p..e5s3p: power the carrier, version exchange, reply 0x7493 {3401, 3101, base params with +4..+8 zeroed} [CODE]
                 self.carrier_requests.push((e.ec, e.payload.clone()));
                 if self.carrier_link_error { return; } // MOCK: no answer while the link is down [ESTIMATE]
-                let mut cb = vec![0u8; 0x1c];
-                cb[4] = 0x10; // type 1 = 135 AFC, initialised
-                cb[0x10..0x14].copy_from_slice(&[0x00, 0x01, 0x00, 0x02]); // MOCK carrier version
+                let cb = if self.mfc_mode {
+                    self.build_mfc_carrier_block(false)
+                } else {
+                    let mut cb = vec![0u8; 0x1c];
+                    cb[4] = 0x10; // type 1 = 135 AFC, initialised
+                    cb[0x10..0x14].copy_from_slice(&[0x00, 0x01, 0x00, 0x02]); // MOCK carrier version
+                    cb
+                };
                 self.carrier_block = cb.clone();
                 let mut p = vec![0x34, 0x01, 0x31, 0x01, 0, 0, 0, 0];
                 p.extend_from_slice(&cb[4..0x10]);
@@ -742,6 +814,16 @@ impl MockScanner {
             }
             ec::CY_AFC_FEED => {
                 self.carrier_requests.push((e.ec, e.payload.clone()));
+                if self.mfc_mode {
+                    let cb = self.carrier_block.clone();
+                    self.reply(&e, resp(e.ec), 0x18, |p| {
+                        p[4..8].copy_from_slice(&0x0000_0010u32.to_be_bytes());
+                        if cb.len() >= 0x10 {
+                            p[8..0x14].copy_from_slice(&cb[4..0x10]);
+                        }
+                    });
+                    return;
+                }
                 if let Some(full) = e.payload.get(4..6).and_then(|s| s.try_into().ok()).map(u16::from_be_bytes) {
                     self.mock_afc_feed_full = full.clamp(3600, 4000);
                 }
@@ -815,9 +897,14 @@ impl MockScanner {
                 }
             }
             ec::CY_FLM_PRS => {
-                let press = e.payload.get(5).copied().unwrap_or(0) != 0;
+                // ScanMain / SeqMaskPress.dll: 0 = Press, 1 = Release.
+                let press = e.payload.get(4..6).map(|b| u16::from_be_bytes([b[0], b[1]]) == 0).unwrap_or(false);
                 self.mask_press_cmds.push(press);
-                self.reply(&e, resp(e.ec), 8, |_| {});
+                let sub = if self.mfc_mode { 0x0010u16 } else { 0u16 };
+                self.reply(&e, resp(e.ec), 8, |p| {
+                    p[4..6].copy_from_slice(&0u16.to_be_bytes());
+                    p[6..8].copy_from_slice(&sub.to_be_bytes());
+                });
             }
             ec::RTSCAN_EXECUTION => {
                 if self.rtscan_active {
@@ -832,6 +919,12 @@ impl MockScanner {
                 self.rtscan_active = true;
                 self.rtscan_starts += 1;
                 self.rtscan_pulls = 0;
+                if self.mfc_mode {
+                    // MFC-10AR: 0x3107 transitions gmb_main m0_2 -> m0_3, but leaves Gsgb_FirstKomaID == 100
+                    // until FRAME_DECISION 0x311d allocates koma slot 1.
+                    self.frame_loaded = true;
+                    self.mfc_frame_decided = false;
+                }
                 if e.payload.len() >= 0x0c {
                     let fm = u32::from_be_bytes(e.payload[0x08..0x0c].try_into().unwrap());
                     self.rtscan_film_modes.push(fm);
@@ -909,7 +1002,7 @@ impl MockScanner {
                 self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
                 self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[4..6].copy_from_slice(&0x3201u16.to_be_bytes()); p[6..8].copy_from_slice(&0x3201u16.to_be_bytes()); });
             }
-            ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if self.refuse_prescan_status1_no_b129 => {
+            ec::PRESCAN_EXECUTION | ec::FIRST_PRESCAN_EXECUTION if self.refuse_prescan_status1_no_b129 || (self.mfc_mode && !self.mfc_frame_decided) => {
                 self.prescan_requests.push(e.ec);
                 self.prescan_payloads.push(e.payload.clone());
                 self.reply(&e, resp(e.ec), 0x14, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
@@ -930,7 +1023,9 @@ impl MockScanner {
                     let pitch_mm = self.mock_afc_feed_full as f64 / 100.0;
                     self.mock_slot_positions_mm.clear();
                     let optical_xpan = self.mock_xpan_strip && self.mock_xpan_optical;
-                    let n = if optical_xpan {
+                    let n = if self.mfc_mode {
+                        1
+                    } else if optical_xpan {
                         self.mock_xpan_frames.max(1)
                     } else if self.mock_xpan_strip {
                         let strip_end_mm = 10.0 + self.mock_xpan_frames.max(1) as f64 * crate::stitch::XPAN_PITCH_MM + 12.0;
@@ -1014,9 +1109,13 @@ impl MockScanner {
             ec::FRAME_DECISION => {
                 // m0_3 event 2 (FRAME_DECISION 0x311d) -> carrier DTC_FRM [DATA vmware.log #146-#149]:
                 // advances carrier status 10 14 52 10 -> 10 18 72 10 before PRESCAN_EXECUTION 0x310c.
+                // On MFC-10AR, CyMan 0x3408 returns koma_num=1 so Gsgb_FirstKomaID becomes 1.
                 self.frame_decisions += 1;
                 self.root_fast = false;
-                if self.carrier_block.len() >= 10 {
+                if self.mfc_mode {
+                    self.mfc_frame_decided = true;
+                    self.carrier_block = self.build_mfc_carrier_block(false);
+                } else if self.carrier_block.len() >= 10 {
                     self.carrier_block[7] = 0x18;
                     self.carrier_block[8] = 0x72;
                     self.carrier_block[9] = 0x10;
@@ -1104,7 +1203,7 @@ impl MockScanner {
                 let frame = rd(crate::payload::finescan::FRAME);
                 let shift_001mm = crate::payload::finescan::shift_from_payload(&e.payload).unwrap_or(0);
                 self.finescan_shifts.push((frame, shift_001mm));
-                if frame > self.carrier_pos { self.order_violations += 1; self.log.push(format!("MOCK order violation: fine {frame} > carrier {}", self.carrier_pos)); }
+                if !self.mfc_mode && frame > self.carrier_pos { self.order_violations += 1; self.log.push(format!("MOCK order violation: fine {frame} > carrier {}", self.carrier_pos)); }
                 self.carrier_pos = frame;
                 self.fine_order.push(frame);
                 if self.fine_delay_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(self.fine_delay_ms)); }
@@ -1167,10 +1266,14 @@ impl MockScanner {
                 self.reply(&e, ec::IND_MSG_DISPLAY, 8, |p| { p[0..2].copy_from_slice(&0x3401u16.to_be_bytes()); p[2..4].copy_from_slice(&0x3101u16.to_be_bytes()); p[4..6].copy_from_slice(&0x3401u16.to_be_bytes()); p[6..8].copy_from_slice(&0x13eeu16.to_be_bytes()); });
             }
             ec::FILMEJECT => {
-                self.frame_loaded = false; self.root_fast = false;
-                self.film_ejected = true; // MOCK: the film stays out; the insert prompt does not re-insert it
-                if self.carrier_block.len() >= 7 { self.carrier_block[4] &= !0xc0; self.carrier_block[6] &= 0xf0; }
-                if self.carrier_block.len() >= 9 { self.carrier_block[7] = 0x04; self.carrier_block[8] = 0x02; }
+                self.frame_loaded = false; self.root_fast = false; self.mfc_frame_decided = false; self.gmb_stuck_in_m0_4 = false;
+                if self.mfc_mode {
+                    self.carrier_block = self.build_mfc_carrier_block(false);
+                } else {
+                    self.film_ejected = true; // MOCK: the film stays out; the insert prompt does not re-insert it
+                    if self.carrier_block.len() >= 7 { self.carrier_block[4] &= !0xc0; self.carrier_block[6] &= 0xf0; }
+                    if self.carrier_block.len() >= 9 { self.carrier_block[7] = 0x04; self.carrier_block[8] = 0x02; }
+                }
                 self.reply(&e, resp(e.ec), 8, |_| {});
                 let cb = self.carrier_block.clone();
                 self.reply(&e, ec::IND_STATE, 0x44, |p| {
@@ -1181,7 +1284,20 @@ impl MockScanner {
             ec::SCANNERCORRECT => {
                 let mode = u16::from_be_bytes(e.payload.get(4..6).and_then(|s| s.try_into().ok()).unwrap_or([0; 2]));
                 self.scanner_correct.push(mode);
-                if mode == 3 && !self.half_mask_installed {
+                if self.gmb_stuck_in_m0_4 {
+                    self.send_edb(Edb::new(
+                        ids::oid::GMB_MAIN,
+                        e.sid,
+                        ec::IND_MSG_DISPLAY,
+                        [0x3201u16, 0x3101, 0x3201, 0x3201].iter().flat_map(|x| x.to_be_bytes()).collect(),
+                    ));
+                    self.reply(&e, resp(e.ec), 8, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                } else if self.mfc_mode && (mode != 2 || !matches!(self.mfc_mask_raw, 0x00 | 0x0c)) {
+                    let mut m = vec![0x32, 0x01, 0x31, 0x01, 0x32, 0x01];
+                    m.extend_from_slice(&0x3106u16.to_be_bytes());
+                    self.send_edb(Edb::new(ids::oid::GMB_MAIN, e.sid, ec::IND_MSG_DISPLAY, m));
+                    self.reply(&e, resp(e.ec), 8, |p| p[4..8].copy_from_slice(&1u32.to_be_bytes()));
+                } else if mode == 3 && !self.half_mask_installed {
                     // Simulate sk0/PPC25 detecting that the physical 135H overlap mask is NOT installed [CODE]
                     let mut m = vec![0x33, 0x01, 0x31, 0x01, 0x33, 0x01];
                     m.extend_from_slice(&0x0fb8u16.to_be_bytes());

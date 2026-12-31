@@ -52,6 +52,7 @@ pub fn run() {
             commands::shift_film,
             commands::confirm_first_frame,
             commands::cancel_first_frame,
+            commands::finish_mfc_roll,
             commands::get_rtscan_buffer,
             commands::cancel_roll,
             commands::eject_film,

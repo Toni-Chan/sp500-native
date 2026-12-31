@@ -1092,6 +1092,7 @@ pub enum FrameAlignAction {
     Shift(FilmAdjustKey),
     MaskPress(bool),
     Confirm,
+    FinishRoll,
     Cancel,
 }
 
@@ -1132,6 +1133,12 @@ pub fn align_cancel(al: &FrameAlignShared) {
     cv.notify_all();
 }
 
+pub fn align_finish_roll(al: &FrameAlignShared) {
+    let (m, cv) = &**al;
+    m.lock().unwrap().queue.push_back(FrameAlignAction::FinishRoll);
+    cv.notify_all();
+}
+
 pub fn align_latest_rtscan(al: &FrameAlignShared) -> Option<RtScanFrame> {
     al.0.lock().unwrap().latest_frame.clone()
 }
@@ -1140,6 +1147,8 @@ pub fn align_latest_rtscan(al: &FrameAlignShared) -> Option<RtScanFrame> {
 pub enum Event {
     Step(String),
     Warn(String),
+    /// Unsolicited carrier status update (`0xb105` / `0x7493`) while a worker is active.
+    CarrierStatus(crate::status::CarrierStatus),
     /// Manual first-frame positioning is active (`0xb440` + live `RTSCAN`), either because
     /// `FRAME_EXECUTION 0x311b` could not auto-detect frame 1 (`auto_failed = true`) or the
     /// operator requested manual alignment.
@@ -1534,12 +1543,12 @@ pub struct Readiness {
     pub carrier_removed_since_jam: bool,
 }
 impl Readiness {
-    /// Carrier is online, not syncing, has no link error, and reports no film inside.
+    /// Carrier is online, not syncing, has no link error, and reports no film inside (or is MFC-10AR).
     pub fn carrier_empty_and_ready(&self) -> bool {
         !self.carrier_link_error
             && !self.carrier_syncing
             && self.carrier.map_or(false, |c| {
-                c.ready() && !c.film_in_carrier() && c.film_state_nibble() == 0
+                c.ready() && (c.is_mfc() || (!c.film_in_carrier() && c.film_state_nibble() == 0))
             })
     }
     /// True when no carrier fault, sync, or latched film jam blocks starting the next roll.
@@ -1656,6 +1665,76 @@ impl<T: Transport> Scanner<T> {
     pub fn initialize(&mut self, cfg: Option<&QuickScanConfig>) -> Result<Edb> { let r = self.initialize_raw(cfg)?; Self::ok_status(r) }
     fn ok_status(r: Edb) -> Result<Edb> { match rd32(&r.payload, 4) { 0 => Ok(r), st => Err(Error::Device(st)) } }
 
+    /// Most recent decoded [`CarrierStatus`] from `0xb105` or `0x7493` (state history first, then inbox).
+    pub fn latest_carrier(&self) -> Option<crate::status::CarrierStatus> {
+        let decode_carrier = |e: &Edb| -> Option<crate::status::CarrierStatus> {
+            if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 {
+                crate::status::CarrierStatus::decode(&e.payload[4..0x20])
+            } else if e.ec == 0x7493 && e.payload.len() >= 0x14 {
+                crate::status::CarrierStatus::decode(&e.payload[4..0x14])
+            } else {
+                None
+            }
+        };
+        self.c.state_history.iter().rev().find_map(decode_carrier)
+            .or_else(|| self.c.inbox.iter().rev().find_map(decode_carrier))
+    }
+
+    /// True if the latest reported film carrier is an MFC-10AR manual carrier (`kind == 2`).
+    pub fn is_mfc(&self) -> bool {
+        self.latest_carrier().map_or(false, |c| c.is_mfc())
+    }
+
+    /// Non-blocking drain of unsolicited USB indications to detect carrier removal (`0x14b4`/`0x1388`
+    /// or `0xb105` `comm_error` / `kind == 0`). Emits `Event::CarrierStatus` on `0xb105` updates.
+    fn poll_carrier_removed_nonblocking(&mut self, emit: &mut dyn FnMut(Event)) -> Option<String> {
+        let mut removed: Option<String> = None;
+        while let Ok(e) = self.c.recv_timeout(5) {
+            if e.ec == ec::IND_STATE {
+                self.note_calibration(&e, emit);
+                if e.payload.len() >= 0x20 {
+                    if let Some(c) = crate::status::CarrierStatus::decode(&e.payload[4..0x20]) {
+                        emit(Event::CarrierStatus(c));
+                        if c.comm_error() || (c.not_initialised() && c.kind() == 0) {
+                            removed = Some(format!("carrier detached/comm error ({})", c.describe()));
+                        }
+                    }
+                }
+            } else if e.ec == ec::IND_MSG_DISPLAY {
+                if let Some(msg) = crate::status::MsgDisplay::decode(&e.payload) {
+                    if let Some(info) = msg.info() {
+                        if info.category == crate::status::ErrorCategory::CarrierRemoved {
+                            removed = Some(format!("[{}] {}", info.error_id, info.title));
+                        }
+                    } else if msg.msg == 0x14b4 {
+                        removed = Some("E-SP-7074 (0x14b4) carrier removed".into());
+                    }
+                }
+                self.c.inbox.push_back(e);
+            } else {
+                self.c.inbox.push_back(e);
+            }
+        }
+        if removed.is_none() {
+            if let Some(info) = self.active_carrier_fault() {
+                if info.category == crate::status::ErrorCategory::CarrierRemoved {
+                    removed = Some(format!("[{}] {}", info.error_id, info.title));
+                }
+            }
+        }
+        if removed.is_none() && self.carrier_link_error_seen() {
+            removed = Some("E-SP-7074 (0x14b4) carrier removed".into());
+        }
+        if removed.is_none() {
+            if let Some(c) = self.latest_carrier() {
+                if c.comm_error() || (c.not_initialised() && c.kind() == 0) {
+                    removed = Some(format!("carrier detached/comm error ({})", c.describe()));
+                }
+            }
+        }
+        removed
+    }
+
     /// Did the carrier report a serial-link error so far (0xb129 0x14b4 from CyMain, or the error bits in
     /// a 0xb105 carrier block)? Read from the session's state history; nothing is sent.
     pub fn carrier_link_error_seen(&self) -> bool {
@@ -1693,6 +1772,10 @@ impl<T: Transport> Scanner<T> {
     /// `135AfcFeedHalf` (`1900..=2000`, `0.01 mm`) while idle (`PPC25 zCyMan_0_m0_7e14s3p`).
     /// Returns `Ok(true)` on `0x7440` reply, `Ok(false)` on 10 s timeout.
     pub fn set_afc_feed(&mut self, full: u16, half: u16) -> Result<bool> {
+        if self.is_mfc() {
+            self.c.log.note("CY_AFC_FEED 0x3440 skipped: MFC-10AR has no transport motor");
+            return Ok(false);
+        }
         let cf = full.clamp(0xe10, 4000);
         let ch = half.clamp(0x76c, 2000);
         let fp = Self::cy_afc_feed_payload(cf, ch);
@@ -1708,6 +1791,19 @@ impl<T: Transport> Scanner<T> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Non-invasively query the live carrier status on an already-powered scanner by sending
+    /// `CY_VERSION_TABLE (0x3493)` with an all-zero version table. Verified in `PPC25_vxworks.bin`
+    /// (`zCyMan_0_m0Ee122s3p` / `s7p` + `Cy_Cmn_CmpVerStr`): no carrier power-cycle, motor motion, or
+    /// eject is triggered; the scanner replies `0x7493` (len `0x14`) carrying the current `CarrierStatus`.
+    pub fn query_carrier_status(&mut self) -> Result<Option<crate::status::CarrierStatus>> {
+        let p = Self::cy_version_table_payload();
+        self.c.log.note("querying live carrier status via CY_VERSION_TABLE 0x3493 (all-zero table, non-invasive)");
+        let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_VERSION_TABLE, p, 3_000)?;
+        let cs = r.payload.get(4..0x14).and_then(crate::status::CarrierStatus::decode);
+        self.c.log.note(crate::status::cy_version_reply(&r.payload).unwrap_or_else(|| format!("0x7493 len {}", r.payload.len())));
+        Ok(cs)
     }
 
     /// The ScanMain step between PWRON OK and INITIALIZE that powers the film carrier [CODE ScanMain
@@ -1733,11 +1829,16 @@ impl<T: Transport> Scanner<T> {
         self.c.log.note(crate::status::cy_version_reply(&r.payload).unwrap_or_else(|| format!("0x7493 len {}", r.payload.len())));
         let feed_full = cfg.afc_feed.0;
         let fixed_feed = if cfg.mask.is_xpan() { false } else { cfg.fixed_feed_mode };
-        let fp = cfg.payloads.get(&ec::CY_AFC_FEED).cloned().unwrap_or_else(|| Self::cy_afc_feed_payload(feed_full, cfg.afc_feed.1));
-        let feed = match self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_AFC_FEED, fp, 10_000) {
-            Ok(_) => { self.active_afc_feed_full = feed_full.clamp(0xe10, 4000); Some(true) }
-            Err(Error::Timeout) => { self.c.log.note("no reply to CY_AFC_FEED 0x3440 within 10 s (not fatal; the reply format is UNKNOWN)"); Some(false) }
-            Err(e) => return Err(e),
+        let feed = if cs.map_or(false, |c| c.is_mfc()) {
+            self.c.log.note("CY_AFC_FEED 0x3440 skipped: MFC-10AR manual carrier detected");
+            None
+        } else {
+            let fp = cfg.payloads.get(&ec::CY_AFC_FEED).cloned().unwrap_or_else(|| Self::cy_afc_feed_payload(feed_full, cfg.afc_feed.1));
+            match self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_AFC_FEED, fp, 10_000) {
+                Ok(_) => { self.active_afc_feed_full = feed_full.clamp(0xe10, 4000); Some(true) }
+                Err(Error::Timeout) => { self.c.log.note("no reply to CY_AFC_FEED 0x3440 within 10 s (not fatal; the reply format is UNKNOWN)"); Some(false) }
+                Err(e) => return Err(e),
+            }
         };
         if cfg.s2_mode_init {
             let _ = self.wrt_mode_for_mask_and_feed(cfg.mask, 0, fixed_feed)?;
@@ -1946,10 +2047,12 @@ impl<T: Transport> Scanner<T> {
         film_mode: u16,
         fixed_feed: bool,
     ) -> Result<Option<Edb>> {
-        let p = crate::payload::s2::wrt_mode_for_mask_and_feed(mask, film_mode, fixed_feed);
+        let ck = if self.is_mfc() { 2 } else { 1 };
+        let eff_fixed = if ck == 2 { false } else { fixed_feed };
+        let p = crate::payload::s2::wrt_mode_for_carrier(ck, mask, film_mode, eff_fixed);
         self.c.log.note(format!(
-            "WRT_MODE 0x3130 mask={} ({:#06x}) film_mode={film_mode} fixed_feed={} (16 bytes) [CODE ScanMain]",
-            mask.code(), mask.wrt_mode_mask_word(), if fixed_feed { 1 } else { 0 }
+            "WRT_MODE 0x3130 carrier_kind={ck} mask={} ({:#06x}) film_mode={film_mode} fixed_feed={} (16 bytes) [CODE ScanMain]",
+            mask.code(), mask.wrt_mode_mask_word_for_carrier(ck), if eff_fixed { 1 } else { 0 }
         ));
         match self.c.request_timeout(ids::oid::GMB_MAIN, ec::WRT_MODE, p, 2_000) {
             Ok(r) => {
@@ -1969,16 +2072,26 @@ impl<T: Transport> Scanner<T> {
     /// 0.2.16: SK_B38A / NoticeMask2Gmb (0xb38a, 8 bytes): pass-through indication to sk0 (0x3301) sent right after INITIALIZE OK
     /// (`docs/VMWARE_LOG_TRACE_DECODED.md` #90) [DATA]. No reply is expected.
     pub fn sk_start_ind(&mut self) -> Result<()> {
-        self.sk_notice_mask(crate::payload::ScanMask::Full135)
+        let mask = self
+            .latest_carrier()
+            .and_then(|c| c.mfc_scan_mask())
+            .unwrap_or(crate::payload::ScanMask::Full135);
+        self.sk_notice_mask(mask)
     }
 
     /// 1.1.0: NoticeMask2Gmb (0xb38a, 8 bytes) notifying `sk0` of the active [`ScanMask`]
-    /// (`0x0001` = 135F, `0x0002` = 135H) [CODE ScanMain 0x44cc4f + 0x45ece0].
+    /// (`0x0001` = 135F, `0x0002` = 135H on AFC; `0x0008`/`0x0009`/`0x000c`/... on MFC-10AR)
+    /// [CODE ScanMain 0x44cc4f + 0x45ece0].
     pub fn sk_notice_mask(&mut self, mask: crate::payload::ScanMask) -> Result<()> {
-        let p = crate::payload::s2::sk_notice_mask(mask);
+        let (mask_id, is_mfc) = match self.latest_carrier() {
+            Some(c) if c.is_mfc() => (mask.gmb_mask_id_for_carrier(2, Some(c.mfc_mask_raw())), true),
+            _ => (mask.gmb_mask_id(), false),
+        };
+        let p = crate::payload::s2::sk_notice_mask_id(mask_id);
         self.c.log.note(format!(
-            "NoticeMask2Gmb 0xb38a -> sk0 (0x3301): mask={} (id {:#06x}) [CODE ScanMain]",
-            mask.code(), mask.gmb_mask_id()
+            "NoticeMask2Gmb 0xb38a -> sk0 (0x3301): {} mask={} (id {mask_id:#06x}) [CODE ScanMain]",
+            if is_mfc { "MFC" } else { "AFC" },
+            mask.code(),
         ));
         self.last_notified_mask = Some(mask);
         self.c.send(ids::oid::GMB_MAIN, ec::SK_START_IND, p)
@@ -2099,18 +2212,19 @@ impl<T: Transport> Scanner<T> {
         self.c.send(ids::oid::GMB_MAIN, ec::CY_FILM_ADJUST, p)
     }
 
-    /// 0.3.3: `CY_FLM_PRS 0x340b` (8 bytes) mask press (`press=true`) / release (`press=false`)
-    /// [CODE ScanMain::ScnEvsMaskPrsRls 0x43d410].
+    /// 0.3.3: `CY_FLM_PRS 0x340b` (8 bytes) mask press (`press=true` -> `0`) / release (`press=false` -> `1`)
+    /// [CODE ScanMain::ScnEvsMaskPrsRls 0x43d410 + SeqMaskPress.dll].
     pub fn mask_press(&mut self, press: bool) -> Result<Edb> {
         let mut p = Vec::with_capacity(8);
         p.extend_from_slice(&ids::oid::PC_SCANMAIN.to_be_bytes());
         p.extend_from_slice(&ids::oid::CY_MAIN.to_be_bytes());
-        p.extend_from_slice(&(if press { 1u16 } else { 0u16 }).to_be_bytes());
+        p.extend_from_slice(&(if press { 0u16 } else { 1u16 }).to_be_bytes());
         p.extend_from_slice(&0u16.to_be_bytes());
         self.c.log.note(format!("CY_FLM_PRS 0x340b -> CyMain 0x3401: press={press}"));
         let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::CY_FLM_PRS, p, 15_000)?;
-        let st = rd32(&r.payload, 4);
-        self.c.log.note(format!("CY_FLM_PRS reply {:#06x} status {st}", r.ec));
+        let st = r.payload.get(4..6).map(|b| u16::from_be_bytes([b[0], b[1]]) as u32).unwrap_or(0);
+        let sub = r.payload.get(6..8).map(|b| u16::from_be_bytes([b[0], b[1]])).unwrap_or(0);
+        self.c.log.note(format!("CY_FLM_PRS reply {:#06x} status {st} sub {sub:#06x}", r.ec));
         if st != 0 { return Err(Error::Device(st)); }
         Ok(r)
     }
@@ -2378,7 +2492,7 @@ impl<T: Transport> Scanner<T> {
                                 confirmed = true;
                                 break;
                             }
-                            Some(FrameAlignAction::Cancel) => {
+                            Some(FrameAlignAction::Cancel) | Some(FrameAlignAction::FinishRoll) => {
                                 let _ = self.film_adjust(FilmAdjustKey::Stop);
                                 break;
                             }
@@ -2388,12 +2502,21 @@ impl<T: Transport> Scanner<T> {
                         while let Ok(e) = self.c.recv_timeout(5) {
                             if e.ec == ec::IND_STATE {
                                 self.note_calibration(&e, emit);
+                                if e.payload.len() >= 0x20 {
+                                    if let Some(c) = crate::status::CarrierStatus::decode(&e.payload[4..0x20]) {
+                                        emit(Event::CarrierStatus(c));
+                                        if c.comm_error() || (c.not_initialised() && c.kind() == 0) {
+                                            al.0.lock().unwrap().active = false;
+                                            return Err(Error::Refused("Film carrier removed during alignment.".into()));
+                                        }
+                                    }
+                                }
                             } else if e.ec == ec::NN_SEND_ERROR {
                                 self.c.log.note(format!("align: NN_SEND_ERROR 0x8020 payload={:02x?}", e.payload));
                                 emit(Event::Warn("Scanner router rejected film adjust packet (NN_SEND_ERROR 0x8020).".into()));
                             } else if e.ec == ec::IND_MSG_DISPLAY {
                                 self.c.log.note(format!("align: IND_MSG_DISPLAY 0xb129 payload={:02x?}", e.payload));
-                                if let Some(info) = Self::carrier_abort_fault(&e.payload) {
+                                if let Some(info) = Scanner::<T>::carrier_abort_fault(&e.payload) {
                                     al.0.lock().unwrap().active = false;
                                     return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
                                 }
@@ -2759,8 +2882,16 @@ impl<T: Transport> Scanner<T> {
         for e in &self.c.state_history {
             if e.ec == ec::IND_FILM_135 || e.ec == ec::IND_FILM_240 { last = Some(None); } // film indication: film in
             if e.ec == ec::IND_STATE && e.payload.len() >= 0x20 { last = Some(crate::status::CarrierStatus::decode(&e.payload[4..0x20])); }
+            if e.ec == 0x7493 && e.payload.len() >= 0x14 { last = Some(crate::status::CarrierStatus::decode(&e.payload[4..0x14])); }
         }
         match last {
+            Some(Some(c)) if c.is_mfc() && c.mfc_calib_ready() => {}
+            Some(Some(c)) if c.is_mfc() => {
+                return Err(Error::Refused(format!(
+                    "MFC-10AR white calibration refused: {} is installed. Remove the film mask holder (or insert the calibration plate) first.",
+                    c.mfc_mask_name()
+                )));
+            }
             Some(Some(c)) if !c.film_maybe_in_carrier() => {}
             Some(Some(c)) => return Err(Error::Refused(format!("calibration refused: the carrier still reports film ({}); take the film out first", c.describe()))),
             Some(None) => return Err(Error::Refused("calibration refused: the last film report is a film indication, so the film may still be in; take the film out first".into())),
@@ -2776,7 +2907,10 @@ impl<T: Transport> Scanner<T> {
         let r = self.c.request_timeout(ids::oid::GMB_MAIN, ec::SCANNERCORRECT, p, 240_000)?;
         let st = rd32(&r.payload, 4);
         self.c.log.note(format!("SCANNERCORRECT reply {:#06x} status {st}", r.ec));
-        if st != 0 { return Err(Error::Device(st)); }
+        if st != 0 {
+            let _ = self.c.listen(250);
+            return Err(Error::Device(st));
+        }
         self.calib_requested = false;
         Ok(r)
     }
@@ -2878,6 +3012,26 @@ impl<T: Transport> Scanner<T> {
                 rd.notes.push(crate::status::ind_state(&e.payload).unwrap_or_default());
                 if let Some(c) = crate::status::CalibrationStatus::from_ind_state(&e.payload) {
                     rd.calibration = Some(c);
+                    rd.notes.push(c.describe());
+                }
+            }
+            0x7493 if e.payload.len() >= 0x14 => {
+                rd.carrier_reported = e.payload[4..0x14].iter().any(|&b| b != 0);
+                rd.carrier = crate::status::CarrierStatus::decode(&e.payload[4..0x14]);
+                if let Some(c) = rd.carrier {
+                    if c.comm_error() {
+                        rd.carrier_link_error = true;
+                    }
+                    if c.ready() {
+                        rd.carrier_link_error = false;
+                        rd.carrier_syncing = false;
+                        rd.active_errors.retain(|err| !matches!(
+                            err.category,
+                            crate::status::ErrorCategory::CarrierRemoved
+                                | crate::status::ErrorCategory::CarrierSyncing
+                                | crate::status::ErrorCategory::CarrierCoverOrLock
+                        ));
+                    }
                     rd.notes.push(c.describe());
                 }
             }
@@ -4354,6 +4508,20 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 if should_flush_before_wait {
                     flush_in_flight_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
                 }
+                if let Some(why) = s.poll_carrier_removed_nonblocking(emit) {
+                    let _ = tx_job.take();
+                    flush_in_flight_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                    {
+                        let mut g = m.lock().unwrap();
+                        g.waiting_for = None;
+                        g.scanning = None;
+                        g.finished = true;
+                    }
+                    emit(Event::Warn(format!(
+                        "Film carrier removed ({why}) — auto-finishing current scan…"
+                    )));
+                    return Ok(true);
+                }
                 if let Some((rp_frame, rp_shift)) = maybe_represcan {
                     // Film carrier moves for re-prescan; invalidate initial AF focus slot.
                     af_focused_frame = None;
@@ -4680,6 +4848,563 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     eject_res?;
     m.lock().unwrap().finished = true;
     emit(Event::Done { saved });
+    Ok(saved)
+}
+
+/// Interactive single-frame manual film-carrier workflow for the **MFC-10AR** (`carrier_kind == 2`):
+/// repeats `Live View (0x3107 -> 0x3109 -> 0x310A)` -> `Single-Frame Prescan (0x310C)` ->
+/// optional host grading / confirm / pass -> `AF (0x3106 frame=0)` -> `Fine Scan (0x3110 frame=1)` ->
+/// `Logical Reset (0x3119)` until the operator finishes the roll or cancels.
+/// Never sends AFC-only `0x311B`, `0x311D`, `0x3440`, or `0x310F`.
+#[cfg(feature = "export")]
+pub fn mfc_manual_roll_worker<T: Transport>(
+    s: &mut Scanner<T>,
+    cfg: &QuickScanConfig,
+    sh: &Shared,
+    align: Option<&FrameAlignShared>,
+    auto_confirm_grade: bool,
+    emit: &mut dyn FnMut(Event),
+) -> Result<usize> {
+    use crate::export;
+    let date = export::local_date();
+    let goal_dir = cfg.effective_out_dir(&date);
+    std::fs::create_dir_all(&goal_dir).map_err(|e| Error::Io(e.to_string()))?;
+    let (m, cv) = &**sh;
+    {
+        let mut g = m.lock().unwrap();
+        g.frames.clear();
+        g.waiting_for = None;
+        g.scanning = None;
+        g.prescan_done = false;
+        g.finished = false;
+    }
+
+    let (tx_job, rx_job) = std::sync::mpsc::sync_channel::<ExportJob>(2);
+    let (tx_done, rx_done) = std::sync::mpsc::channel::<ExportOutcome>();
+    let mut tx_job = Some(tx_job);
+    let export_log = s.c.log.clone();
+    let export_handle = std::thread::Builder::new()
+        .name("sp500-mfc-export".into())
+        .spawn(move || {
+            let mut xpan_stitch_history: Vec<(f64, f64)> = Vec::new();
+            while let Ok(job) = rx_job.recv() {
+                let out = run_export_job(job, &export_log, &mut xpan_stitch_history);
+                if tx_done.send(out).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| Error::Io(format!("failed to spawn MFC export worker: {e}")))?;
+
+    let mut in_flight = 0usize;
+    let mut saved = 0usize;
+    let mut next_frame = 1u32;
+    let mut mfc_af_done = false;
+    let mut accumulated_prescans: Vec<Frame10> = Vec::new();
+    let mut last_notified_mfc_raw: Option<u8> = None;
+    let mut cancelled = false;
+    let mut carrier_removed = false;
+    let eff_af_mode = if !cfg.af_before_finescan { AfMode::Off } else { cfg.af_mode };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GateChoice { Capture, Finish, Cancel, CarrierRemoved }
+
+    let loop_res: Result<()> = (|| -> Result<()> {
+        loop {
+            try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+            if m.lock().unwrap().cancel {
+                cancelled = true;
+                break;
+            }
+            if s.active_carrier_fault().map_or(false, |i| i.category == crate::status::ErrorCategory::CarrierRemoved)
+                || s.carrier_link_error_seen()
+                || s.latest_carrier().map_or(false, |c| c.comm_error() || !c.is_mfc())
+            {
+                carrier_removed = true;
+                emit(Event::Warn("Film carrier removed — auto-finishing current scan…".into()));
+                break;
+            }
+            if let Some(info) = s.active_carrier_fault() {
+                return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+            }
+
+            // 1. Wait until MFC-10AR reports a seated sliding stage and valid film mask.
+            let mut waited_ready_prompt = false;
+            let mut last_emitted_carrier: Option<crate::status::CarrierStatus> = None;
+            let ready_carrier = loop {
+                try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                if m.lock().unwrap().cancel {
+                    cancelled = true;
+                    break None;
+                }
+                if let Some(c) = s.latest_carrier() {
+                    if last_emitted_carrier != Some(c) {
+                        last_emitted_carrier = Some(c);
+                        emit(Event::CarrierStatus(c));
+                    }
+                    if c.comm_error() || !c.is_mfc() {
+                        carrier_removed = true;
+                        emit(Event::Warn("Film carrier removed — auto-finishing current scan…".into()));
+                        break None;
+                    }
+                    if c.mfc_scan_ready() {
+                        break Some(c);
+                    }
+                    if !waited_ready_prompt {
+                        let why = if !c.mfc_stage_seated() {
+                            "MFC-10AR: push the sliding stage fully into the gate to resume live view…"
+                        } else {
+                            "MFC-10AR: install a valid film mask (135F, 135H, or 135 Mount) to begin…"
+                        };
+                        emit(Event::FrameAlignRequired { reason: why.into(), auto_failed: false });
+                        waited_ready_prompt = true;
+                    }
+                } else if !waited_ready_prompt {
+                    emit(Event::FrameAlignRequired {
+                        reason: "MFC-10AR: waiting for carrier status (0xb105)…".into(),
+                        auto_failed: false,
+                    });
+                    waited_ready_prompt = true;
+                }
+                if let Some(al) = align {
+                    let act = {
+                        let (am, acv) = &**al;
+                        let mut g = am.lock().unwrap();
+                        if g.queue.is_empty() {
+                            let (g2, _) = acv.wait_timeout(g, std::time::Duration::from_millis(120)).unwrap();
+                            g = g2;
+                        }
+                        g.queue.pop_front()
+                    };
+                    match act {
+                        Some(FrameAlignAction::FinishRoll) => { break None; }
+                        Some(FrameAlignAction::Cancel) => { cancelled = true; break None; }
+                        _ => {}
+                    }
+                }
+                let _ = s.settle(150);
+                if s.active_carrier_fault().map_or(false, |i| i.category == crate::status::ErrorCategory::CarrierRemoved)
+                    || s.carrier_link_error_seen()
+                    || s.latest_carrier().map_or(false, |c| c.comm_error() || !c.is_mfc())
+                {
+                    carrier_removed = true;
+                    emit(Event::Warn("Film carrier removed — auto-finishing current scan…".into()));
+                    break None;
+                }
+                if let Some(info) = s.active_carrier_fault() {
+                    return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                }
+            };
+            let Some(mut cur_carrier) = ready_carrier else {
+                break;
+            };
+
+            let mut eff_cfg = cfg.clone();
+            if let Some(detected_mask) = cur_carrier.mfc_scan_mask() {
+                eff_cfg.mask = detected_mask;
+            }
+            if last_notified_mfc_raw != Some(cur_carrier.mfc_mask_raw()) {
+                s.sk_notice_mask(eff_cfg.mask)?;
+                last_notified_mfc_raw = Some(cur_carrier.mfc_mask_raw());
+            }
+
+            // 2. Live View (0x3107 transitions gmb_main m0_2 -> m0_3).
+            m.lock().unwrap().prescan_done = false;
+            let _ = s.wrt_mode_for_mask_and_feed(eff_cfg.mask, eff_cfg.film.wire_mode(), false);
+            emit(Event::Step(format!(
+                "MFC-10AR ({}): starting live gate view for frame F{next_frame:02} (0x3107)",
+                cur_carrier.mfc_mask_name()
+            )));
+            if let Err(e) = s.rtscan_start(&eff_cfg) {
+                if matches!(e, Error::Device(1))
+                    && s.active_carrier_fault().is_none()
+                    && !s.carrier_link_error_seen()
+                {
+                    emit(Event::Warn("MFC-10AR: resetting stale scanner state (0x3119) before retrying live view…".into()));
+                    let _ = s.eject();
+                    let _ = s.settle(50);
+                    s.rtscan_start(&eff_cfg)?;
+                } else {
+                    return Err(e);
+                }
+            }
+            let mut rtscan_running = true;
+            let mut rtscan_started_at = std::time::Instant::now();
+            let mut saw_non_idle_state = false;
+            let mut saw_root_reset = false;
+            last_emitted_carrier = Some(cur_carrier);
+
+            let choice = if let Some(al) = align {
+                al.0.lock().unwrap().active = true;
+                emit(Event::FrameAlignRequired {
+                    reason: format!(
+                        "MFC-10AR ({}) — Position Frame F{next_frame:02} in the gate, then press Enter / Capture (or Finish Roll when done).",
+                        cur_carrier.mfc_mask_name()
+                    ),
+                    auto_failed: false,
+                });
+                let mut last_poll = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                let picked = loop {
+                    if let Err(e) = try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit) {
+                        al.0.lock().unwrap().active = false;
+                        if rtscan_running { let _ = s.rtscan_stop(); }
+                        return Err(e);
+                    }
+                    if m.lock().unwrap().cancel {
+                        break GateChoice::Cancel;
+                    }
+                    let act = {
+                        let (am, acv) = &**al;
+                        let mut g = am.lock().unwrap();
+                        if g.queue.is_empty() {
+                            let (g2, _) = acv.wait_timeout(g, std::time::Duration::from_millis(90)).unwrap();
+                            g = g2;
+                        }
+                        g.queue.pop_front()
+                    };
+                    match act {
+                        Some(FrameAlignAction::Confirm) if rtscan_running => break GateChoice::Capture,
+                        Some(FrameAlignAction::FinishRoll) => break GateChoice::Finish,
+                        Some(FrameAlignAction::Cancel) => break GateChoice::Cancel,
+                        Some(FrameAlignAction::Shift(_)) | Some(FrameAlignAction::MaskPress(_)) => {}
+                        _ => {}
+                    }
+                    // Drain unsolicited 0xb105/0xb129 indications
+                    let mut live_removed = false;
+                    while let Ok(e) = s.c.recv_timeout(5) {
+                        if e.ec == ec::IND_STATE {
+                            s.note_calibration(&e, emit);
+                            if e.payload.len() >= 0x20 {
+                                if let Some(c) = crate::status::CarrierStatus::decode(&e.payload[4..0x20]) {
+                                    if last_emitted_carrier != Some(c) {
+                                        last_emitted_carrier = Some(c);
+                                        emit(Event::CarrierStatus(c));
+                                    }
+                                    if c.comm_error() || !c.is_mfc() {
+                                        live_removed = true;
+                                    }
+                                }
+                            }
+                            if rtscan_running && e.payload.len() >= 0x44 {
+                                let gmb_st = rd32(&e.payload, 0x38);
+                                if gmb_st != 1 {
+                                    saw_non_idle_state = true;
+                                } else if saw_non_idle_state || rtscan_started_at.elapsed() >= std::time::Duration::from_millis(500) {
+                                    saw_root_reset = true;
+                                }
+                            }
+                        } else if e.ec == ec::IND_MSG_DISPLAY {
+                            if let Some(info) = Scanner::<T>::carrier_abort_fault(&e.payload) {
+                                if info.category == crate::status::ErrorCategory::CarrierRemoved {
+                                    s.c.inbox.push_back(e);
+                                    live_removed = true;
+                                } else {
+                                    al.0.lock().unwrap().active = false;
+                                    if rtscan_running { let _ = s.rtscan_stop(); }
+                                    return Err(Error::Refused(format!("[{}] {} — {}", info.error_id, info.title, info.action)));
+                                }
+                            } else {
+                                s.c.inbox.push_back(e);
+                            }
+                        } else {
+                            s.c.inbox.push_back(e);
+                        }
+                    }
+                    if live_removed || s.latest_carrier().map_or(false, |c| c.comm_error() || !c.is_mfc()) {
+                        carrier_removed = true;
+                        rtscan_running = false;
+                        al.0.lock().unwrap().active = false;
+                        emit(Event::Warn("Film carrier removed — auto-finishing current scan…".into()));
+                        break GateChoice::CarrierRemoved;
+                    }
+                    // Detect stage pull-out or firmware auto-abort back to root state 1
+                    let stage_ok = s.latest_carrier().map_or(false, |c| c.mfc_scan_ready());
+                    if rtscan_running && (!stage_ok || saw_root_reset) {
+                        rtscan_running = false;
+                        saw_root_reset = false;
+                        emit(Event::FrameAlignRequired {
+                            reason: "MFC-10AR sliding stage pulled out — push stage back in to resume live gate…".into(),
+                            auto_failed: false,
+                        });
+                    } else if !rtscan_running && stage_ok {
+                        if let Some(c2) = s.latest_carrier() {
+                            cur_carrier = c2;
+                            if let Some(dm) = cur_carrier.mfc_scan_mask() {
+                                eff_cfg.mask = dm;
+                            }
+                            if last_notified_mfc_raw != Some(cur_carrier.mfc_mask_raw()) {
+                                s.sk_notice_mask(eff_cfg.mask)?;
+                                last_notified_mfc_raw = Some(cur_carrier.mfc_mask_raw());
+                            }
+                        }
+                        s.rtscan_start(&eff_cfg)?;
+                        rtscan_running = true;
+                        rtscan_started_at = std::time::Instant::now();
+                        saw_non_idle_state = false;
+                        saw_root_reset = false;
+                        emit(Event::FrameAlignRequired {
+                            reason: format!(
+                                "MFC-10AR ({}) — Position Frame F{next_frame:02} in the gate, then press Enter / Capture (or Finish Roll when done).",
+                                cur_carrier.mfc_mask_name()
+                            ),
+                            auto_failed: false,
+                        });
+                    }
+                    if rtscan_running && last_poll.elapsed() >= std::time::Duration::from_millis(150) {
+                        if let Ok(Some(bytes)) = s.get_rtscan_and_pull() {
+                            if let Some(frame) = RtScanFrame::from_dtm_bytes_for_mask(&bytes, eff_cfg.mask) {
+                                al.0.lock().unwrap().latest_frame = Some(frame.clone());
+                                emit(Event::RtScan { frame });
+                            }
+                        }
+                        last_poll = std::time::Instant::now();
+                    }
+                };
+                al.0.lock().unwrap().active = false;
+                picked
+            } else {
+                let _ = s.get_rtscan_and_pull();
+                GateChoice::Capture
+            };
+
+            if rtscan_running {
+                let _ = s.rtscan_stop();
+            }
+            match choice {
+                GateChoice::Finish => {
+                    let _ = s.eject();
+                    break;
+                }
+                GateChoice::Cancel => {
+                    let _ = s.eject();
+                    cancelled = true;
+                    break;
+                }
+                GateChoice::CarrierRemoved => {
+                    break;
+                }
+                GateChoice::Capture => {}
+            }
+
+            // 2b. FRAME_DECISION 0x311d: on PPC25, CyMan 0x3408 returns koma_num=1 so Gsgb_FirstKomaID
+            // (0x1EDA82) changes from sentinel 100 -> 1 before PRESCAN_EXECUTION 0x310c.
+            emit(Event::Step(format!("MFC-10AR: locking frame F{next_frame:02} (FRAME_DECISION 0x311d)")));
+            s.frame_decision()?;
+
+            // 3. Single-frame prescan (0x310C: m0_3 -> m0_4, delivers 1 0xB10E with film_end=1).
+            emit(Event::Step(format!("MFC-10AR: prescanning frame F{next_frame:02} (0x310c)")));
+            let mut captured_prescan: Option<(Frame10, crate::expcorr::PrescanSignature)> = None;
+            let n_pre = s.prescan_whole_roll_streaming(&eff_cfg, false, sh, emit, |_slot, _ind, pre, _e| {
+                if let Some(img) = pre.decode_frame() {
+                    let sig = crate::expcorr::compute_fine_exposure(&img);
+                    captured_prescan = Some((img, sig));
+                }
+            })?;
+            if m.lock().unwrap().cancel {
+                let _ = s.eject();
+                cancelled = true;
+                break;
+            }
+            if n_pre == 0 || captured_prescan.is_none() {
+                let _ = s.eject();
+                emit(Event::Warn(format!("MFC-10AR frame F{next_frame:02}: prescan returned no usable image; returning to live view")));
+                continue;
+            }
+            let (pre_img, pre_sig) = captured_prescan.unwrap();
+            accumulated_prescans.push(pre_img.clone());
+            let roll_base = if eff_cfg.film == FilmType::ColorNeg {
+                let refs: Vec<&Frame10> = accumulated_prescans.iter().collect();
+                crate::render::RollBaseDensity::estimate_from_prescans_with_profile(
+                    &refs,
+                    true,
+                    crate::render::DEFAULT_NEGA_COLOR_BOOST,
+                    eff_cfg.unit_nega_input,
+                )
+            } else {
+                None
+            };
+            {
+                let mut g = m.lock().unwrap();
+                while g.frames.len() < next_frame as usize {
+                    g.frames.push(FrameSlot {
+                        state: FrameState::Pending,
+                        adjust: Adjust::default(),
+                        frontier: None,
+                        outputs: vec![],
+                        error: None,
+                        prescan_sig: None,
+                        frame_shift: 0,
+                        center_offset_ccd: (0, 0),
+                        xpan_geom: None,
+                    });
+                }
+                let slot = &mut g.frames[next_frame as usize - 1];
+                slot.state = if auto_confirm_grade { FrameState::Queued } else { FrameState::Prescanned };
+                slot.adjust = Adjust::default();
+                slot.frontier = Some(eff_cfg.frontier);
+                slot.prescan_sig = Some(pre_sig.clone());
+                slot.frame_shift = 0;
+                slot.center_offset_ccd = (0, 0);
+                g.roll_base = roll_base;
+                g.prescan_done = true;
+            }
+            emit(Event::Prescan { frame: next_frame, img: pre_img });
+
+            // 4. Wait for operator to grade & confirm (or pass) Frame F{next_frame}.
+            let mut announced = false;
+            let grade_step = loop {
+                try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+                if s.poll_carrier_removed_nonblocking(emit).is_some()
+                    || s.latest_carrier().map_or(false, |c| c.comm_error() || !c.is_mfc())
+                {
+                    carrier_removed = true;
+                    emit(Event::Warn("Film carrier removed — auto-finishing current scan…".into()));
+                    break None;
+                }
+                let mut g = m.lock().unwrap();
+                if g.cancel {
+                    cancelled = true;
+                    break None;
+                }
+                let st = g.frames[next_frame as usize - 1].state;
+                if st == FrameState::Queued {
+                    g.waiting_for = None;
+                    g.scanning = Some(next_frame);
+                    g.frames[next_frame as usize - 1].state = FrameState::Scanning;
+                    let slot = &g.frames[next_frame as usize - 1];
+                    break Some((slot.adjust, slot.frontier, slot.prescan_sig.clone(), slot.center_offset_ccd));
+                }
+                if st == FrameState::Passed {
+                    g.waiting_for = None;
+                    g.frames[next_frame as usize - 1].state = FrameState::Skipped;
+                    break None;
+                }
+                if !announced {
+                    g.waiting_for = Some(next_frame);
+                    announced = true;
+                    drop(g);
+                    emit(Event::Waiting { frame: next_frame });
+                    let g2 = m.lock().unwrap();
+                    let _ = cv.wait_timeout(g2, std::time::Duration::from_millis(200)).unwrap();
+                } else {
+                    let _ = cv.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap();
+                }
+            };
+            if carrier_removed {
+                break;
+            }
+            if cancelled {
+                let _ = s.eject();
+                break;
+            }
+            let Some((adjust, slot_frontier, prescan_sig, center_off)) = grade_step else {
+                emit(Event::Step(format!("MFC-10AR frame F{next_frame:02}: PASS (skipped)")));
+                emit(Event::FramePassed { frame: next_frame });
+                let _ = s.eject();
+                let _ = s.settle(30);
+                next_frame += 1;
+                continue;
+            };
+
+            // 5. Optional AF (0x3106 frame=0) + Fine Scan (0x3110 firmware frame=1, shift=0).
+            let lightexp = if eff_cfg.auto_lightexp {
+                prescan_sig.as_ref().map(|sig| sig.lightexp).unwrap_or(crate::expcorr::FineExposure::ZERO)
+            } else {
+                crate::expcorr::FineExposure::ZERO
+            };
+            let eff_ir = if eff_cfg.film == FilmType::BwNeg { packed::IrScratchStrength::Off } else { eff_cfg.ir_scratch };
+            let eff_res = eff_cfg.effective_resolution();
+            let ccd_rect = eff_cfg.effective_ccd_rect_for_frame(center_off);
+            let frame_ccd_dims = eff_cfg.payloads.get(&ec::FINESCAN_EXECUTION)
+                .and_then(|p| finescan::ccd_dims_from_payload(p))
+                .or_else(|| eff_cfg.s2_mode_init.then_some((ccd_rect.2 as usize, ccd_rect.3 as usize)));
+
+            let run_af = match eff_af_mode {
+                AfMode::Off => false,
+                AfMode::EachFrame => true,
+                AfMode::EachFilm => !mfc_af_done,
+            };
+            if run_af && eff_cfg.s2_mode_init {
+                emit(Event::AfStatus { active: true, frame: next_frame });
+                emit(Event::Step(format!(
+                    "AF_EXECUTION 0x3106: auto-focusing MFC-10AR plane (frame=0, offset {:+.2} mm)",
+                    eff_cfg.focus_offset_001mm as f32 * 0.01
+                )));
+                let af_res = s.af_execution_with_film_and_offset(0, eff_cfg.film.wire_mode(), eff_cfg.focus_offset_001mm);
+                emit(Event::AfStatus { active: false, frame: next_frame });
+                af_res?;
+                mfc_af_done = true;
+            }
+
+            emit(Event::FineStart { frame: next_frame });
+            emit(Event::Step(format!(
+                "MFC-10AR fine scan frame F{next_frame:02} ({} / {} / mag {}%, Lightexp R={} G={} B={}, IR {})",
+                eff_cfg.output_def.label(), eff_res.label(), eff_cfg.mag_rate_pct,
+                lightexp.r, lightexp.g, lightexp.b, eff_ir.label()
+            )));
+            let r = s.finescan_with_rect(
+                &eff_cfg,
+                1,
+                ccd_rect,
+                lightexp,
+                0,
+                false,
+                eff_cfg.focus_offset_001mm,
+            )?;
+            try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+            let blk = s.fetch_finescan(&r, &eff_cfg, frame_ccd_dims, 300_000)?;
+            try_drain_exports(&rx_done, &mut in_flight, sh, &mut saved, emit)?;
+            // Logical reset m0_4 -> m0_2 (instant no-op on MFC; turns scan LED off)
+            let _ = s.eject();
+            let _ = s.settle(30);
+
+            let stem = output_stem(&goal_dir, &eff_cfg.roll, &date, next_frame, eff_cfg.format.ext());
+            let mut frame_cfg = eff_cfg.clone();
+            if let Some(fp) = slot_frontier { frame_cfg.frontier = fp; }
+            let job = ExportJob {
+                frame: next_frame,
+                stem,
+                cfg: frame_cfg,
+                adjust,
+                prescan_sig,
+                lightexp,
+                eff_ir,
+                eff_res,
+                roll_base,
+                payload: ExportJobPayload::Regular { blk },
+            };
+            if let Some(ref tx) = tx_job {
+                if tx.send(job).is_err() {
+                    return Err(Error::Io("MFC background export worker stopped unexpectedly".into()));
+                }
+                in_flight += 1;
+            }
+            next_frame += 1;
+            if align.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = tx_job.take();
+    let flush_res = flush_in_flight_exports(&rx_done, &mut in_flight, sh, &mut saved, emit);
+    let _ = export_handle.join();
+    if loop_res.is_err() && !carrier_removed && s.active_carrier_fault().is_none() && !s.carrier_link_error_seen() {
+        let _ = s.eject();
+        let _ = s.settle(30);
+    }
+    loop_res?;
+    flush_res?;
+    {
+        let mut g = m.lock().unwrap();
+        g.waiting_for = None;
+        g.scanning = None;
+        g.finished = true;
+    }
+    if !carrier_removed && (!cancelled || saved > 0) {
+        emit(Event::Done { saved });
+    }
     Ok(saved)
 }
 

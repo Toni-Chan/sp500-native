@@ -126,7 +126,8 @@ pub fn lookup_error(id: u16) -> Option<ErrorInfo> {
         0x13ba => mk("W-SP-7016", ErrorCategory::FilmJam, "135 film inserted in wrong lane", "Remove the film and insert it into the 135 lane.", false),
         0x13c8 => mk("E-SP-7023", ErrorCategory::CarrierRemoved, "Carrier initialization failed", "Remove the carrier, verify no film is stuck, and reinstall the carrier firmly.", true),
         0x13cc => mk("W-SP-7024", ErrorCategory::CarrierCoverOrLock, "Upper feed section is unlocked", "Remove the carrier, lock the upper feed section firmly, and reinstall the carrier.", true),
-        0x145b => mk("W-SP-7071", ErrorCategory::CarrierCoverOrLock, "Carrier holder/mask cover opened", "Close and latch the carrier cover firmly.", false),
+        0x145b => mk("W-SP-7071", ErrorCategory::CarrierCoverOrLock, "Sliding stage not inserted / carrier cover open", "Push the MFC sliding stage fully into the gate (or close the carrier cover).", false),
+        0x3106 => mk("W-SP-4316", ErrorCategory::MaskMismatch, "Film holder installed in MFC carrier", "Remove the film mask holder (or install the calibration plate) before white calibration.", false),
         0x14b4 => mk("E-SP-7074", ErrorCategory::CarrierRemoved, "Communication error between CTL CB and carrier", "Remove and firmly reinstall the film carrier; the app will auto-sync once seated.", true),
         0x1518 | 0x1519 => mk("E-SP-7088", ErrorCategory::CarrierRemoved, "Mask driving motor home position detection failed", "Remove and firmly reinstall the carrier.", true),
         0x15e0 | 0x15e1 => mk("W-SP-7180", ErrorCategory::Calibration, "Feeding lane sensor calibration failed", "Remove the carrier, clean the feeding lane glass, and reinstall.", true),
@@ -331,8 +332,62 @@ impl CarrierStatus {
     }
     pub fn all_zero(&self) -> bool { self.w.iter().all(|&x| x == 0) && self.ver.map_or(true, |v| v == (0, 0)) }
     pub fn kind(&self) -> u16 { self.w[2] >> 12 }
+    pub fn is_afc(&self) -> bool { self.kind() == 1 }
+    pub fn is_mfc(&self) -> bool { self.kind() == 2 }
     pub fn kind_name(&self) -> &'static str {
         match self.kind() { 1 => "135 auto film carrier (AFC)", 2 => "manual carrier with mask (MFC)", 0 => "none / not identified", 0xf => "power-up placeholder", _ => "UNKNOWN type" }
+    }
+    /// Raw 5-bit MFC-10AR optical mask ID (`w[5] >> 11`) [CODE PPC25 Cy_Cmn_StsView 0x0533A0 + live hardware].
+    pub fn mfc_mask_raw(&self) -> u8 {
+        if self.is_mfc() { (self.w[5] >> 11) as u8 } else { 0 }
+    }
+    /// Human-readable MFC-10AR mask/plate name from the 5-bit optical mask sensor.
+    pub fn mfc_mask_name(&self) -> &'static str {
+        match self.mfc_mask_raw() {
+            0x00 => "none (holder removed)",
+            0x02 => "135 Half (135H)",
+            0x04 => "IX240 (APS)",
+            0x08 => "135 Mount (Slides)",
+            0x0c => "Calibration Plate",
+            0x10 => "135 Full (135F)",
+            0x18 => "110 Pocket",
+            _ => "Unknown MFC mask",
+        }
+    }
+    /// `NoticeMask2Gmb (0xb38a)` mask ID for the installed MFC-10AR mask [CODE ScanMain 0x45ece0].
+    pub fn mfc_gmb_mask_id(&self) -> Option<u16> {
+        match self.mfc_mask_raw() {
+            0x02 => Some(0x0009),
+            0x04 => Some(0x000e),
+            0x08 => Some(0x000c),
+            0x10 => Some(0x0008),
+            0x18 => Some(0x0017),
+            _ => None,
+        }
+    }
+    /// Map an installed MFC-10AR film mask to the corresponding host [`ScanMask`] geometry.
+    pub fn mfc_scan_mask(&self) -> Option<crate::payload::ScanMask> {
+        match self.mfc_mask_raw() {
+            0x10 | 0x08 => Some(crate::payload::ScanMask::Full135),
+            0x02 => Some(crate::payload::ScanMask::Half135),
+            _ => None,
+        }
+    }
+    /// MFC-10AR sliding stage position (`w[5] & 0x0040`): true when pushed into the scan gate.
+    pub fn mfc_stage_seated(&self) -> bool {
+        self.is_mfc() && (self.w[5] & 0x0040) != 0
+    }
+    /// MFC mask press/clamp state (`(w[5] >> 4) & 3`): 0 = indeterminate, 1 = released, 2 = pressed.
+    pub fn mfc_press_state(&self) -> u8 {
+        if self.is_mfc() { ((self.w[5] >> 4) & 3) as u8 } else { 0 }
+    }
+    /// MFC-10AR white calibration precondition: holder removed (`0x00`) or calibration plate (`0x0C`).
+    pub fn mfc_calib_ready(&self) -> bool {
+        self.is_mfc() && self.ready() && matches!(self.mfc_mask_raw(), 0x00 | 0x0c)
+    }
+    /// MFC-10AR scanning precondition: carrier ready, sliding stage seated, and valid film mask installed.
+    pub fn mfc_scan_ready(&self) -> bool {
+        self.is_mfc() && self.ready() && self.mfc_stage_seated() && self.mfc_gmb_mask_id().is_some()
     }
     pub fn not_initialised(&self) -> bool { self.w[2] & 0x00c0 == 0x0040 }
     pub fn comm_error(&self) -> bool { (self.w[4] >> 4) & 0xf == 3 }
@@ -355,6 +410,7 @@ impl CarrierStatus {
     /// kind 1 -> low nibble of byte block+6 (1 -> 1, 2 -> 2, else 0); kind 2 -> 3; kind 3 -> 4.
     /// Meaning of the non-zero values is not decoded [ESTIMATE: film present / loaded / fed].
     pub fn film_status(&self) -> u16 {
+        if self.is_mfc() { return 0; }
         let w = self.w[2];
         if w & 0xc000 == 0 { return 0; }
         match w & 0xf {
@@ -375,7 +431,10 @@ impl CarrierStatus {
     /// ScanMain's "no film" test is (block+4 & 0xc000) == 0 [CODE ScanMain FUN_0045e540], so any of those
     /// bits set counts as film in, whatever the carrier kind nibble says. 0.2.12 hardware block after the
     /// film was loaded: `d000 0100` (bits set, kind nibble 0) [DATA].
-    pub fn film_maybe_in_carrier(&self) -> bool { self.w[2] & 0xc000 != 0 || self.afc_film_loaded() }
+    pub fn film_maybe_in_carrier(&self) -> bool {
+        if self.is_mfc() { return false; }
+        self.w[2] & 0xc000 != 0 || self.afc_film_loaded()
+    }
     /// Carrier block +8 high nibble (AFC film-position / film-state nibble). Observed progression in
     /// Fujifilm S2 USB trace (`docs/VMWARE_LOG_TRACE_DECODED.md`) [DATA]:
     /// 0 (empty) -> 1 (entry) -> 3 (inserted) -> 5 (loaded after 0x311b) -> 7 (decided after 0x311d)
@@ -410,6 +469,14 @@ impl CarrierStatus {
         let mut v = vec![format!("type {} = {}", self.kind(), self.kind_name())];
         if self.comm_error() { v.push("SERIAL LINK ERROR scan controller <-> carrier (CmnFgComErr)".into()); }
         if self.not_initialised() { v.push("carrier not initialised".into()); }
+        if self.is_mfc() {
+            v.push(format!(
+                "mask {} (raw {:#04x}), stage {}",
+                self.mfc_mask_name(),
+                self.mfc_mask_raw(),
+                if self.mfc_stage_seated() { "seated" } else { "pulled out" }
+            ));
+        }
         match self.ver { Some(vv) if vv != (0, 0) => v.push(format!("carrier version {:#06x}/{:#06x}", vv.0, vv.1)), Some(_) => v.push("carrier version not read (0)".into()), None => {} }
         v.push(format!("words [{}]", self.w.iter().map(|x| format!("{x:04x}")).collect::<Vec<_>>().join(" ")));
         v.join("; ")
@@ -501,6 +568,62 @@ mod carrier_tests {
         let mfc = mk([0, 0, 0x2201, 0x1014, 0x5200, 0, 0xffff, 0x000e]);
         assert!(!mfc.fw_prescan_refusal_condition());
         assert!(loaded.prescan_diag().contains("block+8 high nibble 5"));
+    }
+    #[test]
+    fn mfc_10ar_status_decoding() {
+        let mk = |w: [u16; 8]| {
+            let mut b = vec![];
+            for x in w { b.extend_from_slice(&x.to_be_bytes()); }
+            CarrierStatus::decode(&b).unwrap()
+        };
+        let uninit = mk([0, 0, 0x2241, 0, 0, 0x0050, 0xffff, 0x000e]);
+        assert!(uninit.is_mfc() && !uninit.is_afc() && uninit.not_initialised() && !uninit.ready());
+        assert_eq!(uninit.mfc_mask_raw(), 0x00);
+        assert!(uninit.mfc_stage_seated());
+        assert_eq!(uninit.mfc_press_state(), 1);
+        assert!(!uninit.mfc_calib_ready());
+        assert!(!uninit.mfc_scan_ready());
+
+        let f135 = mk([0, 0, 0x2201, 0, 0, 0x8050, 0xffff, 0x000e]);
+        assert!(f135.is_mfc() && f135.ready());
+        assert_eq!(f135.mfc_mask_raw(), 0x10);
+        assert_eq!(f135.mfc_gmb_mask_id(), Some(0x0008));
+        assert_eq!(f135.mfc_scan_mask(), Some(crate::payload::ScanMask::Full135));
+        assert!(f135.mfc_stage_seated());
+        assert!(f135.mfc_scan_ready());
+        assert!(!f135.mfc_calib_ready());
+        assert!(!f135.film_maybe_in_carrier());
+        assert_eq!(f135.film_status(), 0);
+        assert!(f135.describe().contains("135 Full (135F)"));
+        assert!(f135.describe().contains("stage seated"));
+
+        let mount = mk([0, 0, 0x2201, 0, 0, 0x4050, 0xffff, 0x000e]);
+        assert_eq!(mount.mfc_mask_raw(), 0x08);
+        assert_eq!(mount.mfc_gmb_mask_id(), Some(0x000c));
+        assert_eq!(mount.mfc_scan_mask(), Some(crate::payload::ScanMask::Full135));
+        assert!(mount.mfc_scan_ready());
+
+        let half = mk([0, 0, 0x2201, 0, 0, 0x1050, 0xffff, 0x000e]);
+        assert_eq!(half.mfc_mask_raw(), 0x02);
+        assert_eq!(half.mfc_gmb_mask_id(), Some(0x0009));
+        assert_eq!(half.mfc_scan_mask(), Some(crate::payload::ScanMask::Half135));
+        assert!(half.mfc_scan_ready());
+
+        let cal_plate = mk([0, 0, 0x2201, 0, 0, 0x6040, 0xffff, 0x000e]);
+        assert_eq!(cal_plate.mfc_mask_raw(), 0x0c);
+        assert!(cal_plate.mfc_calib_ready());
+        assert!(!cal_plate.mfc_scan_ready());
+
+        let no_holder = mk([0, 0, 0x2201, 0, 0, 0x0050, 0xffff, 0x000e]);
+        assert_eq!(no_holder.mfc_mask_raw(), 0x00);
+        assert!(no_holder.mfc_calib_ready());
+        assert!(!no_holder.mfc_scan_ready());
+
+        let pulled_out = mk([0, 0, 0x2201, 0, 0, 0x8010, 0xffff, 0x000e]);
+        assert!(!pulled_out.mfc_stage_seated());
+        assert!(!pulled_out.mfc_scan_ready());
+        assert!(pulled_out.describe().contains("stage pulled out"));
+        assert!(lookup_error(0x3106).is_some());
     }
 }
 

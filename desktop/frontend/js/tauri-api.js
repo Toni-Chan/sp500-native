@@ -97,6 +97,7 @@ export const api = {
   shiftFilm: (key) => invoke("shift_film", { key }),
   confirmFirstFrame: () => invoke("confirm_first_frame"),
   cancelFirstFrame: () => invoke("cancel_first_frame"),
+  finishMfcRoll: () => invoke("finish_mfc_roll"),
   getRtScanFrame: async () => {
     const raw = await invoke("get_rtscan_buffer");
     return parseRtScanBinary(raw);

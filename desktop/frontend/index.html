@@ -151,6 +151,7 @@
           <option value="loader_stage">Loader Stage (Auto-Boot 0x1077)</option>
           <option value="carrier_link_error">Carrier Link Error (0x14b4 fault)</option>
           <option value="manual_frame_align">Manual 1st-Frame Align (0x311b fallback)</option>
+          <option value="mfc10ar">MFC-10AR Manual Carrier (Single-Frame Live Gate)</option>
         </select>
       </div>
       <div class="field">
@@ -317,7 +318,7 @@
                   </div>
                 </div>
 
-                <div class="init-control-row">
+                <div class="init-control-row" id="init-mask-row">
                   <span class="init-control-label" data-i18n="stage1.mask_label">135 Scanning Mask</span>
                   <div class="segmented" role="radiogroup" aria-label="Init 135 Mask Selector">
                     <button type="button" class="seg-btn" data-init-mask="135f" aria-checked="true" data-i18n="mask.full_long">135 Full (24×36)</button>
@@ -661,6 +662,9 @@
                 </button>
                 <button type="button" id="btn-align-confirm" class="btn btn-primary btn-cta" style="flex:1;">
                   <span id="btn-align-confirm-label" data-i18n="align.confirm">Confirm Frame 1 &amp; Start Prescan</span> <kbd>Enter</kbd>
+                </button>
+                <button type="button" id="btn-finish-mfc-roll" class="btn btn-subtle btn-sm hidden">
+                  Finish Roll
                 </button>
                 <button type="button" id="btn-align-cancel" class="btn btn-danger btn-sm">
                   Cancel <kbd>Esc</kbd>

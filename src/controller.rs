@@ -649,6 +649,10 @@ impl<T: Transport> ScannerController<T> {
             self.roll_stage = RollStage::Idle;
             self.log().note("STARTUP RESUME: RUNNINGLOG status 0 -> scanner already initialized; skipping PWRON & INITIALIZE");
             let _ = self.scanner.settle(500);
+            if self.scanner.latest_carrier().is_none() && self.arming.allow_hw {
+                self.scanner.c.policy.allow_hw = true;
+                let _ = self.scanner.query_carrier_status();
+            }
             push_step(
                 on_step,
                 &mut steps,
@@ -722,6 +726,13 @@ impl<T: Transport> ScannerController<T> {
                     self.phase = Phase::Initialized;
                     self.roll_stage = RollStage::Idle;
                     self.log().note("STARTUP RESUME (fallback): PWRON returned 0x3201 (already powered/active) -> resuming session");
+                    self.scanner.c.policy.allow_hw = true;
+                    self.log().note("STARTUP RESUME (fallback): sending FILMEJECT 0x3119 to reset stuck gmb state (m0_3/m0_4 -> m0_2) and refresh carrier status");
+                    let _ = self.scanner.eject();
+                    let _ = self.scanner.settle(500);
+                    if self.scanner.latest_carrier().is_none() {
+                        let _ = self.scanner.query_carrier_status();
+                    }
                     push_step(
                         on_step,
                         &mut steps,
@@ -743,20 +754,27 @@ impl<T: Transport> ScannerController<T> {
         let calib_requested = self.scanner.calib_requested
             || rd.as_ref().and_then(|r| r.calibration).map_or(false, |c| c.requested());
 
-        // 4. Sync carrier feed pitch (0x3440), non-default mask/film/feed mode (0x3130), & optional startup White Calibration (0x311a)
+        // 4. Sync carrier feed pitch (0x3440, AFC only), mask/film/feed mode (0x3130), & optional startup White Calibration (0x311a)
         let mut calibrated = false;
+        let is_mfc = self.scanner.is_mfc();
+        let mfc_carrier = self.scanner.latest_carrier().filter(|c| c.is_mfc());
+        let eff_mask = if is_mfc {
+            mfc_carrier.and_then(|c| c.mfc_scan_mask()).unwrap_or(opts.scan.mask)
+        } else {
+            opts.scan.mask
+        };
         let film_mode = opts.scan.film.wire_mode();
         let target_feed = (
             opts.scan.afc_feed.0.clamp(3600, 4000),
             opts.scan.afc_feed.1.clamp(1900, 2000),
         );
-        let target_fixed_feed = if opts.scan.mask.is_xpan() {
+        let target_fixed_feed = if is_mfc || eff_mask.is_xpan() {
             false
         } else {
             opts.scan.fixed_feed_mode
         };
         if initialized && !link_err && self.arming.allow_hw {
-            if self.film_present_now().is_none() && (resumed || self.active_afc_feed != target_feed) {
+            if !is_mfc && self.film_present_now().is_none() && (resumed || self.active_afc_feed != target_feed) {
                 self.scanner.c.policy.allow_hw = true;
                 let _ = self.scanner.set_afc_feed(target_feed.0, target_feed.1);
                 self.active_afc_feed = target_feed;
@@ -765,12 +783,12 @@ impl<T: Transport> ScannerController<T> {
             // immediately after INITIALIZE / resume so CYA25 latches FlmKnd before LOD_FLM [DATA vmware.log L3613].
             self.scanner.c.policy.allow_hw = true;
             match self.scanner.wrt_mode_for_mask_and_feed(
-                opts.scan.mask,
+                eff_mask,
                 film_mode,
                 target_fixed_feed,
             ) {
                 Ok(_) => {
-                    self.active_mask = opts.scan.mask;
+                    self.active_mask = eff_mask;
                     self.active_film = opts.scan.film;
                     self.active_fixed_feed = target_fixed_feed;
                     self.film_mode_synced = true;
@@ -781,13 +799,15 @@ impl<T: Transport> ScannerController<T> {
                     ));
                 }
             }
-            if self.film_present_now().is_none() {
-                if resumed || opts.scan.mask != crate::payload::ScanMask::Full135 {
-                    let _ = self.scanner.sk_notice_mask(opts.scan.mask);
+            if is_mfc {
+                let _ = self.scanner.sk_notice_mask(eff_mask);
+            } else if self.film_present_now().is_none() {
+                if resumed || eff_mask != crate::payload::ScanMask::Full135 {
+                    let _ = self.scanner.sk_notice_mask(eff_mask);
                 }
             } else if resumed {
                 // Film is already in the carrier on resume: record the active mask without firing 0xb38a mid-intake.
-                self.scanner.last_notified_mask = Some(opts.scan.mask);
+                self.scanner.last_notified_mask = Some(eff_mask);
             }
         }
         if initialized && opts.calibrate {
@@ -803,6 +823,21 @@ impl<T: Transport> ScannerController<T> {
                         detail: "Skipped: carrier link error (0x14b4) active.".into(),
                     },
                 );
+            } else if is_mfc && !mfc_carrier.map_or(false, |c| c.mfc_calib_ready()) {
+                let mask_desc = mfc_carrier.map(|c| c.mfc_mask_name()).unwrap_or("film holder");
+                push_step(
+                    on_step,
+                    &mut steps,
+                    StepResult {
+                        id: "CALIB",
+                        title: "White calibration (SCANNERCORRECT 0x311a)",
+                        confidence: "verified",
+                        outcome: Outcome::Skipped,
+                        detail: format!(
+                            "Skipped: MFC-10AR film holder is installed ({mask_desc}). Remove the holder (or insert the calibration plate) and click Calibrate when ready."
+                        ),
+                    },
+                );
             } else if let Some(film) = self.film_present_now() {
                 push_step(
                     on_step,
@@ -816,17 +851,18 @@ impl<T: Transport> ScannerController<T> {
                     },
                 );
             } else if self.arming.allow_hw {
-                let mode = opts.scan.mask.calibrate_mode();
+                let ck = if is_mfc { 2 } else { 1 };
+                let mode = eff_mask.calibrate_mode_for_carrier(ck);
                 self.log().note(format!(
                     "STARTUP 4/4: running white calibration (SCANNERCORRECT 0x311a mode {mode} for mask {})",
-                    opts.scan.mask.code()
+                    eff_mask.code()
                 ));
                 self.scanner.c.policy.allow_hw = true;
-                match self.calibrate_for_mask(opts.scan.mask) {
+                match self.calibrate_for_mask(eff_mask) {
                     Ok(_) => {
                         calibrated = true;
                         let _ = self.scanner.wrt_mode_for_mask_and_feed(
-                            opts.scan.mask,
+                            eff_mask,
                             film_mode,
                             target_fixed_feed,
                         );
@@ -840,7 +876,7 @@ impl<T: Transport> ScannerController<T> {
                                 title: "White calibration (SCANNERCORRECT 0x311a)",
                                 confidence: "verified",
                                 outcome: Outcome::Ok,
-                                detail: format!("White calibration completed cleanly for {}.", opts.scan.mask.label()),
+                                detail: format!("White calibration completed cleanly for {}.", eff_mask.label()),
                             },
                         );
                     }
@@ -926,27 +962,84 @@ impl<T: Transport> ScannerController<T> {
             return Err(Error::Refused("calibrate: connect and initialize the scanner first".into()));
         }
         self.check_carrier_normal("calibrate")?;
-        let mode = mask.calibrate_mode();
-        let before_errs = self.scanner.c.state_history.len();
-        self.log().note(format!("CONTROLLER calibrate: SCANNERCORRECT 0x311a mode {mode} (mask={})", mask.code()));
-        let res = self.scanner.scanner_correct_opt(mode, true, self.resumed_session);
-        // Check whether sk0/PPC25 emitted 0xb129 0x0fb8 (W-SP-4424: half mask not installed)
-        let mask_err = self.scanner.c.state_history[before_errs..]
-            .iter()
-            .filter(|e| e.ec == ec::IND_MSG_DISPLAY)
-            .filter_map(|e| crate::status::MsgDisplay::decode(&e.payload))
-            .filter_map(|m| m.info())
-            .find(|info| info.category == crate::status::ErrorCategory::MaskMismatch);
+        if self.scanner.latest_carrier().is_none() {
+            let _ = self.scanner.query_carrier_status();
+        }
+        let mut is_mfc = self.scanner.is_mfc();
+        let mut ck = if is_mfc { 2 } else { 1 };
+        let mut mode = mask.calibrate_mode_for_carrier(ck);
+        let inspect_msgs = |hist: &[Edb]| -> (Option<crate::status::ErrorInfo>, bool) {
+            let mut actionable: Option<crate::status::ErrorInfo> = None;
+            let mut saw_not_handled = false;
+            for e in hist {
+                if e.ec == ec::IND_MSG_DISPLAY {
+                    if let Some(m) = crate::status::MsgDisplay::decode(&e.payload) {
+                        if m.msg == 0x3201 {
+                            saw_not_handled = true;
+                        }
+                        if let Some(info) = m.info() {
+                            if actionable.is_none() && matches!(
+                                info.category,
+                                crate::status::ErrorCategory::MaskMismatch
+                                    | crate::status::ErrorCategory::Calibration
+                                    | crate::status::ErrorCategory::CarrierCoverOrLock
+                                    | crate::status::ErrorCategory::CarrierRemoved
+                                    | crate::status::ErrorCategory::FilmJam
+                            ) {
+                                actionable = Some(info);
+                            }
+                        }
+                    }
+                }
+            }
+            (actionable, saw_not_handled)
+        };
+        let mut before_errs = self.scanner.c.state_history.len();
+        self.log().note(format!("CONTROLLER calibrate: SCANNERCORRECT 0x311a mode {mode} (carrier_kind={ck}, mask={})", mask.code()));
+        let mut res = self.scanner.scanner_correct_opt(mode, true, self.resumed_session);
+        let (mut err_info, saw_3201) = inspect_msgs(&self.scanner.c.state_history[before_errs..]);
+        if matches!(res, Err(Error::Device(1)))
+            && err_info.is_none()
+            && saw_3201
+            && self.scanner.active_carrier_fault().is_none()
+        {
+            self.log().note("CONTROLLER calibrate: SCANNERCORRECT rejected with 0x3201 (gmb stuck in m0_3/m0_4); sending FILMEJECT 0x3119 and retrying once");
+            let _ = self.scanner.eject();
+            let _ = self.scanner.settle(500);
+            if self.scanner.latest_carrier().is_none() {
+                let _ = self.scanner.query_carrier_status();
+            }
+            is_mfc = self.scanner.is_mfc();
+            if is_mfc {
+                if let Some(c) = self.scanner.latest_carrier() {
+                    if !c.mfc_calib_ready() {
+                        return Err(Error::Refused(format!(
+                            "MFC-10AR calibration refused: {} is installed. Remove the film mask holder (or insert the calibration plate) first.",
+                            c.mfc_mask_name()
+                        )));
+                    }
+                }
+            }
+            ck = if is_mfc { 2 } else { 1 };
+            mode = mask.calibrate_mode_for_carrier(ck);
+            let target_fixed_feed = if is_mfc || mask.is_xpan() { false } else { self.active_fixed_feed };
+            let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, self.active_film.wire_mode(), target_fixed_feed);
+            let _ = self.scanner.sk_notice_mask(mask);
+            before_errs = self.scanner.c.state_history.len();
+            self.log().note(format!("CONTROLLER calibrate retry: SCANNERCORRECT 0x311a mode {mode} (carrier_kind={ck}, mask={})", mask.code()));
+            res = self.scanner.scanner_correct_opt(mode, true, self.resumed_session);
+            err_info = inspect_msgs(&self.scanner.c.state_history[before_errs..]).0;
+        }
         match res {
             Ok(r) => {
-                if let Some(info) = mask_err {
+                if let Some(info) = err_info {
                     return Err(Error::Refused(format!("{} ({}): {}", info.error_id, info.title, info.action)));
                 }
                 self.active_mask = mask;
                 Ok(r)
             }
             Err(e) => {
-                if let Some(info) = mask_err {
+                if let Some(info) = err_info {
                     return Err(Error::Refused(format!("{} ({}): {}", info.error_id, info.title, info.action)));
                 }
                 Err(e)
@@ -992,6 +1085,10 @@ impl<T: Transport> ScannerController<T> {
             return Err(Error::Refused("carrier feed pitch: cannot change feed pitch while a roll is active".into()));
         }
         self.check_carrier_normal("carrier feed pitch")?;
+        if self.scanner.is_mfc() {
+            self.log().note("CONTROLLER apply_afc_feed skipped: MFC-10AR has no transport motor");
+            return Ok(());
+        }
         let cf = full.clamp(3600, 4000);
         let ch = half.clamp(1900, 2000);
         self.log().note(format!(
@@ -1026,20 +1123,34 @@ impl<T: Transport> ScannerController<T> {
             return Err(Error::Refused("mask switch: cannot change scanning mask while a roll is active".into()));
         }
         self.check_carrier_normal("mask switch")?;
+        if self.scanner.latest_carrier().is_none() {
+            let _ = self.scanner.query_carrier_status();
+        }
+        let is_mfc = self.scanner.is_mfc();
+        let ck = if is_mfc { 2 } else { 1 };
         if calibrate {
-            if let Some(film) = self.film_present_now() {
+            if is_mfc {
+                if let Some(c) = self.scanner.latest_carrier() {
+                    if !c.mfc_calib_ready() {
+                        return Err(Error::Refused(format!(
+                            "MFC-10AR calibration refused: {} is installed. Remove the film mask holder (or insert the calibration plate) first.",
+                            c.mfc_mask_name()
+                        )));
+                    }
+                }
+            } else if let Some(film) = self.film_present_now() {
                 return Err(Error::Refused(format!(
                     "mask switch & calibration refused: film detected in carrier ({film}). Eject or remove film first."
                 )));
             }
         }
         let film_mode = self.active_film.wire_mode();
-        let target_fixed_feed = if mask.is_xpan() { false } else { self.active_fixed_feed };
+        let target_fixed_feed = if is_mfc || mask.is_xpan() { false } else { self.active_fixed_feed };
         self.log().note(format!(
-            "CONTROLLER apply_mask_and_calibrate: mask={} film_mode={film_mode} fixed_feed={} calibrate={calibrate} (0x3130 -> 0xb38a{})",
+            "CONTROLLER apply_mask_and_calibrate: carrier_kind={ck} mask={} film_mode={film_mode} fixed_feed={} calibrate={calibrate} (0x3130 -> 0xb38a{})",
             mask.code(),
             target_fixed_feed,
-            if calibrate { format!(" -> 0x311a mode {}", mask.calibrate_mode()) } else { String::new() }
+            if calibrate { format!(" -> 0x311a mode {}", mask.calibrate_mode_for_carrier(ck)) } else { String::new() }
         ));
         let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, film_mode, target_fixed_feed)?;
         self.scanner.sk_notice_mask(mask)?;
@@ -1074,8 +1185,54 @@ impl<T: Transport> ScannerController<T> {
         self.scanner.c.inbox.retain(|m| m.ec != ec::IND_MSG_DISPLAY);
         self.carrier_recovery_required = false;
         self.roll_stage = RollStage::Idle;
-        self.apply_mask_and_calibrate(mask, calibrate)?;
+        if self.scanner.is_mfc() {
+            let eff_mask = self.scanner.latest_carrier().and_then(|c| c.mfc_scan_mask()).unwrap_or(mask);
+            let eff_cal = calibrate && self.scanner.latest_carrier().map_or(false, |c| c.mfc_calib_ready());
+            self.apply_mask_and_calibrate(eff_mask, eff_cal)?;
+        } else {
+            let _ = self.scanner.set_afc_feed(self.active_afc_feed.0, self.active_afc_feed.1);
+            self.apply_mask_and_calibrate(mask, calibrate)?;
+        }
         let final_rd = self.readiness_now().unwrap_or(rd);
+        self.readiness = Some(final_rd.clone());
+        Ok(final_rd)
+    }
+
+    /// Synchronize scanner state immediately after a physical carrier hot-swap (MFC-10AR <-> NC-100AR).
+    pub fn sync_swapped_carrier(
+        &mut self,
+        mask: crate::payload::ScanMask,
+        film: crate::scanflow::FilmType,
+        afc_feed: (u16, u16),
+        fixed_feed: bool,
+    ) -> Result<Readiness> {
+        self.require_hw("carrier swap sync")?;
+        if self.phase != Phase::Initialized {
+            return Err(Error::Refused("sync_swapped_carrier: scanner must be initialized first".into()));
+        }
+        self.scanner.c.inbox.retain(|m| m.ec != ec::IND_MSG_DISPLAY);
+        self.carrier_recovery_required = false;
+        self.roll_stage = RollStage::Idle;
+        self.active_film = film;
+        self.active_afc_feed = (afc_feed.0.clamp(3600, 4000), afc_feed.1.clamp(1900, 2000));
+        self.active_fixed_feed = fixed_feed;
+        if self.scanner.is_mfc() {
+            let eff_mask = self.scanner.latest_carrier().and_then(|c| c.mfc_scan_mask()).unwrap_or(mask);
+            let _ = self.scanner.wrt_mode_for_mask_and_feed(eff_mask, film.wire_mode(), false)?;
+            self.scanner.sk_notice_mask(eff_mask)?;
+            self.active_mask = eff_mask;
+            self.active_fixed_feed = false;
+            self.film_mode_synced = true;
+        } else {
+            let _ = self.scanner.set_afc_feed(self.active_afc_feed.0, self.active_afc_feed.1);
+            let eff_fixed = if mask.is_xpan() { false } else { fixed_feed };
+            let _ = self.scanner.wrt_mode_for_mask_and_feed(mask, film.wire_mode(), eff_fixed)?;
+            self.scanner.sk_notice_mask(mask)?;
+            self.active_mask = mask;
+            self.active_fixed_feed = eff_fixed;
+            self.film_mode_synced = true;
+        }
+        let final_rd = self.readiness_now().unwrap_or_default();
         self.readiness = Some(final_rd.clone());
         Ok(final_rd)
     }
@@ -1178,6 +1335,32 @@ impl<T: Transport> ScannerController<T> {
             self.carrier_recovery_required = true;
             self.roll_stage = RollStage::Idle;
         }
+        r
+    }
+
+    /// Run an interactive manual single-frame roll session on the **MFC-10AR** carrier.
+    #[cfg(feature = "export")]
+    pub fn run_mfc_roll(
+        &mut self,
+        cfg: &QuickScanConfig,
+        sh: &Shared,
+        align: Option<&crate::scanflow::FrameAlignShared>,
+        auto_confirm_grade: bool,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<usize> {
+        self.require_hw("MFC-10AR manual roll")?;
+        self.check_carrier_normal("MFC-10AR manual roll")?;
+        if !self.scanner.is_mfc() {
+            return Err(Error::Refused("run_mfc_roll: connected carrier is not an MFC-10AR (kind != 2)".into()));
+        }
+        let r = crate::scanflow::mfc_manual_roll_worker(&mut self.scanner, cfg, sh, align, auto_confirm_grade, emit);
+        if r.is_ok() {
+            self.roll_stage = RollStage::Idle;
+        } else if self.readiness_now().map_or(false, |rd| rd.needs_carrier_recovery()) {
+            self.carrier_recovery_required = true;
+            self.roll_stage = RollStage::Idle;
+        }
+        self.readiness = self.readiness_now();
         r
     }
 

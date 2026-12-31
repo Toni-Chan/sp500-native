@@ -45,6 +45,7 @@ pub enum MockScenario {
     LoaderStage,
     CarrierLinkError,
     ManualFrameAlign,
+    Mfc10ar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +372,12 @@ pub struct CarrierDto {
     pub version_text: String,
     pub describe: String,
     pub all_zero: bool,
+    pub is_mfc: bool,
+    pub mfc_mask_raw: u8,
+    pub mfc_mask_name: String,
+    pub mfc_stage_seated: bool,
+    pub mfc_calib_ready: bool,
+    pub mfc_scan_ready: bool,
 }
 
 impl From<CarrierStatus> for CarrierDto {
@@ -390,6 +397,12 @@ impl From<CarrierStatus> for CarrierDto {
             version_text,
             describe: c.describe(),
             all_zero: c.all_zero(),
+            is_mfc: c.is_mfc(),
+            mfc_mask_raw: c.mfc_mask_raw(),
+            mfc_mask_name: c.mfc_mask_name().to_string(),
+            mfc_stage_seated: c.mfc_stage_seated(),
+            mfc_calib_ready: c.mfc_calib_ready(),
+            mfc_scan_ready: c.mfc_scan_ready(),
         }
     }
 }
@@ -630,6 +643,7 @@ pub struct BridgeInner {
     pub carrier_needs_reidentify: bool,
     pub film_jam_locked: bool,
     pub carrier_removed_seen: bool,
+    pub last_ready_carrier_kind: Option<u16>,
     pub active_mask: sp500_core::payload::ScanMask,
     pub active_errors: Vec<ScannerErrorDto>,
     pub film_detected: Option<String>,
@@ -658,6 +672,26 @@ pub struct BridgeInner {
 }
 
 impl BridgeInner {
+    /// Reset roll-scoped UI & session state and return cleanly to the Stage 2 Start Screen.
+    pub(crate) fn return_to_start_screen(&mut self) {
+        self.phase = Phase::Idle;
+        self.roll_stage = RollStageDto::Idle;
+        self.insert_prompt = None;
+        self.align_prompt = None;
+        self.align_auto_failed = false;
+        self.roll_base = None;
+        self.last_roll_summary = None;
+        self.film_detected = None;
+        self.shared = None;
+        self.discovered_frames = None;
+        self.waiting_for = None;
+        self.scanning = None;
+        self.represcan_busy = false;
+        self.represcan_frame = None;
+        self.frames.clear();
+        self.saved_files.clear();
+    }
+
     /// Load the saved ID file of unit `serial`, if any, and note what differs in the one it just reported.
     pub fn apply_unit_profile(&mut self, serial: u32, reported: Option<&IdFile>) {
         let saved = self.cfg.unit_dir.as_deref().and_then(|d| idfile::load_unit_file(d, serial).ok().flatten());
@@ -1336,6 +1370,7 @@ impl AppState {
             carrier_needs_reidentify: false,
             film_jam_locked: false,
             carrier_removed_seen: false,
+            last_ready_carrier_kind: None,
             active_mask: sp500_core::payload::ScanMask::Full135,
             active_errors: vec![],
             film_detected: None,
@@ -1671,6 +1706,18 @@ impl AppState {
                         } else {
                             live_film = None;
                         }
+                        if c.ready() && c.kind() != 0 {
+                            inner.last_ready_carrier_kind = Some(c.kind());
+                        }
+                        if c.is_mfc() {
+                            if let Some(m) = c.mfc_scan_mask() {
+                                if inner.active_mask != m || inner.cfg.mask != m {
+                                    inner.active_mask = m;
+                                    inner.cfg.mask = m;
+                                    inner.apply_active_format();
+                                }
+                            }
+                        }
                         inner.carrier = Some(c.into());
                     }
                     if let Some(cal) = sp500_core::status::CalibrationStatus::from_ind_state(&e.payload) {
@@ -1681,6 +1728,18 @@ impl AppState {
                 }
                 0x7493 => {
                     if let Some(c) = e.payload.get(4..0x14).and_then(CarrierStatus::decode) {
+                        if c.ready() && c.kind() != 0 {
+                            inner.last_ready_carrier_kind = Some(c.kind());
+                        }
+                        if c.is_mfc() {
+                            if let Some(m) = c.mfc_scan_mask() {
+                                if inner.active_mask != m || inner.cfg.mask != m {
+                                    inner.active_mask = m;
+                                    inner.cfg.mask = m;
+                                    inner.apply_active_format();
+                                }
+                            }
+                        }
                         inner.carrier = Some(c.into());
                     }
                 }
@@ -1777,6 +1836,7 @@ impl AppState {
             };
             let (film, rd) = s.poll_idle_film(160);
             let mut changed = false;
+            let mut pending_swap: Option<(bool, sp500_core::payload::ScanMask, FilmType, (u16, u16), bool, u16, String)> = None;
             {
                 let mut g = inner.lock().unwrap();
                 if g.busy || !g.connected {
@@ -1788,6 +1848,7 @@ impl AppState {
                 let prev_errors = g.active_errors.clone();
                 let prev_reid = g.carrier_needs_reidentify;
                 let prev_ready = g.ready_for_prescan;
+                let prev_kind = g.last_ready_carrier_kind;
                 let prev_stage = compute_carrier_recovery_stage(&g);
                 if let Some(ref r) = rd {
                     if let Some(c) = r.carrier {
@@ -1797,6 +1858,43 @@ impl AppState {
                         {
                             g.carrier = Some(next_c);
                             changed = true;
+                        }
+                        if c.is_mfc() {
+                            if let Some(m) = c.mfc_scan_mask() {
+                                if g.active_mask != m || g.cfg.mask != m {
+                                    g.active_mask = m;
+                                    g.cfg.mask = m;
+                                    g.apply_active_format();
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if c.ready() && c.kind() != 0 {
+                            let swapped = prev_kind.is_some() && prev_kind != Some(c.kind());
+                            if swapped && !g.film_jam_locked && !r.carrier_link_error && !r.carrier_syncing {
+                                let allow = g.allow_hw || g.backend == BackendKind::Mock;
+                                let target_mask = if c.is_mfc() {
+                                    c.mfc_scan_mask().unwrap_or(sp500_core::payload::ScanMask::Full135)
+                                } else {
+                                    sp500_core::payload::ScanMask::Full135
+                                };
+                                let label = if c.is_mfc() {
+                                    c.mfc_mask_name().to_string()
+                                } else {
+                                    c.kind_name().to_string()
+                                };
+                                pending_swap = Some((
+                                    allow,
+                                    target_mask,
+                                    g.cfg.film,
+                                    g.cfg.afc_feed,
+                                    g.cfg.fixed_feed_mode,
+                                    c.kind(),
+                                    label,
+                                ));
+                            } else {
+                                g.last_ready_carrier_kind = Some(c.kind());
+                            }
                         }
                     }
                     g.carrier_link_error = r.carrier_link_error;
@@ -1815,6 +1913,14 @@ impl AppState {
                             g.carrier_removed_seen = true;
                         }
                     }
+                    if ((!prev_err && g.carrier_link_error)
+                        || (prev_kind.is_some()
+                            && r.carrier.map_or(false, |c| c.ready() && c.kind() != 0 && Some(c.kind()) != prev_kind)))
+                        && (!g.frames.is_empty() || g.phase != Phase::Idle || g.roll_stage != RollStageDto::Idle)
+                    {
+                        g.return_to_start_screen();
+                        changed = true;
+                    }
                     let was_recovering = matches!(
                         prev_stage,
                         CarrierRecoveryStage::CarrierRemoved | CarrierRecoveryStage::Syncing
@@ -1829,7 +1935,7 @@ impl AppState {
                             g.carrier_removed_seen = false;
                             g.status = "Film still detected in carrier — remove the carrier tray again, clear all film, and firmly reinstall empty.".into();
                             g.status_kind = StatusKind::Error;
-                        } else {
+                        } else if pending_swap.is_none() {
                             g.carrier_needs_reidentify = true;
                             g.status = "Film carrier reinstalled and confirmed empty — click Confirm Normal (or Re-identify & Calibrate) to unlock scanning.".into();
                             g.status_kind = StatusKind::Ok;
@@ -1841,7 +1947,7 @@ impl AppState {
                 g.ready_for_prescan = g.initialized
                     && rd.as_ref().map_or(false, |r| r.ready_for_prescan())
                     && next_stage == CarrierRecoveryStage::None;
-                if next_stage != prev_stage {
+                if next_stage != prev_stage && pending_swap.is_none() {
                     match next_stage {
                         CarrierRecoveryStage::FilmStuck => {
                             if let Some(err) = g.active_errors.iter().rev().find(|e| e.requires_carrier_reseat) {
@@ -1881,7 +1987,7 @@ impl AppState {
                     || next_stage != prev_stage
                 {
                     changed = true;
-                    if g.initialized && next_stage == CarrierRecoveryStage::None {
+                    if g.initialized && next_stage == CarrierRecoveryStage::None && pending_swap.is_none() {
                         if prev_film.is_none() && g.film_detected.is_some() && g.roll_stage == RollStageDto::Idle {
                             g.status = "Film inserted — starting scan automatically in 10 s (or click Start Scan Now)".into();
                             g.status_kind = StatusKind::Ok;
@@ -1890,6 +1996,48 @@ impl AppState {
                             g.status_kind = StatusKind::Info;
                         }
                     }
+                }
+            }
+            if let Some((allow, target_mask, film_ty, afc_feed, fixed_feed, new_kind, mask_label)) = pending_swap {
+                if allow {
+                    s.arming.allow_hw = true;
+                    s.scanner.c.policy.allow_hw = true;
+                    let sync_res = s.sync_swapped_carrier(target_mask, film_ty, afc_feed, fixed_feed);
+                    s.scanner.c.policy.allow_hw = false;
+                    s.arming.allow_hw = false;
+                    let mut g = inner.lock().unwrap();
+                    match sync_res {
+                        Ok(new_rd) => {
+                            g.carrier_needs_reidentify = false;
+                            g.active_errors.clear();
+                            g.carrier_link_error = false;
+                            g.carrier_syncing = false;
+                            g.calib_requested = true;
+                            g.active_mask = s.active_mask;
+                            g.cfg.mask = s.active_mask;
+                            g.apply_active_format();
+                            g.return_to_start_screen();
+                            g.last_ready_carrier_kind = Some(new_kind);
+                            g.ready_for_prescan = new_rd.ready_for_prescan();
+                            g.status = if new_kind == 2 {
+                                format!("Switched to MFC-10AR manual carrier ({mask_label}) — ready for manual scanning.")
+                            } else {
+                                "Switched to NC-100AR regular film carrier — ready to scan (white calibration recommended).".into()
+                            };
+                            g.status_kind = StatusKind::Ok;
+                            changed = true;
+                        }
+                        Err(_) => {
+                            g.last_ready_carrier_kind = Some(new_kind);
+                            g.carrier_needs_reidentify = true;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    let mut g = inner.lock().unwrap();
+                    g.last_ready_carrier_kind = Some(new_kind);
+                    g.carrier_needs_reidentify = true;
+                    changed = true;
                 }
             }
             drop(guard);
@@ -2009,6 +2157,10 @@ impl AppState {
                             m.film_insert_after_prompt = Some(std::time::Duration::from_millis(1200));
                             m.fail_auto_frame_search = true;
                             m
+                        }
+                        MockScenario::Mfc10ar => {
+                            mock::MockScanner::mfc_10ar()
+                                .with_fine_delay(mock_fine_ms)
                         }
                     };
                     m.fine_delay_ms = mock_fine_ms;
@@ -2404,6 +2556,21 @@ impl AppState {
                                     g.status = format!("Warning: {msg}");
                                     g.status_kind = StatusKind::Warn;
                                 }
+                                Event::CarrierStatus(c) => {
+                                    if c.ready() && c.kind() != 0 {
+                                        g.last_ready_carrier_kind = Some(c.kind());
+                                    }
+                                    if c.is_mfc() {
+                                        if let Some(m) = c.mfc_scan_mask() {
+                                            if g.active_mask != m || g.cfg.mask != m {
+                                                g.active_mask = m;
+                                                g.cfg.mask = m;
+                                                g.apply_active_format();
+                                            }
+                                        }
+                                    }
+                                    g.carrier = Some(CarrierDto::from(c));
+                                }
                                 Event::FrameAlignRequired { reason, auto_failed } => {
                                     g.insert_prompt = None;
                                     g.roll_stage = RollStageDto::AligningFrame;
@@ -2419,7 +2586,12 @@ impl AppState {
                                     g.insert_prompt = None;
                                     g.align_prompt = None;
                                     g.align_auto_failed = false;
-                                    g.roll_stage = RollStageDto::Prescanning;
+                                    if g.carrier.as_ref().map_or(false, |c| c.is_mfc) {
+                                        g.phase = Phase::Adjusting;
+                                        g.roll_stage = RollStageDto::Adjusting;
+                                    } else {
+                                        g.roll_stage = RollStageDto::Prescanning;
+                                    }
                                     let center_off = if g.cfg.auto_center_frame && !g.cfg.mask.is_xpan() {
                                         img.detect_frame_center_offset_for_film(
                                             g.cfg.mask,
@@ -2602,6 +2774,8 @@ impl AppState {
                                     g.represcan_busy = false;
                                     g.represcan_frame = None;
                                     g.insert_prompt = None;
+                                    g.align_prompt = None;
+                                    g.align_auto_failed = false;
                                     g.phase = Phase::Finished;
                                     g.roll_stage = RollStageDto::Complete;
                                     let done_date = sp500_core::export::local_date();
@@ -2837,10 +3011,18 @@ impl AppState {
                                 ));
                             }
                             handle_event(Event::Step(format!("Configured: {} (applied on the PC, nothing sent)", cr.settings.join(", "))));
-                            if (!s.film_mode_synced || s.active_film != cfg.film || s.active_mask != cfg.mask)
+                            let eff_mask = if s.scanner.is_mfc() {
+                                s.scanner
+                                    .latest_carrier()
+                                    .and_then(|c| c.mfc_scan_mask())
+                                    .unwrap_or(sp500_core::payload::ScanMask::Full135)
+                            } else {
+                                cfg.mask
+                            };
+                            if (!s.film_mode_synced || s.active_film != cfg.film || s.active_mask != eff_mask)
                                 && allow
                             {
-                                if let Err(e) = s.apply_film_mode(cfg.mask, cfg.film) {
+                                if let Err(e) = s.apply_film_mode(eff_mask, cfg.film) {
                                     handle_event(Event::Warn(format!(
                                         "Could not sync film mode {} (WRT_MODE 0x3130): {e}. Eject and reinsert film to latch Slide/B&W mode.",
                                         cfg.film.label()
@@ -2853,7 +3035,8 @@ impl AppState {
                             } else {
                                 cfg.fixed_feed_mode
                             };
-                            if (s.active_afc_feed != desired_feed || s.active_fixed_feed != desired_fixed_feed)
+                            if !s.scanner.is_mfc()
+                                && (s.active_afc_feed != desired_feed || s.active_fixed_feed != desired_fixed_feed)
                                 && s.film_present_now().is_none()
                                 && allow
                             {
@@ -2863,6 +3046,9 @@ impl AppState {
                                     desired_fixed_feed,
                                 );
                             }
+                        }
+                        if s.scanner.is_mfc() {
+                            return Ok(());
                         }
                         if s.roll_stage != RollStage::FilmIn && s.roll_stage != RollStage::IntakePrescanned {
                             // 0.3.9: If film was already inserted while idle on Stage 2 (enabling the
@@ -2903,8 +3089,11 @@ impl AppState {
                     }
                     state_ref.emit_snapshot(&app);
 
+                    let is_mfc_session = s.scanner.is_mfc();
                     let cancelled_before_fine = sh.0.lock().unwrap().cancel;
-                    let res = if cancelled_before_fine {
+                    let res = if is_mfc_session {
+                        res.and_then(|_| s.run_mfc_roll(&cfg, &sh, Some(&frame_align), false, &mut handle_event))
+                    } else if cancelled_before_fine {
                         if s.scanner.active_carrier_fault().is_some() || s.scanner.carrier_link_error_seen() {
                             Err(sp500_core::Error::Refused(
                                 "Cancelled — film carrier fault active; remove carrier tray to extract film.".into(),
@@ -2933,16 +3122,35 @@ impl AppState {
                     } else {
                         res.and_then(|_| s.fine_worker(&cfg, &sh, &mut handle_event))
                     };
-                    {
+                    let carrier_removed_or_swapped = {
                         let mut g = inner.lock().unwrap();
                         g.af_active = false;
                         Self::extract_telemetry_from_scanner(&mut g, &s.scanner);
+                        let removed = g.carrier_link_error
+                            || g.carrier_needs_reidentify
+                            || s.scanner.is_mfc() != is_mfc_session;
                         if res.is_err() && (g.film_jam_locked || g.carrier_link_error) {
                             s.carrier_recovery_required = true;
                             s.roll_stage = sp500_core::controller::RollStage::Idle;
                         }
-                    }
-                    if let Err(e) = res {
+                        removed
+                    };
+                    if carrier_removed_or_swapped {
+                        let mut g = inner.lock().unwrap();
+                        let saved_n = res.as_ref().copied().unwrap_or_else(|_| g.saved_files.len());
+                        g.return_to_start_screen();
+                        g.status = if saved_n > 0 {
+                            format!(
+                                "Film carrier removed — finished current scan ({saved_n} frame(s) saved) and returned to start screen. Install a carrier to continue."
+                            )
+                        } else {
+                            "Film carrier removed — scan finished and returned to start screen. Install a carrier to continue.".into()
+                        };
+                        g.status_kind = StatusKind::Warn;
+                        if let Err(e) = &res {
+                            log.note(format!("carrier removed/swapped ended roll cleanly: {e:?}"));
+                        }
+                    } else if let Err(e) = res {
                         let msg = if matches!(e, sp500_core::Error::Timeout) {
                             let step = last_step.lock().unwrap().clone();
                             format!("Timeout during: {step}")
@@ -2963,7 +3171,17 @@ impl AppState {
             }
             {
                 let mut g = inner.lock().unwrap();
-                if matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
+                if g.roll_stage == RollStageDto::AligningFrame {
+                    g.align_prompt = None;
+                    g.align_auto_failed = false;
+                    if g.frames.is_empty() {
+                        g.roll_stage = RollStageDto::Idle;
+                        g.phase = Phase::Idle;
+                    } else {
+                        g.roll_stage = RollStageDto::Complete;
+                        g.phase = Phase::Finished;
+                    }
+                } else if matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
                     g.phase = Phase::Finished;
                 }
                 g.busy = false;
@@ -3583,8 +3801,8 @@ impl AppState {
                         g.film_jam_locked = false;
                         g.carrier_removed_seen = false;
                         g.film_detected = None;
-                        g.active_mask = mask;
-                        g.cfg.mask = mask;
+                        g.active_mask = s.active_mask;
+                        g.cfg.mask = s.active_mask;
                         g.apply_active_format();
                         g.carrier_needs_reidentify = false;
                         g.ready_for_prescan = rd.ready_for_prescan();
@@ -3592,19 +3810,15 @@ impl AppState {
                             g.calibrated_this_session = true;
                             g.calib_requested = false;
                         }
-                        g.roll_stage = RollStageDto::Idle;
-                        g.insert_prompt = None;
-                        g.align_prompt = None;
-                        g.align_auto_failed = false;
-                        if g.last_roll_summary.is_none()
-                            && (g.phase == Phase::Finished || !g.frames.is_empty())
-                        {
-                            g.frames.clear();
-                            g.phase = Phase::Idle;
+                        if let Some(ref c) = g.carrier {
+                            if c.ready && c.kind != 0 {
+                                g.last_ready_carrier_kind = Some(c.kind);
+                            }
                         }
+                        g.return_to_start_screen();
                         g.status = format!(
                             "Carrier confirmed normal & ready for {} — you may insert film for the next roll.",
-                            mask.label()
+                            s.active_mask.label()
                         );
                         g.status_kind = StatusKind::Ok;
                     }
@@ -4545,5 +4759,75 @@ mod tests {
             assert_eq!(g.cfg.unit_nega_input, Some(expected));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn return_to_start_screen_and_carrier_swap_sync_mask() {
+        use sp500_core::capture::CaptureLog;
+        use sp500_core::edb::Edb;
+        use sp500_core::mock::MockScanner;
+        use sp500_core::safety::Policy;
+        use sp500_core::scanflow::Scanner;
+        use sp500_core::session::EdbClient;
+        use sp500_core::{ec, ids};
+
+        let state = AppState::new();
+        let mut g = state.inner.lock().unwrap();
+        g.phase = Phase::Adjusting;
+        g.roll_stage = RollStageDto::AligningFrame;
+        g.align_prompt = Some("MFC live".into());
+        g.discovered_frames = Some(3);
+        g.waiting_for = Some(1);
+        g.scanning = Some(1);
+        let fp = g.cfg.frontier;
+        g.frames.push(FrameSlotData {
+            frame: 1,
+            img: None,
+            fine_img: None,
+            fine_full_dims: None,
+            adjust: Adjust::default(),
+            frontier: fp,
+            frame_shift: 0,
+            img_shift_001mm: 0,
+            center_offset_ccd: (0, 0),
+            state: FrameState::Prescanned,
+            outputs: vec![],
+            error: None,
+        });
+        g.return_to_start_screen();
+        assert_eq!(g.phase, Phase::Idle);
+        assert_eq!(g.roll_stage, RollStageDto::Idle);
+        assert!(g.frames.is_empty());
+        assert!(g.align_prompt.is_none());
+        assert!(g.waiting_for.is_none());
+        assert!(g.scanning.is_none());
+
+        // MFC-10AR 135H status block syncs active_mask & cfg.mask to Half135 and sets last_ready_carrier_kind = 2
+        let mut s: Scanner<crate::bridge::Link> = Scanner::new(EdbClient::with(
+            Box::new(MockScanner::mfc_10ar()),
+            Policy { allow_hw: true, allow_boot: true, dry_run: false },
+            CaptureLog::memory(),
+        ));
+        let mut mfc_st = vec![0u8; 0x44];
+        mfc_st[4..0x20].copy_from_slice(&[
+            0, 0, 0, 0, 0x22, 0x01, 0, 0, 0, 0, 0x10, 0x50, 0xff, 0xff, 0x00, 0x0e,
+            0x80, 0x80, 0x17, 0x09, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        s.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, mfc_st));
+        AppState::extract_telemetry_from_scanner(&mut g, &s);
+        assert_eq!(g.last_ready_carrier_kind, Some(2));
+        assert_eq!(g.active_mask, sp500_core::payload::ScanMask::Half135);
+        assert_eq!(g.cfg.mask, sp500_core::payload::ScanMask::Half135);
+
+        // Swapping to NC-100AR (kind == 1, ready) updates last_ready_carrier_kind -> 1
+        let mut afc_st = vec![0u8; 0x44];
+        afc_st[4..0x20].copy_from_slice(&[
+            0, 0, 0, 0, 0x12, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        s.c.state_history.push(Edb::new(ids::oid::GMB_MAIN, ids::oid::PC_SCANMAIN, ec::IND_STATE, afc_st));
+        AppState::extract_telemetry_from_scanner(&mut g, &s);
+        assert_eq!(g.last_ready_carrier_kind, Some(1));
+        assert!(!g.carrier.as_ref().unwrap().is_mfc);
     }
 }

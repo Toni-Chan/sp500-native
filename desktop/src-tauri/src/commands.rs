@@ -696,6 +696,12 @@ pub fn cancel_first_frame(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+pub fn finish_mfc_roll(app: AppHandle, state: State<'_, AppState>) {
+    scanflow::align_finish_roll(&state.frame_align);
+    state.emit_snapshot(&app);
+}
+
+#[tauri::command]
 pub fn get_rtscan_buffer(state: State<'_, AppState>) -> Result<Response, String> {
     let frame = scanflow::align_latest_rtscan(&state.frame_align)
         .ok_or_else(|| "No live RTSCAN strip frame yet".to_string())?;
@@ -1674,7 +1680,8 @@ pub fn get_backend_options() -> serde_json::Value {
             { "id": MockScenario::ResumedSession, "label": "Resumed Session (Already Initialized)" },
             { "id": MockScenario::LoaderStage, "label": "Loader Stage (Auto-Boot 0x1077)" },
             { "id": MockScenario::CarrierLinkError, "label": "Carrier Link Error (0x14b4 fault)" },
-            { "id": MockScenario::ManualFrameAlign, "label": "Manual 1st-Frame Align (0x311b fallback)" }
+            { "id": MockScenario::ManualFrameAlign, "label": "Manual 1st-Frame Align (0x311b fallback)" },
+            { "id": MockScenario::Mfc10ar, "label": "MFC-10AR Manual Carrier (Single-Frame Live Gate)" }
         ]
     })
 }
