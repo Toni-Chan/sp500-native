@@ -493,6 +493,126 @@ pub fn pack_rgb8_binary(
     out
 }
 
+/// Render an in-RAM sharp fine-scan 10-bit grading proxy (`Frame10`) live with arbitrary color/tone/
+/// orientation edits, returning RGBA8 + 256-bin R/G/B/Luma histogram with flag bit 3 (`is_hires`) set.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn render_fine_proxy_binary(
+    proxy: &Frame10,
+    film: FilmType,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    neutral: bool,
+    mag_rate_pct: u16,
+    had_ir: bool,
+) -> Vec<u8> {
+    render_fine_proxy_binary_with_unit(
+        proxy,
+        film,
+        adjust,
+        frontier,
+        roll_base,
+        neutral,
+        mag_rate_pct,
+        had_ir,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_fine_proxy_binary_with_unit(
+    proxy: &Frame10,
+    film: FilmType,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    neutral: bool,
+    mag_rate_pct: u16,
+    had_ir: bool,
+    unit_nega: Option<sp500_core::render::NegaInputProfile>,
+) -> Vec<u8> {
+    let (eff_adj, eff_fp) = if neutral {
+        let mut base = FrontierParams::default();
+        if film == FilmType::ColorPos {
+            base.film_channel = FilmChannel::Slide;
+            base.skin_weight = false;
+            base.green_shift = false;
+            base.over_under = ExposureCorrection::Off;
+        }
+        base.orientation = frontier.orientation;
+        (Adjust::default(), base)
+    } else {
+        (adjust, frontier)
+    };
+    let is_bw = film == FilmType::BwNeg || matches!(eff_fp.monotone, MonotoneMode::Bw);
+    let r = export::renderer_for_with_base_mag_and_unit(
+        film,
+        eff_adj,
+        eff_fp,
+        roll_base,
+        mag_rate_pct,
+        unit_nega,
+    );
+    let (out_w, out_h, px16) = r.render_with_dims(proxy);
+
+    let n = out_w * out_h;
+    let mut hist_r = [0u32; 256];
+    let mut hist_g = [0u32; 256];
+    let mut hist_b = [0u32; 256];
+    let mut hist_y = [0u32; 256];
+    let mut clip_shadow = 0u32;
+    let mut clip_highlight = 0u32;
+
+    let mut out = Vec::with_capacity(HEADER_BYTES + HIST_BYTES + n * 4);
+    out.resize(HEADER_BYTES + HIST_BYTES, 0);
+
+    for p in px16.chunks_exact(3) {
+        let r = (p[0] >> 8) as u8;
+        let g = (p[1] >> 8) as u8;
+        let b = (p[2] >> 8) as u8;
+        let y = (((r as u32) * 77 + (g as u32) * 150 + (b as u32) * 29) >> 8) as u8;
+
+        hist_r[r as usize] += 1;
+        hist_g[g as usize] += 1;
+        hist_b[b as usize] += 1;
+        hist_y[y as usize] += 1;
+
+        if r == 0 || g == 0 || b == 0 {
+            clip_shadow += 1;
+        }
+        if r == 255 || g == 255 || b == 255 {
+            clip_highlight += 1;
+        }
+
+        out.push(r);
+        out.push(g);
+        out.push(b);
+        out.push(255);
+    }
+
+    let flags: u32 = u32::from(had_ir)
+        | (u32::from(neutral) << 1)
+        | (u32::from(is_bw) << 2)
+        | (1u32 << 3);
+
+    out[0..4].copy_from_slice(&(out_w as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&(out_h as u32).to_le_bytes());
+    out[8..12].copy_from_slice(&flags.to_le_bytes());
+    out[12..16].copy_from_slice(&clip_shadow.to_le_bytes());
+    out[16..20].copy_from_slice(&clip_highlight.to_le_bytes());
+    out[20..24].copy_from_slice(&0u32.to_le_bytes());
+
+    let mut cursor = HEADER_BYTES;
+    for arr in [&hist_r, &hist_g, &hist_b, &hist_y] {
+        for &bin in arr {
+            out[cursor..cursor + 4].copy_from_slice(&bin.to_le_bytes());
+            cursor += 4;
+        }
+    }
+
+    out
+}
+
 /// Encode a live `121 x 181` (or `121 x 97` for 135H) `GET_RTSCAN 0x3109` greyscale film strip into a tiny
 /// binary RGBA8 buffer (`[w: u32 LE][h: u32 LE][RGBA8 pixels]`) for live first-frame positioning.
 /// Stretches contrast using the interior film region (excluding bright 255 carrier mask borders on all four edges)

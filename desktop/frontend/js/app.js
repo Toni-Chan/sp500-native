@@ -48,6 +48,7 @@ const ui = {
   fmtManagerList: $("fmt-manager-list"),
   fmtManagerSummary: $("fmt-manager-summary"),
   btnFmtAdd: $("btn-fmt-add"),
+  chkDeferredExport: $("chk-deferred-export"),
   chkCsEnabled: $("chk-cs-enabled"),
   csSettingsFields: $("cs-settings-fields"),
   selCsStyle: $("sel-cs-style"),
@@ -129,6 +130,7 @@ const ui = {
   btnPassAll: $("btn-pass-all"),
   btnCancelRoll: $("btn-cancel-roll"),
   btnEjectFilm: $("btn-eject-film"),
+  btnFinishRoll: $("btn-finish-roll"),
   btnNewRoll: $("btn-new-roll"),
 
   // Stage & Toolbar
@@ -364,6 +366,10 @@ const appState = {
   nextRollPaused: false,
   nextRollTimer: null,
   prevCompleteStage: false,
+  reviewExportSec: null,
+  reviewExportPaused: false,
+  reviewExportTimer: null,
+  prevReviewStage: false,
   drawerOpen: false,
   drawerTab: "log",
   logFilter: "all",
@@ -465,7 +471,25 @@ function getSelectedFrameDto() {
 }
 
 function isFrameEditable(f) {
-  return Boolean(f && (f.state === "prescanned" || f.state === "adjusting"));
+  return isFramePositionEditable(f);
+}
+
+function isFramePositionEditable(f) {
+  if (!f) return false;
+  if (typeof f.position_editable === "boolean") return f.position_editable;
+  return f.state === "prescanned" || f.state === "adjusting";
+}
+
+function isFrameToneEditable(f) {
+  if (!f) return false;
+  if (typeof f.tone_editable === "boolean") return f.tone_editable;
+  return f.state === "prescanned" || f.state === "adjusting";
+}
+
+function isFramePassable(f) {
+  if (!f) return false;
+  if (typeof f.passable === "boolean") return f.passable;
+  return isFramePositionEditable(f) || f.state === "passed";
 }
 
 function localDateStamp() {
@@ -568,6 +592,7 @@ function filmLabel(film) {
 
 async function startNextRoll() {
   stopAutoStartCountdown();
+  stopReviewExportCountdown();
   stopNextRollCountdown();
   setHoldGradeUi(false);
   appState.stickyLook = null;
@@ -646,7 +671,67 @@ function resetAutoStartCountdownIfActive() {
 }
 
 const ALIGN_AUTO_START_SECONDS = 5;
+const DEFERRED_EXPORT_AUTO_SECONDS = 10;
 const NEXT_ROLL_AUTO_SECONDS = 30;
+
+function updateFinishRollButtonLabel() {
+  if (!ui.btnFinishRoll) return;
+  if (appState.reviewExportSec !== null && !appState.reviewExportPaused) {
+    ui.btnFinishRoll.textContent = `${t("btn.finish_roll")} (${appState.reviewExportSec}s)`;
+  } else {
+    ui.btnFinishRoll.textContent = t("btn.finish_roll");
+  }
+}
+
+function stopReviewExportCountdown() {
+  if (appState.reviewExportTimer !== null) {
+    clearInterval(appState.reviewExportTimer);
+    appState.reviewExportTimer = null;
+  }
+  appState.reviewExportSec = null;
+  appState.reviewExportPaused = false;
+  updateFinishRollButtonLabel();
+}
+
+function startReviewExportCountdown(seconds = DEFERRED_EXPORT_AUTO_SECONDS) {
+  stopReviewExportCountdown();
+  appState.reviewExportSec = seconds;
+  appState.reviewExportPaused = false;
+  updateFinishRollButtonLabel();
+  appState.reviewExportTimer = window.setInterval(() => {
+    const snap = appState.snap;
+    if (!snap || snap.roll_stage !== "reviewing" || snap.busy) {
+      stopReviewExportCountdown();
+      if (snap) updateWorkerBanner(snap);
+      return;
+    }
+    if (
+      appState.reviewExportPaused ||
+      ui.authorDialog?.open ||
+      ui.exitDialog?.open ||
+      ui.shortcutsDialog?.open
+    ) {
+      return;
+    }
+    if (appState.reviewExportSec === null) return;
+    appState.reviewExportSec -= 1;
+    if (appState.reviewExportSec <= 0) {
+      stopReviewExportCountdown();
+      api.finishRoll();
+    } else {
+      updateFinishRollButtonLabel();
+      updateWorkerBanner(snap);
+    }
+  }, 1000);
+}
+
+function resetReviewExportCountdownIfActive() {
+  if (appState.reviewExportTimer !== null && !appState.reviewExportPaused) {
+    appState.reviewExportSec = DEFERRED_EXPORT_AUTO_SECONDS;
+    updateFinishRollButtonLabel();
+    if (appState.snap) updateWorkerBanner(appState.snap);
+  }
+}
 
 function stopNextRollCountdown() {
   if (appState.nextRollTimer !== null) {
@@ -701,7 +786,7 @@ function formatShiftMm(shift001) {
 function updateFramePosControls(f = getSelectedFrameDto()) {
   const snap = appState.snap;
   const isMfc = Boolean(snap?.carrier?.is_mfc);
-  const editable = Boolean(!isMfc && snap?.phase === "adjusting" && isFrameEditable(f));
+  const editable = Boolean(!isMfc && snap?.phase === "adjusting" && snap?.roll_stage === "adjusting" && isFramePositionEditable(f));
   const shiftVal = f ? (f.frame_shift || 0) : 0;
   if (ui.lblFrPos) {
     ui.lblFrPos.textContent = formatShiftMm(shiftVal);
@@ -757,7 +842,7 @@ async function nudgeSelectedFramePosition(action) {
   updateFramePosControls(f);
 
   try {
-    const neutralKey = `${film}:${fp.rotate}:${nextShift}`;
+    const neutralKey = `${film}:${fp.rotate}:${nextShift}:${Boolean(f.has_fine_image)}`;
     const needNeutral =
       (loupe.showBefore || loupe.splitMode) &&
       appState.neutralCache.get(frameNum)?.film !== neutralKey;
@@ -1177,7 +1262,7 @@ async function ensureNeutralRendered(frame) {
   if (!f || !f.has_image) return null;
   const film = snap.config.film;
   const fp = getFrameFrontier(f);
-  const neutralKey = `${film}:${fp.rotate}:${f.frame_shift || 0}`;
+  const neutralKey = `${film}:${fp.rotate}:${f.frame_shift || 0}:${Boolean(f.has_fine_image)}`;
   const cachedNeutral = appState.neutralCache.get(frame);
   if (cachedNeutral && cachedNeutral.film === neutralKey) {
     return cachedNeutral.data;
@@ -1339,14 +1424,16 @@ async function flushHoldAdjustSync() {
 }
 
 function scheduleHoldAdjustSync(fromFrame, clamped, immediate = false) {
-  // Optimistically mirror CMY/D onto subsequent editable frames so badges & light table stay instant
+  // Optimistically mirror CMY/D onto subsequent tone-editable frames so badges & light table stay instant
   const snap = appState.snap;
   if (snap) {
     for (const slot of snap.frames) {
-      if (slot.frame < fromFrame && isFrameEditable(slot)) {
+      if (slot.frame < fromFrame && isFrameToneEditable(slot)) {
         slot.adjust = { ...clamped };
-        slot.state = "adjusting";
-        slot.state_label = "adjusting";
+        if (slot.state === "prescanned") {
+          slot.state = "adjusting";
+          slot.state_label = "adjusting";
+        }
       }
     }
   }
@@ -1414,7 +1501,8 @@ async function flushAdjustIpcQueue() {
 async function applyAdjustToSelected(nextAdj) {
   const snap = appState.snap;
   const f = getSelectedFrameDto();
-  if (!snap || !isFrameEditable(f)) return;
+  if (!snap || !isFrameToneEditable(f)) return;
+  resetReviewExportCountdownIfActive();
 
   const clamped = {
     c: clampAdjLinear(nextAdj.c),
@@ -1429,8 +1517,10 @@ async function applyAdjustToSelected(nextAdj) {
   const fp = getFrameFrontier(f);
   const key = frameCacheKey(film, clamped, fp, Boolean(f.has_fine_image), f.frame_shift || 0);
   f.adjust = clamped;
-  f.state = "adjusting";
-  f.state_label = "adjusting";
+  if (f.state === "prescanned") {
+    f.state = "adjusting";
+    f.state_label = "adjusting";
+  }
   f.metrics = { ...(f.metrics || {}), density_rgb: computeAdjustDensityRgb(clamped) };
   updateInspectorControls(f);
 
@@ -1447,7 +1537,8 @@ async function applyAdjustToSelected(nextAdj) {
 async function applyFrontierToSelected(patch) {
   const snap = appState.snap;
   const f = getSelectedFrameDto();
-  if (!snap || !isFrameEditable(f)) return;
+  if (!snap || !isFrameToneEditable(f)) return;
+  resetReviewExportCountdownIfActive();
 
   const nextFp = { ...getFrameFrontier(f), ...patch };
   // Automatically hold Contrast, Saturation, Effects & Fuji Green settings for the next frame!
@@ -1461,12 +1552,14 @@ async function applyFrontierToSelected(patch) {
   const adj = f.adjust;
   const key = frameCacheKey(film, adj, nextFp, Boolean(f.has_fine_image), f.frame_shift || 0);
   f.frontier = nextFp;
-  f.state = "adjusting";
-  f.state_label = "adjusting";
+  if (f.state === "prescanned") {
+    f.state = "adjusting";
+    f.state_label = "adjusting";
+  }
   updateFrontierControls(f);
 
   try {
-    const neutralKey = `${film}:${nextFp.rotate}:${f.frame_shift || 0}`;
+    const neutralKey = `${film}:${nextFp.rotate}:${f.frame_shift || 0}:${Boolean(f.has_fine_image)}`;
     const needNeutral =
       (loupe.showBefore || loupe.splitMode) &&
       appState.neutralCache.get(frameNum)?.film !== neutralKey;
@@ -1500,7 +1593,7 @@ async function applyFrontierToSelected(patch) {
 
 function rotateSelectedFrame(deltaDeg) {
   const f = getSelectedFrameDto();
-  if (!isFrameEditable(f)) {
+  if (!isFrameToneEditable(f)) {
     // Fallback to client-side view rotation if frame is already locked
     loupe.rotate(deltaDeg);
     return;
@@ -1512,14 +1605,14 @@ function rotateSelectedFrame(deltaDeg) {
 
 function bumpChannel(chan, delta) {
   const f = getSelectedFrameDto();
-  if (!isFrameEditable(f)) return;
+  if (!isFrameToneEditable(f)) return;
   const next = { ...f.adjust, [chan]: clampAdj(f.adjust[chan] + delta) };
   applyAdjustToSelected(next);
 }
 
 function resetChannel(chan) {
   const f = getSelectedFrameDto();
-  if (!isFrameEditable(f)) return;
+  if (!isFrameToneEditable(f)) return;
   const next = { ...f.adjust, [chan]: 0 };
   applyAdjustToSelected(next);
 }
@@ -1560,6 +1653,7 @@ async function confirmFrameByNum(frameNum) {
 
 async function passFrameByNum(frameNum) {
   try {
+    resetReviewExportCountdownIfActive();
     const f = appState.snap?.frames?.find((x) => x.frame === frameNum);
     if (f && f.state === "passed") {
       await api.unpassFrame(frameNum);
@@ -1590,9 +1684,16 @@ function getCurrentContactPageFrames() {
 
 function toggleBatchPassFrame(frameNum) {
   const f = appState.snap?.frames?.find((x) => x.frame === frameNum);
-  if (!f || f.state === "skipped" || f.state === "queued" || f.state === "scanning" || f.state === "done") return;
+  if (!f || f.state === "skipped") return;
   if (f.state === "passed") {
+    resetReviewExportCountdownIfActive();
     api.unpassFrame(frameNum).catch((err) => console.error("unpass_frame failed:", err));
+    return;
+  }
+  if (f.state === "done" || f.state === "queued" || f.state === "scanning") {
+    if (isFramePassable(f)) {
+      passFrameByNum(frameNum);
+    }
     return;
   }
   if (appState.batchPassSet.has(frameNum)) {
@@ -1644,6 +1745,7 @@ async function confirmCurrentContactBatch() {
 
 async function rotateAllRemainingFrames(deltaDeg = 90) {
   try {
+    resetReviewExportCountdownIfActive();
     const count = await api.rotateAllRemaining(deltaDeg);
     if (count > 0) {
       await renderAllStaleThumbs();
@@ -1674,7 +1776,7 @@ function selectNextEditableFrame() {
 
 function cycleSharpness() {
   const f = getSelectedFrameDto();
-  if (!isFrameEditable(f)) return;
+  if (!isFrameToneEditable(f)) return;
   const order = [0, 1, 2, 3, -3, -2, -1];
   const cur = getFrameFrontier(f).sharpness || 0;
   const idx = order.indexOf(cur);
@@ -1684,7 +1786,7 @@ function cycleSharpness() {
 
 function cycleMonotone() {
   const f = getSelectedFrameDto();
-  if (!isFrameEditable(f)) return;
+  if (!isFrameToneEditable(f)) return;
   const order = ["off", "bw", "sepia1", "sepia2"];
   const cur = getFrameFrontier(f).monotone || "off";
   const next = order[(order.indexOf(cur) + 1) % order.length];
@@ -1693,7 +1795,7 @@ function cycleMonotone() {
 
 function cycleTonePreset() {
   const f = getSelectedFrameDto();
-  if (!isFrameEditable(f)) return;
+  if (!isFrameToneEditable(f)) return;
   const order = ["standard", "soft", "hard", "highlight-soft", "shadow-soft", "rp-tone"];
   const cur = getFrameFrontier(f).tone || "standard";
   const next = order[(order.indexOf(cur) + 1) % order.length];
@@ -1702,7 +1804,7 @@ function cycleTonePreset() {
 
 async function resetFullAutoCorrection() {
   const f = getSelectedFrameDto();
-  if (!isFrameEditable(f)) return;
+  if (!isFrameToneEditable(f)) return;
   await applyAdjustToSelected({ c: 0, m: 0, y: 0, d: 0 });
   await applyFrontierToSelected(defaultFrontier());
 }
@@ -1932,37 +2034,44 @@ function updateInspectorPanel() {
   ui.inspFrameState.className = `pill pill-${stateTone(f.state)}`;
   ui.inspFrameState.textContent = shortState(f.state);
 
-  const inAdjustPhase = snap.phase === "adjusting";
-  const editable = inAdjustPhase && isFrameEditable(f);
-  const canUnpass = inAdjustPhase && f.state === "passed";
-  const locked = inAdjustPhase && !editable && f.state !== "pending";
+  const inAdjustPhase = snap.phase === "adjusting" && snap.roll_stage !== "exporting";
+  const toneEditable = inAdjustPhase && isFrameToneEditable(f);
+  const posEditable = inAdjustPhase && snap.roll_stage === "adjusting" && isFramePositionEditable(f);
+  const canPass = inAdjustPhase && isFramePassable(f) && f.state !== "passed";
+  const canUnpass = inAdjustPhase && f.state === "passed" && isFramePassable(f);
+  const showNotice = inAdjustPhase && !posEditable && f.state !== "pending";
 
-  ui.inspLockNotice.classList.toggle("hidden", !locked);
-  if (ui.inspLockNotice && locked) {
-    ui.inspLockNotice.textContent =
-      f.state === "passed"
-        ? "Passed (reversible) — Space to undo."
-        : f.state === "skipped"
-          ? "Skipped — scanner has passed this frame."
-          : "Confirmed & locked for fine scan.";
-    ui.inspLockNotice.title =
-      f.state === "passed"
-        ? "Passed (reversible) — press Space or Undo PASS before scanner skips past this frame."
-        : f.state === "skipped"
-          ? "Skipped — scanner has passed this frame."
-          : "Confirmed & locked for fine scan. Select an unconfirmed frame to adjust.";
+  ui.inspLockNotice.classList.toggle("hidden", !showNotice);
+  if (ui.inspLockNotice && showNotice) {
+    if (toneEditable) {
+      ui.inspLockNotice.textContent = t("insp.tone_only_notice");
+      ui.inspLockNotice.title = t("insp.tone_only_notice_tip");
+    } else {
+      ui.inspLockNotice.textContent =
+        f.state === "passed"
+          ? "Passed (reversible) — Space to undo."
+          : f.state === "skipped"
+            ? "Skipped — scanner has passed this frame."
+            : "Confirmed & locked for fine scan.";
+      ui.inspLockNotice.title =
+        f.state === "passed"
+          ? "Passed (reversible) — press Space or Undo PASS to restore before export."
+          : f.state === "skipped"
+            ? "Skipped — scanner has passed this frame."
+            : "Confirmed & locked for fine scan. Select an unconfirmed frame to adjust.";
+    }
   }
-  ui.gradingCard.classList.toggle("disabled", !editable);
-  if (ui.frontierCard) ui.frontierCard.classList.toggle("disabled", !editable);
-  ui.keypadCard.classList.toggle("disabled", !editable && !canUnpass);
-  ui.btnConfirmFrame.disabled = !editable;
+  ui.gradingCard.classList.toggle("disabled", !toneEditable);
+  if (ui.frontierCard) ui.frontierCard.classList.toggle("disabled", !toneEditable);
+  ui.keypadCard.classList.toggle("disabled", !toneEditable && !canUnpass);
+  ui.btnConfirmFrame.disabled = !posEditable;
   if (ui.btnPassFrame) {
-    ui.btnPassFrame.disabled = !(editable || canUnpass);
+    ui.btnPassFrame.disabled = !(canPass || canUnpass);
     ui.btnPassFrame.classList.toggle("is-unpass", canUnpass);
     const lbl = ui.btnPassFrame.querySelector("span");
     if (lbl) lbl.textContent = canUnpass ? "Undo PASS" : t("insp.pass");
   }
-  ui.btnPasteAdj.disabled = !editable || !appState.clipboard;
+  ui.btnPasteAdj.disabled = !toneEditable || !appState.clipboard;
 
   updateInspectorControls(f);
 }
@@ -1973,7 +2082,12 @@ function updateStepper(snap) {
   let current = 0;
   if (snap.roll_stage === "complete" || (snap.phase === "finished" && snap.done_count > 0)) {
     current = 3;
-  } else if (snap.phase === "adjusting" || snap.roll_stage === "adjusting") {
+  } else if (
+    snap.phase === "adjusting" ||
+    snap.roll_stage === "adjusting" ||
+    snap.roll_stage === "reviewing" ||
+    snap.roll_stage === "exporting"
+  ) {
     current = 2;
   } else if (snap.initialized) {
     current = 1;
@@ -2772,6 +2886,65 @@ function updateWorkerBanner(snap) {
     return;
   }
 
+  if (snap.roll_stage === "exporting") {
+    b.classList.add("scanning");
+    ui.workerBannerDot.className = "led led-info led-pulse";
+    ui.workerBannerText.textContent = t("banner.exporting", {
+      done: snap.export_done || 0,
+      total: snap.export_total || snap.done_count || 0,
+    });
+    return;
+  }
+
+  if (snap.roll_stage === "reviewing") {
+    b.classList.add("complete");
+    ui.workerBannerDot.className = "led led-ok";
+    const activeCount = (snap.frames || []).filter((f) => f.state === "done").length;
+    if (appState.reviewExportSec !== null && !appState.reviewExportPaused) {
+      ui.workerBannerText.textContent = t("banner.reviewing_countdown", {
+        count: activeCount,
+        sec: appState.reviewExportSec,
+      });
+    } else {
+      ui.workerBannerText.textContent = t("banner.reviewing", { count: activeCount });
+    }
+    const discardBtn = document.createElement("button");
+    discardBtn.type = "button";
+    discardBtn.className = "btn btn-subtle btn-xs";
+    discardBtn.textContent = t("btn.discard_roll");
+    discardBtn.addEventListener("click", () => {
+      if (window.confirm(t("dlg.discard_confirm"))) {
+        stopReviewExportCountdown();
+        startNextRoll();
+      }
+    });
+    const pauseBtn = document.createElement("button");
+    pauseBtn.type = "button";
+    pauseBtn.className = "btn btn-subtle btn-xs";
+    pauseBtn.textContent = appState.reviewExportPaused ? t("btn.resume_auto_save") : t("btn.pause_auto_save");
+    pauseBtn.addEventListener("click", () => {
+      appState.reviewExportPaused = !appState.reviewExportPaused;
+      if (!appState.reviewExportPaused && appState.reviewExportSec === null) {
+        appState.reviewExportSec = DEFERRED_EXPORT_AUTO_SECONDS;
+      }
+      updateFinishRollButtonLabel();
+      updateWorkerBanner(snap);
+    });
+    const finishBtn = document.createElement("button");
+    finishBtn.type = "button";
+    finishBtn.className = "btn btn-primary btn-xs";
+    finishBtn.textContent =
+      appState.reviewExportSec !== null && !appState.reviewExportPaused
+        ? `${t("btn.finish_roll")} (${appState.reviewExportSec}s)`
+        : t("btn.finish_roll");
+    finishBtn.addEventListener("click", () => {
+      stopReviewExportCountdown();
+      api.finishRoll();
+    });
+    ui.workerBannerActions.append(discardBtn, pauseBtn, finishBtn);
+    return;
+  }
+
   if (snap.roll_stage === "complete" && snap.last_roll_summary) {
     const sum = snap.last_roll_summary;
     b.classList.add("complete");
@@ -3262,6 +3435,17 @@ function applySnapshot(snap) {
   }
   appState.prevAlignStage = isAlignNow;
 
+  // 10-second auto-export countdown when deferred roll finishes fine scanning
+  const isReviewNow = snap.roll_stage === "reviewing" && !snap.busy;
+  if (isReviewNow) {
+    if (!appState.prevReviewStage && appState.reviewExportTimer === null) {
+      startReviewExportCountdown(DEFERRED_EXPORT_AUTO_SECONDS);
+    }
+  } else {
+    stopReviewExportCountdown();
+  }
+  appState.prevReviewStage = isReviewNow;
+
   // 30-second auto-next-roll countdown when a roll finishes
   const isCompleteNow =
     snap.roll_stage === "complete" &&
@@ -3319,15 +3503,19 @@ function applySnapshot(snap) {
   }
 
   if (ui.activeRollActions) {
-    ui.activeRollActions.classList.toggle("hidden", snap.phase !== "adjusting");
+    ui.activeRollActions.classList.toggle("hidden", snap.roll_stage !== "adjusting");
   }
-  if (ui.btnAcceptAll) ui.btnAcceptAll.classList.toggle("hidden", snap.phase !== "adjusting");
-  if (ui.btnPassAll) ui.btnPassAll.classList.toggle("hidden", snap.phase !== "adjusting");
+  if (ui.btnAcceptAll) ui.btnAcceptAll.classList.toggle("hidden", snap.roll_stage !== "adjusting");
+  if (ui.btnPassAll) ui.btnPassAll.classList.toggle("hidden", snap.roll_stage !== "adjusting");
   if (ui.btnCancelRoll) {
-    ui.btnCancelRoll.disabled = !snap.busy;
+    ui.btnCancelRoll.disabled = !snap.busy || snap.roll_stage === "exporting";
+  }
+  if (ui.btnFinishRoll) {
+    ui.btnFinishRoll.classList.toggle("hidden", snap.roll_stage !== "reviewing" || snap.busy);
+    updateFinishRollButtonLabel();
   }
   if (ui.btnNewRoll) {
-    ui.btnNewRoll.classList.toggle("hidden", snap.phase !== "finished" || snap.busy || isCarrierLocked(snap));
+    ui.btnNewRoll.classList.toggle("hidden", snap.roll_stage !== "complete" || snap.busy || isCarrierLocked(snap));
   }
 
   // Bottom status bar
@@ -3432,7 +3620,7 @@ function bindBipolarSliders() {
       dragging = true;
       track.setPointerCapture(e.pointerId);
       const f = getSelectedFrameDto();
-      if (!isFrameEditable(f)) return;
+      if (!isFrameToneEditable(f)) return;
       const v = valueFromPointer(e.clientX);
       if (Math.abs(v - (Number(f.adjust[chan]) || 0)) >= 0.005) {
         applyAdjustToSelected({ ...f.adjust, [chan]: v });
@@ -3441,7 +3629,7 @@ function bindBipolarSliders() {
     track.addEventListener("pointermove", (e) => {
       if (!dragging) return;
       const f = getSelectedFrameDto();
-      if (!isFrameEditable(f)) return;
+      if (!isFrameToneEditable(f)) return;
       const v = valueFromPointer(e.clientX);
       if (Math.abs(v - (Number(f.adjust[chan]) || 0)) >= 0.005) {
         applyAdjustToSelected({ ...f.adjust, [chan]: v });
@@ -4005,6 +4193,12 @@ function bindEvents() {
   if (ui.btnAcceptAll) ui.btnAcceptAll.addEventListener("click", () => api.confirmAllRemaining());
   if (ui.btnPassAll) ui.btnPassAll.addEventListener("click", () => api.passAllRemaining());
   if (ui.btnCancelRoll) ui.btnCancelRoll.addEventListener("click", () => api.cancelRoll());
+  if (ui.btnFinishRoll) {
+    ui.btnFinishRoll.addEventListener("click", () => {
+      stopReviewExportCountdown();
+      api.finishRoll();
+    });
+  }
   if (ui.btnNewRoll) ui.btnNewRoll.addEventListener("click", () => startNextRoll());
 
   // Folder / Payload / Calibrate / Eject / Watch
@@ -4279,6 +4473,7 @@ function bindEvents() {
         : FALLBACK_FORMAT_PRESETS;
       appState.draftFormatPresets = sourcePresets.map((p) => Object.assign({}, p));
       renderFormatManager();
+      if (ui.chkDeferredExport) ui.chkDeferredExport.checked = cfg?.deferred_export !== false;
       if (ui.chkCsEnabled) ui.chkCsEnabled.checked = cfg?.contact_sheet_enabled !== false;
       if (ui.selCsStyle) ui.selCsStyle.value = cfg?.contact_sheet_style || "fuji";
       const acc = cfg?.contact_sheet_accent || "#00915A";
@@ -4381,6 +4576,7 @@ function bindEvents() {
       const settings = {
         author: ui.inpAuthorName?.value || "",
         copyright: ui.inpAuthorCopyright?.value || "",
+        deferred_export: Boolean(ui.chkDeferredExport?.checked),
         contact_sheet_enabled: Boolean(ui.chkCsEnabled?.checked),
         contact_sheet_style: ui.selCsStyle?.value || "fuji",
         contact_sheet_title: ui.inpCsTitle?.value || "",
@@ -4594,6 +4790,7 @@ function bindEvents() {
         await flushHoldAdjustSync();
         setHoldGradeUi(false);
         if (f && hasTauri()) {
+          resetReviewExportCountdownIfActive();
           const count = await api.resetAdjustFrom(f.frame);
           if (count > 0) {
             await renderAllStaleThumbs();
@@ -4603,7 +4800,7 @@ function bindEvents() {
         return;
       }
       setHoldGradeUi(true);
-      if (f && isFrameEditable(f)) {
+      if (f && isFrameToneEditable(f)) {
         await scheduleHoldAdjustSync(f.frame, f.adjust, true);
       }
     });
@@ -4614,7 +4811,7 @@ function bindEvents() {
     if (!f) return;
     const fp = getFrameFrontier(f);
     appState.clipboard = { adjust: { ...f.adjust }, frontier: fp };
-    ui.btnPasteAdj.disabled = !isFrameEditable(f);
+    ui.btnPasteAdj.disabled = !isFrameToneEditable(f);
     ui.btnPasteAdj.classList.add("has-clip");
     ui.btnPasteAdj.title = `Paste: C${formatAdjValue(f.adjust.c)} M${formatAdjValue(f.adjust.m)} Y${formatAdjValue(f.adjust.y)} D${formatAdjValue(f.adjust.d)} · ${fp.scene}/${fp.tone} ${fp.rotate}°`;
   });
@@ -4626,6 +4823,7 @@ function bindEvents() {
   ui.btnApplyRemaining.addEventListener("click", async () => {
     const f = getSelectedFrameDto();
     if (!f) return;
+    resetReviewExportCountdownIfActive();
     const count = await api.applyGradeToRemaining(f.adjust, getFrameFrontier(f));
     if (count > 0) {
       await renderAllStaleThumbs();

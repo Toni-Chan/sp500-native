@@ -175,6 +175,8 @@ pub struct UserSettingsInput {
     pub fixed_feed_mode: Option<bool>,
     #[serde(default)]
     pub order_id_digits: Option<u8>,
+    #[serde(default)]
+    pub deferred_export: Option<bool>,
 }
 
 #[tauri::command]
@@ -188,6 +190,9 @@ pub fn set_user_settings(
         let mut g = state.inner.lock().unwrap();
         g.cfg.meta.author = settings.author.trim().to_string();
         g.cfg.meta.copyright = settings.copyright.trim().to_string();
+        if let Some(def) = settings.deferred_export {
+            g.deferred_export = def;
+        }
         g.contact_sheet_enabled = settings.contact_sheet_enabled;
         g.contact_sheet_style = if settings.contact_sheet_style.trim().is_empty() {
             "fuji".into()
@@ -709,14 +714,21 @@ pub fn get_rtscan_buffer(state: State<'_, AppState>) -> Result<Response, String>
 }
 
 #[tauri::command]
+pub fn finish_roll(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.spawn_finish_roll(app)
+}
+
+#[tauri::command]
 pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<SnapshotDto, String> {
     {
         let mut g = state.inner.lock().unwrap();
         if g.busy {
             return Err("Cannot reset roll while scanner is busy.".into());
         }
+        g.cleanup_roll_cache();
         g.phase = Phase::Idle;
         g.roll_stage = RollStageDto::Idle;
+        g.roll_deferred_export = false;
         g.insert_prompt = None;
         g.align_prompt = None;
         g.align_auto_failed = false;
@@ -770,23 +782,29 @@ pub fn set_frame_adjust(
     adjust: AdjustDto,
 ) -> Result<AdjustMetricsDto, String> {
     let adj: Adjust = adjust.into();
-    let sh = {
+    let (sh, sync_core) = {
         let mut g = state.inner.lock().unwrap();
-        let slot = g
+        let idx = g
             .frames
-            .iter_mut()
-            .find(|s| s.frame == frame)
+            .iter()
+            .position(|s| s.frame == frame)
             .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
-        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        if !g.is_frame_tone_editable(&g.frames[idx]) {
+            return Err(format!("Frame F{frame:02} is locked ({})", g.frames[idx].state.label()));
         }
+        let slot = &mut g.frames[idx];
         slot.adjust = adj;
-        slot.state = FrameState::Adjusting;
-        g.shared.clone()
+        let sync_core = matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting);
+        if slot.state == FrameState::Prescanned {
+            slot.state = FrameState::Adjusting;
+        }
+        (g.shared.clone(), sync_core)
     };
     // Lock `sh` strictly outside `state.inner` lock (prevents AB/BA deadlock with worker).
-    if let Some(sh) = sh {
-        scanflow::mark_adjusting(&sh, frame, adj);
+    if sync_core {
+        if let Some(sh) = sh {
+            scanflow::mark_adjusting(&sh, frame, adj);
+        }
     }
     state.emit_snapshot(&app);
     Ok(adj.into())
@@ -800,23 +818,29 @@ pub fn set_frame_frontier(
     frontier: FrontierParamsDto,
 ) -> Result<FrontierParamsDto, String> {
     let fp: FrontierParams = frontier.into();
-    let (sh, adj) = {
+    let (sh, adj, sync_core) = {
         let mut g = state.inner.lock().unwrap();
-        let slot = g
+        let idx = g
             .frames
-            .iter_mut()
-            .find(|s| s.frame == frame)
+            .iter()
+            .position(|s| s.frame == frame)
             .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
-        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        if !g.is_frame_tone_editable(&g.frames[idx]) {
+            return Err(format!("Frame F{frame:02} is locked ({})", g.frames[idx].state.label()));
         }
+        let slot = &mut g.frames[idx];
         slot.frontier = fp;
-        slot.state = FrameState::Adjusting;
+        let sync_core = matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting);
+        if slot.state == FrameState::Prescanned {
+            slot.state = FrameState::Adjusting;
+        }
         let adj = slot.adjust;
-        (g.shared.clone(), adj)
+        (g.shared.clone(), adj, sync_core)
     };
-    if let Some(sh) = sh {
-        scanflow::mark_adjusting_with_frontier(&sh, frame, adj, fp);
+    if sync_core {
+        if let Some(sh) = sh {
+            scanflow::mark_adjusting_with_frontier(&sh, frame, adj, fp);
+        }
     }
     state.emit_snapshot(&app);
     Ok(fp.into())
@@ -829,25 +853,30 @@ pub fn apply_adjust_to_remaining(
     adjust: AdjustDto,
 ) -> Result<u32, String> {
     let adj: Adjust = adjust.into();
-    let (sh, editable) = {
+    let (sh, count, to_sync) = {
         let mut g = state.inner.lock().unwrap();
-        let mut editable = vec![];
-        for slot in g.frames.iter_mut() {
-            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+        let mut count = 0u32;
+        let mut to_sync = vec![];
+        for i in 0..g.frames.len() {
+            if g.is_frame_tone_editable(&g.frames[i]) {
+                let slot = &mut g.frames[i];
                 slot.adjust = adj;
-                slot.state = FrameState::Adjusting;
-                editable.push(slot.frame);
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                    slot.state = FrameState::Adjusting;
+                    to_sync.push(slot.frame);
+                }
+                count += 1;
             }
         }
-        (g.shared.clone(), editable)
+        (g.shared.clone(), count, to_sync)
     };
     if let Some(sh) = sh {
-        for &f in &editable {
+        for &f in &to_sync {
             scanflow::mark_adjusting(&sh, f, adj);
         }
     }
     state.emit_snapshot(&app);
-    Ok(editable.len() as u32)
+    Ok(count)
 }
 
 /// Apply CMY + Density (`adjust`) ONLY to all editable subsequent frames AFTER `from_frame`
@@ -861,27 +890,30 @@ pub fn apply_adjust_to_after(
     adjust: AdjustDto,
 ) -> Result<u32, String> {
     let adj: Adjust = adjust.into();
-    let (sh, editable) = {
+    let (sh, count, to_sync) = {
         let mut g = state.inner.lock().unwrap();
-        let mut editable = vec![];
-        for slot in g.frames.iter_mut() {
-            if slot.frame < from_frame
-                && matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting)
-            {
+        let mut count = 0u32;
+        let mut to_sync = vec![];
+        for i in 0..g.frames.len() {
+            if g.frames[i].frame < from_frame && g.is_frame_tone_editable(&g.frames[i]) {
+                let slot = &mut g.frames[i];
                 slot.adjust = adj;
-                slot.state = FrameState::Adjusting;
-                editable.push(slot.frame);
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                    slot.state = FrameState::Adjusting;
+                    to_sync.push(slot.frame);
+                }
+                count += 1;
             }
         }
-        (g.shared.clone(), editable)
+        (g.shared.clone(), count, to_sync)
     };
     if let Some(sh) = sh {
-        for &f in &editable {
+        for &f in &to_sync {
             scanflow::mark_adjusting(&sh, f, adj);
         }
     }
     state.emit_snapshot(&app);
-    Ok(editable.len() as u32)
+    Ok(count)
 }
 
 #[tauri::command]
@@ -893,31 +925,36 @@ pub fn apply_grade_to_remaining(
 ) -> Result<u32, String> {
     let adj: Adjust = adjust.into();
     let fp: FrontierParams = frontier.into();
-    let (sh, editable) = {
+    let (sh, count, to_sync) = {
         let mut g = state.inner.lock().unwrap();
-        let mut editable = vec![];
-        for slot in g.frames.iter_mut() {
-            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+        let mut count = 0u32;
+        let mut to_sync = vec![];
+        for i in 0..g.frames.len() {
+            if g.is_frame_tone_editable(&g.frames[i]) {
+                let slot = &mut g.frames[i];
                 slot.adjust = adj;
                 slot.frontier = fp;
-                slot.state = FrameState::Adjusting;
-                editable.push(slot.frame);
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                    slot.state = FrameState::Adjusting;
+                    to_sync.push(slot.frame);
+                }
+                count += 1;
             }
         }
-        (g.shared.clone(), editable)
+        (g.shared.clone(), count, to_sync)
     };
     if let Some(sh) = sh {
-        for &f in &editable {
+        for &f in &to_sync {
             scanflow::mark_adjusting_with_frontier(&sh, f, adj, fp);
         }
     }
     state.emit_snapshot(&app);
-    Ok(editable.len() as u32)
+    Ok(count)
 }
 
 /// Apply all Frontier Look/Tone/Effects settings (scene, tone, highlight/shadow contrast, saturation,
 /// Hyper-Sharpness, Hyper-Tone, monotone, High AWB, Skin Weight, Fuji Green, film channel) to every
-/// unconfirmed frame AFTER `from_frame` in reverse scan order (`frame < from_frame`), preserving each
+/// tone-editable frame AFTER `from_frame` in reverse scan order (`frame < from_frame`), preserving each
 /// frame's individual DCMY `adjust` and `orientation`.
 #[tauri::command]
 pub fn apply_look_to_after(
@@ -927,30 +964,33 @@ pub fn apply_look_to_after(
     frontier: FrontierParamsDto,
 ) -> Result<u32, String> {
     let src_fp: FrontierParams = frontier.into();
-    let (sh, editable) = {
+    let (sh, count, to_sync) = {
         let mut g = state.inner.lock().unwrap();
-        let mut editable = vec![];
-        for slot in g.frames.iter_mut() {
-            if slot.frame < from_frame
-                && matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting)
-            {
+        let mut count = 0u32;
+        let mut to_sync = vec![];
+        for i in 0..g.frames.len() {
+            if g.frames[i].frame < from_frame && g.is_frame_tone_editable(&g.frames[i]) {
+                let slot = &mut g.frames[i];
                 let keep_orient = slot.frontier.orientation;
                 let mut next_fp = src_fp;
                 next_fp.orientation = keep_orient;
                 slot.frontier = next_fp;
-                slot.state = FrameState::Adjusting;
-                editable.push((slot.frame, slot.adjust, next_fp));
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                    slot.state = FrameState::Adjusting;
+                    to_sync.push((slot.frame, slot.adjust, next_fp));
+                }
+                count += 1;
             }
         }
-        (g.shared.clone(), editable)
+        (g.shared.clone(), count, to_sync)
     };
     if let Some(sh) = sh {
-        for &(f, adj, fp) in &editable {
+        for &(f, adj, fp) in &to_sync {
             scanflow::mark_adjusting_with_frontier(&sh, f, adj, fp);
         }
     }
     state.emit_snapshot(&app);
-    Ok(editable.len() as u32)
+    Ok(count)
 }
 
 #[tauri::command]
@@ -967,14 +1007,15 @@ pub fn nudge_frame_position(
             return Err("Frame positioning is only available during adjustment.".into());
         }
         let max_s = represcan::max_shift_for_mask(g.cfg.mask);
-        let slot = g
+        let idx = g
             .frames
-            .iter_mut()
-            .find(|s| s.frame == frame)
+            .iter()
+            .position(|s| s.frame == frame)
             .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
-        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        if !g.is_frame_position_editable(&g.frames[idx]) {
+            return Err(format!("Frame F{frame:02} is locked ({})", g.frames[idx].state.label()));
         }
+        let slot = &mut g.frames[idx];
         let cur = slot.frame_shift;
         let next = match action.trim().to_ascii_lowercase().as_str() {
             "frame_back" | "frame-back" | "z" => (cur - represcan::COARSE_STEP_001MM).clamp(-max_s, max_s),
@@ -1016,14 +1057,15 @@ pub fn set_frame_shift_exact(
         let mut g = state.inner.lock().unwrap();
         let max_s = represcan::max_shift_for_mask(g.cfg.mask);
         let clamped = shift_001mm.clamp(-max_s, max_s);
-        let slot = g
+        let idx = g
             .frames
-            .iter_mut()
-            .find(|s| s.frame == frame)
+            .iter()
+            .position(|s| s.frame == frame)
             .ok_or_else(|| format!("Frame F{frame:02} not found"))?;
-        if !matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
-            return Err(format!("Frame F{frame:02} is locked ({})", slot.state.label()));
+        if !g.is_frame_position_editable(&g.frames[idx]) {
+            return Err(format!("Frame F{frame:02} is locked ({})", g.frames[idx].state.label()));
         }
+        let slot = &mut g.frames[idx];
         let changed = slot.frame_shift != clamped;
         if changed {
             slot.frame_shift = clamped;
@@ -1080,27 +1122,30 @@ pub fn reset_adjust_from(
     from_frame: u32,
 ) -> Result<u32, String> {
     let neutral = Adjust::default();
-    let (sh, editable) = {
+    let (sh, count, to_sync) = {
         let mut g = state.inner.lock().unwrap();
-        let mut editable = vec![];
-        for slot in g.frames.iter_mut() {
-            if slot.frame <= from_frame
-                && matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting)
-            {
+        let mut count = 0u32;
+        let mut to_sync = vec![];
+        for i in 0..g.frames.len() {
+            if g.frames[i].frame <= from_frame && g.is_frame_tone_editable(&g.frames[i]) {
+                let slot = &mut g.frames[i];
                 slot.adjust = neutral;
-                slot.state = FrameState::Adjusting;
-                editable.push(slot.frame);
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                    slot.state = FrameState::Adjusting;
+                    to_sync.push(slot.frame);
+                }
+                count += 1;
             }
         }
-        (g.shared.clone(), editable)
+        (g.shared.clone(), count, to_sync)
     };
     if let Some(sh) = sh {
-        for &f in &editable {
+        for &f in &to_sync {
             scanflow::mark_adjusting(&sh, f, neutral);
         }
     }
     state.emit_snapshot(&app);
-    Ok(editable.len() as u32)
+    Ok(count)
 }
 
 #[tauri::command]
@@ -1109,7 +1154,31 @@ pub fn unpass_frame(
     state: State<'_, AppState>,
     frame: u32,
 ) -> Result<bool, String> {
-    let sh = state.inner.lock().unwrap().shared.clone();
+    let (local_restored, sh) = {
+        let mut g = state.inner.lock().unwrap();
+        let scanning = g.scanning;
+        if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+            if slot.state == FrameState::Passed && (slot.post_passed || slot.fine_cache_path.is_some()) {
+                slot.post_passed = false;
+                slot.state = if slot.fine_cache_path.is_some() {
+                    FrameState::Done
+                } else if scanning == Some(frame) {
+                    FrameState::Scanning
+                } else {
+                    FrameState::Queued
+                };
+                (true, None)
+            } else {
+                (false, g.shared.clone())
+            }
+        } else {
+            return Ok(false);
+        }
+    };
+    if local_restored {
+        state.emit_snapshot(&app);
+        return Ok(true);
+    }
     let Some(sh) = sh else { return Ok(false); };
     let ok = scanflow::unpass_frame(&sh, frame);
     if ok {
@@ -1331,7 +1400,66 @@ pub fn pass_frame(
     state: State<'_, AppState>,
     frame: u32,
 ) -> Result<ConfirmResultDto, String> {
-    let sh = state.inner.lock().unwrap().shared.clone();
+    let (local_done, sh) = {
+        let mut g = state.inner.lock().unwrap();
+        let roll_stage = g.roll_stage;
+        let deferred = g.roll_deferred_export;
+        let Some(idx) = g.frames.iter().position(|s| s.frame == frame) else {
+            return Ok(ConfirmResultDto { confirmed: false, next_frame: None });
+        };
+        let st = g.frames[idx].state;
+        if matches!(st, FrameState::Prescanned | FrameState::Adjusting) {
+            (None, g.shared.clone())
+        } else if deferred
+            && !matches!(roll_stage, RollStageDto::Exporting | RollStageDto::Complete)
+            && matches!(st, FrameState::Queued | FrameState::Scanning | FrameState::Done)
+            && (st != FrameState::Done || g.frames[idx].fine_cache_path.is_some())
+        {
+            g.frames[idx].state = FrameState::Passed;
+            g.frames[idx].post_passed = true;
+            let next_frame = if roll_stage == RollStageDto::Reviewing {
+                g.frames
+                    .iter()
+                    .rev()
+                    .find(|s| s.frame < frame && s.state == FrameState::Done && !s.post_passed)
+                    .or_else(|| {
+                        g.frames
+                            .iter()
+                            .rev()
+                            .find(|s| s.state == FrameState::Done && !s.post_passed)
+                    })
+                    .map(|s| s.frame)
+            } else {
+                g.frames
+                    .iter()
+                    .rev()
+                    .find(|s| {
+                        s.frame < frame
+                            && matches!(s.state, FrameState::Prescanned | FrameState::Adjusting)
+                    })
+                    .or_else(|| {
+                        g.frames
+                            .iter()
+                            .rev()
+                            .find(|s| matches!(s.state, FrameState::Prescanned | FrameState::Adjusting))
+                    })
+                    .or_else(|| {
+                        g.frames
+                            .iter()
+                            .rev()
+                            .find(|s| s.frame < frame && s.state == FrameState::Done && !s.post_passed)
+                    })
+                    .map(|s| s.frame)
+            };
+            (Some(next_frame), None)
+        } else {
+            return Ok(ConfirmResultDto { confirmed: false, next_frame: None });
+        }
+    };
+    if let Some(next_frame) = local_done {
+        state.emit_snapshot(&app);
+        return Ok(ConfirmResultDto { confirmed: true, next_frame });
+    }
     let Some(sh) = sh else {
         return Ok(ConfirmResultDto {
             confirmed: false,
@@ -1401,29 +1529,34 @@ pub fn rotate_all_remaining(
     state: State<'_, AppState>,
     delta_deg: i32,
 ) -> Result<u32, String> {
-    let (sh, editable) = {
+    let (sh, count, to_sync) = {
         let mut g = state.inner.lock().unwrap();
-        let mut editable = vec![];
-        for slot in g.frames.iter_mut() {
-            if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+        let mut count = 0u32;
+        let mut to_sync = vec![];
+        for i in 0..g.frames.len() {
+            if g.is_frame_tone_editable(&g.frames[i]) {
+                let slot = &mut g.frames[i];
                 let cur_deg = slot.frontier.orientation.degrees() as i32;
                 let next_deg = (cur_deg + delta_deg).rem_euclid(360);
                 if let Ok(orient) = sp500_core::render::Orientation::from_degrees(next_deg) {
                     slot.frontier.orientation = orient;
                 }
-                slot.state = FrameState::Adjusting;
-                editable.push((slot.frame, slot.adjust, slot.frontier));
+                if matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting) {
+                    slot.state = FrameState::Adjusting;
+                    to_sync.push((slot.frame, slot.adjust, slot.frontier));
+                }
+                count += 1;
             }
         }
-        (g.shared.clone(), editable)
+        (g.shared.clone(), count, to_sync)
     };
     if let Some(sh) = sh {
-        for &(f, adj, fp) in &editable {
+        for &(f, adj, fp) in &to_sync {
             scanflow::mark_adjusting_with_frontier(&sh, f, adj, fp);
         }
     }
     state.emit_snapshot(&app);
-    Ok(editable.len() as u32)
+    Ok(count)
 }
 
 /// Fast binary frame render returning RGBA8 + 256-bin R/G/B/Luma histogram via `tauri::ipc::Response`.
@@ -1440,7 +1573,7 @@ pub fn render_frame_buffer(
     frame_shift: Option<i32>,
 ) -> Result<Response, String> {
     let want_neutral = neutral.unwrap_or(false);
-    let (fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, mask, mag_rate_pct, ccd_rect, opt_mag, unit_nega) = {
+    let (proxy_opt, fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, fine_had_ir, mask, mag_rate_pct, ccd_rect, opt_mag, unit_nega) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
@@ -1448,16 +1581,32 @@ pub fn render_frame_buffer(
         let eff_shift: i32 = frame_shift.unwrap_or(slot.frame_shift);
         let preview_shift: i32 = eff_shift.saturating_sub(slot.img_shift_001mm);
         let has_ir = slot.img.as_ref().map(|i| i.ir.is_some()).unwrap_or(false);
-        let fine_opt = if !want_neutral && slot.fine_img.is_some() {
+        let proxy_opt = slot.fine_proxy.clone();
+        let fine_had_ir = slot.fine_had_ir;
+        let fine_opt = if proxy_opt.is_none() && !want_neutral && slot.fine_img.is_some() {
             slot.fine_img.clone()
         } else {
             None
         };
-        let img_opt = if fine_opt.is_none() { slot.img.clone() } else { None };
+        let img_opt = if proxy_opt.is_none() && fine_opt.is_none() { slot.img.clone() } else { None };
         let center_off = if g.cfg.auto_center_frame { slot.center_offset_ccd } else { (0, 0) };
         let ccd_rect = g.cfg.effective_ccd_rect_for_frame(center_off);
-        (fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag(), g.cfg.unit_nega_input)
+        (proxy_opt, fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, fine_had_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag(), g.cfg.unit_nega_input)
     };
+    if let Some(proxy) = proxy_opt {
+        let bytes = imaging::render_fine_proxy_binary_with_unit(
+            &proxy,
+            film,
+            eff_adj,
+            eff_fp,
+            roll_base,
+            want_neutral,
+            mag_rate_pct,
+            fine_had_ir,
+            unit_nega,
+        );
+        return Ok(Response::new(bytes));
+    }
     if let Some((fw, fh, rgb8)) = fine_opt {
         let is_bw = film == sp500_core::scanflow::FilmType::BwNeg
             || matches!(eff_fp.monotone, sp500_core::render::MonotoneMode::Bw);

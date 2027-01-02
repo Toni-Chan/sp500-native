@@ -67,6 +67,8 @@ pub enum RollStageDto {
     AligningFrame,
     Prescanning,
     Adjusting,
+    Reviewing,
+    Exporting,
     Complete,
 }
 
@@ -270,6 +272,8 @@ pub struct ConfigDto {
     pub auto_lightexp: bool,
     #[serde(default)]
     pub manual_first_frame: bool,
+    #[serde(default = "default_true")]
+    pub deferred_export: bool,
     #[serde(default = "default_true")]
     pub contact_sheet_enabled: bool,
     #[serde(default = "default_cs_style")]
@@ -495,6 +499,9 @@ pub struct FrameDto {
     pub state_label: String,
     pub has_image: bool,
     pub has_fine_image: bool,
+    pub tone_editable: bool,
+    pub position_editable: bool,
+    pub passable: bool,
     pub width: usize,
     pub height: usize,
     pub fine_width: usize,
@@ -615,6 +622,9 @@ pub struct SnapshotDto {
     pub confirmed_count: usize,
     pub done_count: usize,
     pub passed_count: usize,
+    pub roll_deferred_export: bool,
+    pub export_done: usize,
+    pub export_total: usize,
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
     pub worker_frame: Option<u32>,
@@ -632,6 +642,18 @@ pub struct FrameSlotData {
     pub img: Option<Frame10>,
     /// Display-resolution RGB8 render of the completed fine scan (`(w, h, rgb8)`).
     pub fine_img: Option<(usize, usize, Vec<u8>)>,
+    /// In-RAM 10-bit sharp grading proxy (`<= 1280 px`) kept during deferred-export post-scan grading.
+    pub fine_proxy: Option<Frame10>,
+    /// Lossless 10-bit packed RGB temp cache file written during deferred-export fine scanning.
+    pub fine_cache_path: Option<PathBuf>,
+    /// Source `PackInfo` saved alongside `fine_cache_path` for JSON sidecar export.
+    pub fine_pack_info: Option<sp500_core::packed::PackInfo>,
+    /// Whether the cached fine scan originally contained an IR plane (applied & discarded before caching).
+    pub fine_had_ir: bool,
+    /// Optional raw `.bin` files saved in temp cache (`(suffix, temp_path)`) when `also_raw` is enabled.
+    pub fine_raw_cache_paths: Vec<(String, PathBuf)>,
+    /// True when the operator passed a frame after it entered fine-scan queue / cache (reversible before final export).
+    pub post_passed: bool,
     /// Full exported pixel dimensions of the fine scan (`(full_w, full_h)`).
     pub fine_full_dims: Option<(usize, usize)>,
     pub adjust: Adjust,
@@ -703,6 +725,11 @@ pub struct BridgeInner {
     pub represcan_frame: Option<u32>,
     pub frames: Vec<FrameSlotData>,
     pub saved_files: Vec<SavedFileDto>,
+    pub deferred_export: bool,
+    pub roll_deferred_export: bool,
+    pub roll_cache_dir: Option<PathBuf>,
+    pub roll_export_cfg: Option<QuickScanConfig>,
+    pub export_progress: Option<(usize, usize)>,
     pub contact_sheet_enabled: bool,
     pub contact_sheet_style: String,
     pub contact_sheet_title: String,
@@ -716,10 +743,64 @@ pub struct BridgeInner {
 }
 
 impl BridgeInner {
+    pub fn is_frame_tone_editable(&self, slot: &FrameSlotData) -> bool {
+        if matches!(self.roll_stage, RollStageDto::Exporting | RollStageDto::Complete) {
+            return false;
+        }
+        match slot.state {
+            FrameState::Prescanned | FrameState::Adjusting => true,
+            FrameState::Queued | FrameState::Scanning => self.roll_deferred_export && !slot.post_passed,
+            FrameState::Done => {
+                self.roll_deferred_export && slot.fine_cache_path.is_some() && !slot.post_passed
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_frame_position_editable(&self, slot: &FrameSlotData) -> bool {
+        self.roll_stage == RollStageDto::Adjusting
+            && matches!(slot.state, FrameState::Prescanned | FrameState::Adjusting)
+    }
+
+    pub fn is_frame_passable(&self, slot: &FrameSlotData) -> bool {
+        if matches!(self.roll_stage, RollStageDto::Exporting | RollStageDto::Complete) {
+            return false;
+        }
+        match slot.state {
+            FrameState::Prescanned | FrameState::Adjusting => true,
+            FrameState::Passed => {
+                self.roll_stage == RollStageDto::Adjusting
+                    || (self.roll_deferred_export
+                        && (slot.post_passed || slot.fine_cache_path.is_some()))
+            }
+            FrameState::Queued | FrameState::Scanning => self.roll_deferred_export,
+            FrameState::Done => self.roll_deferred_export && slot.fine_cache_path.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn cleanup_roll_cache(&mut self) {
+        if let Some(dir) = self.roll_cache_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for slot in &mut self.frames {
+            slot.fine_proxy = None;
+            slot.fine_cache_path = None;
+            slot.fine_pack_info = None;
+            slot.fine_had_ir = false;
+            slot.fine_raw_cache_paths.clear();
+            slot.post_passed = false;
+        }
+        self.roll_export_cfg = None;
+        self.export_progress = None;
+    }
+
     /// Reset roll-scoped UI & session state and return cleanly to the Stage 2 Start Screen.
     pub(crate) fn return_to_start_screen(&mut self) {
+        self.cleanup_roll_cache();
         self.phase = Phase::Idle;
         self.roll_stage = RollStageDto::Idle;
+        self.roll_deferred_export = false;
         self.insert_prompt = None;
         self.align_prompt = None;
         self.align_auto_failed = false;
@@ -991,6 +1072,8 @@ pub struct PersistentSettings {
     #[serde(default)]
     pub copyright: String,
     #[serde(default = "default_true")]
+    pub deferred_export: bool,
+    #[serde(default = "default_true")]
     pub contact_sheet_enabled: bool,
     #[serde(default = "default_cs_style")]
     pub contact_sheet_style: String,
@@ -1040,6 +1123,7 @@ impl Default for PersistentSettings {
             folder_template: None,
             author: String::new(),
             copyright: String::new(),
+            deferred_export: true,
             contact_sheet_enabled: true,
             contact_sheet_style: default_cs_style(),
             contact_sheet_title: String::new(),
@@ -1252,6 +1336,143 @@ fn classify_output(path: &PathBuf) -> &'static str {
     }
 }
 
+fn generate_roll_contact_sheet(
+    g: &mut BridgeInner,
+    cfg: &QuickScanConfig,
+    saved: usize,
+    done_date: &str,
+    goal_dir: &std::path::Path,
+    log: &CaptureLog,
+) -> Option<String> {
+    if !g.contact_sheet_enabled || saved == 0 {
+        return None;
+    }
+    let cs_cfg = g.contact_sheet_config();
+    let mut cs_slots: Vec<&FrameSlotData> = g
+        .frames
+        .iter()
+        .filter(|s| {
+            !matches!(s.state, FrameState::Passed | FrameState::Skipped)
+                && !s.post_passed
+                && (s.fine_img.is_some() || s.img.is_some())
+        })
+        .collect();
+    cs_slots.sort_by_key(|s| s.frame);
+    let mut cs_frames = Vec::with_capacity(cs_slots.len());
+    for s in cs_slots {
+        if let Some((fw, fh, ref rgb8)) = s.fine_img {
+            cs_frames.push(sp500_core::contact_sheet::ContactFrame {
+                frame: s.frame,
+                w: fw,
+                h: fh,
+                rgb8: rgb8.clone(),
+                current_orientation: Some(s.frontier.orientation),
+                fns_label: s.fns_label.clone(),
+            });
+        } else if let Some(ref raw) = s.img {
+            let active = raw.crop_135_prescan_active();
+            let mut fp = s.frontier;
+            fp.orientation = match cfg.mask {
+                sp500_core::payload::ScanMask::Full135 | sp500_core::payload::ScanMask::XPan135 => {
+                    sp500_core::render::Orientation::Rot90Cw
+                }
+                sp500_core::payload::ScanMask::Half135 => sp500_core::render::Orientation::Rot0,
+            };
+            let rend = sp500_core::export::renderer_for_with_base_mag_and_unit(
+                cfg.film,
+                s.adjust,
+                fp,
+                g.roll_base,
+                cfg.mag_rate_pct,
+                cfg.unit_nega_input,
+            );
+            let px16 = sp500_core::render::Renderer::render(&rend, &active);
+            let (ow, oh) = fp.orientation.output_dims(active.w, active.h);
+            cs_frames.push(sp500_core::contact_sheet::ContactFrame {
+                frame: s.frame,
+                w: ow,
+                h: oh,
+                rgb8: sp500_core::export::to8(&px16),
+                current_orientation: Some(fp.orientation),
+                fns_label: s.fns_label.clone(),
+            });
+        }
+    }
+    let film_type_lbl = match cfg.film {
+        FilmType::ColorNeg => "C-41",
+        FilmType::ColorPos => "E-6",
+        FilmType::BwNeg => "B&W",
+    };
+    let cs_film_stock = if cfg.meta.film_stock.trim().is_empty() {
+        g.roll_dx
+            .as_ref()
+            .map(|d| d.display_name.clone())
+            .unwrap_or_default()
+    } else {
+        cfg.meta.film_stock.clone()
+    };
+    let cs_meta = sp500_core::contact_sheet::ContactSheetMeta {
+        order_id: scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits),
+        roll_name: cfg.resolved_folder_name(done_date),
+        request_user: cfg.meta.request_user.clone(),
+        date: done_date.to_string(),
+        camera: cfg.meta.camera.clone(),
+        lens: cfg.meta.lens.clone(),
+        film_stock: cs_film_stock.clone(),
+        film_type: film_type_lbl.into(),
+        author: cfg.meta.author.clone(),
+        copyright: cfg.meta.copyright.clone(),
+    };
+    let dt = sp500_core::export::local_exif_datetime();
+    let exif = sp500_core::exif::ExifInfo::for_scan(
+        sp500_core::contact_sheet::SHEET_W as u32,
+        sp500_core::contact_sheet::SHEET_H as u32,
+        &cfg.meta.camera,
+        &cfg.meta.lens,
+        &cs_film_stock,
+        film_type_lbl,
+        &cs_meta.roll_name,
+        0,
+        "Frontier SP500 Contact Sheet",
+        dt,
+    )
+    .with_author(&cfg.meta.author, &cfg.meta.copyright);
+    let mut contact_sheet_path: Option<String> = None;
+    match sp500_core::contact_sheet::write_contact_sheets(
+        goal_dir,
+        &cfg.roll,
+        &cs_frames,
+        cfg.mask,
+        &cs_cfg,
+        &cs_meta,
+        Some(&exif),
+    ) {
+        Ok(paths) => {
+            for p in paths {
+                let path_str = p.display().to_string();
+                if contact_sheet_path.is_none() {
+                    contact_sheet_path = Some(path_str.clone());
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                g.saved_files.push(SavedFileDto {
+                    frame: 0,
+                    path: path_str,
+                    name,
+                    kind: "contact_sheet".into(),
+                });
+            }
+        }
+        Err(err) => {
+            log.warn(&format!("Contact sheet generation failed: {err}"));
+        }
+    }
+    contact_sheet_path
+}
+
 impl AppState {
     pub fn new() -> Self {
         let backend = match std::env::var("SP500_GUI_BACKEND").as_deref() {
@@ -1434,6 +1655,11 @@ impl AppState {
             represcan_frame: None,
             frames: vec![],
             saved_files: vec![],
+            deferred_export: saved.deferred_export,
+            roll_deferred_export: false,
+            roll_cache_dir: None,
+            roll_export_cfg: None,
+            export_progress: None,
             contact_sheet_enabled: saved.contact_sheet_enabled,
             contact_sheet_style: saved.contact_sheet_style,
             contact_sheet_title: saved.contact_sheet_title,
@@ -1484,6 +1710,9 @@ impl AppState {
         if let Ok(mut guard) = self.dev.try_lock() {
             *guard = None;
         }
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.cleanup_roll_cache();
+        }
     }
 
     /// Persist storage location, order ID, roll prefix, requested user, folder template, and author info across restarts.
@@ -1506,6 +1735,7 @@ impl AppState {
             folder_template: g.cfg.meta.folder_template.clone(),
             author: g.cfg.meta.author.clone(),
             copyright: g.cfg.meta.copyright.clone(),
+            deferred_export: g.deferred_export,
             contact_sheet_enabled: g.contact_sheet_enabled,
             contact_sheet_style: g.contact_sheet_style.clone(),
             contact_sheet_title: g.contact_sheet_title.clone(),
@@ -1597,6 +1827,7 @@ impl AppState {
             ir_scratch: g.cfg.ir_scratch.label().to_ascii_lowercase(),
             auto_lightexp: g.cfg.auto_lightexp,
             manual_first_frame: g.cfg.manual_first_frame,
+            deferred_export: g.deferred_export,
             contact_sheet_enabled: g.contact_sheet_enabled,
             contact_sheet_style: g.contact_sheet_style.clone(),
             contact_sheet_title: g.contact_sheet_title.clone(),
@@ -1652,8 +1883,11 @@ impl AppState {
                 frame: slot.frame,
                 state: state_slug(st).into(),
                 state_label: st.label().into(),
-                has_image: slot.img.is_some() || slot.fine_img.is_some(),
-                has_fine_image: slot.fine_img.is_some(),
+                has_image: slot.img.is_some() || slot.fine_proxy.is_some() || slot.fine_img.is_some(),
+                has_fine_image: slot.fine_proxy.is_some() || slot.fine_img.is_some(),
+                tone_editable: g.is_frame_tone_editable(slot),
+                position_editable: g.is_frame_position_editable(slot),
+                passable: g.is_frame_passable(slot),
                 width,
                 height,
                 fine_width,
@@ -1720,6 +1954,9 @@ impl AppState {
             confirmed_count,
             done_count,
             passed_count,
+            roll_deferred_export: g.roll_deferred_export,
+            export_done: g.export_progress.map(|p| p.0).unwrap_or(0),
+            export_total: g.export_progress.map(|p| p.1).unwrap_or(0),
             waiting_for,
             scanning,
             worker_frame: scanning.or(waiting_for),
@@ -2512,10 +2749,30 @@ impl AppState {
                 self.emit_snapshot(&app);
                 return;
             }
+            g.cleanup_roll_cache();
             let mut cfg = g.cfg.clone();
             if g.backend == BackendKind::Mock {
                 cfg.settle_ms = 350;
                 cfg.film_wait_ms = 1200;
+            }
+            let use_deferred = g.deferred_export;
+            g.roll_deferred_export = use_deferred;
+            g.export_progress = None;
+            if use_deferred {
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let cache_dir = std::env::temp_dir().join(format!(
+                    "sp500-native-cache-{}-{nonce}",
+                    std::process::id()
+                ));
+                g.roll_cache_dir = Some(cache_dir.clone());
+                cfg.deferred_export = true;
+                cfg.cache_dir = Some(cache_dir);
+            } else {
+                cfg.deferred_export = false;
+                cfg.cache_dir = None;
             }
             let sh = scanflow::new_pipeline(cfg.frames);
             g.shared = Some(sh.clone());
@@ -2677,6 +2934,12 @@ impl AppState {
                                             frame,
                                             img: Some(img),
                                             fine_img: None,
+                                            fine_proxy: None,
+                                            fine_cache_path: None,
+                                            fine_pack_info: None,
+                                            fine_had_ir: false,
+                                            fine_raw_cache_paths: vec![],
+                                            post_passed: false,
                                             fine_full_dims: None,
                                             adjust: Adjust::default(),
                                             frontier: default_fp,
@@ -2785,6 +3048,17 @@ impl AppState {
                                     }
                                     frame_ready = Some(frame);
                                 }
+                                Event::FineCached { frame, full_w, full_h, proxy, cache_path, pack_info, had_ir, raw_cache_paths } => {
+                                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
+                                        slot.fine_proxy = Some(proxy);
+                                        slot.fine_full_dims = Some((full_w, full_h));
+                                        slot.fine_cache_path = Some(cache_path);
+                                        slot.fine_pack_info = Some(pack_info);
+                                        slot.fine_had_ir = had_ir;
+                                        slot.fine_raw_cache_paths = raw_cache_paths;
+                                    }
+                                    frame_ready = Some(frame);
+                                }
                                 Event::Saved { frame, path } => {
                                     let path_str = path.display().to_string();
                                     let name = path
@@ -2808,12 +3082,18 @@ impl AppState {
                                         g.scanning = None;
                                     }
                                     if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == frame) {
-                                        slot.state = FrameState::Done;
-                                        if slot.fine_img.is_some() {
+                                        if !slot.post_passed {
+                                            slot.state = FrameState::Done;
+                                        }
+                                        if slot.fine_proxy.is_some() || slot.fine_img.is_some() {
                                             frame_ready = Some(frame);
                                         }
                                     }
-                                    g.status = format!("Frame F{frame:02} fine scan written");
+                                    g.status = if cfg.deferred_export {
+                                        format!("Frame F{frame:02} scanned & cached (editable & passable)")
+                                    } else {
+                                        format!("Frame F{frame:02} fine scan written")
+                                    };
                                     g.status_kind = StatusKind::Ok;
                                 }
                                 Event::AfStatus { active, frame } => {
@@ -2842,143 +3122,55 @@ impl AppState {
                                     g.insert_prompt = None;
                                     g.align_prompt = None;
                                     g.align_auto_failed = false;
-                                    g.phase = Phase::Finished;
-                                    g.roll_stage = RollStageDto::Complete;
-                                    let done_date = sp500_core::export::local_date();
-                                    let goal_dir = cfg.effective_out_dir(&done_date);
-                                    let mut contact_sheet_path: Option<String> = None;
-                                    if g.contact_sheet_enabled && saved > 0 {
-                                        let cs_cfg = g.contact_sheet_config();
-                                        let mut cs_slots: Vec<&FrameSlotData> = g
+                                    let has_cached = g.frames.iter().any(|s| s.fine_cache_path.is_some());
+                                    if cfg.deferred_export && (saved > 0 || has_cached) {
+                                        let active_done = g
                                             .frames
                                             .iter()
-                                            .filter(|s| !matches!(s.state, FrameState::Passed | FrameState::Skipped) && (s.fine_img.is_some() || s.img.is_some()))
-                                            .collect();
-                                        cs_slots.sort_by_key(|s| s.frame);
-                                        let mut cs_frames = Vec::with_capacity(cs_slots.len());
-                                        for s in cs_slots {
-                                            if let Some((fw, fh, ref rgb8)) = s.fine_img {
-                                                cs_frames.push(sp500_core::contact_sheet::ContactFrame {
-                                                    frame: s.frame,
-                                                    w: fw,
-                                                    h: fh,
-                                                    rgb8: rgb8.clone(),
-                                                    current_orientation: Some(s.frontier.orientation),
-                                                    fns_label: s.fns_label.clone(),
-                                                });
-                                            } else if let Some(ref raw) = s.img {
-                                                let active = raw.crop_135_prescan_active();
-                                                let mut fp = s.frontier;
-                                                fp.orientation = match cfg.mask {
-                                                    sp500_core::payload::ScanMask::Full135 | sp500_core::payload::ScanMask::XPan135 => sp500_core::render::Orientation::Rot90Cw,
-                                                    sp500_core::payload::ScanMask::Half135 => sp500_core::render::Orientation::Rot0,
-                                                };
-                                                let rend = sp500_core::export::renderer_for_with_base_mag_and_unit(cfg.film, s.adjust, fp, g.roll_base, cfg.mag_rate_pct, g.cfg.unit_nega_input);
-                                                let px16 = sp500_core::render::Renderer::render(&rend, &active);
-                                                let (ow, oh) = fp.orientation.output_dims(active.w, active.h);
-                                                cs_frames.push(sp500_core::contact_sheet::ContactFrame {
-                                                    frame: s.frame,
-                                                    w: ow,
-                                                    h: oh,
-                                                    rgb8: sp500_core::export::to8(&px16),
-                                                    current_orientation: Some(fp.orientation),
-                                                    fns_label: s.fns_label.clone(),
-                                                });
-                                            }
+                                            .filter(|s| s.state == FrameState::Done && !s.post_passed && s.fine_cache_path.is_some())
+                                            .count();
+                                        g.film_detected = None;
+                                        g.phase = Phase::Adjusting;
+                                        g.roll_stage = RollStageDto::Reviewing;
+                                        g.roll_export_cfg = Some(cfg.clone());
+                                        g.status = format!(
+                                            "All {active_done} frame(s) scanned & film ejected — auto-saving in 10s (refine color/tone or PASS to adjust)."
+                                        );
+                                        g.status_kind = StatusKind::Ok;
+                                    } else {
+                                        if saved == 0 {
+                                            g.cleanup_roll_cache();
                                         }
-                                        let film_type_lbl = match cfg.film {
-                                            FilmType::ColorNeg => "C-41",
-                                            FilmType::ColorPos => "E-6",
-                                            FilmType::BwNeg => "B&W",
+                                        g.phase = Phase::Finished;
+                                        g.roll_stage = RollStageDto::Complete;
+                                        let done_date = sp500_core::export::local_date();
+                                        let goal_dir = cfg.effective_out_dir(&done_date);
+                                        let contact_sheet_path = generate_roll_contact_sheet(
+                                            &mut g, &cfg, saved, &done_date, &goal_dir, &log,
+                                        );
+                                        let summary = RollCompleteDto {
+                                            roll: cfg.resolved_folder_name(&done_date),
+                                            saved,
+                                            out_dir: goal_dir.display().to_string(),
+                                            file_count: g.saved_files.len(),
+                                            ejected: cfg.eject_at_end,
+                                            contact_sheet_path: contact_sheet_path.clone(),
                                         };
-                                        let cs_film_stock = if cfg.meta.film_stock.trim().is_empty() {
-                                            g.roll_dx
-                                                .as_ref()
-                                                .map(|d| d.display_name.clone())
-                                                .unwrap_or_default()
-                                        } else {
-                                            cfg.meta.film_stock.clone()
-                                        };
-                                        let cs_meta = sp500_core::contact_sheet::ContactSheetMeta {
-                                            order_id: scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits),
-                                            roll_name: cfg.resolved_folder_name(&done_date),
-                                            request_user: cfg.meta.request_user.clone(),
-                                            date: done_date.clone(),
-                                            camera: cfg.meta.camera.clone(),
-                                            lens: cfg.meta.lens.clone(),
-                                            film_stock: cs_film_stock.clone(),
-                                            film_type: film_type_lbl.into(),
-                                            author: cfg.meta.author.clone(),
-                                            copyright: cfg.meta.copyright.clone(),
-                                        };
-                                        let dt = sp500_core::export::local_exif_datetime();
-                                        let exif = sp500_core::exif::ExifInfo::for_scan(
-                                            sp500_core::contact_sheet::SHEET_W as u32,
-                                            sp500_core::contact_sheet::SHEET_H as u32,
-                                            &cfg.meta.camera,
-                                            &cfg.meta.lens,
-                                            &cs_film_stock,
-                                            film_type_lbl,
-                                            &cs_meta.roll_name,
-                                            0,
-                                            "Frontier SP500 Contact Sheet",
-                                            dt,
-                                        )
-                                        .with_author(&cfg.meta.author, &cfg.meta.copyright);
-                                        match sp500_core::contact_sheet::write_contact_sheets(
-                                            &goal_dir,
-                                            &cfg.roll,
-                                            &cs_frames,
-                                            cfg.mask,
-                                            &cs_cfg,
-                                            &cs_meta,
-                                            Some(&exif),
-                                        ) {
-                                            Ok(paths) => {
-                                                for p in paths {
-                                                    let path_str = p.display().to_string();
-                                                    if contact_sheet_path.is_none() {
-                                                        contact_sheet_path = Some(path_str.clone());
-                                                    }
-                                                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                                                    g.saved_files.push(SavedFileDto {
-                                                        frame: 0,
-                                                        path: path_str,
-                                                        name,
-                                                        kind: "contact_sheet".into(),
-                                                    });
-                                                }
-                                            }
-                                            Err(err) => {
-                                                log.warn(&format!("Contact sheet generation failed: {err}"));
-                                            }
-                                        }
+                                        g.last_roll_summary = Some(summary.clone());
+                                        roll_complete_ev = Some(summary);
+                                        let next_id = scanflow::next_order_id_wrapped_digits(cfg.meta.roll_id, cfg.meta.order_id_digits);
+                                        let next_id_str = scanflow::format_order_id_digits(next_id, cfg.meta.order_id_digits);
+                                        g.cfg.meta.roll_id = next_id;
+                                        g.cfg.roll = next_id_str.clone();
+                                        g.cfg.meta.folder_override = None;
+                                        let ej_note = if cfg.eject_at_end { " · Film ejected" } else { " · Auto-eject off" };
+                                        let cs_note = if contact_sheet_path.is_some() { " · Contact sheet saved" } else { "" };
+                                        g.status = format!(
+                                            "Roll complete — {saved} frame(s) written to {}{cs_note}{ej_note} (next order #{next_id_str} ready)",
+                                            goal_dir.display()
+                                        );
+                                        g.status_kind = StatusKind::Ok;
                                     }
-                                    let summary = RollCompleteDto {
-                                        roll: cfg.resolved_folder_name(&done_date),
-                                        saved,
-                                        out_dir: goal_dir.display().to_string(),
-                                        file_count: g.saved_files.len(),
-                                        ejected: cfg.eject_at_end,
-                                        contact_sheet_path: contact_sheet_path.clone(),
-                                    };
-                                    g.last_roll_summary = Some(summary.clone());
-                                    roll_complete_ev = Some(summary);
-                                    // Roll fully output: advance 4-digit wrapping Order ID (9999 -> 0000),
-                                    // sync roll prefix to the new Order ID, clear any one-off override,
-                                    // and keep `request_user` + `folder_template` persistent across rolls.
-                                    let next_id = scanflow::next_order_id_wrapped_digits(cfg.meta.roll_id, cfg.meta.order_id_digits);
-                                    let next_id_str = scanflow::format_order_id_digits(next_id, cfg.meta.order_id_digits);
-                                    g.cfg.meta.roll_id = next_id;
-                                    g.cfg.roll = next_id_str.clone();
-                                    g.cfg.meta.folder_override = None;
-                                    let ej_note = if cfg.eject_at_end { " · Film ejected" } else { " · Auto-eject off" };
-                                    let cs_note = if contact_sheet_path.is_some() { " · Contact sheet saved" } else { "" };
-                                    g.status = format!(
-                                        "Roll complete — {saved} frame(s) written to {}{cs_note}{ej_note} (next order #{next_id_str} ready)",
-                                        goal_dir.display()
-                                    );
-                                    g.status_kind = StatusKind::Ok;
                                 }
                                 Event::Failed(msg) => {
                                     log.err(&msg);
@@ -3257,13 +3449,264 @@ impl AppState {
                         g.roll_stage = RollStageDto::Complete;
                         g.phase = Phase::Finished;
                     }
-                } else if matches!(g.phase, Phase::Prescanning | Phase::Adjusting) {
+                } else if g.roll_stage != RollStageDto::Reviewing
+                    && matches!(g.phase, Phase::Prescanning | Phase::Adjusting)
+                {
                     g.phase = Phase::Finished;
+                }
+                if !matches!(g.roll_stage, RollStageDto::Reviewing | RollStageDto::Exporting) {
+                    g.cleanup_roll_cache();
                 }
                 g.busy = false;
             }
             state_ref.emit_snapshot(&app);
         });
+    }
+
+    /// Finalize a deferred-export roll from its lossless 10-bit temp cache into `goal_dir`.
+    /// Runs completely off the USB/scanner lock so the carrier is already free for the operator.
+    pub fn run_finish_roll_export(
+        &self,
+        mut on_progress: impl FnMut(),
+    ) -> Result<RollCompleteDto, String> {
+        struct ExportItem {
+            frame: u32,
+            adjust: Adjust,
+            frontier: FrontierParams,
+            fns_label: Option<String>,
+            cache_path: PathBuf,
+            pack_info: sp500_core::packed::PackInfo,
+            had_ir: bool,
+            raw_cache_paths: Vec<(String, PathBuf)>,
+        }
+
+        let (roll_cfg, roll_base, roll_dx_core, items) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.busy {
+                return Err("Scanner or export is busy.".into());
+            }
+            if g.roll_stage != RollStageDto::Reviewing {
+                return Err("No scanned roll is waiting to be finalized.".into());
+            }
+            let roll_cfg = g
+                .roll_export_cfg
+                .clone()
+                .unwrap_or_else(|| g.cfg.clone());
+            let mut items: Vec<ExportItem> = g
+                .frames
+                .iter()
+                .filter(|s| s.state == FrameState::Done && !s.post_passed && s.fine_cache_path.is_some())
+                .map(|s| ExportItem {
+                    frame: s.frame,
+                    adjust: s.adjust,
+                    frontier: s.frontier,
+                    fns_label: s.fns_label.clone(),
+                    cache_path: s.fine_cache_path.clone().unwrap(),
+                    pack_info: s.fine_pack_info.unwrap_or(sp500_core::packed::PackInfo {
+                        xsize: 0,
+                        ysize: 0,
+                        dummy: 0,
+                        planes: if s.fine_had_ir { 4 } else { 3 },
+                    }),
+                    had_ir: s.fine_had_ir,
+                    raw_cache_paths: s.fine_raw_cache_paths.clone(),
+                })
+                .collect();
+            items.sort_by_key(|it| it.frame);
+            g.busy = true;
+            g.roll_stage = RollStageDto::Exporting;
+            g.export_progress = Some((0, items.len()));
+            g.status = format!("Saving finalized roll (0/{})…", items.len());
+            g.status_kind = StatusKind::Info;
+            (roll_cfg, g.roll_base, g.roll_dx_core.clone(), items)
+        };
+        on_progress();
+
+        let done_date = sp500_core::export::local_date();
+        let goal_dir = roll_cfg.effective_out_dir(&done_date);
+        if !items.is_empty() {
+            if let Err(e) = std::fs::create_dir_all(&goal_dir) {
+                let msg = format!("Failed to create output folder {}: {e}", goal_dir.display());
+                let mut g = self.inner.lock().unwrap();
+                g.busy = false;
+                g.roll_stage = RollStageDto::Reviewing;
+                g.export_progress = None;
+                g.status = msg.clone();
+                g.status_kind = StatusKind::Error;
+                drop(g);
+                on_progress();
+                return Err(msg);
+            }
+        }
+
+        let total = items.len();
+        let mut saved = 0usize;
+        for (idx, item) in items.iter().enumerate() {
+            let export_one = (|| -> Result<(Vec<PathBuf>, Option<sp500_core::export::FinePreview>), String> {
+                let (f, pi_file, had_ir_file) = sp500_core::export::read_cached_frame10(&item.cache_path)?;
+                let pi = if pi_file.xsize > 0 && pi_file.ysize > 0 {
+                    pi_file
+                } else {
+                    item.pack_info
+                };
+                let mut frame_cfg = roll_cfg.clone();
+                frame_cfg.frontier = item.frontier;
+                let stem = scanflow::output_stem(
+                    &goal_dir,
+                    &roll_cfg.roll,
+                    &done_date,
+                    item.frame,
+                    roll_cfg.format.ext(),
+                );
+                let (mut paths, preview) = sp500_core::export::write_frame_with_base_preview_dx_and_ir(
+                    &f,
+                    &frame_cfg,
+                    &stem,
+                    &pi,
+                    item.frame,
+                    item.adjust,
+                    roll_base,
+                    Some(1440),
+                    item.fns_label.as_deref(),
+                    roll_dx_core.as_ref(),
+                    had_ir_file || item.had_ir,
+                )?;
+                if roll_cfg.also_raw {
+                    for (suffix, src_tmp) in &item.raw_cache_paths {
+                        if !src_tmp.exists() {
+                            continue;
+                        }
+                        let dst = if suffix == ".bin" {
+                            stem.with_extension("bin")
+                        } else {
+                            let stem_name = stem
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy();
+                            stem.with_file_name(format!("{stem_name}{suffix}"))
+                        };
+                        if std::fs::rename(src_tmp, &dst).is_err() {
+                            std::fs::copy(src_tmp, &dst).map_err(|e| e.to_string())?;
+                            let _ = std::fs::remove_file(src_tmp);
+                        }
+                        paths.push(dst);
+                    }
+                }
+                Ok((paths, preview))
+            })();
+
+            match export_one {
+                Ok((paths, preview)) => {
+                    saved += 1;
+                    let mut g = self.inner.lock().unwrap();
+                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == item.frame) {
+                        if let Some(pv) = preview {
+                            slot.fine_img = Some((pv.w, pv.h, pv.rgb8));
+                            slot.fine_full_dims = Some((pv.full_w, pv.full_h));
+                        }
+                        for p in &paths {
+                            slot.outputs.push(p.display().to_string());
+                        }
+                    }
+                    for p in paths {
+                        let path_str = p.display().to_string();
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                        let kind = classify_output(&p).to_string();
+                        g.saved_files.push(SavedFileDto {
+                            frame: item.frame,
+                            path: path_str,
+                            name,
+                            kind,
+                        });
+                    }
+                    g.export_progress = Some((idx + 1, total));
+                    g.status = format!("Saving finalized roll ({}/{total}) — F{:02}…", idx + 1, item.frame);
+                    g.status_kind = StatusKind::Info;
+                    drop(g);
+                    on_progress();
+                }
+                Err(err) => {
+                    let msg = format!("Export failed on Frame F{:02}: {err}", item.frame);
+                    self.log.err(&msg);
+                    let mut g = self.inner.lock().unwrap();
+                    g.busy = false;
+                    g.roll_stage = RollStageDto::Reviewing;
+                    g.export_progress = None;
+                    g.status = msg.clone();
+                    g.status_kind = StatusKind::Error;
+                    drop(g);
+                    on_progress();
+                    return Err(msg);
+                }
+            }
+        }
+
+        let summary = {
+            let mut g = self.inner.lock().unwrap();
+            let contact_sheet_path = if saved > 0 {
+                generate_roll_contact_sheet(
+                    &mut g, &roll_cfg, saved, &done_date, &goal_dir, &self.log,
+                )
+            } else {
+                None
+            };
+            let summary = RollCompleteDto {
+                roll: roll_cfg.resolved_folder_name(&done_date),
+                saved,
+                out_dir: goal_dir.display().to_string(),
+                file_count: g.saved_files.len(),
+                ejected: roll_cfg.eject_at_end,
+                contact_sheet_path: contact_sheet_path.clone(),
+            };
+            g.last_roll_summary = Some(summary.clone());
+            g.phase = Phase::Finished;
+            g.roll_stage = RollStageDto::Complete;
+            g.busy = false;
+            g.cleanup_roll_cache();
+
+            let next_id = scanflow::next_order_id_wrapped_digits(roll_cfg.meta.roll_id, roll_cfg.meta.order_id_digits);
+            let next_id_str = scanflow::format_order_id_digits(next_id, roll_cfg.meta.order_id_digits);
+            g.cfg.meta.roll_id = next_id;
+            g.cfg.roll = next_id_str.clone();
+            g.cfg.meta.folder_override = None;
+            let ej_note = if roll_cfg.eject_at_end { " · Film ejected" } else { " · Auto-eject off" };
+            let cs_note = if contact_sheet_path.is_some() { " · Contact sheet saved" } else { "" };
+            g.status = format!(
+                "Roll complete — {saved} frame(s) written to {}{cs_note}{ej_note} (next order #{next_id_str} ready)",
+                goal_dir.display()
+            );
+            g.status_kind = StatusKind::Ok;
+            summary
+        };
+        self.save_persistent_settings();
+        on_progress();
+        Ok(summary)
+    }
+
+    pub fn spawn_finish_roll(&self, app: AppHandle) -> Result<(), String> {
+        {
+            let g = self.inner.lock().unwrap();
+            if g.busy {
+                return Err("Scanner or export is busy.".into());
+            }
+            if g.roll_stage != RollStageDto::Reviewing {
+                return Err("No scanned roll is waiting to be finalized.".into());
+            }
+        }
+        let state_ref = self.clone();
+        std::thread::Builder::new()
+            .name("sp500-finish-roll".into())
+            .spawn(move || {
+                let app_ev = app.clone();
+                let res = state_ref.run_finish_roll_export(|| {
+                    state_ref.emit_snapshot(&app_ev);
+                });
+                if let Ok(summary) = res {
+                    let _ = app.emit("sp500:roll-complete", summary);
+                }
+            })
+            .map_err(|e| format!("Failed to start export thread: {e}"))?;
+        Ok(())
     }
 
     /// Power on + carrier power-on + INITIALIZE (S7a, S7a2, S7b, S7c) and then a read-only watch of
@@ -4101,6 +4544,12 @@ mod tests {
                                     frame,
                                     img: Some(img),
                                     fine_img: None,
+                                    fine_proxy: None,
+                                    fine_cache_path: None,
+                                    fine_pack_info: None,
+                                    fine_had_ir: false,
+                                    fine_raw_cache_paths: vec![],
+                                    post_passed: false,
                                     fine_full_dims: None,
                                     adjust: Adjust::default(),
                                     frontier: FrontierParams::default(),
@@ -4204,6 +4653,12 @@ mod tests {
                     frame: f,
                     img: None,
                     fine_img: None,
+                    fine_proxy: None,
+                    fine_cache_path: None,
+                    fine_pack_info: None,
+                    fine_had_ir: false,
+                    fine_raw_cache_paths: vec![],
+                    post_passed: false,
                     fine_full_dims: None,
                     adjust: Adjust::default(),
                     frontier: FrontierParams::default(),
@@ -4649,6 +5104,12 @@ mod tests {
                 frame,
                 img: None,
                 fine_img: None,
+                fine_proxy: None,
+                fine_cache_path: None,
+                fine_pack_info: None,
+                fine_had_ir: false,
+                fine_raw_cache_paths: vec![],
+                post_passed: false,
                 fine_full_dims: None,
                 adjust: Adjust::default(),
                 frontier: FrontierParams::default(),
@@ -4872,6 +5333,12 @@ mod tests {
             frame: 1,
             img: None,
             fine_img: None,
+            fine_proxy: None,
+            fine_cache_path: None,
+            fine_pack_info: None,
+            fine_had_ir: false,
+            fine_raw_cache_paths: vec![],
+            post_passed: false,
             fine_full_dims: None,
             adjust: Adjust::default(),
             frontier: fp,
@@ -4919,5 +5386,207 @@ mod tests {
         AppState::extract_telemetry_from_scanner(&mut g, &s);
         assert_eq!(g.last_ready_carrier_kind, Some(1));
         assert!(!g.carrier.as_ref().unwrap().is_mfc);
+    }
+
+    #[test]
+    fn persistent_settings_deferred_export_defaults_true_and_roundtrips() {
+        let p = std::env::temp_dir().join(format!("sp500-def-settings-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+
+        std::fs::write(&p, r#"{"order_id": 12}"#).unwrap();
+        let legacy = PersistentSettings::load_from(&p);
+        assert!(legacy.deferred_export);
+
+        let s = PersistentSettings {
+            deferred_export: false,
+            ..Default::default()
+        };
+        s.save_to(&p).unwrap();
+        let loaded = PersistentSettings::load_from(&p);
+        assert!(!loaded.deferred_export);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn deferred_export_post_scan_grading_and_finish_roll() {
+        let out_dir = std::env::temp_dir().join(format!("sp500-post-grade-out-{}", std::process::id()));
+        let cache_dir = std::env::temp_dir().join(format!("sp500-post-grade-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let state = AppState::new();
+        let (w, h) = (80usize, 60usize);
+        let frame_img = Frame10 { w, h, rgb: vec![420u16; w * h * 3], ir: None };
+        let pi = sp500_core::packed::PackInfo { xsize: w, ysize: h, dummy: 0, planes: 3 };
+        let cache_path = cache_dir.join("frame_001.sp500raw");
+        sp500_core::export::write_cached_frame10(&cache_path, &frame_img, &pi, false).unwrap();
+
+        let start_order_id;
+        {
+            let mut g = state.inner.lock().unwrap();
+            start_order_id = g.cfg.meta.roll_id;
+            g.cfg.out_dir = out_dir.clone();
+            g.cfg.meta.use_roll_subfolder = false;
+            g.cfg.write_sidecar = true;
+            g.deferred_export = true;
+            g.roll_deferred_export = true;
+            g.roll_cache_dir = Some(cache_dir.clone());
+            g.roll_export_cfg = Some(g.cfg.clone());
+            g.phase = Phase::Adjusting;
+            g.roll_stage = RollStageDto::Reviewing;
+            g.frames.push(FrameSlotData {
+                frame: 1,
+                img: None,
+                fine_img: None,
+                fine_proxy: Some(frame_img.clone()),
+                fine_cache_path: Some(cache_path),
+                fine_pack_info: Some(pi),
+                fine_had_ir: false,
+                fine_raw_cache_paths: vec![],
+                post_passed: false,
+                fine_full_dims: Some((w, h)),
+                adjust: Adjust::default(),
+                frontier: FrontierParams::default(),
+                frame_shift: 0,
+                img_shift_001mm: 0,
+                center_offset_ccd: (0, 0),
+                fns_code: None,
+                fns_label: None,
+                state: FrameState::Done,
+                outputs: vec![],
+                error: None,
+            });
+        }
+
+        let snap = state.snapshot();
+        assert_eq!(snap.roll_stage, RollStageDto::Reviewing);
+        assert!(snap.frames[0].tone_editable);
+        assert!(!snap.frames[0].position_editable);
+        assert!(snap.frames[0].passable);
+        assert!(snap.frames[0].has_fine_image);
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.frames[0].adjust = Adjust::new(2, -1, 1, 3);
+            g.frames[0].frontier.orientation = sp500_core::render::Orientation::Rot0;
+        }
+        let proxy_bin = crate::imaging::render_fine_proxy_binary(
+            &frame_img,
+            FilmType::ColorNeg,
+            Adjust::new(2, -1, 1, 3),
+            FrontierParams::default(),
+            None,
+            false,
+            100,
+            false,
+        );
+        let flags = u32::from_le_bytes([proxy_bin[8], proxy_bin[9], proxy_bin[10], proxy_bin[11]]);
+        assert_ne!(flags & (1 << 3), 0, "proxy render must set is_hires flag");
+
+        let mut progress_ticks = 0usize;
+        let summary = state.run_finish_roll_export(|| progress_ticks += 1).expect("finish_roll");
+        assert_eq!(summary.saved, 1);
+        assert!(progress_ticks >= 2);
+        assert!(!cache_dir.exists(), "temp cache directory must be cleaned up after finish_roll");
+
+        let after = state.snapshot();
+        assert_eq!(after.phase, Phase::Finished);
+        assert_eq!(after.roll_stage, RollStageDto::Complete);
+        assert!(!after.busy);
+        assert_eq!(after.config.roll_id, scanflow::next_order_id_wrapped_digits(start_order_id, after.config.order_id_digits));
+        assert!(after.frames[0].has_fine_image, "fine_img preview must remain after cache cleanup");
+        assert!(!after.frames[0].tone_editable);
+        assert!(!after.frames[0].passable);
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn deferred_export_allows_passing_and_unpassing_cached_frames() {
+        let out_dir = std::env::temp_dir().join(format!("sp500-post-pass-out-{}", std::process::id()));
+        let cache_dir = std::env::temp_dir().join(format!("sp500-post-pass-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let state = AppState::new();
+        let (w, h) = (64usize, 48usize);
+        let frame_img = Frame10 { w, h, rgb: vec![400u16; w * h * 3], ir: None };
+        let pi = sp500_core::packed::PackInfo { xsize: w, ysize: h, dummy: 0, planes: 3 };
+        let cp1 = cache_dir.join("frame_001.sp500raw");
+        let cp2 = cache_dir.join("frame_002.sp500raw");
+        sp500_core::export::write_cached_frame10(&cp1, &frame_img, &pi, false).unwrap();
+        sp500_core::export::write_cached_frame10(&cp2, &frame_img, &pi, false).unwrap();
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.out_dir = out_dir.clone();
+            g.cfg.meta.use_roll_subfolder = false;
+            g.cfg.write_sidecar = false;
+            g.contact_sheet_enabled = false;
+            g.deferred_export = true;
+            g.roll_deferred_export = true;
+            g.roll_cache_dir = Some(cache_dir.clone());
+            g.roll_export_cfg = Some(g.cfg.clone());
+            g.phase = Phase::Adjusting;
+            g.roll_stage = RollStageDto::Reviewing;
+            for (frame, cp) in [(1u32, cp1), (2u32, cp2)] {
+                g.frames.push(FrameSlotData {
+                    frame,
+                    img: None,
+                    fine_img: None,
+                    fine_proxy: Some(frame_img.clone()),
+                    fine_cache_path: Some(cp),
+                    fine_pack_info: Some(pi),
+                    fine_had_ir: false,
+                    fine_raw_cache_paths: vec![],
+                    post_passed: false,
+                    fine_full_dims: Some((w, h)),
+                    adjust: Adjust::default(),
+                    frontier: FrontierParams::default(),
+                    frame_shift: 0,
+                    img_shift_001mm: 0,
+                    center_offset_ccd: (0, 0),
+                    fns_code: None,
+                    fns_label: None,
+                    state: FrameState::Done,
+                    outputs: vec![],
+                    error: None,
+                });
+            }
+        }
+
+        // PASS frame 1 -> becomes Passed + post_passed, not tone-editable, still undo-passable
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.frames[0].state = FrameState::Passed;
+            g.frames[0].post_passed = true;
+            assert!(!g.is_frame_tone_editable(&g.frames[0]));
+            assert!(g.is_frame_passable(&g.frames[0]));
+            assert_eq!(g.frames.iter().filter(|s| s.state == FrameState::Done).count(), 1);
+        }
+
+        // Undo PASS frame 1 -> restored to Done & tone-editable
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.frames[0].post_passed = false;
+            g.frames[0].state = FrameState::Done;
+            assert!(g.is_frame_tone_editable(&g.frames[0]));
+        }
+
+        // PASS frame 2 and finalize roll -> only frame 1 written to disk
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.frames[1].state = FrameState::Passed;
+            g.frames[1].post_passed = true;
+        }
+        let summary = state.run_finish_roll_export(|| {}).expect("finish_roll with frame 2 passed");
+        assert_eq!(summary.saved, 1);
+        let written: Vec<_> = std::fs::read_dir(&out_dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(written.len(), 1, "only non-passed frame 1 must be written: {written:?}");
+        assert!(written[0].file_name().to_string_lossy().contains("F01"));
+        assert!(!cache_dir.exists());
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

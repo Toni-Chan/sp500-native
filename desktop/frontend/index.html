@@ -1002,6 +1002,7 @@
             <button type="button" id="btn-accept-all" class="btn btn-subtle btn-xs" data-i18n="btn.accept_rest" title="Confirm all remaining frames for fine scan">Accept Rest</button>
             <button type="button" id="btn-pass-all" class="btn btn-subtle btn-xs" data-i18n="btn.pass_rest" title="PASS (skip) all remaining unconfirmed frames (F9 / Shift+Space)">Pass Rest</button>
           </div>
+          <button type="button" id="btn-finish-roll" class="btn btn-primary btn-xs hidden" style="width:100%;" data-i18n="btn.finish_roll">Finish Roll &amp; Save</button>
           <button type="button" id="btn-new-roll" class="btn btn-primary btn-xs hidden" style="width:100%;" data-i18n="btn.prepare_next">Prepare Next Roll</button>
           <div class="inspector-hw-row">
             <button type="button" id="btn-cancel-roll" class="btn btn-danger btn-xs" disabled data-i18n="btn.cancel" title="Cancel active roll and eject remaining film">Cancel</button>
@@ -1316,6 +1317,17 @@
         <span>On</span><span>Label</span><span>Mode</span><span>W (px)</span><span>H (px)</span><span>Mag %</span><span>Ctr</span><span></span>
       </div>
       <div id="fmt-manager-list" class="fmt-manager-list"></div>
+
+      <div class="settings-divider"></div>
+
+      <div class="settings-section-title" data-i18n="dlg.sec_workflow">Post-Scan Grading &amp; Export</div>
+      <label class="toggle-row" style="margin-bottom:8px;">
+        <span>
+          <strong data-i18n="dlg.deferred_export">Defer final export until 10 s after roll finishes</strong>
+          <small data-i18n="dlg.deferred_export_sub">Caches lossless 10-bit scans during capture so scanned frames stay editable and passable until roll completion, then automatically writes final files 10 s later (edits reset the timer). Disable to write each frame immediately during fine scan.</small>
+        </span>
+        <input type="checkbox" id="chk-deferred-export" class="switch" checked />
+      </label>
 
       <div class="settings-divider"></div>
 

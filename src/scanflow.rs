@@ -802,6 +802,12 @@ pub struct QuickScanConfig {
     /// from the connected unit's `IdFile` (`0x18..0x1b` / `0x1c..0x1f`). When `None`, falls back
     /// to the generic SP-500 negative input profile (`NegaInputProfile::GENERIC`).
     pub unit_nega_input: Option<crate::render::NegaInputProfile>,
+    /// Deferred post-scan grading & export: during fine scan, write lossless 10-bit packed RGB frames
+    /// (`frame_NNN.sp500raw`) into `cache_dir` and emit in-RAM `Frame10` grading proxies via
+    /// `Event::FineCached`, deferring final JPEG/TIFF/PNG/JSON export until roll review completes.
+    pub deferred_export: bool,
+    /// Temporary cache directory for [`Self::deferred_export`] (falls back to `effective_out_dir` if `None`).
+    pub cache_dir: Option<PathBuf>,
 }
 impl QuickScanConfig {
     /// Resolved roll subfolder name using `meta.folder_override` / `meta.folder_template` (with all
@@ -924,7 +930,9 @@ impl Default for QuickScanConfig {
                meta: RollMeta::default(),
                manual_first_frame: false,
                write_sidecar: true,
-               unit_nega_input: None }
+               unit_nega_input: None,
+               deferred_export: false,
+               cache_dir: None }
     }
 }
 
@@ -1171,6 +1179,19 @@ pub enum Event {
     /// Display-resolution RGB8 render of the completed fine scan (downsampled cleanly from the
     /// final full-res export) so the UI can replace the low-res prescan preview with the sharp scan.
     FinePreview { frame: u32, full_w: usize, full_h: usize, w: usize, h: usize, rgb8: Vec<u8> },
+    /// Deferred-export mode: decoded, IR-cleaned, `PreFineLut`-reconciled 10-bit frame cached losslessly
+    /// on disk (`cache_path`) with an in-RAM sharp grading `proxy` (`Frame10`) for live tone/color edits
+    /// until final export runs.
+    FineCached {
+        frame: u32,
+        full_w: usize,
+        full_h: usize,
+        proxy: Frame10,
+        cache_path: PathBuf,
+        pack_info: PackInfo,
+        had_ir: bool,
+        raw_cache_paths: Vec<(String, PathBuf)>,
+    },
     Saved { frame: u32, path: PathBuf },
     FrameDone { frame: u32 },
     /// Frame skipped via PASS (`Space` / `F9`): no fine scan or export performed.
@@ -4164,9 +4185,26 @@ struct ExportJob {
 }
 
 #[cfg(feature = "export")]
+enum ExportResult {
+    Exported {
+        paths: Vec<PathBuf>,
+        preview: Option<crate::export::FinePreview>,
+    },
+    Cached {
+        full_w: usize,
+        full_h: usize,
+        proxy: Frame10,
+        cache_path: PathBuf,
+        pack_info: PackInfo,
+        had_ir: bool,
+        raw_cache_paths: Vec<(String, PathBuf)>,
+    },
+}
+
+#[cfg(feature = "export")]
 struct ExportOutcome {
     frame: u32,
-    res: Result<(Vec<PathBuf>, Option<crate::export::FinePreview>)>,
+    res: Result<ExportResult>,
     warn: Option<String>,
 }
 
@@ -4194,20 +4232,25 @@ fn run_export_job(
     } = job;
     let mut warn: Option<String> = None;
 
-    let res = (|| -> Result<(Vec<PathBuf>, Option<export::FinePreview>)> {
+    let res = (|| -> Result<ExportResult> {
         match payload {
             ExportJobPayload::XPan { blk_a, blk_b, sa, sha, sb, shb, anchors, geom } => {
                 let (Some((f_b, ir_b, align_b)), Some((f_a, ir_a, align_a))) = (
                     blk_b.decode_frame_full(eff_ir),
                     blk_a.decode_frame_full(eff_ir),
                 ) else {
-                    let p = stem.with_extension("bin");
+                    let p = if cfg.deferred_export {
+                        let cdir = cfg.cache_dir.clone().unwrap_or_else(|| stem.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf());
+                        cdir.join(format!("frame_{frame:03}.bin"))
+                    } else {
+                        stem.with_extension("bin")
+                    };
                     std::fs::write(&p, &blk_a.bytes).map_err(|e| Error::Io(e.to_string()))?;
                     warn = Some(format!(
                         "XPan frame {frame}: image geometry UNKNOWN (Half A {} B, Half B {} B)",
                         blk_a.bytes.len(), blk_b.bytes.len()
                     ));
-                    return Ok((vec![p], None));
+                    return Ok(ExportResult::Exported { paths: vec![p], preview: None });
                 };
                 if align_a.aligned_shots > 0 || align_b.aligned_shots > 0 {
                     log.note(format!(
@@ -4338,6 +4381,39 @@ fn run_export_job(
                     }
                 }
                 let pi = PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } };
+                if cfg.deferred_export {
+                    let had_ir = f.ir.is_some();
+                    let full_w = f.w;
+                    let full_h = f.h;
+                    let cdir = cfg.cache_dir.clone().unwrap_or_else(|| stem.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf());
+                    let cache_path = cdir.join(format!("frame_{frame:03}.sp500raw"));
+                    let (write_res, proxy) = std::thread::scope(|s| {
+                        let f_ref = &f;
+                        let cp_ref = &cache_path;
+                        let wh = s.spawn(move || export::write_cached_frame10(cp_ref, f_ref, &pi, had_ir));
+                        let px = export::downsample_frame10(f_ref, 1280);
+                        (wh.join().unwrap(), px)
+                    });
+                    write_res.map_err(Error::Io)?;
+                    let mut raw_cache_paths = Vec::new();
+                    if cfg.also_raw {
+                        let raw_a = cdir.join(format!("frame_{frame:03}_halfA.bin"));
+                        let raw_b = cdir.join(format!("frame_{frame:03}_halfB.bin"));
+                        std::fs::write(&raw_a, &blk_a.bytes).map_err(|e| Error::Io(e.to_string()))?;
+                        std::fs::write(&raw_b, &blk_b.bytes).map_err(|e| Error::Io(e.to_string()))?;
+                        raw_cache_paths.push(("_halfA.bin".to_string(), raw_a));
+                        raw_cache_paths.push(("_halfB.bin".to_string(), raw_b));
+                    }
+                    return Ok(ExportResult::Cached {
+                        full_w,
+                        full_h,
+                        proxy,
+                        cache_path,
+                        pack_info: pi,
+                        had_ir,
+                        raw_cache_paths,
+                    });
+                }
                 let (mut paths, preview) = export::write_frame_with_base_preview_and_dx(
                     &f, &cfg, &stem, &pi, frame, adjust, roll_base, Some(1440), fns_label.as_deref(), roll_dx.as_ref(),
                 ).map_err(Error::Io)?;
@@ -4349,7 +4425,7 @@ fn run_export_job(
                     paths.push(raw_a);
                     paths.push(raw_b);
                 }
-                Ok((paths, preview))
+                Ok(ExportResult::Exported { paths, preview })
             }
             ExportJobPayload::Regular { blk } => {
                 match blk.decode_frame_full(eff_ir) {
@@ -4401,19 +4477,54 @@ fn run_export_job(
                             }
                         }
                         let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } });
+                        if cfg.deferred_export {
+                            let had_ir = f.ir.is_some();
+                            let full_w = f.w;
+                            let full_h = f.h;
+                            let cdir = cfg.cache_dir.clone().unwrap_or_else(|| stem.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf());
+                            let cache_path = cdir.join(format!("frame_{frame:03}.sp500raw"));
+                            let (write_res, proxy) = std::thread::scope(|s| {
+                                let f_ref = &f;
+                                let cp_ref = &cache_path;
+                                let wh = s.spawn(move || export::write_cached_frame10(cp_ref, f_ref, &pi, had_ir));
+                                let px = export::downsample_frame10(f_ref, 1280);
+                                (wh.join().unwrap(), px)
+                            });
+                            write_res.map_err(Error::Io)?;
+                            let mut raw_cache_paths = Vec::new();
+                            if cfg.also_raw && blk.finescan_ccd.is_some() {
+                                let raw_bin = cdir.join(format!("frame_{frame:03}.bin"));
+                                std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
+                                raw_cache_paths.push((".bin".to_string(), raw_bin));
+                            }
+                            return Ok(ExportResult::Cached {
+                                full_w,
+                                full_h,
+                                proxy,
+                                cache_path,
+                                pack_info: pi,
+                                had_ir,
+                                raw_cache_paths,
+                            });
+                        }
                         let (mut paths, preview) = export::write_frame_with_base_preview_and_dx(&f, &cfg, &stem, &pi, frame, adjust, roll_base, Some(1440), fns_label.as_deref(), roll_dx.as_ref()).map_err(Error::Io)?;
                         if cfg.also_raw && blk.finescan_ccd.is_some() {
                             let raw_bin = stem.with_extension("bin");
                             std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
                             paths.push(raw_bin);
                         }
-                        Ok((paths, preview))
+                        Ok(ExportResult::Exported { paths, preview })
                     }
                     None => {
-                        let p = stem.with_extension("bin");
+                        let p = if cfg.deferred_export {
+                            let cdir = cfg.cache_dir.clone().unwrap_or_else(|| stem.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf());
+                            cdir.join(format!("frame_{frame:03}.bin"))
+                        } else {
+                            stem.with_extension("bin")
+                        };
                         std::fs::write(&p, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
                         warn = Some(format!("Frame {frame}: image geometry UNKNOWN; raw block ({} bytes) saved to {}", blk.bytes.len(), p.display()));
-                        Ok((vec![p], None))
+                        Ok(ExportResult::Exported { paths: vec![p], preview: None })
                     }
                 }
             }
@@ -4443,7 +4554,7 @@ fn apply_export_outcome(
         g.scanning = None;
     }
     match out.res {
-        Ok((paths, preview)) => {
+        Ok(ExportResult::Exported { paths, preview }) => {
             g.frames[out.frame as usize - 1].state = FrameState::Done;
             g.frames[out.frame as usize - 1].outputs = paths.clone();
             drop(g);
@@ -4460,6 +4571,23 @@ fn apply_export_outcome(
             for p in paths {
                 emit(Event::Saved { frame: out.frame, path: p });
             }
+            emit(Event::FrameDone { frame: out.frame });
+            *saved += 1;
+            Ok(())
+        }
+        Ok(ExportResult::Cached { full_w, full_h, proxy, cache_path, pack_info, had_ir, raw_cache_paths }) => {
+            g.frames[out.frame as usize - 1].state = FrameState::Done;
+            drop(g);
+            emit(Event::FineCached {
+                frame: out.frame,
+                full_w,
+                full_h,
+                proxy,
+                cache_path,
+                pack_info,
+                had_ir,
+                raw_cache_paths,
+            });
             emit(Event::FrameDone { frame: out.frame });
             *saved += 1;
             Ok(())
@@ -4520,7 +4648,12 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     use crate::export;
     let date = export::local_date();
     let goal_dir = cfg.effective_out_dir(&date);
-    std::fs::create_dir_all(&goal_dir).map_err(|e| Error::Io(e.to_string()))?;
+    if cfg.deferred_export {
+        let cache_dir = cfg.cache_dir.clone().unwrap_or_else(|| goal_dir.clone());
+        std::fs::create_dir_all(&cache_dir).map_err(|e| Error::Io(e.to_string()))?;
+    } else {
+        std::fs::create_dir_all(&goal_dir).map_err(|e| Error::Io(e.to_string()))?;
+    }
     let (m, cv) = &**sh;
     let mut saved = 0usize;
     // 0.2.13: the frames found by the whole-roll prescan (pipeline length), last first
@@ -5027,7 +5160,12 @@ pub fn mfc_manual_roll_worker<T: Transport>(
     use crate::export;
     let date = export::local_date();
     let goal_dir = cfg.effective_out_dir(&date);
-    std::fs::create_dir_all(&goal_dir).map_err(|e| Error::Io(e.to_string()))?;
+    if cfg.deferred_export {
+        let cache_dir = cfg.cache_dir.clone().unwrap_or_else(|| goal_dir.clone());
+        std::fs::create_dir_all(&cache_dir).map_err(|e| Error::Io(e.to_string()))?;
+    } else {
+        std::fs::create_dir_all(&goal_dir).map_err(|e| Error::Io(e.to_string()))?;
+    }
     let (m, cv) = &**sh;
     {
         let mut g = m.lock().unwrap();

@@ -108,6 +108,7 @@ export const api = {
   applyScanMask: (mask, calibrate = true) => invoke("apply_scan_mask", { mask, calibrate }),
   reidentifyCarrier: (mask = null, calibrate = true) => invoke("reidentify_carrier", { mask, calibrate }),
   simulateMockCarrierEvent: (action) => invoke("simulate_mock_carrier_event", { action }),
+  finishRoll: () => invoke("finish_roll"),
   resetRoll: () => invoke("reset_roll"),
   watchScanner: (durationMs = 5000) => invoke("watch_scanner", { durationMs }),
   setFrameAdjust: (frame, adjust) => invoke("set_frame_adjust", { frame, adjust }),

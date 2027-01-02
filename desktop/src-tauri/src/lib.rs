@@ -60,6 +60,7 @@ pub fn run() {
             commands::apply_scan_mask,
             commands::reidentify_carrier,
             commands::simulate_mock_carrier_event,
+            commands::finish_roll,
             commands::reset_roll,
             commands::watch_scanner,
             commands::prepare_scanner,

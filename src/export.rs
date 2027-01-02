@@ -183,6 +183,161 @@ pub fn downsample_rgb16_to_rgb8(w: usize, h: usize, px16: &[u16], max_dim: usize
     (dw, dh, out)
 }
 
+/// Fast area-box downsample of a 10-bit `Frame10` to long edge `<= max_dim` (`ir` discarded).
+/// Parallelized across horizontal bands matching [`downsample_rgb16_to_rgb8`].
+pub fn downsample_frame10(f: &Frame10, max_dim: usize) -> Frame10 {
+    let (w, h) = (f.w, f.h);
+    if w == 0 || h == 0 || f.rgb.len() < w * h * 3 {
+        return Frame10 { w: 0, h: 0, rgb: vec![], ir: None };
+    }
+    let long = w.max(h);
+    if max_dim == 0 || long <= max_dim {
+        return Frame10 { w, h, rgb: f.rgb.clone(), ir: None };
+    }
+    let scale = max_dim as f64 / long as f64;
+    let dw = ((w as f64 * scale).round() as usize).max(1);
+    let dh = ((h as f64 * scale).round() as usize).max(1);
+    let mut out = vec![0u16; dw * dh * 3];
+    let src = &f.rgb;
+    let run_band = |band: &mut [u16], dy_start: usize| {
+        let bh = band.len() / (dw * 3);
+        for ly in 0..bh {
+            let dy = dy_start + ly;
+            let sy0 = (dy * h) / dh;
+            let sy1 = (((dy + 1) * h) / dh).max(sy0 + 1).min(h);
+            for dx in 0..dw {
+                let sx0 = (dx * w) / dw;
+                let sx1 = (((dx + 1) * w) / dw).max(sx0 + 1).min(w);
+                let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+                for sy in sy0..sy1 {
+                    let row = sy * w;
+                    for sx in sx0..sx1 {
+                        let i = (row + sx) * 3;
+                        sr += (src[i] & 0x3ff) as u64;
+                        sg += (src[i + 1] & 0x3ff) as u64;
+                        sb += (src[i + 2] & 0x3ff) as u64;
+                        cnt += 1;
+                    }
+                }
+                let di = (ly * dw + dx) * 3;
+                if cnt > 0 {
+                    let half = cnt / 2;
+                    band[di] = ((sr + half) / cnt).min(1023) as u16;
+                    band[di + 1] = ((sg + half) / cnt).min(1023) as u16;
+                    band[di + 2] = ((sb + half) / cnt).min(1023) as u16;
+                }
+            }
+        }
+    };
+    let max_t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    if max_t <= 1 || dw * dh < 200_000 {
+        run_band(&mut out, 0);
+    } else {
+        let band_rows = dh.div_ceil(max_t);
+        std::thread::scope(|s| {
+            for (bi, band) in out.chunks_mut(band_rows * dw * 3).enumerate() {
+                let dy_start = bi * band_rows;
+                s.spawn(move || run_band(band, dy_start));
+            }
+        });
+    }
+    Frame10 { w: dw, h: dh, rgb: out, ir: None }
+}
+
+const CACHED_FRAME10_MAGIC: &[u8; 8] = b"SP5C0001";
+const CACHED_FRAME10_HEADER_BYTES: usize = 32;
+
+/// Write a decoded, IR-cleaned, `PreFineLut`-reconciled 10-bit `Frame10` losslessly to disk
+/// packed as 1 little-endian `u32` per RGB pixel (`4 bytes/px`), for deferred post-scan grading.
+pub fn write_cached_frame10(path: &Path, f: &Frame10, pi: &PackInfo, had_ir: bool) -> Result<(), String> {
+    use std::io::Write;
+    let pixels = f.w.checked_mul(f.h).ok_or("Frame dimensions overflow")?;
+    let need_samples = pixels.checked_mul(3).ok_or("Frame RGB buffer overflow")?;
+    if f.rgb.len() < need_samples {
+        return Err(format!("Frame RGB buffer too short: {} < {}", f.rgb.len(), need_samples));
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut bw = std::io::BufWriter::with_capacity(1 << 20, file);
+
+    let mut hdr = [0u8; CACHED_FRAME10_HEADER_BYTES];
+    hdr[0..8].copy_from_slice(CACHED_FRAME10_MAGIC);
+    hdr[8..12].copy_from_slice(&(f.w as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&(f.h as u32).to_le_bytes());
+    hdr[16..20].copy_from_slice(&(pi.xsize as u32).to_le_bytes());
+    hdr[20..24].copy_from_slice(&(pi.ysize as u32).to_le_bytes());
+    hdr[24..28].copy_from_slice(&(pi.dummy as u32).to_le_bytes());
+    let meta = (pi.planes as u32 & 0xff) | if had_ir { 1u32 << 8 } else { 0 };
+    hdr[28..32].copy_from_slice(&meta.to_le_bytes());
+    bw.write_all(&hdr).map_err(|e| e.to_string())?;
+
+    const CHUNK_PIXELS: usize = 262_144;
+    let mut chunk = Vec::with_capacity(CHUNK_PIXELS * 4);
+    for slice in f.rgb[..need_samples].chunks(CHUNK_PIXELS * 3) {
+        chunk.clear();
+        for p in slice.chunks_exact(3) {
+            let packed = (p[0] as u32 & 0x3ff)
+                | ((p[1] as u32 & 0x3ff) << 10)
+                | ((p[2] as u32 & 0x3ff) << 20);
+            chunk.extend_from_slice(&packed.to_le_bytes());
+        }
+        bw.write_all(&chunk).map_err(|e| e.to_string())?;
+    }
+    bw.flush().map_err(|e| e.to_string())
+}
+
+/// Read back a lossless 10-bit `Frame10` cache file written by [`write_cached_frame10`].
+pub fn read_cached_frame10(path: &Path) -> Result<(Frame10, PackInfo, bool), String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut br = std::io::BufReader::with_capacity(1 << 20, file);
+
+    let mut hdr = [0u8; CACHED_FRAME10_HEADER_BYTES];
+    br.read_exact(&mut hdr).map_err(|e| format!("Cache header truncated: {e}"))?;
+    if &hdr[0..8] != CACHED_FRAME10_MAGIC {
+        return Err("Invalid SP500 cache file magic".into());
+    }
+    let w = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let h = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+    let xsize = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+    let ysize = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
+    let dummy = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]) as usize;
+    let meta = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+    let planes = (meta & 0xff) as usize;
+    let had_ir = (meta & (1 << 8)) != 0;
+
+    let pixels = w.checked_mul(h).ok_or("Cache frame dimensions overflow")?;
+    let payload_bytes = pixels.checked_mul(4).ok_or("Cache payload size overflow")? as u64;
+    if file_len != CACHED_FRAME10_HEADER_BYTES as u64 + payload_bytes {
+        return Err(format!(
+            "Cache file size mismatch: got {file_len}, expected {}",
+            CACHED_FRAME10_HEADER_BYTES as u64 + payload_bytes
+        ));
+    }
+
+    let mut rgb = vec![0u16; pixels * 3];
+    const CHUNK_PIXELS: usize = 262_144;
+    let mut raw = vec![0u8; CHUNK_PIXELS * 4];
+    let mut out_idx = 0usize;
+    let mut remaining = pixels;
+    while remaining > 0 {
+        let take = remaining.min(CHUNK_PIXELS);
+        let buf = &mut raw[..take * 4];
+        br.read_exact(buf).map_err(|e| format!("Cache payload truncated: {e}"))?;
+        for b in buf.chunks_exact(4) {
+            let word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            rgb[out_idx] = (word & 0x3ff) as u16;
+            rgb[out_idx + 1] = ((word >> 10) & 0x3ff) as u16;
+            rgb[out_idx + 2] = ((word >> 20) & 0x3ff) as u16;
+            out_idx += 3;
+        }
+        remaining -= take;
+    }
+
+    let pi = PackInfo { xsize, ysize, dummy, planes };
+    Ok((Frame10 { w, h, rgb, ir: None }, pi, had_ir))
+}
+
 /// Write the rendered positive (with EXIF 2.32 metadata), the JSON sidecar (always), and the optional raw TIFF.
 /// `frame` is the original frame number on the roll (1-based), whatever the scan order was.
 /// Returns the paths written (image first).
@@ -227,6 +382,66 @@ pub fn write_frame_with_base_preview_and_dx(
     preview_max_dim: Option<usize>,
     fns_label: Option<&str>,
     roll_dx: Option<&crate::dx::DxFilm135>,
+) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
+    write_frame_inner(
+        f,
+        cfg,
+        stem,
+        pi,
+        frame,
+        adjust,
+        roll_base,
+        preview_max_dim,
+        fns_label,
+        roll_dx,
+        f.ir.is_some(),
+    )
+}
+
+/// Same as [`write_frame_with_base_preview_and_dx`], with an explicit `had_ir` flag for cached
+/// `Frame10` exports where the IR plane was already applied and discarded before caching.
+#[allow(clippy::too_many_arguments)]
+pub fn write_frame_with_base_preview_dx_and_ir(
+    f: &Frame10,
+    cfg: &QuickScanConfig,
+    stem: &Path,
+    pi: &PackInfo,
+    frame: u32,
+    adjust: Adjust,
+    roll_base: Option<RollBaseDensity>,
+    preview_max_dim: Option<usize>,
+    fns_label: Option<&str>,
+    roll_dx: Option<&crate::dx::DxFilm135>,
+    had_ir: bool,
+) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
+    write_frame_inner(
+        f,
+        cfg,
+        stem,
+        pi,
+        frame,
+        adjust,
+        roll_base,
+        preview_max_dim,
+        fns_label,
+        roll_dx,
+        had_ir,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_frame_inner(
+    f: &Frame10,
+    cfg: &QuickScanConfig,
+    stem: &Path,
+    pi: &PackInfo,
+    frame: u32,
+    adjust: Adjust,
+    roll_base: Option<RollBaseDensity>,
+    preview_max_dim: Option<usize>,
+    fns_label: Option<&str>,
+    roll_dx: Option<&crate::dx::DxFilm135>,
+    had_ir: bool,
 ) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
     let r = renderer_for_with_base_mag_and_unit(cfg.film, adjust, cfg.frontier, roll_base, cfg.mag_rate_pct, cfg.unit_nega_input)
         .with_output_target(cfg.effective_output_target());
@@ -345,7 +560,7 @@ pub fn write_frame_with_base_preview_and_dx(
             "  \"renderer\": \"{}\",\n",
             "  \"output_definition\": \"{}\",\n  \"mag_rate_pct\": {},\n  \"effective_resolution\": \"{:?}\",\n",
             "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
-            frame, fns_json, dx_json, main.file_name().unwrap().to_string_lossy(), raw_name, out_w, out_h, pi.xsize, pi.ysize, pi.dummy, pi.planes, f.ir.is_some(), pi.planes == 4,
+            frame, fns_json, dx_json, main.file_name().unwrap().to_string_lossy(), raw_name, out_w, out_h, pi.xsize, pi.ysize, pi.dummy, pi.planes, had_ir, pi.planes == 4,
             json_esc(&exif.make), json_esc(&exif.model),
             exif.lens_make.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
             exif.lens_model.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
@@ -401,5 +616,53 @@ mod bench_tests {
             dt.as_secs_f64() * 1000.0, paths.len()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_frame10_roundtrip_is_bit_exact() {
+        let (w, h) = (37usize, 29usize);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(((x * 29 + y * 7) % 1024) as u16);
+                rgb.push(((x * 13 + y * 31) % 1024) as u16);
+                rgb.push(((x * 5 + y * 19 + 511) % 1024) as u16);
+            }
+        }
+        let frame = Frame10 { w, h, rgb: rgb.clone(), ir: Some(vec![123; w * h]) };
+        let pi = PackInfo { xsize: w, ysize: h, dummy: 0, planes: 4 };
+        let path = std::env::temp_dir().join(format!("sp500-cache-rt-{}.sp500raw", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        write_cached_frame10(&path, &frame, &pi, true).expect("write cache");
+        let (loaded, loaded_pi, had_ir) = read_cached_frame10(&path).expect("read cache");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded.w, w);
+        assert_eq!(loaded.h, h);
+        assert_eq!(loaded.rgb, rgb);
+        assert!(loaded.ir.is_none());
+        assert_eq!(loaded_pi, pi);
+        assert!(had_ir);
+    }
+
+    #[test]
+    fn downsample_frame10_preserves_mean_and_scales_cleanly() {
+        let (w, h) = (200usize, 100usize);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for _ in 0..(w * h) {
+            rgb.push(300);
+            rgb.push(512);
+            rgb.push(777);
+        }
+        let frame = Frame10 { w, h, rgb, ir: Some(vec![0; w * h]) };
+        let ds = downsample_frame10(&frame, 80);
+        assert_eq!((ds.w, ds.h), (80, 40));
+        assert!(ds.ir.is_none());
+        assert_eq!(&ds.rgb[0..3], &[300, 512, 777]);
+        assert!(ds.rgb.chunks_exact(3).all(|p| p == [300, 512, 777]));
+
+        let unchanged = downsample_frame10(&frame, 400);
+        assert_eq!((unchanged.w, unchanged.h), (w, h));
     }
 }

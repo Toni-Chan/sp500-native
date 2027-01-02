@@ -129,22 +129,12 @@ export function renderContactSheet({
     tile.append(media, foot);
 
     const editable = f.state === "prescanned" || f.state === "adjusting";
-    const reversiblePass = f.state === "passed";
-    if (editable || reversiblePass) {
+    const reversiblePass = f.state === "passed" && (typeof f.passable === "boolean" ? f.passable : true);
+    const canPass = typeof f.passable === "boolean" ? f.passable : (editable || reversiblePass);
+    if (editable || reversiblePass || canPass) {
       const qBar = document.createElement("div");
       qBar.className = "contact-quick-actions";
-      if (onToggleBatchPass) {
-        const pBtn = document.createElement("button");
-        pBtn.type = "button";
-        pBtn.className = "btn btn-subtle btn-xs";
-        pBtn.textContent = (isStagedPass || reversiblePass) ? "Undo PASS" : "PASS";
-        pBtn.title = "Toggle staged PASS before batch Enter (Space)";
-        pBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          onToggleBatchPass(f.frame);
-        });
-        qBar.appendChild(pBtn);
-      } else if (reversiblePass && onUnpass) {
+      if (reversiblePass && onUnpass) {
         const uBtn = document.createElement("button");
         uBtn.type = "button";
         uBtn.className = "btn btn-subtle btn-xs";
@@ -154,12 +144,23 @@ export function renderContactSheet({
           onUnpass(f.frame);
         });
         qBar.appendChild(uBtn);
-      } else if (editable && onPass) {
+      } else if (editable && onToggleBatchPass) {
+        const pBtn = document.createElement("button");
+        pBtn.type = "button";
+        pBtn.className = "btn btn-subtle btn-xs";
+        pBtn.textContent = isStagedPass ? "Undo PASS" : "PASS";
+        pBtn.title = "Toggle staged PASS before batch Enter (Space)";
+        pBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          onToggleBatchPass(f.frame);
+        });
+        qBar.appendChild(pBtn);
+      } else if (canPass && onPass) {
         const pBtn = document.createElement("button");
         pBtn.type = "button";
         pBtn.className = "btn btn-subtle btn-xs";
         pBtn.textContent = "PASS";
-        pBtn.title = "Skip frame without fine-scanning (Space)";
+        pBtn.title = "Skip frame before final export (Space)";
         pBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           onPass(f.frame);
