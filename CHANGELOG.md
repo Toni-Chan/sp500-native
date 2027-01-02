@@ -2,6 +2,27 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.7.1] — 2027-01-01
+
+Fixes the SP-500 fine-scan `384/D → 256/D` density scale mismatch, applies signed `0xB10E`/`0xB115`/`0x710F` prescan LED exposure offsets, aligns `CONTRAST` damping and color/tone parity with Frontier FE, and adds **135 DX barcode & per-frame FNS edge number decoding**.
+
+### Frontier S2 Color Parity & Hardware Scale Fixes
+- **SP-500 `384` codes/D → `256` codes/D Reconciliation (`5a2fdb1`):**
+  - Updated `PreFineLut` (`src/expcorr.rs`) with `fit_fixed_slope` matching `ExpCorrUtil.dll!_PreFineUtil@152` Mode 3 (`256/384 = 0.6667` for C-41/B&W negative, `1.0` for Slide) and added `from_scale_and_exp` direct physical fallback when no prescan signature is available.
+  - Ensured hardware fine scans (`finescan_ccd.is_some()`) always reconcile to the `256/D` prescan scale across Regular, XPan, and MFC-10AR exports — even when `auto_lightexp` is off or `Lightexp == 0`.
+- **Signed `0xB10E`/`0xB115`/`0x710F` Prescan LED Exposure Offset (`5a2fdb1`):**
+  - Decoded signed `dwCoeff` (`[h60, h64, h68]` in `0.001 D`) from `TagArea A` (`src/prescan.rs`) and applied it in-place (`ScanMain!DENSITY_ConvertLut`) across Regular, XPan, Re-Prescan, and MFC-10AR prescans after raw centering/clipping/border checks, feeding true absolute optical density into `FineKoryo` and `RollBaseDensity`.
+  - Expanded the `RollBaseDensity` clear inter-frame film-base upper bound (`460 → 560`) so `0xB10E`-shifted C-41 clear base stays inside the gap filter.
+- **`CONTRAST` Base Subtraction & Chroma Damping (`5a2fdb1`):**
+  - Fixed `CONTRAST` to subtract post-`UNDER_OVER` `base_uo[1]` instead of double-subtracting `base_uo_g`, and mirrored `FdiaSetup.dll` (`0x10030ed8` / `0x3004c`) chromatic-pixel damping (`(r-g)² + (g-b)² + (b-r)² >= 95²`), eliminating the `~1.18×` global contrast overshoot against Frontier FE (`3642` vs `bak\00571` `std(Y)`: `64.40 → 57.39` vs Frontier `55.92`).
+- **Clean-Room Frontier Color/Tone Models (`50231b3`):**
+  - Added neutral-anchored Frontier color/tone MLPs, RMA film-end slope, and oracle-verified setup alignment.
+
+### 135 DX Film Stock & FNS Edge Number Decoding
+- **DX & Per-Frame FNS Decoding (`4686ed3`):**
+  - Added `src/dx.rs` to decode 135 DX film-stock barcodes (`0x3440` / `0xb10e`) and per-frame FNS edge numbers across Full, Half, and XPan modes.
+  - Surfaced DX/FNS badges in the darkroom filmstrip, loupe, and contact sheet, and wrote film-stock / frame-number metadata into EXIF and JSON sidecars (see `docs/DX_AND_FILM_CHANNELS.md`).
+
 ## [1.7.0] — 2026-12-31
 
 Adds **MFC-10AR manual film carrier** support with bidirectional hot-swap recovery, aligns C-41 color science with the Frontier S2 12-bit DippA pipeline, and fixes resumed-session white calibration and CMM buffer cleanup.
