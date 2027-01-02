@@ -597,9 +597,10 @@ impl RollBaseDensity {
                         let r0 = (raw.rgb[i] & 0x3ff) as f32;
                         let g0 = (raw.rgb[i + 1] & 0x3ff) as f32;
                         let b0 = (raw.rgb[i + 2] & 0x3ff) as f32;
-                        // Clear unexposed C-41 film base sits roughly in 40..420 raw 10-bit codes;
-                        // reject black carrier notches (< 28) and bright white carrier mask (> 460).
-                        if r0 < 28.0 || g0 < 28.0 || b0 < 28.0 || r0 > 460.0 || g0 > 460.0 || b0 > 460.0 {
+                        // Clear unexposed C-41 film base sits roughly in 80..500 absolute 10-bit codes
+                        // after applying 0xB10E dwCoeff ([0, +77, +127]); reject black carrier notches (< 28)
+                        // and bright opaque carrier mask (> 560).
+                        if r0 < 28.0 || g0 < 28.0 || b0 < 28.0 || r0 > 560.0 || g0 > 560.0 || b0 > 560.0 {
                             continue;
                         }
                         let dp = input_dippa_with(r0, g0, b0, nega_profile, color_boost, &prof);
@@ -2740,7 +2741,7 @@ impl Renderer for SimplePositive {
             // Stage 4: Pre-AE `UNDER_OVER` transform on BaseDensity and interior pixels (`0x100536b1`).
             // Guarded to real-sized frames (`>= 64x64`) alongside `GRAY_BALANCE`, `delta_scene`, and `CONTRAST`.
             let ou_w = if f.w >= 64 && f.h >= 64 { fp.over_under.weight() } else { 0.0 };
-            let _base_uo = [
+            let base_uo = [
                 under_over_dippa12_for_base(base_fe[0] + d_awb[0], base_uo_g, ou_w),
                 under_over_dippa12_for_base(base_fe[1] + d_awb[1], base_uo_g, ou_w),
                 under_over_dippa12_for_base(base_fe[2] + d_awb[2], base_uo_g, ou_w),
@@ -2750,6 +2751,7 @@ impl Renderer for SimplePositive {
             let mut lum_hist = [0.0f64; 4096];
             let mut lum_sum = 0.0f64;
             let mut lum_cnt = 0.0f64;
+            let mut cnt_chroma = 0.0f64;
             let mut ctr_sum = 0.0f64;
             let mut ctr_w = 0.0f64;
             let mut sur_sum = 0.0f64;
@@ -2786,6 +2788,14 @@ impl Renderer for SimplePositive {
                     let r = under_over_dippa12_for_base(dp12[0] * fe_slope[0] + pre_shift[0], base_uo_g, ou_w);
                     let g = under_over_dippa12_for_base(dp12[1] * fe_slope[1] + pre_shift[1], base_uo_g, ou_w);
                     let b = under_over_dippa12_for_base(dp12[2] * fe_slope[2] + pre_shift[2], base_uo_g, ou_w);
+                    let drg = r - g;
+                    let dgb = g - b;
+                    let dbr = b - r;
+                    // Clean-room mirror of FdiaSetup.dll 0x10030ed8 (`0x3004c`): count colorful pixels using the
+                    // RGB chroma-squared invariant `(r-g)^2 + (g-b)^2 + (b-r)^2 >= 95^2` in 12-bit DippA.
+                    if drg * drg + dgb * dgb + dbr * dbr >= 9_025.0 {
+                        cnt_chroma += 1.0;
+                    }
                     let lum = (r + g + b) * (1.0 / 3.0);
                     let bin = lum.round().clamp(0.0, 4095.0) as usize;
                     lum_hist[bin] += 1.0;
@@ -2831,6 +2841,8 @@ impl Renderer for SimplePositive {
                 if (v - d_mean).abs() > 220.0 { cnt_ext += c; }
             }
             let extreme_pct = if lum_cnt > 0.0 { (100.0 * cnt_ext / lum_cnt) as f32 } else { 0.0 };
+            let chroma_pct = if lum_cnt > 0.0 { (100.0 * cnt_chroma / lum_cnt) as f32 } else { 0.0 };
+            let contrast_damp_pct = chroma_pct.max(extreme_pct);
             let d_center = if ctr_w > 0.0 { (ctr_sum / ctr_w) as f32 } else { d_mean };
             let d_surround = if sur_w > 0.0 { (sur_sum / sur_w) as f32 } else { d_mean };
 
@@ -2914,10 +2926,10 @@ impl Renderer for SimplePositive {
             };
             let adj_12 = self.adjust.hub_offset_rgb();
 
-            // Stage 8: CONTRAST — exact NegaRefParam.dat @0x208a curve (`288..416` above base),
+            // Stage 8: CONTRAST — exact NegaRefParam.dat @0x208a curve (`288..416` above post-UNDER_OVER base),
             // staying at 1.000x on normal/high-contrast daylight frames and boosting thin negatives up to 1.333x.
             let c_gain = if f.w >= 64 && f.h >= 64 {
-                nega_under_contrast_gain(d_ae - base_uo_g, extreme_pct, ou_w)
+                nega_under_contrast_gain(d_ae - base_uo[1], contrast_damp_pct, ou_w)
             } else {
                 1.0
             };
@@ -4596,6 +4608,123 @@ mod tests {
         assert!((nega_under_contrast_gain(320.0, 0.0, 1.0) - 1.275).abs() < 1e-3);
         assert!((nega_under_contrast_gain(352.0, 0.0, 1.0) - 1.159).abs() < 1e-3);
         assert!((nega_under_contrast_gain(384.0, 0.0, 1.0) - 1.063).abs() < 1e-3);
+    }
+
+    #[test]
+    fn normal_daylight_c41_does_not_double_subtract_base_in_contrast_stage() {
+        // Synthetic 128x128 C-41 daylight frame in absolute 256/D 10-bit space (after 0xB10E dwCoeff):
+        // clear base ~ (140, 220, 260) -> base12_G ~ 440; interior spans ~ 180..480 codes above base
+        // so post-UNDER_OVER `d_ae - base_uo[1]` is ~ 450..600 (> 416 => unity contrast 1.000x),
+        // whereas the old double-subtracted `d_ae - base_uo_g` erroneously triggered ~1.2x contrast boost.
+        let (w, h) = (128usize, 128usize);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            let t = y as f32 / (h - 1) as f32;
+            let r = (140.0 + 110.0 + t * 240.0).round() as u16;
+            let g = (220.0 + 110.0 + t * 240.0).round() as u16;
+            let b = (260.0 + 110.0 + t * 240.0).round() as u16;
+            for _x in 0..w {
+                rgb.push(r);
+                rgb.push(g);
+                rgb.push(b);
+            }
+        }
+        let f = Frame10 { w, h, rgb, ir: None };
+        let rb = RollBaseDensity {
+            base_dippa: [140.0, 220.0, 260.0],
+            slope_ratio: [1.0, 1.0, 1.0],
+            anchor_prescan_base: true,
+            roll_mean_dippa: Some([370.0, 450.0, 490.0]),
+            base_from_gap: true,
+            frame_count: 1,
+        };
+        let mut fp_on = FrontierParams::default();
+        fp_on.over_under = ExposureCorrection::Normal;
+        fp_on.hypertone = HypertoneLevel::Off;
+        fp_on.sharpness = -3;
+        let mut fp_off = fp_on;
+        fp_off.over_under = ExposureCorrection::Off;
+
+        let out_on = SimplePositive::for_negative().with_roll_base(Some(rb)).with_frontier(fp_on).render(&f);
+        let out_off = SimplePositive::for_negative().with_roll_base(Some(rb)).with_frontier(fp_off).render(&f);
+
+        let mean_abs_diff: f64 = out_on
+            .iter()
+            .zip(out_off.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs() as f64)
+            .sum::<f64>()
+            / out_on.len() as f64;
+        assert!(mean_abs_diff <= 1.0, "expected unity CONTRAST on normal daylight frame, got mean_abs_diff={mean_abs_diff:.3}");
+    }
+
+    #[test]
+    fn contrast_chroma_damping_protects_colorful_frames_and_boosts_thin_neutral() {
+        let (w, h) = (128usize, 128usize);
+        // Build a thin, flat, truly neutral negative (`f_thin`) and estimate `rb` directly from it
+        // (matching real RollBaseDensity calibration so post-FILM_END RGB has zero artificial cast).
+        // Because `SP500_NEGA_GAIN` scales R/G/B differently, generate `f_thin` in pre-profile codes
+        // where post-input_dippa R ≈ G ≈ B across the thin `t = 0..1` ramp (`~180` codes above base).
+        let base_dp = [400.0f32, 400.0, 400.0];
+        let mut rgb_thin = Vec::with_capacity(w * h * 3);
+        let mut rgb_col = Vec::with_capacity(w * h * 3);
+        // Approximate inverse of NegaInputProfile::GENERIC diagonal (1.200, 1.186, 0.900)
+        let inv_g = [1.0 / 1.200f32, 1.0 / 1.186, 1.0 / 0.900];
+        for y in 0..h {
+            let t = y as f32 / (h - 1) as f32;
+            let d = 175.0 + 35.0 + t * 90.0; // thin, flat (~100 codes above 200 dp base -> 12-bit ~180)
+            let r_t = (d * inv_g[0]).round() as u16;
+            let g_t = (d * inv_g[1]).round() as u16;
+            let b_t = (d * inv_g[2]).round() as u16;
+            // Colorful moderate-density frame (`~300` 12-bit above base, >25% chromatic pixels)
+            let d_c = 175.0 + 95.0 + t * 110.0;
+            for x in 0..w {
+                rgb_thin.extend_from_slice(&[r_t, g_t, b_t]);
+                let s = if x < w / 2 { 55.0 } else { -55.0 };
+                let r_c = ((d_c + s) * inv_g[0]).round().clamp(0.0, 1023.0) as u16;
+                let g_c = (d_c * inv_g[1]).round().clamp(0.0, 1023.0) as u16;
+                let b_c = ((d_c - s) * inv_g[2]).round().clamp(0.0, 1023.0) as u16;
+                rgb_col.extend_from_slice(&[r_c, g_c, b_c]);
+            }
+        }
+        let f_thin = Frame10 { w, h, rgb: rgb_thin, ir: None };
+        let f_col = Frame10 { w, h, rgb: rgb_col, ir: None };
+        let rb = RollBaseDensity {
+            base_dippa: [base_dp[0] * 0.5, base_dp[1] * 0.5, base_dp[2] * 0.5],
+            slope_ratio: [1.0, 1.0, 1.0],
+            anchor_prescan_base: true,
+            roll_mean_dippa: Some([base_dp[0] * 0.5 + 150.0, base_dp[1] * 0.5 + 150.0, base_dp[2] * 0.5 + 150.0]),
+            base_from_gap: true,
+            frame_count: 1,
+        };
+        let mut fp_on = FrontierParams::default();
+        fp_on.over_under = ExposureCorrection::Normal;
+        fp_on.hypertone = HypertoneLevel::Off;
+        fp_on.sharpness = -3;
+        let mut fp_off = fp_on;
+        fp_off.over_under = ExposureCorrection::Off;
+
+        let lum_std = |buf: &[u16]| -> f64 {
+            let mut sum = 0.0f64;
+            let mut sum2 = 0.0f64;
+            let n = (buf.len() / 3) as f64;
+            for px in buf.chunks_exact(3) {
+                let y = 0.2126 * (px[0] >> 8) as f64 + 0.7152 * (px[1] >> 8) as f64 + 0.0722 * (px[2] >> 8) as f64;
+                sum += y;
+                sum2 += y * y;
+            }
+            let m = sum / n;
+            (sum2 / n - m * m).max(0.0).sqrt()
+        };
+
+        let col_on = SimplePositive::for_negative().with_roll_base(Some(rb)).with_frontier(fp_on).render(&f_col);
+        let col_off = SimplePositive::for_negative().with_roll_base(Some(rb)).with_frontier(fp_off).render(&f_col);
+        let col_ratio = lum_std(&col_on) / lum_std(&col_off).max(1.0);
+        assert!(col_ratio < 1.08, "colorful frame should not get spurious CONTRAST boost (ratio={col_ratio:.3})");
+
+        let thin_on = SimplePositive::for_negative().with_roll_base(Some(rb)).with_frontier(fp_on).render(&f_thin);
+        let thin_off = SimplePositive::for_negative().with_roll_base(Some(rb)).with_frontier(fp_off).render(&f_thin);
+        let thin_ratio = lum_std(&thin_on) / lum_std(&thin_off).max(1.0);
+        assert!(thin_ratio > 1.15, "thin flat low-chroma negative should still receive contrast boost (ratio={thin_ratio:.3})");
     }
 
     #[test]

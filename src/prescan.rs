@@ -43,6 +43,20 @@ impl TagArea {
     pub fn present(&self) -> bool { self.tag != 0 && self.size != 0 }
     /// Sanity limits before asking the scanner for it: at most 16 blocks of at most 256 MiB.
     pub fn plausible(&self) -> bool { self.present() && self.size <= 256 << 20 && self.nblocks.max(1) <= 16 }
+    /// Signed hardware LED exposure offset `[R, G, B]` in `0.001 D` from `hdr+0x60 / +0x64 / +0x68`
+    /// (`ScanMain!DENSITY_ConvertLut` `dwCoeff` in `0xb10e`/`0xb115`/`0x710f`, and fine-scan readback
+    /// in `0x7110`). Returns `None` when unpopulated (all zero) or outside sane `-500..=3500` bounds.
+    pub fn exposure_offset_rgb(&self) -> Option<[i32; 3]> {
+        let rgb = [self.h60 as i32, self.h64 as i32, self.h68 as i32];
+        if rgb == [0, 0, 0] {
+            return None;
+        }
+        if rgb.iter().all(|&v| (-500..=3500).contains(&v)) {
+            Some(rgb)
+        } else {
+            None
+        }
+    }
     pub fn describe(&self) -> String {
         if !self.present() { return format!("empty (tag {:#x}, size {})", self.tag, self.size); }
         format!("tag {:#010x}, size {} bytes (blk+4) [CODE], blocks {} (blk+0xc) [ESTIMATE], w3 {:#x}, hdr60/64/68 {:#x}/{:#x}/{:#x}",
@@ -92,6 +106,11 @@ impl Completion {
     pub fn is_film_end(&self) -> bool { self.film_end == Some(1) }
     /// The block to pull as the prescan image: area A if present, else the first present area [ESTIMATE].
     pub fn image_area(&self) -> Option<TagArea> { self.areas.iter().map(|a| a.1).find(|a| a.plausible()) }
+    /// Signed hardware prescan LED exposure offset `[R, G, B]` in `0.001 D` from the image TagArea
+    /// (`0xb10e` / `0xb115` / `0x710f` Area A `h60/h64/h68`) [CODE ScanMain `DENSITY_ConvertLut` 0x45ddc0].
+    pub fn prescan_exposure_rgb(&self) -> Option<[i32; 3]> {
+        self.image_area().and_then(|a| a.exposure_offset_rgb())
+    }
     pub fn describe(&self) -> String {
         let mut s = format!("{} status {} ({}), frame {}, w08 {:#x}, +0x170 = {}, film-end flag {}", ec::name(self.ec), self.status,
             if self.status == 0 { "OK" } else { "a firmware memory-block lookup failed" }, self.frame, self.w08, self.mode_170,
@@ -245,5 +264,39 @@ mod film_end_tests {
         // 0x710f REPRESCAN_EXECUTION_RES never carries these fields
         let r = Completion::decode(ec::REPRESCAN_EXECUTION | 0x4000, &p[..0x16c]).unwrap();
         assert_eq!((r.dx_code, r.pass_count, r.dens_info, r.frm_pos), (None, None, None, None));
+    }
+
+    #[test]
+    fn prescan_exposure_offset_rgb_decodes_signed_area_a() {
+        let make_0xb10e = |r: i32, g: i32, b: i32| {
+            let mut p = vec![0u8; 0x188];
+            p[0x10..0x14].copy_from_slice(&0x0200_0001u32.to_be_bytes());
+            p[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+            p[0x18..0x1c].copy_from_slice(&555_264u32.to_be_bytes());
+            p[0x20..0x24].copy_from_slice(&(b as u32).to_be_bytes()); // h68 = B
+            p[0x24..0x28].copy_from_slice(&(g as u32).to_be_bytes()); // h64 = G
+            p[0x28..0x2c].copy_from_slice(&(r as u32).to_be_bytes()); // h60 = R
+            p
+        };
+        // Real C-41 roll: R=-3, G=+298, B=+496 (0.001 D)
+        let c41 = Completion::decode(ec::IND_PRESCAN_COMPLETION, &make_0xb10e(-3, 298, 496)).unwrap();
+        assert_eq!(c41.prescan_exposure_rgb(), Some([-3, 298, 496]));
+
+        // Real B&W/Slide roll: negative offsets
+        let bw = Completion::decode(ec::IND_PRESCAN_COMPLETION, &make_0xb10e(-98, -101, -101)).unwrap();
+        assert_eq!(bw.prescan_exposure_rgb(), Some([-98, -101, -101]));
+
+        // 0x710f REPRESCAN_EXECUTION_RES uses the exact same Area A layout
+        let rp_buf = make_0xb10e(1, 296, 495);
+        let rp = Completion::decode(ec::REPRESCAN_EXECUTION | 0x4000, &rp_buf[..0x16c]).unwrap();
+        assert_eq!(rp.prescan_exposure_rgb(), Some([1, 296, 495]));
+
+        // Unpopulated (mock) all-zero -> None
+        let zero = Completion::decode(ec::IND_PRESCAN_COMPLETION, &make_0xb10e(0, 0, 0)).unwrap();
+        assert_eq!(zero.prescan_exposure_rgb(), None);
+
+        // Out-of-range garbage -> None
+        let bad = Completion::decode(ec::IND_PRESCAN_COMPLETION, &make_0xb10e(0x1234_5678, 298, 496)).unwrap();
+        assert_eq!(bad.prescan_exposure_rgb(), None);
     }
 }

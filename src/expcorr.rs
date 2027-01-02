@@ -28,6 +28,41 @@ use crate::packed::Frame10;
 /// Scanner density scale for 10-bit log-density codes (`256` codes per `1.0 D`) [DATA + CODE].
 pub const RD_SCALE_10BIT: f64 = 256.0;
 
+/// SP-500 fine-scan (`0x3110`) hardware density scale for C-41 color negative and B&W negative
+/// (`384` codes per `1.0 D`) [CODE ScanMain `SetHiScale` 0x45e410]. Slide/reversal uses `256.0`.
+pub const RD_SCALE_FINESCAN_NEGA: f64 = 384.0;
+
+/// Nominal linear slope converting raw SP-500 fine-scan 10-bit codes onto the `256/D` prescan scale:
+/// `256 / 384 = 0.666667` for C-41 / B&W negative, `256 / 256 = 1.0` for slide/reversal.
+pub fn finescan_to_prescan_slope(is_slide: bool) -> f64 {
+    if is_slide { 1.0 } else { RD_SCALE_10BIT / RD_SCALE_FINESCAN_NEGA }
+}
+
+/// Apply signed prescan LED exposure offset `dwCoeff` (`[R, G, B]` in `0.001 D`, from `0xb10e` / `0xb115`
+/// / `0x710f` TagArea A `h60/h64/h68`) in-place onto a 10-bit `256/D` prescan [`Frame10`], matching
+/// `ScanMain.exe` `DENSITY_ConvertLut` (`0x45ddc0`). Preserves saturated opaque mask pixels (`1023`)
+/// when shifting downward (e.g. negative `dwCoeff` on B&W / Slide).
+pub fn apply_prescan_exposure_offset(frame: &mut Frame10, exp_001d: [i32; 3]) {
+    let shift = [
+        (exp_001d[0] as f64 * RD_SCALE_10BIT / 1000.0).round() as i32,
+        (exp_001d[1] as f64 * RD_SCALE_10BIT / 1000.0).round() as i32,
+        (exp_001d[2] as f64 * RD_SCALE_10BIT / 1000.0).round() as i32,
+    ];
+    if shift == [0, 0, 0] {
+        return;
+    }
+    for px in frame.rgb.chunks_exact_mut(3) {
+        for c in 0..3 {
+            let v = (px[c] & 0x3ff) as i32;
+            px[c] = if v == 1023 && shift[c] < 0 {
+                1023
+            } else {
+                (v + shift[c]).clamp(0, 1023) as u16
+            };
+        }
+    }
+}
+
 /// Default headroom subtracted from minimum frame density before computing hardware LED exposure (`-0.12 D`)
 /// [CODE ExpCorrUtil.dll 0x10003195].
 pub const FINE_KORYO_HEADROOM_D: f64 = 0.12;
@@ -332,6 +367,72 @@ impl PreFineLut {
         Self { lut, grad_q14, offset_q14, f_ave }
     }
 
+    /// Pure physical fine-to-prescan 10-bit LUT fallback when no `PrescanSignature` is available:
+    /// `y = (256.0 / fine_scale) * x + exp_001d[c] * 256.0 / 1000.0`.
+    pub fn from_scale_and_exp(fine_scale: f64, exp_001d: [i32; 3]) -> Self {
+        let slope = RD_SCALE_10BIT / fine_scale.max(1.0);
+        let g = (slope * 16_384.0).round() as i32;
+        let mut lut = [[0u16; 1024]; 3];
+        let mut grad_q14 = [g; 3];
+        let mut offset_q14 = [0i32; 3];
+        for c in 0..3 {
+            let intercept = exp_001d[c] as f64 * RD_SCALE_10BIT / 1000.0;
+            let o = (intercept * 16_384.0).round() as i32;
+            grad_q14[c] = g;
+            offset_q14[c] = o;
+            for x in 0..1024usize {
+                lut[c][x] = ((g as i64 * x as i64 + o as i64 + (1 << 13)) >> 14).clamp(0, 1023) as u16;
+            }
+        }
+        Self { lut, grad_q14, offset_q14, f_ave: [0; 3] }
+    }
+
+    /// Clean-room mirror of `ExpCorrUtil.dll!_PreFineUtil@152` Mode 3: fixes the slope at the exact
+    /// physical hardware density ratio (`nominal_slope`, e.g. `256/384` for C-41/B&W, `1.0` for Slide)
+    /// and solves only the per-channel offset as the median across the 3 prescan anchor percentiles.
+    /// Completely immune to prescan-vs-finescan framing or crop differences that distort slope fitting.
+    pub fn fit_fixed_slope(fine: &Frame10, sig: &PrescanSignature, crop_frac: f64, nominal_slope: f64) -> Self {
+        let (hist, f_ave, total) = interior_histograms(fine, crop_frac.clamp(0.40, 1.0));
+        if total == 0 {
+            return Self::from_scale_and_exp(RD_SCALE_10BIT / nominal_slope.max(1e-6), [0, 0, 0]);
+        }
+
+        let g = (nominal_slope * 16_384.0).round() as i32;
+        let mut lut = [[0u16; 1024]; 3];
+        let mut grad_q14 = [g; 3];
+        let mut offset_q14 = [0i32; 3];
+
+        for c in 0..3 {
+            let f0 = hist_percentile(&hist[c], total, sig.anchor_pct[c][0]) as f64;
+            let f1 = hist_percentile(&hist[c], total, sig.anchor_pct[c][1]) as f64;
+            let f2 = hist_percentile(&hist[c], total, sig.anchor_pct[c][2]) as f64;
+            let p0 = sig.p_signal[c][0] as f64;
+            let p1 = sig.p_signal[c][1] as f64;
+            let p2 = sig.p_signal[c][2] as f64;
+
+            let intercept = if (f2 - f0) >= 8.0 {
+                let mut offs = [
+                    p0 - nominal_slope * f0,
+                    p1 - nominal_slope * f1,
+                    p2 - nominal_slope * f2,
+                ];
+                offs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                offs[1]
+            } else {
+                sig.p_ave[c] as f64 - nominal_slope * f_ave[c] as f64
+            };
+
+            let o = (intercept * 16_384.0).round() as i32;
+            grad_q14[c] = g;
+            offset_q14[c] = o;
+            for x in 0..1024usize {
+                lut[c][x] = ((g as i64 * x as i64 + o as i64 + (1 << 13)) >> 14).clamp(0, 1023) as u16;
+            }
+        }
+
+        Self { lut, grad_q14, offset_q14, f_ave }
+    }
+
     /// Apply the reconciliation LUT in-place to a 10-bit RGB frame (leaving any IR plane untouched).
     pub fn apply(&self, frame: &mut Frame10) {
         for px in frame.rgb.chunks_exact_mut(3) {
@@ -422,5 +523,81 @@ mod tests {
             let diff = (fine_mean[c] as i32 - pre_mean[c] as i32).abs();
             assert!(diff <= 3, "ch {c}: fine_mean={} vs pre_mean={} (diff={diff})", fine_mean[c], pre_mean[c]);
         }
+    }
+
+    #[test]
+    fn apply_prescan_exposure_offset_shifts_c41_and_preserves_opaque_mask() {
+        let mut c41 = Frame10 { w: 2, h: 1, rgb: vec![100, 150, 200, 1023, 1023, 1023], ir: None };
+        apply_prescan_exposure_offset(&mut c41, [0, 298, 496]);
+        assert_eq!(&c41.rgb[0..3], &[100, 226, 327]);
+        assert_eq!(&c41.rgb[3..6], &[1023, 1023, 1023]);
+
+        let mut bw = Frame10 { w: 2, h: 1, rgb: vec![100, 100, 20, 1023, 1023, 1023], ir: None };
+        apply_prescan_exposure_offset(&mut bw, [-98, -101, -101]);
+        assert_eq!(&bw.rgb[0..3], &[75, 74, 0]);
+        assert_eq!(&bw.rgb[3..6], &[1023, 1023, 1023], "negative dwCoeff must preserve opaque metal mask 1023");
+    }
+
+    #[test]
+    fn prefine_fixed_slope_reconciles_384d_c41_finescan_to_256d_prescan() {
+        // Real SP-500 C-41 prescan after 0xB10E [0, 298, 496] offset -> true 256/D absolute density
+        let mut pre = Frame10 { w: 241, h: 384, rgb: vec![1023; 241 * 384 * 3], ir: None };
+        let (x0, y0, cw, ch) = Frame10::PRESCAN_135_ACTIVE_RECT;
+        let base_abs = [130.0, 145.0 + 76.0, 195.0 + 127.0];
+        let span_abs = [220.0, 260.0, 280.0];
+        for dy in 0..ch {
+            let t = dy as f64 / (ch - 1) as f64;
+            for dx in 0..cw {
+                let p = ((y0 + dy) * 241 + (x0 + dx)) * 3;
+                pre.rgb[p] = (130.0 + t * span_abs[0]).round() as u16;
+                pre.rgb[p + 1] = (145.0 + t * span_abs[1]).round() as u16;
+                pre.rgb[p + 2] = (195.0 + t * span_abs[2]).round() as u16;
+            }
+        }
+        apply_prescan_exposure_offset(&mut pre, [0, 298, 496]);
+        let sig = compute_fine_exposure(&pre);
+
+        // Simulated 384/D fine scan shot with Lightexp [400, 750, 1100] (relative to absolute 256/D prescan)
+        let (w, h) = (200usize, 300usize);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        let exp = [400.0, 750.0, 1100.0];
+        for y in 0..h {
+            let t = y as f64 / (h - 1) as f64;
+            for _x in 0..w {
+                for c in 0..3 {
+                    let d_abs = (base_abs[c] + t * span_abs[c]) / RD_SCALE_10BIT;
+                    let code_384 = ((d_abs - exp[c] / 1000.0) * RD_SCALE_FINESCAN_NEGA).round().clamp(0.0, 1023.0) as u16;
+                    rgb.push(code_384);
+                }
+            }
+        }
+        let mut fine = Frame10 { w, h, rgb, ir: None };
+        let slope = finescan_to_prescan_slope(false);
+        let lut = PreFineLut::fit_fixed_slope(&fine, &sig, 0.95, slope);
+        lut.apply(&mut fine);
+
+        let (fine_h, fine_mean, fine_tot) = interior_histograms(&fine, 0.95);
+        let pre_active = pre.crop_135_prescan_active();
+        let (pre_h, pre_mean, pre_tot) = interior_histograms(&pre_active, 0.95);
+        for c in 0..3 {
+            let g = lut.grad_q14[c] as f64 / 16_384.0;
+            assert!((g - 256.0 / 384.0).abs() < 1e-3, "ch {c}: expected slope 0.6667, got {g}");
+            let mean_diff = (fine_mean[c] as i32 - pre_mean[c] as i32).abs();
+            assert!(mean_diff <= 2, "ch {c}: fine_mean={} vs pre_mean={}", fine_mean[c], pre_mean[c]);
+            let f_span = hist_percentile(&fine_h[c], fine_tot, 90.0) as i32
+                - hist_percentile(&fine_h[c], fine_tot, 10.0) as i32;
+            let p_span = hist_percentile(&pre_h[c], pre_tot, 90.0) as i32
+                - hist_percentile(&pre_h[c], pre_tot, 10.0) as i32;
+            assert!((f_span - p_span).abs() <= 3, "ch {c}: span {f_span} vs {p_span}");
+        }
+    }
+
+    #[test]
+    fn prefine_from_scale_and_exp_maps_384d_without_prescan_sig() {
+        let lut = PreFineLut::from_scale_and_exp(RD_SCALE_FINESCAN_NEGA, [0, 298, 496]);
+        let mut f = Frame10 { w: 1, h: 1, rgb: vec![300, 300, 300], ir: None };
+        lut.apply(&mut f);
+        // 300 * 256/384 = 200; offsets: R=0, G=+76, B=+127
+        assert_eq!(f.rgb, vec![200, 276, 327]);
     }
 }

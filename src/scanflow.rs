@@ -1449,6 +1449,10 @@ pub struct Block {
     pub finescan_mode: Option<u32>,
     /// Area A ("Rectify") bytes pulled from `0x7110` alongside Area B (Image).
     pub rectify_bytes: Option<Vec<u8>>,
+    /// Signed hardware prescan LED exposure offset `[R, G, B]` in `0.001 D` from `0xb10e`/`0xb115`/`0x710f` Area A.
+    pub prescan_exp_rgb: Option<[i32; 3]>,
+    /// Signed hardware fine-scan LED exposure readback `[R, G, B]` in `0.001 D` from `0x7110` Area B.
+    pub finescan_exp_rgb: Option<[i32; 3]>,
 }
 
 impl Block {
@@ -3481,14 +3485,14 @@ impl<T: Transport> Scanner<T> {
                 }
             }
             let geom = cfg.geom_override.or(pgeom_from(&info.payload)).filter(|pi| bytes.len() >= pi.total_bytes());
-            return Ok(Block { bytes, geom, tag: a.tag, raw_rgb16, finescan_ccd: None, finescan_mode: None, rectify_bytes: None });
+            return Ok(Block { bytes, geom, tag: a.tag, raw_rgb16, finescan_ccd: None, finescan_mode: None, rectify_bytes: None, prescan_exp_rgb: c.prescan_exposure_rgb(), finescan_exp_rgb: None });
         }
         let g = geom_from(&info.payload);
         let tag = g.map(|x| x.1).unwrap_or(0);
         let size = g.map(|x| x.0.total_bytes() as u32).unwrap_or(0); // [ESTIMATE] block size = packed frame size
         let bytes = self.pull_block_sized(tag, size, timeout_ms)?;
         let geom = cfg.geom_override.or(g.map(|x| x.0)).filter(|pi| bytes.len() >= pi.total_bytes());
-        Ok(Block { bytes, geom, tag, raw_rgb16: None, finescan_ccd: None, finescan_mode: None, rectify_bytes: None })
+        Ok(Block { bytes, geom, tag, raw_rgb16: None, finescan_ccd: None, finescan_mode: None, rectify_bytes: None, prescan_exp_rgb: None, finescan_exp_rgb: None })
     }
 
     /// 0.2.17: fetch a fine-scan `0x7110 FINESCAN_EXECUTION_RES` reply [CODE ScanMain 0x433880 + Ez2DtmApp 0x401bd0].
@@ -3537,6 +3541,8 @@ impl<T: Transport> Scanner<T> {
                     finescan_ccd,
                     finescan_mode: Some(cfg.effective_resolution() as u32),
                     rectify_bytes,
+                    prescan_exp_rgb: None,
+                    finescan_exp_rgb: fs.image.exposure_offset_rgb(),
                 });
             }
         }
@@ -3618,32 +3624,41 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             .map(|f| f.label);
         let fns_raw = raw_fns.filter(|&r| r != 0);
         let (sig, center_offset, auto_shift) = match pre.decode_frame() {
-            Some(img) => {
-                let sig = crate::expcorr::compute_fine_exposure(&img);
+            Some(mut img) => {
+                // Run frame centering and uncalibrated floor check on raw prescan BEFORE applying 0xB10E dwCoeff.
                 let center_off = if cfg.auto_center_frame {
                     img.detect_frame_center_offset_for_film(cfg.mask, cfg.film == FilmType::ColorPos)
                 } else {
                     (0, 0)
                 };
+                if !warned_uncalibrated_prescan {
+                    let raw_sig = crate::expcorr::compute_fine_exposure(&img);
+                    if raw_sig.p_min[0] <= 12 && raw_sig.p_min[1] <= 12 && raw_sig.p_min[2] <= 12
+                        && raw_sig.p_ave[0] < 65 && raw_sig.p_ave[1] < 65 && raw_sig.p_ave[2] < 65
+                    {
+                        warned_uncalibrated_prescan = true;
+                        emit_inner(Event::Warn(
+                            "Prescan is clipped at hardware floor (10) — run White Calibration (0x311a) with empty carrier to restore full prescan dynamic range and auto Lightexp.".into()
+                        ));
+                    }
+                }
+                if let Some(exp_rgb) = pre.prescan_exp_rgb {
+                    crate::expcorr::apply_prescan_exposure_offset(&mut img, exp_rgb);
+                }
+                let sig = crate::expcorr::compute_fine_exposure(&img);
                 let (_, auto_shift_001mm) = cfg.split_vertical_centering(center_off);
                 let fns_note = fns_label
                     .as_deref()
                     .map(|l| format!(", fns=#{l}"))
                     .unwrap_or_default();
+                let exp_note = pre.prescan_exp_rgb
+                    .map(|e| format!(", dwCoeff={e:?}"))
+                    .unwrap_or_default();
                 log_ref.note(format!(
-                    "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?}, center_off_ccd={:?}, auto_shift={:+.2}mm{fns_note})",
+                    "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?}, center_off_ccd={:?}, auto_shift={:+.2}mm{exp_note}{fns_note})",
                     sig.lightexp.r, sig.lightexp.g, sig.lightexp.b, sig.p_min, sig.p_ave, center_off,
                     auto_shift_001mm as f32 * 0.01
                 ));
-                if !warned_uncalibrated_prescan
-                    && sig.p_min[0] <= 12 && sig.p_min[1] <= 12 && sig.p_min[2] <= 12
-                    && sig.p_ave[0] < 65 && sig.p_ave[1] < 65 && sig.p_ave[2] < 65
-                {
-                    warned_uncalibrated_prescan = true;
-                    emit_inner(Event::Warn(
-                        "Prescan is clipped at hardware floor (10) — run White Calibration (0x311a) with empty carrier to restore full prescan dynamic range and auto Lightexp.".into()
-                    ));
-                }
                 decoded_prescans.push(img.clone());
                 emit_inner(Event::Prescan { frame, img, fns_raw, fns_label: fns_label.clone() });
                 (Some(sig), center_off, auto_shift_001mm)
@@ -3738,6 +3753,7 @@ fn whole_roll_pass_xpan<T: Transport>(
     )));
 
     let mut slots: Vec<crate::stitch::PrescanSlotInfo> = Vec::new();
+    let mut slot_exp_rgb: Vec<Option<[i32; 3]>> = Vec::new();
     let n_slots = s.prescan_whole_roll_streaming(cfg, fast, sh, emit, |slot_idx, ind, pre, emit_inner| {
         let comp = crate::prescan::Completion::decode(ind.ec, &ind.payload);
         let (frm_pos_pulses, pass_count, dx_code, dens_info, mode_170) = comp
@@ -3759,6 +3775,7 @@ fn whole_roll_pass_xpan<T: Transport>(
                 img.h,
                 frm_pos_pulses.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
             )));
+            slot_exp_rgb.push(pre.prescan_exp_rgb);
             slots.push(crate::stitch::PrescanSlotInfo {
                 slot_index: slot_idx,
                 frm_pos_pulses,
@@ -3790,7 +3807,7 @@ fn whole_roll_pass_xpan<T: Transport>(
     sh.0.lock().unwrap().xpan_slot_positions_001mm = anchors_001mm.clone();
 
     let is_pos = cfg.film == FilmType::ColorPos;
-    let mut cached_probe: Option<(u32, i32, Frame10)> = None;
+    let mut cached_probe: Option<(u32, i32, Frame10, Option<[i32; 3]>)> = None;
     let phase_probe_info = crate::stitch::find_xpan_optical_phase_probe(&slots, is_pos, prescan_y_px_per_mm);
     let phase_probe_img = if let Some(ref probe) = phase_probe_info {
         emit(Event::Step(format!(
@@ -3802,7 +3819,7 @@ fn whole_roll_pass_xpan<T: Transport>(
         match s.represcan_frame(cfg, probe.probe_slot, probe.probe_shift_001mm) {
             Ok(blk) => match blk.decode_frame() {
                 Some(img) => {
-                    cached_probe = Some((probe.probe_slot, probe.probe_shift_001mm, img.clone()));
+                    cached_probe = Some((probe.probe_slot, probe.probe_shift_001mm, img.clone(), blk.prescan_exp_rgb));
                     Some(img)
                 }
                 None => {
@@ -3860,19 +3877,23 @@ fn whole_roll_pass_xpan<T: Transport>(
 
         let anc_a = anchors_001mm.get(slot_a_idx).copied().unwrap_or(0);
         let anc_b = anchors_001mm.get(slot_b_idx).copied().unwrap_or(0);
-        let (raw_a, actual_a) = if geom.reused_a {
-            (slots.get(slot_a_idx).map(|sl| sl.image.clone()), anc_a)
-        } else if let Some((ps, psh, ref pimg)) = cached_probe {
+        let (raw_a, exp_a, actual_a) = if geom.reused_a {
+            (
+                slots.get(slot_a_idx).map(|sl| sl.image.clone()),
+                slot_exp_rgb.get(slot_a_idx).copied().flatten(),
+                anc_a,
+            )
+        } else if let Some((ps, psh, ref pimg, pexp)) = cached_probe {
             if ps == geom.slot_a && (psh - geom.shift_a_001mm).abs() <= 100 {
-                (Some(pimg.clone()), anchors_001mm.get(ps.saturating_sub(1) as usize).copied().unwrap_or(0) + psh)
+                (Some(pimg.clone()), pexp, anchors_001mm.get(ps.saturating_sub(1) as usize).copied().unwrap_or(0) + psh)
             } else {
-                (None, anc_a + geom.shift_a_001mm)
+                (None, None, anc_a + geom.shift_a_001mm)
             }
         } else {
-            (None, anc_a + geom.shift_a_001mm)
+            (None, None, anc_a + geom.shift_a_001mm)
         };
-        let (raw_a, actual_a) = match raw_a {
-            Some(img) => (Some(img), actual_a),
+        let (raw_a, exp_a, actual_a) = match raw_a {
+            Some(img) => (Some(img), exp_a, actual_a),
             None => {
                 emit(Event::Step(format!(
                     "XPan frame {}: prescanning Half A (slot {}, {:+.2} mm)",
@@ -3881,31 +3902,39 @@ fn whole_roll_pass_xpan<T: Transport>(
                     geom.shift_a_001mm as f64 / 100.0,
                 )));
                 match s.represcan_frame(cfg, geom.slot_a, geom.shift_a_001mm) {
-                    Ok(blk) => (blk.decode_frame(), anc_a + geom.shift_a_001mm),
+                    Ok(blk) => (blk.decode_frame(), blk.prescan_exp_rgb, anc_a + geom.shift_a_001mm),
                     Err(e) => {
                         emit(Event::Warn(format!(
                             "XPan frame {} Half A re-prescan failed ({e:?}); falling back to slot {}",
                             det.index, geom.slot_a
                         )));
-                        (slots.get(slot_a_idx).map(|sl| sl.image.clone()), anc_a)
+                        (
+                            slots.get(slot_a_idx).map(|sl| sl.image.clone()),
+                            slot_exp_rgb.get(slot_a_idx).copied().flatten(),
+                            anc_a,
+                        )
                     }
                 }
             }
         };
 
-        let (raw_b, actual_b) = if geom.reused_b {
-            (slots.get(slot_b_idx).map(|sl| sl.image.clone()), anc_b)
-        } else if let Some((ps, psh, ref pimg)) = cached_probe {
+        let (raw_b, exp_b, actual_b) = if geom.reused_b {
+            (
+                slots.get(slot_b_idx).map(|sl| sl.image.clone()),
+                slot_exp_rgb.get(slot_b_idx).copied().flatten(),
+                anc_b,
+            )
+        } else if let Some((ps, psh, ref pimg, pexp)) = cached_probe {
             if ps == geom.slot_b && (psh - geom.shift_b_001mm).abs() <= 100 {
-                (Some(pimg.clone()), anchors_001mm.get(ps.saturating_sub(1) as usize).copied().unwrap_or(0) + psh)
+                (Some(pimg.clone()), pexp, anchors_001mm.get(ps.saturating_sub(1) as usize).copied().unwrap_or(0) + psh)
             } else {
-                (None, anc_b + geom.shift_b_001mm)
+                (None, None, anc_b + geom.shift_b_001mm)
             }
         } else {
-            (None, anc_b + geom.shift_b_001mm)
+            (None, None, anc_b + geom.shift_b_001mm)
         };
-        let (raw_b, actual_b) = match raw_b {
-            Some(img) => (Some(img), actual_b),
+        let (raw_b, exp_b, actual_b) = match raw_b {
+            Some(img) => (Some(img), exp_b, actual_b),
             None => {
                 emit(Event::Step(format!(
                     "XPan frame {}: prescanning Half B (slot {}, {:+.2} mm)",
@@ -3914,25 +3943,47 @@ fn whole_roll_pass_xpan<T: Transport>(
                     geom.shift_b_001mm as f64 / 100.0,
                 )));
                 match s.represcan_frame(cfg, geom.slot_b, geom.shift_b_001mm) {
-                    Ok(blk) => (blk.decode_frame(), anc_b + geom.shift_b_001mm),
+                    Ok(blk) => (blk.decode_frame(), blk.prescan_exp_rgb, anc_b + geom.shift_b_001mm),
                     Err(e) => {
                         emit(Event::Warn(format!(
                             "XPan frame {} Half B re-prescan failed ({e:?}); falling back to slot {}",
                             det.index, geom.slot_b
                         )));
-                        (slots.get(slot_b_idx).map(|sl| sl.image.clone()), anc_b)
+                        (
+                            slots.get(slot_b_idx).map(|sl| sl.image.clone()),
+                            slot_exp_rgb.get(slot_b_idx).copied().flatten(),
+                            anc_b,
+                        )
                     }
                 }
             }
         };
 
-        let (Some(ra), Some(rb)) = (raw_a, raw_b) else {
+        let (Some(mut ra), Some(mut rb)) = (raw_a, raw_b) else {
             emit(Event::Warn(format!(
                 "XPan frame {}: unable to decode paired halves; skipping",
                 det.index
             )));
             continue;
         };
+
+        if !warned_uncalibrated_prescan {
+            let raw_sig = crate::expcorr::compute_fine_exposure(&ra);
+            if raw_sig.p_min[0] <= 12 && raw_sig.p_min[1] <= 12 && raw_sig.p_min[2] <= 12
+                && raw_sig.p_ave[0] < 65 && raw_sig.p_ave[1] < 65 && raw_sig.p_ave[2] < 65
+            {
+                warned_uncalibrated_prescan = true;
+                emit(Event::Warn(
+                    "Prescan is clipped at hardware floor (10) — run White Calibration (0x311a) with empty carrier to restore full prescan dynamic range and auto Lightexp.".into()
+                ));
+            }
+        }
+        if let Some(e) = exp_a {
+            crate::expcorr::apply_prescan_exposure_offset(&mut ra, e);
+        }
+        if let Some(e) = exp_b {
+            crate::expcorr::apply_prescan_exposure_offset(&mut rb, e);
+        }
 
         geom.prescan_step_001mm = (actual_b - actual_a).max(1000);
         let half_a = ra.crop_xpan_prescan_half(ccd_rect);
@@ -3969,15 +4020,6 @@ fn whole_roll_pass_xpan<T: Transport>(
             stitched.overlap_y_px, stitched.zncc, stitched.bias_rgb, stitched.used_fallback,
             sig.lightexp.r, sig.lightexp.g, sig.lightexp.b
         ));
-        if !warned_uncalibrated_prescan
-            && sig.p_min[0] <= 12 && sig.p_min[1] <= 12 && sig.p_min[2] <= 12
-            && sig.p_ave[0] < 65 && sig.p_ave[1] < 65 && sig.p_ave[2] < 65
-        {
-            warned_uncalibrated_prescan = true;
-            emit(Event::Warn(
-                "Prescan is clipped at hardware floor (10) — run White Calibration (0x311a) with empty carrier to restore full prescan dynamic range and auto Lightexp.".into()
-            ));
-        }
 
         decoded_prescans.push(img.clone());
         let (fns_raw, fns_label) = {
@@ -4267,7 +4309,28 @@ fn run_export_job(
                 } else {
                     stitched.frame
                 };
-                if cfg.auto_lightexp && !lightexp.is_zero() {
+                if blk_a.finescan_ccd.is_some() || blk_b.finescan_ccd.is_some() {
+                    let nominal_slope = crate::expcorr::finescan_to_prescan_slope(cfg.film == FilmType::ColorPos);
+                    if let Some(ref sig) = prescan_sig {
+                        let lut = crate::expcorr::PreFineLut::fit_fixed_slope(&f, sig, 0.88, nominal_slope);
+                        log.note(format!("XPan frame {frame} {} (hw fixed_slope={nominal_slope:.4}, auto_exp={})", lut.summary(), cfg.auto_lightexp));
+                        lut.apply(&mut f);
+                    } else {
+                        let fine_scale = if cfg.film == FilmType::ColorPos {
+                            crate::expcorr::RD_SCALE_10BIT
+                        } else {
+                            crate::expcorr::RD_SCALE_FINESCAN_NEGA
+                        };
+                        let exp_rgb = blk_a.finescan_exp_rgb.or(blk_b.finescan_exp_rgb).unwrap_or([
+                            lightexp.r as i32,
+                            lightexp.g as i32,
+                            lightexp.b as i32,
+                        ]);
+                        let lut = crate::expcorr::PreFineLut::from_scale_and_exp(fine_scale, exp_rgb);
+                        log.note(format!("XPan frame {frame} {} (hw direct scale fallback, exp={exp_rgb:?})", lut.summary()));
+                        lut.apply(&mut f);
+                    }
+                } else if cfg.auto_lightexp && !lightexp.is_zero() {
                     if let Some(ref sig) = prescan_sig {
                         let lut = crate::expcorr::PreFineLut::fit_with_crop(&f, sig, 0.88);
                         log.note(format!("XPan frame {frame} {}", lut.summary()));
@@ -4308,9 +4371,30 @@ fn run_export_job(
                                 eff_ir.label(), ir_stats.detected_pixels, ir_stats.total_pixels, ir_stats.fraction_pct
                             ));
                         }
-                        if cfg.auto_lightexp && !lightexp.is_zero() {
+                        let crop_frac = if cfg.mag_rate_pct <= 90 { 0.78 } else { 0.90 };
+                        if blk.finescan_ccd.is_some() {
+                            let nominal_slope = crate::expcorr::finescan_to_prescan_slope(cfg.film == FilmType::ColorPos);
                             if let Some(ref sig) = prescan_sig {
-                                let crop_frac = if cfg.mag_rate_pct <= 90 { 0.78 } else { 0.90 };
+                                let lut = crate::expcorr::PreFineLut::fit_fixed_slope(&f, sig, crop_frac, nominal_slope);
+                                log.note(format!("Frame {frame} {} (hw fixed_slope={nominal_slope:.4}, auto_exp={})", lut.summary(), cfg.auto_lightexp));
+                                lut.apply(&mut f);
+                            } else {
+                                let fine_scale = if cfg.film == FilmType::ColorPos {
+                                    crate::expcorr::RD_SCALE_10BIT
+                                } else {
+                                    crate::expcorr::RD_SCALE_FINESCAN_NEGA
+                                };
+                                let exp_rgb = blk.finescan_exp_rgb.unwrap_or([
+                                    lightexp.r as i32,
+                                    lightexp.g as i32,
+                                    lightexp.b as i32,
+                                ]);
+                                let lut = crate::expcorr::PreFineLut::from_scale_and_exp(fine_scale, exp_rgb);
+                                log.note(format!("Frame {frame} {} (hw direct scale fallback, exp={exp_rgb:?})", lut.summary()));
+                                lut.apply(&mut f);
+                            }
+                        } else if cfg.auto_lightexp && !lightexp.is_zero() {
+                            if let Some(ref sig) = prescan_sig {
                                 let lut = crate::expcorr::PreFineLut::fit_with_crop(&f, sig, crop_frac);
                                 log.note(format!("Frame {frame} {}", lut.summary()));
                                 lut.apply(&mut f);
@@ -4617,12 +4701,18 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                             )));
                             let rp_res = (|| -> Result<Frame10> {
                                 let ccd_rect = cfg.effective_ccd_rect_for_frame((0, 0));
-                                let ra = s.represcan_frame(cfg, sa, sha)?
-                                    .decode_frame()
+                                let blk_a = s.represcan_frame(cfg, sa, sha)?;
+                                let mut ra = blk_a.decode_frame()
                                     .ok_or(Error::Refused("XPan Half A re-prescan geometry unknown".into()))?;
-                                let rb = s.represcan_frame(cfg, sb, shb)?
-                                    .decode_frame()
+                                if let Some(e) = blk_a.prescan_exp_rgb {
+                                    crate::expcorr::apply_prescan_exposure_offset(&mut ra, e);
+                                }
+                                let blk_b = s.represcan_frame(cfg, sb, shb)?;
+                                let mut rb = blk_b.decode_frame()
                                     .ok_or(Error::Refused("XPan Half B re-prescan geometry unknown".into()))?;
+                                if let Some(e) = blk_b.prescan_exp_rgb {
+                                    crate::expcorr::apply_prescan_exposure_offset(&mut rb, e);
+                                }
                                 let half_a = ra.crop_xpan_prescan_half(ccd_rect);
                                 let half_b = rb.crop_xpan_prescan_half(ccd_rect);
                                 let prescan_y_px_per_mm =
@@ -4691,7 +4781,10 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     )));
                     match s.represcan_frame(cfg, rp_frame, rp_shift) {
                         Ok(blk) => match blk.decode_frame() {
-                            Some(img) => {
+                            Some(mut img) => {
+                                if let Some(e) = blk.prescan_exp_rgb {
+                                    crate::expcorr::apply_prescan_exposure_offset(&mut img, e);
+                                }
                                 let sig = crate::expcorr::compute_fine_exposure(&img);
                                 s.c.log.note(format!(
                                     "Frame {rp_frame} Re-Prescan FineKoryo (shift {:+.2}mm): Lightexp R={} G={} B={}",
@@ -5261,7 +5354,10 @@ pub fn mfc_manual_roll_worker<T: Transport>(
             emit(Event::Step(format!("MFC-10AR: prescanning frame F{next_frame:02} (0x310c)")));
             let mut captured_prescan: Option<(Frame10, crate::expcorr::PrescanSignature)> = None;
             let n_pre = s.prescan_whole_roll_streaming(&eff_cfg, false, sh, emit, |_slot, _ind, pre, _e| {
-                if let Some(img) = pre.decode_frame() {
+                if let Some(mut img) = pre.decode_frame() {
+                    if let Some(e) = pre.prescan_exp_rgb {
+                        crate::expcorr::apply_prescan_exposure_offset(&mut img, e);
+                    }
                     let sig = crate::expcorr::compute_fine_exposure(&img);
                     captured_prescan = Some((img, sig));
                 }
