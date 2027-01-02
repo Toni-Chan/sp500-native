@@ -2,6 +2,23 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.7.2] — 2027-01-01
+
+Ports clean-room Frontier `NegaAe` metering and independent `HYPER_TONE` Auto curves for tighter exposure/highlight parity with Frontier FE, and adds **deferred post-scan grading, reversible PASS / Undo PASS, and a 10-second auto-export countdown** guarded by a User Settings toggle.
+
+### Frontier Color & Highlight Parity
+- **Clean-Room `NegaAe` Metering & `HYPER_TONE` Auto (`999560b`):**
+  - Ported Frontier `NegaAe` metering and independent `HYPER_TONE` Auto curves in `src/render.rs`.
+  - 9-roll `FdiaSetup.dll` oracle (`N=84`, `HypertoneLevel::Off`): `dE76` `7.73 → 6.94`, `dY50` `+9.8 → +3.8`, `dYstd` `21.5 → 15.1` (−30%), `G_rat` `0.976 → 0.992`, `HP4rat` `0.982 → 0.990`.
+  - `3642.bin` vs `FdiaSetup.dll` VM oracle (`N=36`, `HYPER_TONE / 4`): `dP50 = +2.5` (`MAE=10.2`), `dP95 = -3.3`.
+  - `3642` vs genuine Frontier FE `bak\00571` (`N=35`, ZNCC `z ≥ 0.72`): `dP50` `-13.8 (MAE 22.7) → +8.7 (MAE 16.0)`, `dP95` `-8.9 (MAE 11.9) → +4.2 (MAE 11.2)`.
+
+### Deferred Post-Scan Grading & Auto-Export
+- **Editable & Passable Scanned Frames (`39c640f`):**
+  - Added `SP5C0001` packed `Frame10` caching (`src/export.rs`, `src/scanflow.rs`) so fine-scanned frames remain live-editable (tone/color/rotation) and **PASS / Undo PASS** reversible (including on queued/scanning frames) before final disk export, using a parallel 1280 px proxy in the desktop darkroom UI.
+  - Entering `Reviewing` after a roll finishes scanning starts a **10-second auto-export countdown** (reset on edits or PASS toggles) with **Pause/Resume Auto-Save**, **Finish Roll & Save**, and **Discard** controls; exports filter out post-passed frames and cleanly handle all-passed rolls.
+  - Added **Post-Scan Grading & Export** toggle (`deferred_export`, enabled by default) in User Settings, persisted across sessions, with automatic temporary cache cleanup on finish, discard, reset, carrier swap, or USB release.
+
 ## [1.7.1] — 2027-01-01
 
 Fixes the SP-500 fine-scan `384/D → 256/D` density scale mismatch, applies signed `0xB10E`/`0xB115`/`0x710F` prescan LED exposure offsets, aligns `CONTRAST` damping and color/tone parity with Frontier FE, and adds **135 DX barcode & per-frame FNS edge number decoding**.
