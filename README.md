@@ -10,13 +10,13 @@ Scan 35mm film directly on modern **Windows 10/11** and **macOS 11+ (Apple Silic
 
 ## Install & Quick Start
 
-Download the latest release (**`v1.7.2`**) from the **[GitHub Releases page](https://github.com/Toni-Chan/sp500-native/releases/latest)**:
+Download the latest release (**`v1.7.3`**) from the **[GitHub Releases page](https://github.com/Toni-Chan/sp500-native/releases/latest)**:
 
 | Platform | Download | How to Install |
 |---|---|---|
-| **Windows 10 / 11 (64-bit)** | `SP500-Native-v1.7.2-win64-setup.exe` *(or `SP500-Native-v1.7.2-win64-portable.zip`)* | Run the Setup Wizard — everything (including WinUSB support) is configured automatically. |
-| **macOS — Apple Silicon** *(M1 / M2 / M3 / M4)* | `SP500-Native-v1.6.2-macos-arm64.dmg` *(latest macOS build on Releases)* | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
-| **macOS — Intel 64-bit** *(macOS 11.0 Big Sur & newer)* | `SP500-Native-v1.6.2-macos-x64.dmg` *(latest macOS build on Releases)* | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
+| **Windows 10 / 11 (64-bit)** | `SP500-Native-v1.7.3-win64-setup.exe` *(or `SP500-Native-v1.7.3-win64-portable.zip`)* | Run the Setup Wizard — everything (including WinUSB support) is configured automatically. |
+| **macOS — Apple Silicon** *(M1 / M2 / M3 / M4)* | `SP500-Native-v1.7.0-macos-arm64.dmg` *(latest macOS build on Releases)* | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
+| **macOS — Intel 64-bit** *(macOS 11.0 Big Sur & newer)* | `SP500-Native-v1.7.0-macos-x64.dmg` *(latest macOS build on Releases)* | Open the `.dmg` and drag **`SP500 Native.app`** into **Applications**. |
 
 > **macOS first launch:** No USB drivers are needed on macOS. Because open-source releases are not notarized with a paid Apple Developer account, clear Gatekeeper quarantine once in **Terminal** after copying the app to `/Applications`:
 > ```bash
@@ -50,7 +50,7 @@ flowchart LR
 - Built-in Windows **WinUSB driver status & one-click repair** card (also accessible anytime from the **Safety** popover).
 
 ### Stage 2 — Order Setup & Film Insertion
-- **Mask & Film Selectors:** `135 Full (24×36)`, `135 Half (24×18)`, and `135 XPan (24×65)` panoramic dual-scan stitching, plus `C-41 Color Negative`, `E-6 Slide / Reversal`, and `B&W Negative`.
+- **Mask, Carrier & Film Selectors:** `135 Full (24×36)`, `135 Half (24×18)`, and `135 XPan (24×65)` panoramic dual-scan stitching, plus **MFC-10AR Manual Film Carrier** support (5-bit optical mask detection for `135F`, `135H`, `135 Mount`, and `Calibration Plate` with automatic bidirectional `MFC-10AR ↔ NC-100AR` hot-swap recovery); `C-41 Color Negative`, `E-6 Slide / Reversal`, and `B&W Negative` with **135 DX film-stock & per-frame FNS edge number decoding**.
 - **Format Management (`0220` / `0241`):** Customizable presets including `16-Base`, `4-Base`, `10×15"`, `Max 12×18"`, `Full Border / Bobach (85%)`, `Native 1:1`, and user-defined custom sizes with per-preset magnification and motor auto-centering.
 - **Lab Order Tracking:** Configurable **3–6 digit Order IDs** with Frontier-style shift-register entry (new digits push out old leading digits — great for **USB HID barcode readers**), persistent **Request User**, and camera / lens / film stock EXIF metadata.
 - **Recalibrate (Debris / White):** Prominent optical/debris recalibration buttons in the Stage 2 header, top bar, and bottom status bar with amber attention highlight after carrier reseat or calibration requests.
@@ -65,7 +65,8 @@ flowchart LR
   - **Frontier Look & Tone** controls: Scene Light-Weighting (`Normal`, `Cloudy`, `Backlight`, `Strobe`), Tone Curve presets, independent Highlight/Shadow contrast, Hyper-Tone, Hyper-Sharpness & grain suppression, Saturation, Monotone/Sepia, and the **Fuji Green** toggle (`frontier-v4` split-toning).
   - Rotation (`F2` / `[` `]` / `Shift+F2` rotate all), non-interrupting per-frame shifts (`Z` `X` `C` `V` + **Shift All**), and reversible **PASS** (`Space` / `F9`).
 - **Automatic Manual First-Frame Alignment:** When `FRAME_EXECUTION (0x311b)` cannot auto-lock Frame 1, the live `RTSCAN` strip viewer opens automatically with a center crosshair and jog controls.
-- **Settings, Languages & Debug Mode:** Persistent **User & Lab Settings** (save folder, tokenized folder name templates, author/copyright EXIF, customizable 2:3 vertical **Contact Sheets**), 4-language UI (`English`, `简体中文`, `日本語`, `Español`), and a bottom-right **Debug Mode** toggle for live USB packet logs and the built-in **Mock Simulator**.
+- **Deferred Post-Scan Grading & Parallel Export Queue:** Fine-scanned frames remain live-editable and **PASS / Undo PASS** reversible with a 10 s auto-export countdown, bounded parallel multi-frame batch saving, and a non-blocking background roll-export queue so finishing a roll immediately frees the scanner for the next roll.
+- **Settings, Official Tables, Languages & Debug Mode:** Persistent **User & Lab Settings** (save folder, tokenized folder name templates, author/copyright EXIF, customizable 2:3 vertical **Contact Sheets**, deferred export toggle, and **Opt-In Official Frontier S2 Profile Tables**), 4-language UI (`English`, `简体中文`, `日本語`, `Español`), and a bottom-right **Debug Mode** toggle for live USB packet logs and the built-in **Mock Simulator**.
 
 ---
 
@@ -77,6 +78,42 @@ flowchart LR
 |---|---|---:|---:|---:|
 | **135F** (37 frames) | `5400×3600` (19.4 MP) | `12.61 s/fr` median (`7.68 min`) | **`6.59 s/fr` median (`3.94 min`)** | **1.95× faster** mean (`36/36 < 7 s`) |
 | **135 XPan** (20 frames) | `9750×3600` (35.1 MP) | `24.10 s/fr` median (`7.62 min`) | **`13.10 s/fr` median (`4.24 min`)** | **1.84× faster** (at 2.6× more pixels) |
+
+---
+
+## Color Accuracy & Frontier Parity
+
+SP500 Native supports two color processing modes — both sharing the same 12-bit DippA pipeline architecture:
+
+- **Built-In Clean-Room Engine (Default):** Zero proprietary files required; works out of the box on Windows and macOS using clean-room Frontier S2 models (`NegaAe`, `UNDER_OVER`, `CONTRAST`, `HYPER_TONE`, `STDTONE`, `COLOR3D`, and Crystal Archive `OUTPUT_3DLUT`).
+- **Opt-In Official Frontier S2 Tables (Optional):** Users who have access to their own Frontier S2 system files can optionally import `ColorData.dat`, `FS3D_PD2Srgb.prf`, `NegaRefParam.dat`, and `NegaAeParam.dat` via **Settings → Official Frontier S2 Profile Tables** (stored locally in `%LOCALAPPDATA%\SP500Native\frontier-data\` on Windows, `~/Library/Application Support/SP500Native/frontier-data/` on macOS, or via `SP500_FRONTIER_DATA_DIR`). **No Fujifilm files are bundled in this repository or in release installers.**
+
+### 9-Roll True Fuji S2 Oracle (`N=84`, `sharp=-3`, `HT=Off`)
+
+Measured against live 32-bit `FdiaSetup.dll + FdiaPreference.dll + FS3D_PD2Srgb.prf` reference renders:
+
+| Roll (Frames) | Clean-Room `ΔE76` | Clean-Room `ΔE2000` | Clean-Room `dY50 / dYstd` | Official Tables `ΔE76` | Official Tables `ΔE2000` | Official Tables `dY50 / dYstd` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`3639` (36f)** | `4.28` | `3.44` | `−4.1 / 10.9` | **`3.58`** | **`2.75`** | `+2.2 / 9.9` |
+| **`0011` (6f)** | `4.17` | `3.25` | `+10.8 / 8.9` | `4.22` | `3.28` | `+12.0 / 5.6` |
+| **`0014` (6f)** | `7.04` | `5.41` | `— / 10.0` | **`6.66`** | **`4.85`** | `— / 6.1` |
+| **`0015` (6f)** | `6.67` | `4.85` | `−9.5 / 8.6` | `6.97` | **`4.82`** | **`−0.2 / 4.1`** |
+| **`DEV 4` (54f)** | `5.04` | `—` | `+1.2 / 13.6` | **`4.63`** | `—` | `+6.8 / 11.8` |
+| **`ALL 9` (84f)** | `6.94` | `5.08` | `+3.8 / 15.1` | `6.99` | **`4.85`** | `+9.0 / 12.6` |
+
+![True Fuji Oracle vs Clean-Room vs Official Tables](docs/images/color_oracle_comparison.jpg)
+
+### Real SP-500 Scan (`3642`) vs Genuine Frontier FE (`N=32`, `HT=Auto`)
+
+Matched against genuine Frontier FE scans (`ZNCC ≥ 0.70`):
+
+| Pipeline (`HT=Auto`) | `p05 / p50 / p95` | `dP50` | `MAE(P50)` | `dP95` | `MAE(P95)` |
+|---|---:|---:|---:|---:|---:|
+| **Real Frontier FE** *(reference, 36f)* | `47.9 / 156.5 / 218.2` | — | — | — | — |
+| **v1.7.3 Clean-Room** *(default)* | `54.8 / 165.4 / 223.3` | `+6.78` | `14.03` | `+1.81` | `8.31` |
+| **v1.7.3 Opt-In Official Tables** | **`50.2 / 155.6 / 217.4`** | **`−1.16`** | **`8.84` (−37%)** | `−1.94` | **`6.56` (−21%)** |
+
+![Real Frontier FE vs Clean-Room vs Official Tables](docs/images/color_frontier_fe_comparison.jpg)
 
 ---
 
@@ -96,7 +133,7 @@ flowchart LR
 ### User Guides
 - **[Installation, Portable Packages & Troubleshooting](docs/INSTALLATION.md)** — Portable ZIP/tarball setup, file locations, macOS Gatekeeper & USB notes, Windows driver repair/uninstall, and Mock simulator mode
 - **[Frontier SP500 Keyboard Shortcuts](docs/KEYBOARD_SHORTCUTS.md)** — Complete Frontier ANSI grading, transport, Hold grading, and macOS key reference
-- **[Release Notes & Changelog](CHANGELOG.md)** — What's new in `v1.7.2` and full version history
+- **[Release Notes & Changelog](CHANGELOG.md)** — What's new in `v1.7.3` and full version history
 
 ### Developer & Technical Guides
 - **[Building & Packaging from Source](docs/BUILDING.md)** — Compiling, testing, and building installers for macOS and Windows (Rust only — no Node.js needed)

@@ -2,6 +2,29 @@
 
 All notable changes to **SP500 Native** are documented in this file.
 
+## [1.7.3] — 2027-01-02
+
+Adds **opt-in official Frontier S2 lookup table loading** (keeping the repository 100% clean-room), fixes `FILM_END` slope re-anchoring and `NegaAe` foreground metering features, adds **parallel multi-frame batch saving with a non-blocking background roll-export queue**, and updates `README.md` with verified color parity comparison renders.
+
+### Frontier Color Parity & Opt-In Official Tables
+- **Opt-In Official Frontier S2 Profile Tables & Parallel `FdiaHyperTone` (`9605943`):**
+  - Added an opt-in, cross-platform (Windows & macOS) runtime loader (`src/frontier_tables.rs`, `src/frontier_setup.rs`) for user-supplied Frontier S2 data files (`ColorData.dat`, `FS3D_PD2Srgb.prf`, `NegaRefParam.dat`, `NegaAeParam.dat`) stored locally in the app data `frontier-data/` directory (or via `SP500_FRONTIER_DATA_DIR`). Zero proprietary files are embedded in the repository or release packages.
+  - Wired an **Official Frontier S2 Profile Tables (Optional)** section into User & Lab Settings with live Import/Clear controls, per-table status chips, and instant darkroom preview switching; falls back seamlessly to the built-in clean-room engine when disabled or absent.
+  - Added exact `FdiaPreference.dll` `CHROMA` (`FUN_10007fe4`) and parallelized `FdiaHyperTone` zero-phase 2D exponential IIR blur running at a `<=1300 px` working grid (early-out on zero LUT).
+- **`FILM_END` Unclamped Slope Re-Anchoring & `NegaAe` Foreground Features (`ead1353`):**
+  - Fixed `compute_film_end_roll` to return unclamped `s_raw` paired with unclamped `o_raw` (clamping `mc * raw_s + raw_o` to `[0.0, 4095.0]` in `compute_film_end_transform_12`), fixing severe Red shifts when roll slope bounds engage.
+  - Updated `extract_ae_52_features` `f[24..27]` to compute subject-weighted foreground percentiles (`bw / sqrt(cnt)` reusing `NegaRefParam` 8×8×8 colour-bin + spatial weights) and fixed `f[41] = ((subj_mean - lo) * 100) / span`.
+  - Clamped `base_g.clamp(200.0, 500.0)` in `under_over_dippa12_for_base_with_tables` matching `FdiaSetup.dll`.
+- **Verified Color Parity Benchmarks:**
+  - **9-Roll True Fuji Oracle (`N=84`, `sharp=-3`, `HT=Off`):** Clean-Room `dE76=6.94 / ΔE2000=5.08 / dYstd=15.1` vs Opt-In Official Tables `ΔE2000=4.85 / dYstd=12.6 / G_rat=0.998 / m_dA=+0.11` (`3639` 36f: `dE76 4.28 → 3.58`, `ΔE2000 3.44 → 2.75`; `0015` 6f: `dY50 -9.5 → -0.2`, `dYstd 8.6 → 4.1`).
+  - **Real SP-500 Scan (`3642`) vs Genuine Frontier FE (`N=32`, `HT=Auto`):** Clean-Room `dP50=+6.78 (MAE 14.03), dP95=+1.81 (MAE 8.31)` vs Opt-In Official Tables `dP50=-1.16 (MAE 8.84, −37%), dP95=-1.94 (MAE 6.56, −21%)` (`p05=50.2 / p50=155.6 / p95=217.4` vs Frontier FE `47.9 / 156.5 / 218.2`).
+
+### Export Performance & Documentation
+- **Parallel Multi-Frame Batch Saving & Background Roll-Export Queue (`de0ea7b`):**
+  - Added bounded parallel multi-frame batch saving (with thread-budgeted inner `render.rs`/`export.rs` parallelism, `XPan` capped at 2 workers) and a non-blocking background roll-export queue so finishing a roll immediately frees the scanner for the next roll while saving continues in FIFO order, with footer/banner progress, `Open Folder`, failure cache retention with **Retry Save / Dismiss**, and safe exit waiting.
+- **README Color Comparison Renders:**
+  - Added upright visual comparison sheets in `docs/images/` comparing Built-In Clean-Room vs Opt-In Official Tables against both the True Fuji S2 Oracle and genuine Frontier FE scans.
+
 ## [1.7.2] — 2027-01-01
 
 Ports clean-room Frontier `NegaAe` metering and independent `HYPER_TONE` Auto curves for tighter exposure/highlight parity with Frontier FE, and adds **deferred post-scan grading, reversible PASS / Undo PASS, and a 10-second auto-export countdown** guarded by a User Settings toggle.
@@ -12,17 +35,12 @@ Ports clean-room Frontier `NegaAe` metering and independent `HYPER_TONE` Auto cu
   - 9-roll `FdiaSetup.dll` oracle (`N=84`, `HypertoneLevel::Off`): `dE76` `7.73 → 6.94`, `dY50` `+9.8 → +3.8`, `dYstd` `21.5 → 15.1` (−30%), `G_rat` `0.976 → 0.992`, `HP4rat` `0.982 → 0.990`.
   - `3642.bin` vs `FdiaSetup.dll` VM oracle (`N=36`, `HYPER_TONE / 4`): `dP50 = +2.5` (`MAE=10.2`), `dP95 = -3.3`.
   - `3642` vs genuine Frontier FE `bak\00571` (`N=35`, ZNCC `z ≥ 0.72`): `dP50` `-13.8 (MAE 22.7) → +8.7 (MAE 16.0)`, `dP95` `-8.9 (MAE 11.9) → +4.2 (MAE 11.2)`.
-- **Opt-In Official Frontier S2 Profile Tables & Parallel `FdiaHyperTone` (`frontier_tables.rs`, `frontier_setup.rs`):**
-  - Added an opt-in, cross-platform (Windows & macOS) runtime loader for user-supplied Frontier S2 lookup tables (`ColorData.dat`, `FS3D_PD2Srgb.prf`, `NegaRefParam.dat`, `NegaAeParam.dat`) stored in the local app data `frontier-data/` folder (or via `SP500_FRONTIER_DATA_DIR`), keeping the repository 100% clean-room with zero proprietary files embedded.
-  - Wired an **Official Frontier S2 Profile Tables (Optional)** section into User & Lab Settings with live Import/Clear controls, per-table status chips, and instant darkroom preview switching; falls back seamlessly to the clean-room `v1.7.2` engine when disabled or absent.
-  - Added exact `FdiaPreference.dll` `CHROMA` (`FUN_10007fe4`) and parallelized `FdiaHyperTone` zero-phase 2D exponential IIR blur running at a `<=1300 px` working grid (identical spatial blur radius at ~1/15th the RAM, early-out on zero LUT).
 
 ### Deferred Post-Scan Grading & Auto-Export
 - **Editable & Passable Scanned Frames (`39c640f`):**
   - Added `SP5C0001` packed `Frame10` caching (`src/export.rs`, `src/scanflow.rs`) so fine-scanned frames remain live-editable (tone/color/rotation) and **PASS / Undo PASS** reversible (including on queued/scanning frames) before final disk export, using a parallel 1280 px proxy in the desktop darkroom UI.
   - Entering `Reviewing` after a roll finishes scanning starts a **10-second auto-export countdown** (reset on edits or PASS toggles) with **Pause/Resume Auto-Save**, **Finish Roll & Save**, and **Discard** controls; exports filter out post-passed frames and cleanly handle all-passed rolls.
   - Added **Post-Scan Grading & Export** toggle (`deferred_export`, enabled by default) in User Settings, persisted across sessions, with automatic temporary cache cleanup on finish, discard, reset, carrier swap, or USB release.
-  - Added **parallel multi-frame batch saving** (bounded worker pool with thread-budgeted inner `render.rs`/`export.rs` parallelism, `XPan` capped at 2 workers) and a **non-blocking background roll-export queue** so finishing a roll immediately frees the scanner for the next roll while saving continues in FIFO order, with footer/banner progress, `Open Folder`, failure cache retention with **Retry Save / Dismiss**, and safe exit waiting.
 
 ## [1.7.1] — 2027-01-01
 
