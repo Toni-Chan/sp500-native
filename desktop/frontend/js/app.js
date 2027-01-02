@@ -143,6 +143,10 @@ const ui = {
   workerBannerDot: $("worker-banner-dot"),
   workerBannerText: $("worker-banner-text"),
   workerBannerActions: $("worker-banner-actions"),
+  bgExportPill: $("bg-export-pill"),
+  bgExportLed: $("bg-export-led"),
+  bgExportText: $("bg-export-text"),
+  bgExportActions: $("bg-export-actions"),
 
   // Stage 1: Init Screen
   initScreen: $("init-screen"),
@@ -3035,7 +3039,144 @@ function updateWorkerBanner(snap) {
     return;
   }
 
+  const bgJobs = snap.bg_exports || [];
+  if (bgJobs.length > 0) {
+    const errJob = bgJobs.find((j) => j.status === "error");
+    const activeJob = bgJobs.find((j) => j.status === "exporting") || bgJobs.find((j) => j.status === "queued");
+    const queuedCount = bgJobs.filter((j) => j.status === "queued" || j.status === "exporting").length;
+    const lastDone = [...bgJobs].reverse().find((j) => j.status === "done");
+    if (errJob) {
+      b.classList.add("error");
+      ui.workerBannerDot.className = "led led-error led-pulse";
+      ui.workerBannerText.textContent = t("bg_export.banner_failed", {
+        roll: errJob.roll,
+        err: errJob.error || "Unknown error",
+      });
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn btn-primary btn-xs";
+      retryBtn.textContent = t("bg_export.retry");
+      retryBtn.addEventListener("click", () => api.retryBgExport(errJob.job_id));
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn btn-subtle btn-xs";
+      dismissBtn.textContent = t("bg_export.dismiss");
+      dismissBtn.addEventListener("click", () => api.dismissBgExport(errJob.job_id));
+      ui.workerBannerActions.append(retryBtn, dismissBtn);
+      return;
+    }
+    if (activeJob) {
+      b.classList.add("scanning");
+      ui.workerBannerDot.className = "led led-info led-pulse";
+      ui.workerBannerText.textContent = queuedCount > 1
+        ? t("bg_export.banner_saving_queued", {
+            roll: activeJob.roll,
+            done: activeJob.done || 0,
+            total: activeJob.total || 0,
+            queued: queuedCount - 1,
+          })
+        : t("bg_export.banner_saving", {
+            roll: activeJob.roll,
+            done: activeJob.done || 0,
+            total: activeJob.total || 0,
+          });
+      return;
+    }
+    if (lastDone) {
+      b.classList.add("complete");
+      ui.workerBannerDot.className = "led led-ok";
+      ui.workerBannerText.textContent = t("bg_export.banner_saved", {
+        roll: lastDone.roll,
+        count: lastDone.saved || 0,
+      });
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn btn-subtle btn-xs";
+      openBtn.textContent = t("bg_export.open_folder");
+      openBtn.addEventListener("click", () => api.openFolder(lastDone.out_dir));
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn btn-subtle btn-xs";
+      dismissBtn.textContent = t("bg_export.dismiss");
+      dismissBtn.addEventListener("click", () => api.dismissBgExport(lastDone.job_id));
+      ui.workerBannerActions.append(openBtn, dismissBtn);
+      return;
+    }
+  }
+
   b.classList.add("idle");
+}
+
+function updateBgExportUi(snap) {
+  const pill = ui.bgExportPill;
+  if (!pill) return;
+  const jobs = snap?.bg_exports || [];
+  ui.bgExportActions.innerHTML = "";
+  pill.classList.remove("done", "error");
+  pill.title = "";
+  if (jobs.length === 0) {
+    pill.classList.add("hidden");
+    return;
+  }
+  const errJob = jobs.find((j) => j.status === "error");
+  const activeJob = jobs.find((j) => j.status === "exporting") || jobs.find((j) => j.status === "queued");
+  const queuedCount = jobs.filter((j) => j.status === "queued" || j.status === "exporting").length;
+  const lastDone = [...jobs].reverse().find((j) => j.status === "done");
+
+  pill.classList.remove("hidden");
+  if (errJob) {
+    pill.classList.add("error");
+    pill.title = errJob.error || "";
+    ui.bgExportLed.className = "led led-error led-pulse";
+    ui.bgExportText.textContent = t("bg_export.failed", { roll: errJob.roll });
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn btn-primary btn-2xs";
+    retryBtn.textContent = t("bg_export.retry");
+    retryBtn.addEventListener("click", () => api.retryBgExport(errJob.job_id));
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-subtle btn-2xs";
+    closeBtn.textContent = "×";
+    closeBtn.title = t("bg_export.dismiss");
+    closeBtn.addEventListener("click", () => api.dismissBgExport(errJob.job_id));
+    ui.bgExportActions.append(retryBtn, closeBtn);
+  } else if (activeJob) {
+    ui.bgExportLed.className = "led led-info led-pulse";
+    ui.bgExportText.textContent = queuedCount > 1
+      ? t("bg_export.saving_queued", {
+          roll: activeJob.roll,
+          done: activeJob.done || 0,
+          total: activeJob.total || 0,
+          queued: queuedCount - 1,
+        })
+      : t("bg_export.saving", {
+          roll: activeJob.roll,
+          done: activeJob.done || 0,
+          total: activeJob.total || 0,
+        });
+  } else if (lastDone) {
+    pill.classList.add("done");
+    ui.bgExportLed.className = "led led-ok";
+    ui.bgExportText.textContent = t("bg_export.saved", {
+      roll: lastDone.roll,
+      count: lastDone.saved || 0,
+    });
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "btn btn-subtle btn-2xs";
+    openBtn.textContent = t("bg_export.open_folder");
+    openBtn.addEventListener("click", () => api.openFolder(lastDone.out_dir));
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-subtle btn-2xs";
+    closeBtn.textContent = "×";
+    closeBtn.title = t("bg_export.dismiss");
+    closeBtn.addEventListener("click", () => api.dismissBgExport(lastDone.job_id));
+    ui.bgExportActions.append(openBtn, closeBtn);
+  } else {
+    pill.classList.add("hidden");
+  }
 }
 
 function updateCalibrateButtons(snap) {
@@ -3526,6 +3667,7 @@ function applySnapshot(snap) {
   updateInitScreen(snap);
   updateRollSetupStage(snap);
   updateWorkerBanner(snap);
+  updateBgExportUi(snap);
   updateHardwareTelemetry(snap);
   updateOutputsTab(snap);
 
@@ -4902,7 +5044,9 @@ function bindEvents() {
 async function openExitDialog() {
   const snap = appState.snap;
   const isPowered = Boolean(snap && snap.connected && snap.initialized);
-  if (!isPowered) {
+  const activeBg = (snap?.bg_exports || []).find((j) => j.status === "exporting" || j.status === "queued");
+  const hasBg = Boolean(snap?.bg_export_active || activeBg);
+  if (!isPowered && !hasBg) {
     try {
       await api.exitApp(false);
     } catch (err) {
@@ -4917,6 +5061,14 @@ async function openExitDialog() {
   if (snap.film_detected) {
     warnings.push(`Film is currently detected in the carrier (${snap.film_detected}) — Power Off will eject it first before shutting down the sensor.`);
   }
+  if (hasBg) {
+    warnings.push(
+      t("bg_export.exit_warn", {
+        done: activeBg?.done ?? snap.export_done ?? 0,
+        total: activeBg?.total ?? snap.export_total ?? 0,
+      })
+    );
+  }
   if (warnings.length > 0) {
     ui.exitDialogWarn.textContent = warnings.join(" ");
     ui.exitDialogWarn.classList.remove("hidden");
@@ -4924,6 +5076,7 @@ async function openExitDialog() {
     ui.exitDialogWarn.textContent = "";
     ui.exitDialogWarn.classList.add("hidden");
   }
+  ui.btnExitPoweroff.classList.toggle("hidden", !isPowered);
   const hwAllowed = snap.config.backend === "mock" || snap.config.allow_hw;
   ui.btnExitPoweroff.disabled = !hwAllowed;
   ui.btnExitPoweroff.title = hwAllowed

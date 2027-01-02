@@ -24,7 +24,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let st = window.state::<AppState>();
-                if !st.is_exiting() && st.is_powered_session() {
+                if !st.is_exiting() && (st.is_powered_session() || st.has_pending_bg_exports()) {
                     api.prevent_close();
                     let _ = window.show();
                     let _ = window.set_focus();
@@ -61,6 +61,8 @@ pub fn run() {
             commands::reidentify_carrier,
             commands::simulate_mock_carrier_event,
             commands::finish_roll,
+            commands::retry_bg_export,
+            commands::dismiss_bg_export,
             commands::reset_roll,
             commands::watch_scanner,
             commands::prepare_scanner,
@@ -99,7 +101,7 @@ pub fn run() {
         RunEvent::ExitRequested { code, api, .. } => {
             if code.is_none() {
                 let st = app_handle.state::<AppState>();
-                if !st.is_exiting() && st.is_powered_session() {
+                if !st.is_exiting() && (st.is_powered_session() || st.has_pending_bg_exports()) {
                     api.prevent_exit();
                     if let Some(win) = app_handle.get_webview_window("main") {
                         let _ = win.show();

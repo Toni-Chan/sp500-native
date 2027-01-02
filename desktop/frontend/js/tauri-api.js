@@ -109,6 +109,8 @@ export const api = {
   reidentifyCarrier: (mask = null, calibrate = true) => invoke("reidentify_carrier", { mask, calibrate }),
   simulateMockCarrierEvent: (action) => invoke("simulate_mock_carrier_event", { action }),
   finishRoll: () => invoke("finish_roll"),
+  retryBgExport: (jobId) => invoke("retry_bg_export", { jobId }),
+  dismissBgExport: (jobId) => invoke("dismiss_bg_export", { jobId }),
   resetRoll: () => invoke("reset_roll"),
   watchScanner: (durationMs = 5000) => invoke("watch_scanner", { durationMs }),
   setFrameAdjust: (frame, adjust) => invoke("set_frame_adjust", { frame, adjust }),

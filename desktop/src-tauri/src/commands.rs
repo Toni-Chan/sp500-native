@@ -719,6 +719,16 @@ pub fn finish_roll(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
 }
 
 #[tauri::command]
+pub fn retry_bg_export(app: AppHandle, state: State<'_, AppState>, job_id: u64) -> Result<(), String> {
+    state.retry_bg_export(job_id, Some(app))
+}
+
+#[tauri::command]
+pub fn dismiss_bg_export(app: AppHandle, state: State<'_, AppState>, job_id: u64) -> Result<(), String> {
+    state.dismiss_bg_export(job_id, Some(app))
+}
+
+#[tauri::command]
 pub fn reset_roll(app: AppHandle, state: State<'_, AppState>) -> Result<SnapshotDto, String> {
     {
         let mut g = state.inner.lock().unwrap();

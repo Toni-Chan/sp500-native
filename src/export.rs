@@ -168,7 +168,7 @@ pub fn downsample_rgb16_to_rgb8(w: usize, h: usize, px16: &[u16], max_dim: usize
             }
         }
     };
-    let max_t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    let max_t = crate::render::effective_max_threads(8);
     if max_t <= 1 || dw * dh < 200_000 {
         run_band(&mut out, 0);
     } else {
@@ -229,7 +229,7 @@ pub fn downsample_frame10(f: &Frame10, max_dim: usize) -> Frame10 {
             }
         }
     };
-    let max_t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    let max_t = crate::render::effective_max_threads(8);
     if max_t <= 1 || dw * dh < 200_000 {
         run_band(&mut out, 0);
     } else {

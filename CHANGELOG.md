@@ -18,6 +18,7 @@ Ports clean-room Frontier `NegaAe` metering and independent `HYPER_TONE` Auto cu
   - Added `SP5C0001` packed `Frame10` caching (`src/export.rs`, `src/scanflow.rs`) so fine-scanned frames remain live-editable (tone/color/rotation) and **PASS / Undo PASS** reversible (including on queued/scanning frames) before final disk export, using a parallel 1280 px proxy in the desktop darkroom UI.
   - Entering `Reviewing` after a roll finishes scanning starts a **10-second auto-export countdown** (reset on edits or PASS toggles) with **Pause/Resume Auto-Save**, **Finish Roll & Save**, and **Discard** controls; exports filter out post-passed frames and cleanly handle all-passed rolls.
   - Added **Post-Scan Grading & Export** toggle (`deferred_export`, enabled by default) in User Settings, persisted across sessions, with automatic temporary cache cleanup on finish, discard, reset, carrier swap, or USB release.
+  - Added **parallel multi-frame batch saving** (bounded worker pool with thread-budgeted inner `render.rs`/`export.rs` parallelism, `XPan` capped at 2 workers) and a **non-blocking background roll-export queue** so finishing a roll immediately frees the scanner for the next roll while saving continues in FIFO order, with footer/banner progress, `Open Folder`, failure cache retention with **Retry Save / Dismiss**, and safe exit waiting.
 
 ## [1.7.1] — 2027-01-01
 

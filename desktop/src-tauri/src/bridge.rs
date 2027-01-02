@@ -576,6 +576,20 @@ pub(crate) fn compute_carrier_recovery_stage(g: &BridgeInner) -> CarrierRecovery
     CarrierRecoveryStage::None
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BgExportJobDto {
+    pub job_id: u64,
+    pub roll: String,
+    pub out_dir: String,
+    pub done: usize,
+    pub total: usize,
+    /// `"queued"` | `"exporting"` | `"done"` | `"error"`
+    pub status: String,
+    pub error: Option<String>,
+    pub contact_sheet_path: Option<String>,
+    pub saved: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotDto {
     pub version: String,
@@ -625,6 +639,8 @@ pub struct SnapshotDto {
     pub roll_deferred_export: bool,
     pub export_done: usize,
     pub export_total: usize,
+    pub bg_exports: Vec<BgExportJobDto>,
+    pub bg_export_active: bool,
     pub waiting_for: Option<u32>,
     pub scanning: Option<u32>,
     pub worker_frame: Option<u32>,
@@ -730,6 +746,9 @@ pub struct BridgeInner {
     pub roll_cache_dir: Option<PathBuf>,
     pub roll_export_cfg: Option<QuickScanConfig>,
     pub export_progress: Option<(usize, usize)>,
+    pub next_bg_export_id: u64,
+    pub roll_cache_seq: u64,
+    pub bg_exports: Vec<BgExportJobDto>,
     pub contact_sheet_enabled: bool,
     pub contact_sheet_style: String,
     pub contact_sheet_title: String,
@@ -940,6 +959,270 @@ impl BridgeInner {
     }
 }
 
+pub(crate) fn batch_export_concurrency(cpus: usize, mask: sp500_core::payload::ScanMask) -> usize {
+    let base = match cpus {
+        0..=1 => 1,
+        2..=5 => 2,
+        6..=11 => 3,
+        _ => 4,
+    };
+    if mask == sp500_core::payload::ScanMask::XPan135 {
+        base.min(2)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn batch_export_plan(
+    cpus: usize,
+    mask: sp500_core::payload::ScanMask,
+    item_count: usize,
+) -> (usize, usize) {
+    let workers = batch_export_concurrency(cpus, mask)
+        .min(item_count.max(1))
+        .max(1);
+    let budget = if cpus > 2 { cpus - 1 } else { cpus.max(1) };
+    let per_frame_threads = (budget / workers).clamp(1, 8);
+    (workers, per_frame_threads)
+}
+
+fn trim_bg_exports(list: &mut Vec<BgExportJobDto>) {
+    const MAX_DONE_KEEP: usize = 4;
+    let done_count = list.iter().filter(|j| j.status == "done").count();
+    if done_count <= MAX_DONE_KEEP {
+        return;
+    }
+    let mut to_drop = done_count - MAX_DONE_KEEP;
+    list.retain(|j| {
+        if j.status == "done" && to_drop > 0 {
+            to_drop -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+#[derive(Clone)]
+struct BgExportItem {
+    frame: u32,
+    adjust: Adjust,
+    frontier: FrontierParams,
+    fns_label: Option<String>,
+    cache_path: PathBuf,
+    pack_info: sp500_core::packed::PackInfo,
+    had_ir: bool,
+    raw_cache_paths: Vec<(String, PathBuf)>,
+}
+
+#[derive(Clone)]
+struct BgRollExportJob {
+    job_id: u64,
+    roll_cfg: QuickScanConfig,
+    done_date: String,
+    goal_dir: PathBuf,
+    roll_label: String,
+    roll_base: Option<sp500_core::render::RollBaseDensity>,
+    roll_dx_core: Option<sp500_core::dx::DxFilm135>,
+    roll_dx_display: Option<String>,
+    cache_dir: Option<PathBuf>,
+    contact_sheet_enabled: bool,
+    contact_sheet_cfg: sp500_core::contact_sheet::ContactSheetConfig,
+    items: Vec<BgExportItem>,
+}
+
+struct FrameExportOut {
+    frame: u32,
+    paths: Vec<PathBuf>,
+    preview: Option<sp500_core::export::FinePreview>,
+    orientation: sp500_core::render::Orientation,
+    fns_label: Option<String>,
+}
+
+struct BgExportQueueState {
+    pending: std::collections::VecDeque<BgRollExportJob>,
+    running_job_id: Option<u64>,
+    worker_started: bool,
+    failed_jobs: Vec<BgRollExportJob>,
+}
+
+pub struct BgExportQueue {
+    state: Mutex<BgExportQueueState>,
+    cv: std::sync::Condvar,
+    app_handle: Mutex<Option<AppHandle>>,
+}
+
+impl BgExportQueue {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(BgExportQueueState {
+                pending: std::collections::VecDeque::new(),
+                running_job_id: None,
+                worker_started: false,
+                failed_jobs: Vec::new(),
+            }),
+            cv: std::sync::Condvar::new(),
+            app_handle: Mutex::new(None),
+        }
+    }
+
+    fn set_app(&self, app: Option<AppHandle>) {
+        if let Some(a) = app {
+            *self.app_handle.lock().unwrap() = Some(a);
+        }
+    }
+
+    fn app(&self) -> Option<AppHandle> {
+        self.app_handle.lock().unwrap().clone()
+    }
+}
+
+impl Default for BgExportQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn export_one_cached_item(
+    item: &BgExportItem,
+    job: &BgRollExportJob,
+    preview_max_dim: Option<usize>,
+) -> Result<FrameExportOut, String> {
+    let (f, pi_file, had_ir_file) = sp500_core::export::read_cached_frame10(&item.cache_path)?;
+    let pi = if pi_file.xsize > 0 && pi_file.ysize > 0 {
+        pi_file
+    } else {
+        item.pack_info
+    };
+    let mut frame_cfg = job.roll_cfg.clone();
+    frame_cfg.frontier = item.frontier;
+    let stem = scanflow::output_stem(
+        &job.goal_dir,
+        &job.roll_cfg.roll,
+        &job.done_date,
+        item.frame,
+        job.roll_cfg.format.ext(),
+    );
+    let (mut paths, preview) = sp500_core::export::write_frame_with_base_preview_dx_and_ir(
+        &f,
+        &frame_cfg,
+        &stem,
+        &pi,
+        item.frame,
+        item.adjust,
+        job.roll_base,
+        preview_max_dim,
+        item.fns_label.as_deref(),
+        job.roll_dx_core.as_ref(),
+        had_ir_file || item.had_ir,
+    )?;
+    if job.roll_cfg.also_raw {
+        for (suffix, src_tmp) in &item.raw_cache_paths {
+            if !src_tmp.exists() {
+                continue;
+            }
+            let dst = if suffix == ".bin" {
+                stem.with_extension("bin")
+            } else {
+                let stem_name = stem
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                stem.with_file_name(format!("{stem_name}{suffix}"))
+            };
+            if std::fs::rename(src_tmp, &dst).is_err() {
+                std::fs::copy(src_tmp, &dst).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(src_tmp);
+            }
+            paths.push(dst);
+        }
+    }
+    Ok(FrameExportOut {
+        frame: item.frame,
+        paths,
+        preview,
+        orientation: item.frontier.orientation,
+        fns_label: item.fns_label.clone(),
+    })
+}
+
+fn export_cached_items_parallel(
+    job: &BgRollExportJob,
+    preview_max_dim: Option<usize>,
+    on_frame_done: &(dyn Fn(usize, usize, u32) + Send + Sync),
+) -> Result<Vec<FrameExportOut>, String> {
+    let total = job.items.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    if let Err(e) = std::fs::create_dir_all(&job.goal_dir) {
+        return Err(format!(
+            "Failed to create output folder {}: {e}",
+            job.goal_dir.display()
+        ));
+    }
+
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let (workers, per_frame_threads) = batch_export_plan(cpus, job.roll_cfg.mask, total);
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let done_count = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<FrameExportOut>>> = Mutex::new((0..total).map(|_| None).collect());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let next_idx = &next_idx;
+            let done_count = &done_count;
+            let slots = &slots;
+            let first_err = &first_err;
+            s.spawn(move || loop {
+                if first_err.lock().unwrap().is_some() {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if idx >= total {
+                    break;
+                }
+                let item = &job.items[idx];
+                let res = sp500_core::render::with_max_render_threads(per_frame_threads, || {
+                    export_one_cached_item(item, job, preview_max_dim)
+                });
+                match res {
+                    Ok(out) => {
+                        let frame = out.frame;
+                        slots.lock().unwrap()[idx] = Some(out);
+                        let done = done_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        on_frame_done(done, total, frame);
+                    }
+                    Err(e) => {
+                        let msg = format!("Export failed on Frame F{:02}: {e}", item.frame);
+                        let mut err_g = first_err.lock().unwrap();
+                        if err_g.is_none() {
+                            *err_g = Some(msg);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(msg) = first_err.into_inner().unwrap() {
+        return Err(msg);
+    }
+    let outs = slots
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s.ok_or_else(|| format!("Missing export result for item {i}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(outs)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub dev: Arc<Mutex<Option<Dev>>>,
@@ -953,6 +1236,8 @@ pub struct AppState {
     pub idle_monitor_started: Arc<std::sync::atomic::AtomicBool>,
     /// True once clean app exit (`spawn_exit`) has begun so OS close/quit events proceed directly.
     pub exiting: Arc<std::sync::atomic::AtomicBool>,
+    /// Persistent FIFO queue for non-blocking parallel background roll exports.
+    pub bg_export_queue: Arc<BgExportQueue>,
 }
 
 /// Canonical OS identifier exposed to the frontend (`"macos"`, `"windows"`, `"linux"`, ...).
@@ -1336,6 +1621,91 @@ fn classify_output(path: &PathBuf) -> &'static str {
     }
 }
 
+fn generate_contact_sheet_from_frames(
+    cs_frames: &[sp500_core::contact_sheet::ContactFrame],
+    cs_cfg: &sp500_core::contact_sheet::ContactSheetConfig,
+    cfg: &QuickScanConfig,
+    roll_dx_display: Option<&str>,
+    done_date: &str,
+    goal_dir: &std::path::Path,
+    log: &CaptureLog,
+) -> (Option<String>, Vec<SavedFileDto>) {
+    if !cs_cfg.enabled || cs_frames.is_empty() {
+        return (None, Vec::new());
+    }
+    let film_type_lbl = match cfg.film {
+        FilmType::ColorNeg => "C-41",
+        FilmType::ColorPos => "E-6",
+        FilmType::BwNeg => "B&W",
+    };
+    let cs_film_stock = if cfg.meta.film_stock.trim().is_empty() {
+        roll_dx_display.unwrap_or_default().to_string()
+    } else {
+        cfg.meta.film_stock.clone()
+    };
+    let cs_meta = sp500_core::contact_sheet::ContactSheetMeta {
+        order_id: scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits),
+        roll_name: cfg.resolved_folder_name(done_date),
+        request_user: cfg.meta.request_user.clone(),
+        date: done_date.to_string(),
+        camera: cfg.meta.camera.clone(),
+        lens: cfg.meta.lens.clone(),
+        film_stock: cs_film_stock.clone(),
+        film_type: film_type_lbl.into(),
+        author: cfg.meta.author.clone(),
+        copyright: cfg.meta.copyright.clone(),
+    };
+    let dt = sp500_core::export::local_exif_datetime();
+    let exif = sp500_core::exif::ExifInfo::for_scan(
+        sp500_core::contact_sheet::SHEET_W as u32,
+        sp500_core::contact_sheet::SHEET_H as u32,
+        &cfg.meta.camera,
+        &cfg.meta.lens,
+        &cs_film_stock,
+        film_type_lbl,
+        &cs_meta.roll_name,
+        0,
+        "Frontier SP500 Contact Sheet",
+        dt,
+    )
+    .with_author(&cfg.meta.author, &cfg.meta.copyright);
+    let mut contact_sheet_path: Option<String> = None;
+    let mut saved_dtos = Vec::new();
+    match sp500_core::contact_sheet::write_contact_sheets(
+        goal_dir,
+        &cfg.roll,
+        cs_frames,
+        cfg.mask,
+        cs_cfg,
+        &cs_meta,
+        Some(&exif),
+    ) {
+        Ok(paths) => {
+            for p in paths {
+                let path_str = p.display().to_string();
+                if contact_sheet_path.is_none() {
+                    contact_sheet_path = Some(path_str.clone());
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                saved_dtos.push(SavedFileDto {
+                    frame: 0,
+                    path: path_str,
+                    name,
+                    kind: "contact_sheet".into(),
+                });
+            }
+        }
+        Err(err) => {
+            log.warn(&format!("Contact sheet generation failed: {err}"));
+        }
+    }
+    (contact_sheet_path, saved_dtos)
+}
+
 fn generate_roll_contact_sheet(
     g: &mut BridgeInner,
     cfg: &QuickScanConfig,
@@ -1398,79 +1768,18 @@ fn generate_roll_contact_sheet(
             });
         }
     }
-    let film_type_lbl = match cfg.film {
-        FilmType::ColorNeg => "C-41",
-        FilmType::ColorPos => "E-6",
-        FilmType::BwNeg => "B&W",
-    };
-    let cs_film_stock = if cfg.meta.film_stock.trim().is_empty() {
-        g.roll_dx
-            .as_ref()
-            .map(|d| d.display_name.clone())
-            .unwrap_or_default()
-    } else {
-        cfg.meta.film_stock.clone()
-    };
-    let cs_meta = sp500_core::contact_sheet::ContactSheetMeta {
-        order_id: scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits),
-        roll_name: cfg.resolved_folder_name(done_date),
-        request_user: cfg.meta.request_user.clone(),
-        date: done_date.to_string(),
-        camera: cfg.meta.camera.clone(),
-        lens: cfg.meta.lens.clone(),
-        film_stock: cs_film_stock.clone(),
-        film_type: film_type_lbl.into(),
-        author: cfg.meta.author.clone(),
-        copyright: cfg.meta.copyright.clone(),
-    };
-    let dt = sp500_core::export::local_exif_datetime();
-    let exif = sp500_core::exif::ExifInfo::for_scan(
-        sp500_core::contact_sheet::SHEET_W as u32,
-        sp500_core::contact_sheet::SHEET_H as u32,
-        &cfg.meta.camera,
-        &cfg.meta.lens,
-        &cs_film_stock,
-        film_type_lbl,
-        &cs_meta.roll_name,
-        0,
-        "Frontier SP500 Contact Sheet",
-        dt,
-    )
-    .with_author(&cfg.meta.author, &cfg.meta.copyright);
-    let mut contact_sheet_path: Option<String> = None;
-    match sp500_core::contact_sheet::write_contact_sheets(
-        goal_dir,
-        &cfg.roll,
+    let roll_dx_display = g.roll_dx.as_ref().map(|d| d.display_name.clone());
+    let (cs_path, cs_files) = generate_contact_sheet_from_frames(
         &cs_frames,
-        cfg.mask,
         &cs_cfg,
-        &cs_meta,
-        Some(&exif),
-    ) {
-        Ok(paths) => {
-            for p in paths {
-                let path_str = p.display().to_string();
-                if contact_sheet_path.is_none() {
-                    contact_sheet_path = Some(path_str.clone());
-                }
-                let name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                g.saved_files.push(SavedFileDto {
-                    frame: 0,
-                    path: path_str,
-                    name,
-                    kind: "contact_sheet".into(),
-                });
-            }
-        }
-        Err(err) => {
-            log.warn(&format!("Contact sheet generation failed: {err}"));
-        }
-    }
-    contact_sheet_path
+        cfg,
+        roll_dx_display.as_deref(),
+        done_date,
+        goal_dir,
+        log,
+    );
+    g.saved_files.extend(cs_files);
+    cs_path
 }
 
 impl AppState {
@@ -1660,6 +1969,9 @@ impl AppState {
             roll_cache_dir: None,
             roll_export_cfg: None,
             export_progress: None,
+            next_bg_export_id: 1,
+            roll_cache_seq: 0,
+            bg_exports: vec![],
             contact_sheet_enabled: saved.contact_sheet_enabled,
             contact_sheet_style: saved.contact_sheet_style,
             contact_sheet_title: saved.contact_sheet_title,
@@ -1688,6 +2000,7 @@ impl AppState {
             frame_align: scanflow::new_frame_align(),
             idle_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exiting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bg_export_queue: Arc::new(BgExportQueue::new()),
         };
         if !cfg!(test) && migrated_settings {
             state.save_persistent_settings();
@@ -1955,8 +2268,31 @@ impl AppState {
             done_count,
             passed_count,
             roll_deferred_export: g.roll_deferred_export,
-            export_done: g.export_progress.map(|p| p.0).unwrap_or(0),
-            export_total: g.export_progress.map(|p| p.1).unwrap_or(0),
+            export_done: g
+                .export_progress
+                .map(|p| p.0)
+                .or_else(|| {
+                    g.bg_exports
+                        .iter()
+                        .find(|j| j.status == "exporting")
+                        .map(|j| j.done)
+                })
+                .unwrap_or(0),
+            export_total: g
+                .export_progress
+                .map(|p| p.1)
+                .or_else(|| {
+                    g.bg_exports
+                        .iter()
+                        .find(|j| j.status == "exporting")
+                        .map(|j| j.total)
+                })
+                .unwrap_or(0),
+            bg_exports: g.bg_exports.clone(),
+            bg_export_active: g
+                .bg_exports
+                .iter()
+                .any(|j| j.status == "queued" || j.status == "exporting"),
             waiting_for,
             scanning,
             worker_frame: scanning.or(waiting_for),
@@ -2759,13 +3095,15 @@ impl AppState {
             g.roll_deferred_export = use_deferred;
             g.export_progress = None;
             if use_deferred {
+                g.roll_cache_seq += 1;
                 let nonce = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
                 let cache_dir = std::env::temp_dir().join(format!(
-                    "sp500-native-cache-{}-{nonce}",
-                    std::process::id()
+                    "sp500-native-cache-{}-{}-{nonce}",
+                    std::process::id(),
+                    g.roll_cache_seq
                 ));
                 g.roll_cache_dir = Some(cache_dir.clone());
                 cfg.deferred_export = true;
@@ -3463,24 +3801,16 @@ impl AppState {
         });
     }
 
-    /// Finalize a deferred-export roll from its lossless 10-bit temp cache into `goal_dir`.
-    /// Runs completely off the USB/scanner lock so the carrier is already free for the operator.
+    /// Finalize a deferred-export roll from its lossless 10-bit temp cache into `goal_dir`
+    /// using parallel multi-frame batch saving. Runs synchronously (retained for unit tests
+    /// and direct callers); desktop UI uses [`Self::enqueue_finish_roll`] so the next roll can
+    /// start immediately.
     pub fn run_finish_roll_export(
         &self,
-        mut on_progress: impl FnMut(),
+        mut on_progress: impl FnMut() + Send,
     ) -> Result<RollCompleteDto, String> {
-        struct ExportItem {
-            frame: u32,
-            adjust: Adjust,
-            frontier: FrontierParams,
-            fns_label: Option<String>,
-            cache_path: PathBuf,
-            pack_info: sp500_core::packed::PackInfo,
-            had_ir: bool,
-            raw_cache_paths: Vec<(String, PathBuf)>,
-        }
-
-        let (roll_cfg, roll_base, roll_dx_core, items) = {
+        let done_date = sp500_core::export::local_date();
+        let job = {
             let mut g = self.inner.lock().unwrap();
             if g.busy {
                 return Err("Scanner or export is busy.".into());
@@ -3492,11 +3822,13 @@ impl AppState {
                 .roll_export_cfg
                 .clone()
                 .unwrap_or_else(|| g.cfg.clone());
-            let mut items: Vec<ExportItem> = g
+            let goal_dir = roll_cfg.effective_out_dir(&done_date);
+            let roll_label = roll_cfg.resolved_folder_name(&done_date);
+            let mut items: Vec<BgExportItem> = g
                 .frames
                 .iter()
                 .filter(|s| s.state == FrameState::Done && !s.post_passed && s.fine_cache_path.is_some())
-                .map(|s| ExportItem {
+                .map(|s| BgExportItem {
                     frame: s.frame,
                     adjust: s.adjust,
                     frontier: s.frontier,
@@ -3513,149 +3845,105 @@ impl AppState {
                 })
                 .collect();
             items.sort_by_key(|it| it.frame);
+            let total = items.len();
             g.busy = true;
             g.roll_stage = RollStageDto::Exporting;
-            g.export_progress = Some((0, items.len()));
-            g.status = format!("Saving finalized roll (0/{})…", items.len());
+            g.export_progress = Some((0, total));
+            g.status = format!("Saving finalized roll (0/{total})…");
             g.status_kind = StatusKind::Info;
-            (roll_cfg, g.roll_base, g.roll_dx_core.clone(), items)
+            BgRollExportJob {
+                job_id: 0,
+                roll_cfg,
+                done_date: done_date.clone(),
+                goal_dir,
+                roll_label,
+                roll_base: g.roll_base,
+                roll_dx_core: g.roll_dx_core.clone(),
+                roll_dx_display: g.roll_dx.as_ref().map(|d| d.display_name.clone()),
+                cache_dir: None, // kept in g.roll_cache_dir and cleaned below
+                contact_sheet_enabled: g.contact_sheet_enabled,
+                contact_sheet_cfg: g.contact_sheet_config(),
+                items,
+            }
         };
         on_progress();
 
-        let done_date = sp500_core::export::local_date();
-        let goal_dir = roll_cfg.effective_out_dir(&done_date);
-        if !items.is_empty() {
-            if let Err(e) = std::fs::create_dir_all(&goal_dir) {
-                let msg = format!("Failed to create output folder {}: {e}", goal_dir.display());
-                let mut g = self.inner.lock().unwrap();
-                g.busy = false;
-                g.roll_stage = RollStageDto::Reviewing;
-                g.export_progress = None;
-                g.status = msg.clone();
-                g.status_kind = StatusKind::Error;
-                drop(g);
-                on_progress();
-                return Err(msg);
+        let on_progress_mx = Mutex::new(&mut on_progress);
+        let inner_ref = &self.inner;
+        let export_res = export_cached_items_parallel(&job, Some(1440), &|done, total, frame| {
+            {
+                let mut g = inner_ref.lock().unwrap();
+                g.export_progress = Some((done, total));
+                g.status = format!("Saving finalized roll ({done}/{total}) — F{frame:02}…");
+                g.status_kind = StatusKind::Info;
             }
-        }
+            (on_progress_mx.lock().unwrap())();
+        });
 
-        let total = items.len();
-        let mut saved = 0usize;
-        for (idx, item) in items.iter().enumerate() {
-            let export_one = (|| -> Result<(Vec<PathBuf>, Option<sp500_core::export::FinePreview>), String> {
-                let (f, pi_file, had_ir_file) = sp500_core::export::read_cached_frame10(&item.cache_path)?;
-                let pi = if pi_file.xsize > 0 && pi_file.ysize > 0 {
-                    pi_file
-                } else {
-                    item.pack_info
-                };
-                let mut frame_cfg = roll_cfg.clone();
-                frame_cfg.frontier = item.frontier;
-                let stem = scanflow::output_stem(
-                    &goal_dir,
-                    &roll_cfg.roll,
-                    &done_date,
-                    item.frame,
-                    roll_cfg.format.ext(),
-                );
-                let (mut paths, preview) = sp500_core::export::write_frame_with_base_preview_dx_and_ir(
-                    &f,
-                    &frame_cfg,
-                    &stem,
-                    &pi,
-                    item.frame,
-                    item.adjust,
-                    roll_base,
-                    Some(1440),
-                    item.fns_label.as_deref(),
-                    roll_dx_core.as_ref(),
-                    had_ir_file || item.had_ir,
-                )?;
-                if roll_cfg.also_raw {
-                    for (suffix, src_tmp) in &item.raw_cache_paths {
-                        if !src_tmp.exists() {
-                            continue;
-                        }
-                        let dst = if suffix == ".bin" {
-                            stem.with_extension("bin")
-                        } else {
-                            let stem_name = stem
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy();
-                            stem.with_file_name(format!("{stem_name}{suffix}"))
-                        };
-                        if std::fs::rename(src_tmp, &dst).is_err() {
-                            std::fs::copy(src_tmp, &dst).map_err(|e| e.to_string())?;
-                            let _ = std::fs::remove_file(src_tmp);
-                        }
-                        paths.push(dst);
-                    }
-                }
-                Ok((paths, preview))
-            })();
-
-            match export_one {
-                Ok((paths, preview)) => {
-                    saved += 1;
-                    let mut g = self.inner.lock().unwrap();
-                    if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == item.frame) {
-                        if let Some(pv) = preview {
-                            slot.fine_img = Some((pv.w, pv.h, pv.rgb8));
-                            slot.fine_full_dims = Some((pv.full_w, pv.full_h));
-                        }
-                        for p in &paths {
-                            slot.outputs.push(p.display().to_string());
-                        }
-                    }
-                    for p in paths {
-                        let path_str = p.display().to_string();
-                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                        let kind = classify_output(&p).to_string();
-                        g.saved_files.push(SavedFileDto {
-                            frame: item.frame,
-                            path: path_str,
-                            name,
-                            kind,
-                        });
-                    }
-                    g.export_progress = Some((idx + 1, total));
-                    g.status = format!("Saving finalized roll ({}/{total}) — F{:02}…", idx + 1, item.frame);
-                    g.status_kind = StatusKind::Info;
-                    drop(g);
-                    on_progress();
-                }
-                Err(err) => {
-                    let msg = format!("Export failed on Frame F{:02}: {err}", item.frame);
-                    self.log.err(&msg);
+        let outs = match export_res {
+            Ok(o) => o,
+            Err(msg) => {
+                self.log.err(&msg);
+                {
                     let mut g = self.inner.lock().unwrap();
                     g.busy = false;
                     g.roll_stage = RollStageDto::Reviewing;
                     g.export_progress = None;
                     g.status = msg.clone();
                     g.status_kind = StatusKind::Error;
-                    drop(g);
-                    on_progress();
-                    return Err(msg);
                 }
+                (on_progress_mx.lock().unwrap())();
+                return Err(msg);
             }
-        }
+        };
 
+        let saved = outs.len();
         let summary = {
             let mut g = self.inner.lock().unwrap();
+            for out in outs {
+                if let Some(slot) = g.frames.iter_mut().find(|s| s.frame == out.frame) {
+                    if let Some(pv) = out.preview {
+                        slot.fine_img = Some((pv.w, pv.h, pv.rgb8));
+                        slot.fine_full_dims = Some((pv.full_w, pv.full_h));
+                    }
+                    for p in &out.paths {
+                        slot.outputs.push(p.display().to_string());
+                    }
+                }
+                for p in out.paths {
+                    let path_str = p.display().to_string();
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let kind = classify_output(&p).to_string();
+                    g.saved_files.push(SavedFileDto {
+                        frame: out.frame,
+                        path: path_str,
+                        name,
+                        kind,
+                    });
+                }
+            }
             let contact_sheet_path = if saved > 0 {
                 generate_roll_contact_sheet(
-                    &mut g, &roll_cfg, saved, &done_date, &goal_dir, &self.log,
+                    &mut g,
+                    &job.roll_cfg,
+                    saved,
+                    &job.done_date,
+                    &job.goal_dir,
+                    &self.log,
                 )
             } else {
                 None
             };
             let summary = RollCompleteDto {
-                roll: roll_cfg.resolved_folder_name(&done_date),
+                roll: job.roll_label.clone(),
                 saved,
-                out_dir: goal_dir.display().to_string(),
+                out_dir: job.goal_dir.display().to_string(),
                 file_count: g.saved_files.len(),
-                ejected: roll_cfg.eject_at_end,
+                ejected: job.roll_cfg.eject_at_end,
                 contact_sheet_path: contact_sheet_path.clone(),
             };
             g.last_roll_summary = Some(summary.clone());
@@ -3664,49 +3952,450 @@ impl AppState {
             g.busy = false;
             g.cleanup_roll_cache();
 
-            let next_id = scanflow::next_order_id_wrapped_digits(roll_cfg.meta.roll_id, roll_cfg.meta.order_id_digits);
-            let next_id_str = scanflow::format_order_id_digits(next_id, roll_cfg.meta.order_id_digits);
+            let next_id = scanflow::next_order_id_wrapped_digits(
+                job.roll_cfg.meta.roll_id,
+                job.roll_cfg.meta.order_id_digits,
+            );
+            let next_id_str =
+                scanflow::format_order_id_digits(next_id, job.roll_cfg.meta.order_id_digits);
             g.cfg.meta.roll_id = next_id;
             g.cfg.roll = next_id_str.clone();
             g.cfg.meta.folder_override = None;
-            let ej_note = if roll_cfg.eject_at_end { " · Film ejected" } else { " · Auto-eject off" };
-            let cs_note = if contact_sheet_path.is_some() { " · Contact sheet saved" } else { "" };
+            let ej_note = if job.roll_cfg.eject_at_end {
+                " · Film ejected"
+            } else {
+                " · Auto-eject off"
+            };
+            let cs_note = if contact_sheet_path.is_some() {
+                " · Contact sheet saved"
+            } else {
+                ""
+            };
             g.status = format!(
                 "Roll complete — {saved} frame(s) written to {}{cs_note}{ej_note} (next order #{next_id_str} ready)",
-                goal_dir.display()
+                job.goal_dir.display()
             );
             g.status_kind = StatusKind::Ok;
             summary
         };
         self.save_persistent_settings();
-        on_progress();
+        (on_progress_mx.lock().unwrap())();
         Ok(summary)
     }
 
-    pub fn spawn_finish_roll(&self, app: AppHandle) -> Result<(), String> {
-        {
-            let g = self.inner.lock().unwrap();
+    pub fn has_pending_bg_exports(&self) -> bool {
+        let q = self.bg_export_queue.state.lock().unwrap();
+        !q.pending.is_empty() || q.running_job_id.is_some()
+    }
+
+    pub fn wait_for_bg_exports(&self) {
+        let mut q = self.bg_export_queue.state.lock().unwrap();
+        while !q.pending.is_empty() || q.running_job_id.is_some() {
+            q = self.bg_export_queue.cv.wait(q).unwrap();
+        }
+    }
+
+    fn ensure_bg_export_worker(&self) {
+        let mut q = self.bg_export_queue.state.lock().unwrap();
+        if q.worker_started {
+            self.bg_export_queue.cv.notify_all();
+            return;
+        }
+        q.worker_started = true;
+        drop(q);
+        let state_ref = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sp500-bg-export".into())
+            .spawn(move || {
+                state_ref.run_bg_export_worker_loop();
+            });
+        if spawned.is_err() {
+            let mut q = self.bg_export_queue.state.lock().unwrap();
+            q.worker_started = false;
+            self.bg_export_queue.cv.notify_all();
+        }
+    }
+
+    fn run_bg_export_worker_loop(&self) {
+        loop {
+            let job = {
+                let mut q = self.bg_export_queue.state.lock().unwrap();
+                while q.pending.is_empty() {
+                    q = self.bg_export_queue.cv.wait(q).unwrap();
+                }
+                let job = q.pending.pop_front().unwrap();
+                q.running_job_id = Some(job.job_id);
+                job
+            };
+
+            let total = job.items.len();
+            let job_id = job.job_id;
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let (workers, per_frame_threads) =
+                batch_export_plan(cpus, job.roll_cfg.mask, total);
+
+            {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(entry) = g.bg_exports.iter_mut().find(|j| j.job_id == job_id) {
+                    entry.status = "exporting".into();
+                    entry.done = 0;
+                    entry.total = total;
+                    entry.error = None;
+                }
+            }
+            if let Some(app) = self.bg_export_queue.app() {
+                self.emit_snapshot(&app);
+            }
+
+            let t0 = std::time::Instant::now();
+            self.log.note(format!(
+                "DESKTOP bg-export: starting roll '{}' ({total} frame(s), workers={workers}, per_frame_threads={per_frame_threads}) -> {}",
+                job.roll_label,
+                job.goal_dir.display()
+            ));
+
+            let pv_max = if job.contact_sheet_enabled {
+                Some(960)
+            } else {
+                None
+            };
+            let state_cb = self.clone();
+            let export_res = export_cached_items_parallel(&job, pv_max, &|done, _total, _frame| {
+                {
+                    let mut g = state_cb.inner.lock().unwrap();
+                    if let Some(entry) = g.bg_exports.iter_mut().find(|j| j.job_id == job_id) {
+                        entry.done = done;
+                    }
+                }
+                if let Some(app) = state_cb.bg_export_queue.app() {
+                    state_cb.emit_snapshot(&app);
+                }
+            });
+
+            match export_res {
+                Ok(outs) => {
+                    let saved = outs.len();
+                    let mut saved_files = Vec::new();
+                    let mut cs_frames = Vec::new();
+                    for out in &outs {
+                        for p in &out.paths {
+                            let path_str = p.display().to_string();
+                            let name = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let kind = classify_output(p).to_string();
+                            saved_files.push(SavedFileDto {
+                                frame: out.frame,
+                                path: path_str,
+                                name,
+                                kind,
+                            });
+                        }
+                        if job.contact_sheet_enabled {
+                            if let Some(ref pv) = out.preview {
+                                cs_frames.push(sp500_core::contact_sheet::ContactFrame {
+                                    frame: out.frame,
+                                    w: pv.w,
+                                    h: pv.h,
+                                    rgb8: pv.rgb8.clone(),
+                                    current_orientation: Some(out.orientation),
+                                    fns_label: out.fns_label.clone(),
+                                });
+                            }
+                        }
+                    }
+
+                    let (contact_sheet_path, cs_saved_files) = if job.contact_sheet_enabled && saved > 0 {
+                        generate_contact_sheet_from_frames(
+                            &cs_frames,
+                            &job.contact_sheet_cfg,
+                            &job.roll_cfg,
+                            job.roll_dx_display.as_deref(),
+                            &job.done_date,
+                            &job.goal_dir,
+                            &self.log,
+                        )
+                    } else {
+                        (None, Vec::new())
+                    };
+                    saved_files.extend(cs_saved_files);
+
+                    if let Some(ref dir) = job.cache_dir {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+
+                    let elapsed = t0.elapsed().as_secs_f32();
+                    let summary = RollCompleteDto {
+                        roll: job.roll_label.clone(),
+                        saved,
+                        out_dir: job.goal_dir.display().to_string(),
+                        file_count: saved_files.len(),
+                        ejected: job.roll_cfg.eject_at_end,
+                        contact_sheet_path: contact_sheet_path.clone(),
+                    };
+                    {
+                        let mut g = self.inner.lock().unwrap();
+                        if let Some(entry) = g.bg_exports.iter_mut().find(|j| j.job_id == job_id) {
+                            entry.status = "done".into();
+                            entry.done = total;
+                            entry.saved = saved;
+                            entry.error = None;
+                            entry.contact_sheet_path = contact_sheet_path.clone();
+                        }
+                        trim_bg_exports(&mut g.bg_exports);
+                        if g.roll_stage == RollStageDto::Idle && !g.busy {
+                            let cs_note = if contact_sheet_path.is_some() {
+                                " · Contact sheet saved"
+                            } else {
+                                ""
+                            };
+                            g.saved_files = saved_files;
+                            g.last_roll_summary = Some(summary.clone());
+                            g.status = format!(
+                                "Roll \"{}\" saved — {saved} frame(s) written to {}{cs_note} (parallel {elapsed:.1}s)",
+                                job.roll_label,
+                                job.goal_dir.display()
+                            );
+                            g.status_kind = StatusKind::Ok;
+                        }
+                    }
+                    self.log.note(format!(
+                        "DESKTOP bg-export: completed roll '{}' ({saved} frame(s), {} files) in {elapsed:.2}s",
+                        job.roll_label,
+                        summary.file_count
+                    ));
+                    if let Some(app) = self.bg_export_queue.app() {
+                        self.emit_snapshot(&app);
+                        let _ = app.emit("sp500:roll-complete", summary);
+                    }
+                }
+                Err(msg) => {
+                    self.log.err(&msg);
+                    {
+                        let mut q = self.bg_export_queue.state.lock().unwrap();
+                        q.failed_jobs.push(job);
+                    }
+                    {
+                        let mut g = self.inner.lock().unwrap();
+                        if let Some(entry) = g.bg_exports.iter_mut().find(|j| j.job_id == job_id) {
+                            entry.status = "error".into();
+                            entry.error = Some(msg.clone());
+                        }
+                        if g.roll_stage == RollStageDto::Idle && !g.busy {
+                            g.status = msg.clone();
+                            g.status_kind = StatusKind::Error;
+                        }
+                    }
+                    if let Some(app) = self.bg_export_queue.app() {
+                        self.emit_snapshot(&app);
+                    }
+                }
+            }
+
+            {
+                let mut q = self.bg_export_queue.state.lock().unwrap();
+                q.running_job_id = None;
+                self.bg_export_queue.cv.notify_all();
+            }
+        }
+    }
+
+    /// Snapshot the current `Reviewing` roll into an immutable background export job,
+    /// transfer ownership of its temp cache directory, advance Order ID, and immediately
+    /// return the scanner UI to Stage 2 so the operator can load the next roll.
+    pub fn enqueue_finish_roll(&self, app: Option<AppHandle>) -> Result<u64, String> {
+        self.bg_export_queue.set_app(app.clone());
+        let done_date = sp500_core::export::local_date();
+        let (job_opt, cache_to_delete_now) = {
+            let mut g = self.inner.lock().unwrap();
             if g.busy {
                 return Err("Scanner or export is busy.".into());
             }
             if g.roll_stage != RollStageDto::Reviewing {
                 return Err("No scanned roll is waiting to be finalized.".into());
             }
-        }
-        let state_ref = self.clone();
-        std::thread::Builder::new()
-            .name("sp500-finish-roll".into())
-            .spawn(move || {
-                let app_ev = app.clone();
-                let res = state_ref.run_finish_roll_export(|| {
-                    state_ref.emit_snapshot(&app_ev);
+            let roll_cfg = g
+                .roll_export_cfg
+                .take()
+                .unwrap_or_else(|| g.cfg.clone());
+            let goal_dir = roll_cfg.effective_out_dir(&done_date);
+            let roll_label = roll_cfg.resolved_folder_name(&done_date);
+            let mut items: Vec<BgExportItem> = g
+                .frames
+                .iter()
+                .filter(|s| s.state == FrameState::Done && !s.post_passed && s.fine_cache_path.is_some())
+                .map(|s| BgExportItem {
+                    frame: s.frame,
+                    adjust: s.adjust,
+                    frontier: s.frontier,
+                    fns_label: s.fns_label.clone(),
+                    cache_path: s.fine_cache_path.clone().unwrap(),
+                    pack_info: s.fine_pack_info.unwrap_or(sp500_core::packed::PackInfo {
+                        xsize: 0,
+                        ysize: 0,
+                        dummy: 0,
+                        planes: if s.fine_had_ir { 4 } else { 3 },
+                    }),
+                    had_ir: s.fine_had_ir,
+                    raw_cache_paths: s.fine_raw_cache_paths.clone(),
+                })
+                .collect();
+            items.sort_by_key(|it| it.frame);
+
+            // CRITICAL: take ownership of cache_dir BEFORE return_to_start_screen() runs!
+            let cache_dir = g.roll_cache_dir.take();
+            let roll_base = g.roll_base;
+            let roll_dx_core = g.roll_dx_core.clone();
+            let roll_dx_display = g.roll_dx.as_ref().map(|d| d.display_name.clone());
+            let contact_sheet_enabled = g.contact_sheet_enabled;
+            let contact_sheet_cfg = g.contact_sheet_config();
+
+            let next_id = scanflow::next_order_id_wrapped_digits(
+                roll_cfg.meta.roll_id,
+                roll_cfg.meta.order_id_digits,
+            );
+            let next_id_str =
+                scanflow::format_order_id_digits(next_id, roll_cfg.meta.order_id_digits);
+            g.cfg.meta.roll_id = next_id;
+            g.cfg.roll = next_id_str.clone();
+            g.cfg.meta.folder_override = None;
+
+            g.return_to_start_screen();
+
+            if items.is_empty() {
+                g.status = format!(
+                    "Roll \"{roll_label}\" finished — 0 frames saved (all passed; next order #{next_id_str} ready)"
+                );
+                g.status_kind = StatusKind::Ok;
+                (None, cache_dir)
+            } else {
+                let job_id = g.next_bg_export_id;
+                g.next_bg_export_id += 1;
+                let total = items.len();
+                g.bg_exports.push(BgExportJobDto {
+                    job_id,
+                    roll: roll_label.clone(),
+                    out_dir: goal_dir.display().to_string(),
+                    done: 0,
+                    total,
+                    status: "queued".into(),
+                    error: None,
+                    contact_sheet_path: None,
+                    saved: 0,
                 });
-                if let Ok(summary) = res {
-                    let _ = app.emit("sp500:roll-complete", summary);
-                }
-            })
-            .map_err(|e| format!("Failed to start export thread: {e}"))?;
+                trim_bg_exports(&mut g.bg_exports);
+                g.status = format!(
+                    "Queued \"{roll_label}\" ({total} frame(s)) for parallel background save — ready for Order #{next_id_str}"
+                );
+                g.status_kind = StatusKind::Info;
+                let job = BgRollExportJob {
+                    job_id,
+                    roll_cfg,
+                    done_date,
+                    goal_dir,
+                    roll_label,
+                    roll_base,
+                    roll_dx_core,
+                    roll_dx_display,
+                    cache_dir,
+                    contact_sheet_enabled,
+                    contact_sheet_cfg,
+                    items,
+                };
+                (Some(job), None)
+            }
+        };
+
+        if let Some(dir) = cache_to_delete_now {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        self.save_persistent_settings();
+
+        let job_id = if let Some(job) = job_opt {
+            let id = job.job_id;
+            {
+                let mut q = self.bg_export_queue.state.lock().unwrap();
+                q.pending.push_back(job);
+            }
+            self.ensure_bg_export_worker();
+            id
+        } else {
+            0
+        };
+
+        if let Some(app_ev) = app {
+            self.emit_snapshot(&app_ev);
+        }
+        Ok(job_id)
+    }
+
+    pub fn retry_bg_export(&self, job_id: u64, app: Option<AppHandle>) -> Result<(), String> {
+        self.bg_export_queue.set_app(app.clone());
+        let job = {
+            let mut q = self.bg_export_queue.state.lock().unwrap();
+            let pos = q
+                .failed_jobs
+                .iter()
+                .position(|j| j.job_id == job_id)
+                .ok_or_else(|| format!("Failed background export job #{job_id} not found."))?;
+            q.failed_jobs.remove(pos)
+        };
+        let total = job.items.len();
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(entry) = g.bg_exports.iter_mut().find(|j| j.job_id == job_id) {
+                entry.status = "queued".into();
+                entry.done = 0;
+                entry.total = total;
+                entry.error = None;
+            }
+        }
+        {
+            let mut q = self.bg_export_queue.state.lock().unwrap();
+            q.pending.push_back(job);
+        }
+        self.ensure_bg_export_worker();
+        if let Some(app_ev) = app {
+            self.emit_snapshot(&app_ev);
+        }
         Ok(())
+    }
+
+    pub fn dismiss_bg_export(&self, job_id: u64, app: Option<AppHandle>) -> Result<(), String> {
+        {
+            let q = self.bg_export_queue.state.lock().unwrap();
+            if q.running_job_id == Some(job_id) || q.pending.iter().any(|j| j.job_id == job_id) {
+                return Err("Cannot dismiss an active or queued background export.".into());
+            }
+        }
+        let cache_to_remove = {
+            let mut q = self.bg_export_queue.state.lock().unwrap();
+            if let Some(pos) = q.failed_jobs.iter().position(|j| j.job_id == job_id) {
+                q.failed_jobs.remove(pos).cache_dir
+            } else {
+                None
+            }
+        };
+        if let Some(dir) = cache_to_remove {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.bg_exports.retain(|j| j.job_id != job_id);
+        }
+        if let Some(app_ev) = app {
+            self.emit_snapshot(&app_ev);
+        }
+        Ok(())
+    }
+
+    pub fn spawn_finish_roll(&self, app: AppHandle) -> Result<(), String> {
+        self.enqueue_finish_roll(Some(app)).map(|_| ())
     }
 
     /// Power on + carrier power-on + INITIALIZE (S7a, S7a2, S7b, S7c) and then a read-only watch of
@@ -4439,6 +5128,7 @@ impl AppState {
         let dev = self.dev.clone();
         let log = self.log.clone();
         let inner = self.inner.clone();
+        let state_bg = self.clone();
 
         std::thread::spawn(move || {
             log.note(format!(
@@ -4465,6 +5155,17 @@ impl AppState {
             // Drop USB handle before process exit so Windows WinUSB / macOS IOKit releases interface 0 cleanly
             *guard = None;
             drop(guard);
+            if state_bg.has_pending_bg_exports() {
+                {
+                    let mut g = inner.lock().unwrap();
+                    g.status = "Waiting for background roll save(s) to finish before exiting…".into();
+                    g.status_kind = StatusKind::Info;
+                }
+                state_bg.emit_snapshot(&app);
+                log.note("DESKTOP exit_app: waiting for pending background roll export(s) to finish");
+                state_bg.wait_for_bg_exports();
+                log.note("DESKTOP exit_app: all background roll exports finished");
+            }
             {
                 let mut g = inner.lock().unwrap();
                 g.connected = false;
@@ -4528,6 +5229,7 @@ mod tests {
                 frame_align: scanflow::new_frame_align(),
                 idle_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 exiting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                bg_export_queue: Arc::new(BgExportQueue::new()),
             };
             let mut emit = |e: Event| {
                 {
@@ -5588,5 +6290,238 @@ mod tests {
         assert!(written[0].file_name().to_string_lossy().contains("F01"));
         assert!(!cache_dir.exists());
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    fn make_cached_frame_slot(frame: u32, cache_path: PathBuf, img: &Frame10, pi: sp500_core::packed::PackInfo) -> FrameSlotData {
+        FrameSlotData {
+            frame,
+            img: None,
+            fine_img: None,
+            fine_proxy: Some(img.clone()),
+            fine_cache_path: Some(cache_path),
+            fine_pack_info: Some(pi),
+            fine_had_ir: false,
+            fine_raw_cache_paths: vec![],
+            post_passed: false,
+            fine_full_dims: Some((img.w, img.h)),
+            adjust: Adjust::default(),
+            frontier: FrontierParams::default(),
+            frame_shift: 0,
+            img_shift_001mm: 0,
+            center_offset_ccd: (0, 0),
+            fns_code: None,
+            fns_label: None,
+            state: FrameState::Done,
+            outputs: vec![],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn batch_export_concurrency_bounds_xpan_and_cpu_counts() {
+        use sp500_core::payload::ScanMask;
+        for cpus in [1usize, 2, 4, 8, 16] {
+            let (wf, tf) = batch_export_plan(cpus, ScanMask::Full135, 12);
+            let (wx, tx) = batch_export_plan(cpus, ScanMask::XPan135, 12);
+            assert!(wf >= 1 && wf <= 4, "Full135 workers out of bounds for cpus={cpus}: {wf}");
+            assert!(wx >= 1 && wx <= 2, "XPan135 workers must be capped at 2 for cpus={cpus}: {wx}");
+            assert!(wf * tf <= cpus, "Full135 budget exceeded for cpus={cpus}: {wf}*{tf}");
+            assert!(wx * tx <= cpus, "XPan135 budget exceeded for cpus={cpus}: {wx}*{tx}");
+            assert!(tf >= 1 && tx >= 1);
+            // Fewer items than workers caps worker count
+            let (w_small, _) = batch_export_plan(cpus, ScanMask::Full135, 1);
+            assert_eq!(w_small, 1);
+        }
+    }
+
+    #[test]
+    fn parallel_batch_export_writes_all_frames_and_contact_sheet_deterministically() {
+        let out_dir = std::env::temp_dir().join(format!("sp500-par-batch-out-{}", std::process::id()));
+        let cache_dir = std::env::temp_dir().join(format!("sp500-par-batch-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let state = AppState::new();
+        let (w, h) = (64usize, 48usize);
+        let pi = sp500_core::packed::PackInfo { xsize: w, ysize: h, dummy: 0, planes: 3 };
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.out_dir = out_dir.clone();
+            g.cfg.meta.use_roll_subfolder = false;
+            g.cfg.write_sidecar = false;
+            g.contact_sheet_enabled = true;
+            g.deferred_export = true;
+            g.roll_deferred_export = true;
+            g.roll_cache_dir = Some(cache_dir.clone());
+            g.roll_export_cfg = Some(g.cfg.clone());
+            g.phase = Phase::Adjusting;
+            g.roll_stage = RollStageDto::Reviewing;
+            // Push out of order to verify deterministic ascending output ordering
+            for frame in [6u32, 2, 4, 1, 5, 3] {
+                let img = Frame10 { w, h, rgb: vec![(300 + frame * 20) as u16; w * h * 3], ir: None };
+                let cp = cache_dir.join(format!("frame_{frame:03}.sp500raw"));
+                sp500_core::export::write_cached_frame10(&cp, &img, &pi, false).unwrap();
+                g.frames.push(make_cached_frame_slot(frame, cp, &img, pi));
+            }
+        }
+
+        let summary = state.run_finish_roll_export(|| {}).expect("parallel finish_roll");
+        assert_eq!(summary.saved, 6);
+        assert!(summary.contact_sheet_path.is_some(), "contact sheet must be generated");
+        assert!(!cache_dir.exists(), "cache dir must be cleaned after finish_roll");
+        let after = state.snapshot();
+        let img_frames: Vec<u32> = after
+            .saved_files
+            .iter()
+            .filter(|f| f.kind == "image")
+            .map(|f| f.frame)
+            .collect();
+        assert_eq!(img_frames, vec![1, 2, 3, 4, 5, 6], "saved_files must be sorted ascending by frame");
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn background_export_queue_unlocks_next_roll_and_preserves_cache_isolation() {
+        let out_dir = std::env::temp_dir().join(format!("sp500-bg-q-out-{}", std::process::id()));
+        let cache1 = std::env::temp_dir().join(format!("sp500-bg-q-cache1-{}", std::process::id()));
+        let cache2 = std::env::temp_dir().join(format!("sp500-bg-q-cache2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&cache1);
+        let _ = std::fs::remove_dir_all(&cache2);
+        std::fs::create_dir_all(&cache1).unwrap();
+        std::fs::create_dir_all(&cache2).unwrap();
+
+        let state = AppState::new();
+        let (w, h) = (64usize, 48usize);
+        let pi = sp500_core::packed::PackInfo { xsize: w, ysize: h, dummy: 0, planes: 3 };
+        let start_order_id;
+        {
+            let mut g = state.inner.lock().unwrap();
+            start_order_id = g.cfg.meta.roll_id;
+            g.cfg.out_dir = out_dir.clone();
+            g.cfg.meta.use_roll_subfolder = false;
+            g.cfg.write_sidecar = false;
+            g.contact_sheet_enabled = true;
+            g.deferred_export = true;
+            g.roll_deferred_export = true;
+            g.roll_cache_dir = Some(cache1.clone());
+            g.roll_export_cfg = Some(g.cfg.clone());
+            g.phase = Phase::Adjusting;
+            g.roll_stage = RollStageDto::Reviewing;
+            for frame in 1u32..=4 {
+                let img = Frame10 { w, h, rgb: vec![(350 + frame * 15) as u16; w * h * 3], ir: None };
+                let cp = cache1.join(format!("frame_{frame:03}.sp500raw"));
+                sp500_core::export::write_cached_frame10(&cp, &img, &pi, false).unwrap();
+                g.frames.push(make_cached_frame_slot(frame, cp, &img, pi));
+            }
+        }
+
+        let job_id = state.enqueue_finish_roll(None).expect("enqueue_finish_roll");
+        assert!(job_id > 0);
+        // Immediately unlocked for next roll before worker finishes
+        {
+            let snap = state.snapshot();
+            assert!(!snap.busy);
+            assert_eq!(snap.roll_stage, RollStageDto::Idle);
+            assert_eq!(snap.config.roll_id, scanflow::next_order_id_wrapped_digits(start_order_id, snap.config.order_id_digits));
+            let g = state.inner.lock().unwrap();
+            assert!(g.roll_cache_dir.is_none(), "ownership of roll #1 cache must move to background job");
+        }
+
+        // Simulate Roll #2 creating and cleaning its own cache while Roll #1 is queued/exporting
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.roll_cache_dir = Some(cache2.clone());
+            g.cleanup_roll_cache();
+        }
+        assert!(!cache2.exists());
+
+        state.wait_for_bg_exports();
+        let final_snap = state.snapshot();
+        assert!(!final_snap.bg_export_active);
+        let job = final_snap.bg_exports.iter().find(|j| j.job_id == job_id).expect("job dto");
+        assert_eq!(job.status, "done", "job error: {:?}", job.error);
+        assert_eq!(job.saved, 4);
+        assert!(job.contact_sheet_path.is_some());
+        assert!(!cache1.exists(), "roll #1 cache must be removed after background export completes");
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn background_export_failure_retains_cache_and_supports_retry_and_dismiss() {
+        let blocker = std::env::temp_dir().join(format!("sp500-bg-fail-blocker-{}", std::process::id()));
+        let cache_retry = std::env::temp_dir().join(format!("sp500-bg-fail-cache1-{}", std::process::id()));
+        let cache_dismiss = std::env::temp_dir().join(format!("sp500-bg-fail-cache2-{}", std::process::id()));
+        let _ = std::fs::remove_file(&blocker);
+        let _ = std::fs::remove_dir_all(&blocker);
+        let _ = std::fs::remove_dir_all(&cache_retry);
+        let _ = std::fs::remove_dir_all(&cache_dismiss);
+        // Create a regular file at `blocker` so create_dir_all(&blocker) fails
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        std::fs::create_dir_all(&cache_retry).unwrap();
+
+        let state = AppState::new();
+        let (w, h) = (48usize, 36usize);
+        let img = Frame10 { w, h, rgb: vec![410u16; w * h * 3], ir: None };
+        let pi = sp500_core::packed::PackInfo { xsize: w, ysize: h, dummy: 0, planes: 3 };
+        let cp1 = cache_retry.join("frame_001.sp500raw");
+        sp500_core::export::write_cached_frame10(&cp1, &img, &pi, false).unwrap();
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.out_dir = blocker.clone();
+            g.cfg.meta.use_roll_subfolder = false;
+            g.cfg.write_sidecar = false;
+            g.contact_sheet_enabled = false;
+            g.deferred_export = true;
+            g.roll_deferred_export = true;
+            g.roll_cache_dir = Some(cache_retry.clone());
+            g.roll_export_cfg = Some(g.cfg.clone());
+            g.phase = Phase::Adjusting;
+            g.roll_stage = RollStageDto::Reviewing;
+            g.frames.push(make_cached_frame_slot(1, cp1, &img, pi));
+        }
+
+        let job1 = state.enqueue_finish_roll(None).expect("enqueue failing job");
+        state.wait_for_bg_exports();
+        let snap_err = state.snapshot();
+        let j1 = snap_err.bg_exports.iter().find(|j| j.job_id == job1).unwrap();
+        assert_eq!(j1.status, "error");
+        assert!(cache_retry.exists(), "cache must be retained on background export failure");
+
+        // Remove blocker file and retry -> should succeed and clean cache
+        std::fs::remove_file(&blocker).unwrap();
+        state.retry_bg_export(job1, None).expect("retry_bg_export");
+        state.wait_for_bg_exports();
+        let snap_ok = state.snapshot();
+        let j1_ok = snap_ok.bg_exports.iter().find(|j| j.job_id == job1).unwrap();
+        assert_eq!(j1_ok.status, "done", "retry error: {:?}", j1_ok.error);
+        assert_eq!(j1_ok.saved, 1);
+        assert!(!cache_retry.exists(), "cache must be cleaned after retry succeeds");
+        let _ = std::fs::remove_dir_all(&blocker);
+
+        // Now test dismiss on a failed job removes both DTO entry and retained cache
+        std::fs::write(&blocker, b"block again").unwrap();
+        std::fs::create_dir_all(&cache_dismiss).unwrap();
+        let cp2 = cache_dismiss.join("frame_001.sp500raw");
+        sp500_core::export::write_cached_frame10(&cp2, &img, &pi, false).unwrap();
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.cfg.out_dir = blocker.clone();
+            g.roll_deferred_export = true;
+            g.roll_cache_dir = Some(cache_dismiss.clone());
+            g.roll_export_cfg = Some(g.cfg.clone());
+            g.phase = Phase::Adjusting;
+            g.roll_stage = RollStageDto::Reviewing;
+            g.frames.push(make_cached_frame_slot(1, cp2, &img, pi));
+        }
+        let job2 = state.enqueue_finish_roll(None).expect("enqueue second failing job");
+        state.wait_for_bg_exports();
+        assert!(cache_dismiss.exists());
+        state.dismiss_bg_export(job2, None).expect("dismiss_bg_export");
+        assert!(!cache_dismiss.exists(), "dismiss must delete retained cache dir");
+        assert!(state.snapshot().bg_exports.iter().all(|j| j.job_id != job2));
+        let _ = std::fs::remove_file(&blocker);
     }
 }

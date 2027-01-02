@@ -29,6 +29,37 @@ std::thread_local! {
     static TEST_FORCE_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+std::thread_local! {
+    static MAX_RENDER_THREADS_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Return the effective thread budget for the current thread, honoring any active
+/// [`with_max_render_threads`] cap.
+pub fn effective_max_threads(default_cap: usize) -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let base = avail.min(default_cap.max(1));
+    match MAX_RENDER_THREADS_OVERRIDE.with(|c| c.get()) {
+        Some(lim) => lim.max(1).min(avail),
+        None => base,
+    }
+}
+
+/// Temporarily cap inner parallel image-processing thread count on the current thread.
+/// Used by multi-frame batch exporters to avoid CPU oversubscription.
+pub fn with_max_render_threads<R>(max_threads: usize, f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(Option<usize>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            MAX_RENDER_THREADS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = MAX_RENDER_THREADS_OVERRIDE.with(|c| c.replace(Some(max_threads.max(1))));
+    let _guard = ResetGuard(prev);
+    f()
+}
+
 /// Choose a bounded worker thread count for data-parallel image passes.
 /// Returns `1` for small images (e.g. prescans and unit tests) to avoid thread-spawn overhead.
 fn parallel_thread_count(total_work: usize, min_work_per_thread: usize) -> usize {
@@ -36,10 +67,7 @@ fn parallel_thread_count(total_work: usize, min_work_per_thread: usize) -> usize
     if TEST_FORCE_SERIAL.with(|c| c.get()) {
         return 1;
     }
-    let max_t = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(8);
+    let max_t = effective_max_threads(8);
     if max_t <= 1 || total_work < min_work_per_thread * 2 {
         1
     } else {
@@ -5505,5 +5533,34 @@ mod tests {
         let norm_off = SimplePositive::for_frontier().with_frontier(fp_off).render(&frame_norm);
         let norm_auto = SimplePositive::for_frontier().with_frontier(fp_auto).render(&frame_norm);
         assert_eq!(norm_off, norm_auto, "Auto Hyper-Tone must be bit-identical to Off on normal-DR frames");
+    }
+
+    #[test]
+    fn with_max_render_threads_caps_and_restores_across_panic() {
+        let baseline = effective_max_threads(8);
+        assert!(baseline >= 1);
+
+        // Cap to 1
+        with_max_render_threads(1, || {
+            assert_eq!(effective_max_threads(8), 1);
+            assert_eq!(parallel_thread_count(100_000_000, 1_000), 1);
+            // Nested override restores outer override
+            with_max_render_threads(2, || {
+                let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+                assert_eq!(effective_max_threads(8), 2.min(avail));
+            });
+            assert_eq!(effective_max_threads(8), 1);
+        });
+        assert_eq!(effective_max_threads(8), baseline);
+
+        // Panic inside closure must still restore override
+        let res = std::panic::catch_unwind(|| {
+            with_max_render_threads(1, || {
+                assert_eq!(effective_max_threads(8), 1);
+                panic!("boom");
+            });
+        });
+        assert!(res.is_err());
+        assert_eq!(effective_max_threads(8), baseline);
     }
 }

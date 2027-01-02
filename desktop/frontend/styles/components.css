@@ -1839,6 +1839,38 @@ input[type="range"] {
   border-color: rgba(239, 68, 68, 0.55);
   background: rgba(239, 68, 68, 0.12);
 }
+.bg-export-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.1);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.bg-export-pill.done {
+  border-color: rgba(16, 201, 126, 0.45);
+  background: rgba(16, 201, 126, 0.12);
+}
+.bg-export-pill.error {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.14);
+}
+.bg-export-text {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bg-export-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .hw-chip {
   display: inline-flex;
   align-items: center;
