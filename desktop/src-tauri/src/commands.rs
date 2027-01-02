@@ -177,6 +177,8 @@ pub struct UserSettingsInput {
     pub order_id_digits: Option<u8>,
     #[serde(default)]
     pub deferred_export: Option<bool>,
+    #[serde(default)]
+    pub use_frontier_tables: Option<bool>,
 }
 
 #[tauri::command]
@@ -192,6 +194,10 @@ pub fn set_user_settings(
         g.cfg.meta.copyright = settings.copyright.trim().to_string();
         if let Some(def) = settings.deferred_export {
             g.deferred_export = def;
+        }
+        if let Some(use_ft) = settings.use_frontier_tables {
+            g.use_frontier_tables = use_ft;
+            g.sync_frontier_tables_cfg();
         }
         g.contact_sheet_enabled = settings.contact_sheet_enabled;
         g.contact_sheet_style = if settings.contact_sheet_style.trim().is_empty() {
@@ -1583,7 +1589,7 @@ pub fn render_frame_buffer(
     frame_shift: Option<i32>,
 ) -> Result<Response, String> {
     let want_neutral = neutral.unwrap_or(false);
-    let (proxy_opt, fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, fine_had_ir, mask, mag_rate_pct, ccd_rect, opt_mag, unit_nega) = {
+    let (proxy_opt, fine_opt, img_opt, film, eff_adj, eff_fp, preview_shift, roll_base, has_ir, fine_had_ir, mask, mag_rate_pct, ccd_rect, opt_mag, unit_nega, frontier_tables) = {
         let g = state.inner.lock().unwrap();
         let slot = g.frames.iter().find(|s| s.frame == frame).ok_or("Frame not found")?;
         let eff_adj: Adjust = adjust.map(Into::into).unwrap_or(slot.adjust);
@@ -1601,10 +1607,10 @@ pub fn render_frame_buffer(
         let img_opt = if proxy_opt.is_none() && fine_opt.is_none() { slot.img.clone() } else { None };
         let center_off = if g.cfg.auto_center_frame { slot.center_offset_ccd } else { (0, 0) };
         let ccd_rect = g.cfg.effective_ccd_rect_for_frame(center_off);
-        (proxy_opt, fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, fine_had_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag(), g.cfg.unit_nega_input)
+        (proxy_opt, fine_opt, img_opt, g.cfg.film, eff_adj, eff_fp, preview_shift, g.roll_base, has_ir, fine_had_ir, g.cfg.mask, g.cfg.mag_rate_pct, ccd_rect, g.cfg.effective_opt_mag(), g.cfg.unit_nega_input, g.active_frontier_tables())
     };
     if let Some(proxy) = proxy_opt {
-        let bytes = imaging::render_fine_proxy_binary_with_unit(
+        let bytes = imaging::render_fine_proxy_binary_with_unit_and_tables(
             &proxy,
             film,
             eff_adj,
@@ -1614,6 +1620,7 @@ pub fn render_frame_buffer(
             mag_rate_pct,
             fine_had_ir,
             unit_nega,
+            frontier_tables,
         );
         return Ok(Response::new(bytes));
     }
@@ -1624,7 +1631,7 @@ pub fn render_frame_buffer(
         return Ok(Response::new(bytes));
     }
     let img = img_opt.ok_or("Frame not prescanned yet")?;
-    let bytes = imaging::render_binary_with_ccd_rect_and_unit(
+    let bytes = imaging::render_binary_with_ccd_rect_unit_and_tables(
         &img,
         film,
         eff_adj,
@@ -1637,6 +1644,7 @@ pub fn render_frame_buffer(
         ccd_rect,
         opt_mag,
         unit_nega,
+        frontier_tables,
     );
     Ok(Response::new(bytes))
 }
@@ -1771,6 +1779,26 @@ pub fn clear_payload_file(app: AppHandle, state: State<'_, AppState>) -> Snapsho
     let snap = state.snapshot();
     state.emit_snapshot(&app);
     snap
+}
+
+#[tauri::command]
+pub fn import_frontier_tables(app: AppHandle, state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
+    let dir = rfd::FileDialog::new()
+        .set_title("Select Frontier S2 Profile Folder (ColorData.dat / FS3D_PD2Srgb.prf / NegaRefParam.dat / NegaAeParam.dat)")
+        .pick_folder();
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let snap = state.import_frontier_tables_from_dir(&dir)?;
+    state.emit_snapshot(&app);
+    Ok(Some(snap))
+}
+
+#[tauri::command]
+pub fn clear_frontier_tables(app: AppHandle, state: State<'_, AppState>) -> Result<SnapshotDto, String> {
+    let snap = state.clear_frontier_tables()?;
+    state.emit_snapshot(&app);
+    Ok(snap)
 }
 
 #[tauri::command]

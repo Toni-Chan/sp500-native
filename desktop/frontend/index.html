@@ -1336,6 +1336,24 @@
 
       <div class="settings-divider"></div>
 
+      <div class="settings-section-title" data-i18n="dlg.sec_frontier_tables">Official Frontier S2 Profile Tables (Optional)</div>
+      <label class="toggle-row" style="margin-bottom:6px;">
+        <span>
+          <strong data-i18n="dlg.use_frontier_tables">Use imported Frontier S2 .dat/.prf lookup tables</strong>
+          <small data-i18n="dlg.use_frontier_tables_sub">Opt-in: loads user-supplied ColorData.dat, FS3D_PD2Srgb.prf, NegaRefParam.dat, and NegaAeParam.dat from your local app data folder (works identically on Windows &amp; macOS). When disabled or missing, the built-in clean-room engine is used.</small>
+        </span>
+        <input type="checkbox" id="chk-use-frontier-tables" class="switch" />
+      </label>
+      <div class="field-row" style="align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+        <div id="frontier-tables-status" class="toolbar-group" style="gap:4px;flex-wrap:wrap;"></div>
+        <div style="flex:1;"></div>
+        <button type="button" id="btn-import-frontier-tables" class="btn btn-subtle btn-xs" data-i18n="dlg.btn_import_frontier">Import Frontier Folder…</button>
+        <button type="button" id="btn-clear-frontier-tables" class="btn btn-subtle btn-xs" data-i18n="dlg.btn_clear_frontier">Clear</button>
+      </div>
+      <div id="lbl-frontier-tables-dir" class="field-hint mono"></div>
+
+      <div class="settings-divider"></div>
+
       <div class="settings-section-title" data-i18n="dlg.sec_cs">Contact Sheet (2:3 Vertical Index Print)</div>
       <label class="toggle-row" style="margin-bottom:4px;">
         <span>

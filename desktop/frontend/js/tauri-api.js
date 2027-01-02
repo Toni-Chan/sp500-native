@@ -141,5 +141,7 @@ export const api = {
   pickPayloadFile: () => invoke("pick_payload_file"),
   clearPayloadFile: () => invoke("clear_payload_file"),
   importUnitProfile: () => invoke("import_unit_profile"),
+  importFrontierTables: () => invoke("import_frontier_tables"),
+  clearFrontierTables: () => invoke("clear_frontier_tables"),
   openFolder: (path) => invoke("open_folder", { path }),
 };

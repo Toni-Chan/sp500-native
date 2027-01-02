@@ -91,6 +91,8 @@ pub fn run() {
             commands::pick_payload_file,
             commands::clear_payload_file,
             commands::import_unit_profile,
+            commands::import_frontier_tables,
+            commands::clear_frontier_tables,
             commands::open_folder,
             commands::get_backend_options,
         ])

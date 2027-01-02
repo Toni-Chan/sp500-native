@@ -22,6 +22,8 @@
 //!    edge-adaptive sharpening with grain-suppression coring (`ryujo`) and resolution-scaled kernel
 //!    so 241x384 prescans and 18 MP Mode 2 scans match in apparent sharpness.
 //! 7. **Orientation (`ROTATE`):** Exact 0 / 90 CW / 180 / 270 CW rotation.
+use std::sync::Arc;
+use crate::frontier_tables::FrontierTables;
 use crate::packed::Frame10;
 
 #[cfg(test)]
@@ -558,6 +560,12 @@ pub struct RollBaseDensity {
     pub base_from_gap: bool,
     /// Count of valid prescan frames contributing to this roll estimate.
     pub frame_count: usize,
+    /// Unclamped 1024-scaled `FILM_END` regression slopes (`FUN_10048234`) when opt-in official
+    /// Frontier tables are active; `[1024; 3]` on the clean-room RMA path.
+    pub film_end_raw_slopes: [i32; 3],
+    /// Unclamped `FILM_END` regression offsets relative to G (`FUN_10048234`) for `FUN_100494ac`
+    /// mean re-anchoring; `[0; 3]` on the clean-room RMA path.
+    pub film_end_raw_offsets: [i32; 3],
 }
 
 impl RollBaseDensity {
@@ -592,6 +600,19 @@ impl RollBaseDensity {
         color_boost: f32,
         profile: Option<NegaInputProfile>,
     ) -> Option<Self> {
+        Self::estimate_from_prescans_with_tables(frames, nega_profile, color_boost, profile, None)
+    }
+
+    /// Like [`Self::estimate_from_prescans_with_profile`], optionally using user-supplied official
+    /// Frontier S2 tables (`NegaRefParam.dat`) for Fuji `FILM_END` roll-mode regression
+    /// (`FUN_10048234` + `FUN_100494ac`). When `tables` is `None`, keeps the clean-room RMA path.
+    pub fn estimate_from_prescans_with_tables(
+        frames: &[&Frame10],
+        nega_profile: bool,
+        color_boost: f32,
+        profile: Option<NegaInputProfile>,
+        tables: Option<&FrontierTables>,
+    ) -> Option<Self> {
         let prof = profile.filter(|p| p.is_valid()).unwrap_or(NegaInputProfile::GENERIC);
         if frames.is_empty() {
             return None;
@@ -605,6 +626,7 @@ impl RollBaseDensity {
         let mut cov_sq = [0.0f64; 3];
         let mut cov_cg = [0.0f64; 3];
         let mut cov_cnt = 0.0f64;
+        let mut roll_pixels_12: Vec<[u16; 3]> = Vec::new();
 
         for &raw in frames {
             if raw.w < 16 || raw.h < 16 || raw.rgb.len() < raw.w * raw.h * 3 {
@@ -664,6 +686,13 @@ impl RollBaseDensity {
                     }
                     let dp = input_dippa_with(r0, g0, b0, nega_profile, color_boost, &prof);
                     let dp12 = [dp[0] * 2.0, dp[1] * 2.0, dp[2] * 2.0];
+                    if tables.is_some() {
+                        roll_pixels_12.push([
+                            dp12[0].round().clamp(0.0, 4095.0) as u16,
+                            dp12[1].round().clamp(0.0, 4095.0) as u16,
+                            dp12[2].round().clamp(0.0, 4095.0) as u16,
+                        ]);
+                    }
                     for c in 0..3 {
                         let bin = dp[c].round().clamp(0.0, 2047.0) as usize;
                         hists_interior[c][bin] += 1.0;
@@ -764,35 +793,51 @@ impl RollBaseDensity {
         // Equalize R and B slopes to G using roll-wide interior covariance, clamped to R ∈ [0.85..1.10],
         // G = 1.0, B ∈ [0.90..1.15] and ramped 0% (N=1) -> 50% (N=6) -> 100% (N>=11).
         let _ = span;
-        let frame_wt = ((frame_means.len() as i32 - 1).clamp(0, 10) as f32) * 0.1;
-        let slope_ratio = if cov_cnt >= 64.0 && frame_wt > 0.0 {
-            let inv_n = 1.0 / cov_cnt;
-            let mr = cov_sum[0] * inv_n;
-            let mg = cov_sum[1] * inv_n;
-            let mb = cov_sum[2] * inv_n;
-            let var_r = (cov_sq[0] * inv_n - mr * mr).max(0.0);
-            let var_g = (cov_sq[1] * inv_n - mg * mg).max(0.0);
-            let var_b = (cov_sq[2] * inv_n - mb * mb).max(0.0);
-            let cov_rg = cov_cg[0] * inv_n - mr * mg;
-            let cov_bg = cov_cg[2] * inv_n - mb * mg;
-            // Unbiased symmetric RMA slope avoids attenuation/inversion under chroma variance.
-            let raw_sr = if var_r > 25.0 && var_g > 25.0 && cov_rg > 0.0 {
-                (var_g / var_r).sqrt() as f32
-            } else {
-                1.0
-            };
-            let raw_sb = if var_b > 25.0 && var_g > 25.0 && cov_bg > 0.0 {
-                (var_g / var_b).sqrt() as f32
-            } else {
-                1.0
-            };
-            let max_r = 1.0 + frame_wt * (1.10 - 1.0);
-            let min_r = 1.0 + frame_wt * (0.85 - 1.0);
-            let max_b = 1.0 + frame_wt * (1.15 - 1.0);
-            let min_b = 1.0 + frame_wt * (0.90 - 1.0);
-            [raw_sr.clamp(min_r, max_r), 1.0, raw_sb.clamp(min_b, max_b)]
+        let (slope_ratio, film_end_raw_slopes, film_end_raw_offsets) = if let Some(tbl) = tables {
+            let rm12 = roll_mean_dippa
+                .map(|m| [m[0] as f64 * 2.0, m[1] as f64 * 2.0, m[2] as f64 * 2.0])
+                .unwrap_or([base_dippa[0] as f64 * 2.0, base_dippa[1] as f64 * 2.0, base_dippa[2] as f64 * 2.0]);
+            let b12 = [base_dippa[0] as f64 * 2.0, base_dippa[1] as f64 * 2.0, base_dippa[2] as f64 * 2.0];
+            let fe_roll = crate::frontier_setup::compute_film_end_roll(
+                &roll_pixels_12,
+                rm12,
+                b12,
+                frame_means.len(),
+                Some(tbl),
+            );
+            (fe_roll.slopes_f32, fe_roll.raw_slopes_1024, fe_roll.raw_offsets)
         } else {
-            [1.0f32; 3]
+            let frame_wt = ((frame_means.len() as i32 - 1).clamp(0, 10) as f32) * 0.1;
+            let sr = if cov_cnt >= 64.0 && frame_wt > 0.0 {
+                let inv_n = 1.0 / cov_cnt;
+                let mr = cov_sum[0] * inv_n;
+                let mg = cov_sum[1] * inv_n;
+                let mb = cov_sum[2] * inv_n;
+                let var_r = (cov_sq[0] * inv_n - mr * mr).max(0.0);
+                let var_g = (cov_sq[1] * inv_n - mg * mg).max(0.0);
+                let var_b = (cov_sq[2] * inv_n - mb * mb).max(0.0);
+                let cov_rg = cov_cg[0] * inv_n - mr * mg;
+                let cov_bg = cov_cg[2] * inv_n - mb * mg;
+                // Unbiased symmetric RMA slope avoids attenuation/inversion under chroma variance.
+                let raw_sr = if var_r > 25.0 && var_g > 25.0 && cov_rg > 0.0 {
+                    (var_g / var_r).sqrt() as f32
+                } else {
+                    1.0
+                };
+                let raw_sb = if var_b > 25.0 && var_g > 25.0 && cov_bg > 0.0 {
+                    (var_g / var_b).sqrt() as f32
+                } else {
+                    1.0
+                };
+                let max_r = 1.0 + frame_wt * (1.10 - 1.0);
+                let min_r = 1.0 + frame_wt * (0.85 - 1.0);
+                let max_b = 1.0 + frame_wt * (1.15 - 1.0);
+                let min_b = 1.0 + frame_wt * (0.90 - 1.0);
+                [raw_sr.clamp(min_r, max_r), 1.0, raw_sb.clamp(min_b, max_b)]
+            } else {
+                [1.0f32; 3]
+            };
+            (sr, [1024; 3], [0; 3])
         };
 
         Some(Self {
@@ -802,11 +847,13 @@ impl RollBaseDensity {
             roll_mean_dippa,
             base_from_gap,
             frame_count: frame_means.len(),
+            film_end_raw_slopes,
+            film_end_raw_offsets,
         })
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SimplePositive {
     pub invert: bool,
     pub lo_pct: f32,
@@ -839,6 +886,10 @@ pub struct SimplePositive {
     /// Increased automatically for wide/Bobach Menu `0241` magnifications so black frame borders
     /// never skew exposure or white balance.
     pub border_inset_pct: u8,
+    /// Optional opt-in runtime-loaded official Frontier S2 lookup tables (`ColorData.dat`,
+    /// `FS3D_PD2Srgb.prf`, `NegaRefParam.dat`, `NegaAeParam.dat`). When `None`, the clean-room
+    /// analytic models are used.
+    pub frontier_tables: Option<Arc<FrontierTables>>,
 }
 
 /// Recommended metering border inset percentage for Menu `0241` print magnification (`50..=200%`).
@@ -957,6 +1008,7 @@ impl SimplePositive {
             frontier: FrontierParams::neutral(),
             output_target: None,
             border_inset_pct: 4,
+            frontier_tables: None,
         }
     }
     /// Full Frontier S2 color/tone/Image Intelligence negative renderer.
@@ -990,6 +1042,7 @@ impl SimplePositive {
             frontier: fp,
             output_target: None,
             border_inset_pct: 4,
+            frontier_tables: None,
         }
     }
     pub fn for_bw() -> Self {
@@ -1012,6 +1065,16 @@ impl SimplePositive {
     }
     pub fn with_output_target(mut self, target: Option<OutputTarget>) -> Self {
         self.output_target = target;
+        self
+    }
+    /// Attach optional runtime-loaded official Frontier S2 lookup tables.
+    pub fn with_frontier_tables(mut self, tables: Option<Arc<FrontierTables>>) -> Self {
+        self.frontier_tables = tables;
+        self
+    }
+    /// Load optional official Frontier S2 tables from environment variables (`SP500_FRONTIER_DATA_DIR`, etc.).
+    pub fn with_frontier_tables_from_env(mut self) -> Self {
+        self.frontier_tables = FrontierTables::from_env();
         self
     }
     pub fn with_output_long_edge(mut self, long_edge: Option<usize>) -> Self {
@@ -1103,6 +1166,16 @@ fn input_dippa12_with(
     input_dippa_with(r0 * SCALE, g0 * SCALE, b0 * SCALE, nega_profile, color_boost, prof)
 }
 
+/// Frontier `FdiaBase` `FUN_100527e0` COEF/LUT rounding: round-half-up away from zero [CODE].
+#[inline(always)]
+pub(crate) fn round_half_up(x: f32) -> f32 {
+    if x >= 0.0 {
+        (x + 0.5).floor()
+    } else {
+        (x - 0.5).ceil()
+    }
+}
+
 /// Clean-room Frontier `FILM_END` (`0x100483fa..0x10049617`) linear per-channel alignment:
 /// `out[c] = slope[c] * x + offset[c]` using the roll's `0.7/0.3` prior + outlier-filtered roll mean
 /// and weighted least-squares per-channel slope when available.
@@ -1114,6 +1187,25 @@ fn compute_film_end_transform_12(
     if let Some(rb) = roll_base {
         let base12 = rb.base_dippa12();
         let slope = rb.slope_ratio;
+        if rb.frame_count >= 2 && rb.film_end_raw_slopes != [1024, 1024, 1024] {
+            // Official FdiaSetup.dll FUN_100494ac: evaluate raw regression at cur_mean and
+            // re-anchor the damped roll slope at cur_mean (`k * slope + off == mc * raw_s + raw_o` at `k = mc`).
+            let mut off = [0.0f32; 3];
+            if tot > 0.0 {
+                for c in 0..3 {
+                    let mut sm = 0.0f64;
+                    for (bin, &cnt) in hists_dp12[c].iter().enumerate() {
+                        sm += bin as f64 * cnt;
+                    }
+                    let mc = (sm / tot) as f32;
+                    let raw_s = rb.film_end_raw_slopes[c] as f32 / 1024.0;
+                    let raw_o = rb.film_end_raw_offsets[c] as f32;
+                    off[c] = (mc * raw_s + raw_o) - mc * slope[c];
+                }
+            }
+            off[1] = 0.0;
+            return (slope, off, base12);
+        }
         let nom12 = [
             base12[0] + FRONTIER_NOMINAL_MID_ABOVE_BASE_12[0],
             base12[1] + FRONTIER_NOMINAL_MID_ABOVE_BASE_12[1],
@@ -1253,6 +1345,28 @@ fn under_over_dippa12(x: f32, ou_w: f32) -> f32 {
 fn under_over_dippa12_for_base(x: f32, base_g: f32, ou_w: f32) -> f32 {
     let shift = 128.0 - base_g.clamp(128.0, 500.0);
     under_over_dippa12(x + shift, ou_w)
+}
+
+#[inline]
+fn under_over_dippa12_for_base_with_tables(
+    x: f32,
+    base_g: f32,
+    ou_w: f32,
+    tables: Option<&FrontierTables>,
+) -> f32 {
+    if let Some(uo_tbl) = tables.and_then(|t| t.under_over.as_ref()) {
+        if ou_w <= 0.0 {
+            return x;
+        }
+        let jf = x + (128.0 - base_g);
+        if jf < 0.0 {
+            return jf;
+        }
+        let j = (round_half_up(jf) as usize).min(4095);
+        let curve_j = uo_tbl[j] as f32;
+        return jf + round_half_up(ou_w * (curve_j - j as f32));
+    }
+    under_over_dippa12_for_base(x, base_g, ou_w)
 }
 
 /// Clean-room Frontier `CONTRAST` (`0x100551d8` / `NegaRefParam.dat +0x208a`) underexposure-only
@@ -1894,7 +2008,6 @@ const FRONTIER_FS3D_MLP: ColorMlp32 = ColorMlp32 {
     ],
 };
 
-#[cfg(test)]
 #[inline(always)]
 fn frontier_color3d_pd(r: f32, g: f32, b: f32) -> [f32; 3] {
     FRONTIER_COLOR3D_MLP.eval(r, g, b)
@@ -1905,7 +2018,6 @@ fn frontier_pd_neutral_srgb(c: usize, p: f32) -> f32 {
     FRONTIER_FS3D_MLP.eval_neut(c.min(2), p)
 }
 
-#[cfg(test)]
 #[inline(always)]
 fn frontier_pd_to_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
     FRONTIER_FS3D_MLP.eval(r, g, b)
@@ -2083,26 +2195,37 @@ fn apply_frontier_color(
     fp: &FrontierParams,
     is_neg: bool,
     input_is_pd: bool,
+    tables: Option<&FrontierTables>,
 ) -> [f32; 3] {
-    // 1. CHROMA (VividLevel -9..+9) with vibrance protection near gamut boundary (runs in EZ2PD space
-    //    before OUTPUT_3DLUT, matching IceScript.ini stage 22 -> stage 25!)
+    // 1. Stage 22 CHROMA (FdiaPreference.dll FUN_10007fe4):
+    //    Equal-weight RGB mean; out = mean + (1 + 0.06 * s) * (in - mean);
+    //    s <= -9 produces full desaturation.
     if fp.saturation != 0 {
-        let y = 0.299 * r + 0.587 * g + 0.114 * b;
-        let mx = r.max(g).max(b);
-        let mn = r.min(g).min(b);
-        let sat_est = mx - mn;
-        let delta = fp.saturation as f32 * 0.065;
-        let eff = if delta > 0.0 { 1.0 + delta * (1.0 - 0.45 * sat_est) } else { 1.0 + delta };
-        let eff = eff.max(0.0);
-        r = (y + (r - y) * eff).clamp(0.0, 1.0);
-        g = (y + (g - y) * eff).clamp(0.0, 1.0);
-        b = (y + (b - y) * eff).clamp(0.0, 1.0);
+        let mean = (r + g + b) * (1.0 / 3.0);
+        if fp.saturation <= -9 {
+            r = mean;
+            g = mean;
+            b = mean;
+        } else {
+            let gain = (1.0 + 0.06 * fp.saturation as f32).max(0.0);
+            r = (mean + (r - mean) * gain).clamp(0.0, 1.0);
+            g = (mean + (g - mean) * gain).clamp(0.0, 1.0);
+            b = (mean + (b - mean) * gain).clamp(0.0, 1.0);
+        }
     }
 
     // 2. Stage 23 (`COLOR3D`: EZ2PD -> EZ2PD) + Stage 25 (`OUTPUT_3DLUT`: EZ2PD -> sRGB)
     if input_is_pd {
         if is_neg && matches!(fp.film_channel, FilmChannel::Fuji | FilmChannel::Kodak) && fp.monotone == MonotoneMode::Off {
-            let srgb = eval_composed_33(r, g, b);
+            let srgb = if let Some(t) = tables.filter(|t| t.color3d.is_some() || t.fs3d.is_some()) {
+                let c3 = t
+                    .eval_color3d_pd(r, g, b)
+                    .unwrap_or_else(|| frontier_color3d_pd(r, g, b));
+                t.eval_fs3d_srgb(c3[0], c3[1], c3[2])
+                    .unwrap_or_else(|| frontier_pd_to_srgb(c3[0], c3[1], c3[2]))
+            } else {
+                eval_composed_33(r, g, b)
+            };
             r = srgb[0];
             g = srgb[1];
             b = srgb[2];
@@ -2864,8 +2987,9 @@ pub fn rotate_rgb16(px: Vec<u16>, w: usize, h: usize, ori: Orientation) -> (usiz
 impl Renderer for SimplePositive {
     fn name(&self) -> String {
         let fp = &self.frontier;
+        let tbl_tag = if self.frontier_tables.is_some() { "+official-tables" } else { "" };
         format!(
-            "frontier-v4(scene={},tone={},hi={},sh={},ht={},sharp={},sat={},ch={},green={},mono={},rot={},adjust={:?})",
+            "frontier-v4{tbl_tag}(scene={},tone={},hi={},sh={},ht={},sharp={},sat={},ch={},green={},mono={},rot={},adjust={:?})",
             fp.scene.as_str(),
             fp.tone.as_str(),
             fp.highlight,
@@ -3114,11 +3238,12 @@ impl Renderer for SimplePositive {
 
             // Stage 4: Pre-AE `UNDER_OVER` transform on BaseDensity and interior pixels (`0x100536b1`).
             // Guarded to real-sized frames (`>= 64x64`) alongside `GRAY_BALANCE`, `delta_scene`, and `CONTRAST`.
+            let tables_ref = self.frontier_tables.as_deref();
             let ou_w = if f.w >= 64 && f.h >= 64 { fp.over_under.weight() } else { 0.0 };
             let base_uo = [
-                under_over_dippa12_for_base(base_fe[0] + d_awb[0], base_uo_g, ou_w),
-                under_over_dippa12_for_base(base_fe[1] + d_awb[1], base_uo_g, ou_w),
-                under_over_dippa12_for_base(base_fe[2] + d_awb[2], base_uo_g, ou_w),
+                under_over_dippa12_for_base_with_tables(base_fe[0] + d_awb[0], base_uo_g, ou_w, tables_ref),
+                under_over_dippa12_for_base_with_tables(base_fe[1] + d_awb[1], base_uo_g, ou_w, tables_ref),
+                under_over_dippa12_for_base_with_tables(base_fe[2] + d_awb[2], base_uo_g, ou_w, tables_ref),
             ];
 
             // Stage 5: `DENSITY` (`NegaAe`) on post-(`FILM_END + GRAY_BALANCE + UNDER_OVER`) luminance
@@ -3150,9 +3275,9 @@ impl Renderer for SimplePositive {
                         continue;
                     }
                     let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
-                    let r = under_over_dippa12_for_base(dp12[0] * fe_slope[0] + pre_shift[0], base_uo_g, ou_w);
-                    let g = under_over_dippa12_for_base(dp12[1] * fe_slope[1] + pre_shift[1], base_uo_g, ou_w);
-                    let b = under_over_dippa12_for_base(dp12[2] * fe_slope[2] + pre_shift[2], base_uo_g, ou_w);
+                    let r = under_over_dippa12_for_base_with_tables(dp12[0] * fe_slope[0] + pre_shift[0], base_uo_g, ou_w, tables_ref);
+                    let g = under_over_dippa12_for_base_with_tables(dp12[1] * fe_slope[1] + pre_shift[1], base_uo_g, ou_w, tables_ref);
+                    let b = under_over_dippa12_for_base_with_tables(dp12[2] * fe_slope[2] + pre_shift[2], base_uo_g, ou_w, tables_ref);
                     let drg = r - g;
                     let dgb = g - b;
                     let dbr = b - r;
@@ -3240,20 +3365,52 @@ impl Renderer for SimplePositive {
                 }
             }
 
-            // Clean-room Frontier `NegaAe` metering (area-suppressed 8×8×8 color-cube clustering,
-            // achromatic background mask, 12% RGB tails, zone fractions, and resolution-invariant edges).
-            let (d_ae_base, ae_delta) = if f.w >= 64 && f.h >= 64 {
-                estimate_nega_ae_12(
-                    &f.rgb, f.w, f.h, inset, filter_carrier, is_carrier_artifact_px,
-                    self.nega_profile, self.color_boost, &self.nega_input,
-                    fe_slope, pre_shift, base_uo_g, ou_w,
-                )
-                .unwrap_or((d_mean, 0.0))
+            // Stage 5: When opt-in `NegaAeParam.dat` is loaded and `scene == Normal`, run Fuji's
+            // 52-feature 2-bank prototype AE model; otherwise run clean-room `estimate_nega_ae_12`.
+            let official_ae = if fp.scene == SceneMode::Normal && f.w >= 64 && f.h >= 64 {
+                tables_ref.and_then(|t| {
+                    t.nega_ae.as_ref()?;
+                    let ae_step = (f.w.max(f.h) / 324).max(1);
+                    let aw = f.w / ae_step;
+                    let ah = f.h / ae_step;
+                    let mut ae_rgb = vec![0u16; aw * ah * 3];
+                    for ay in 0..ah {
+                        let sy = ay * ae_step;
+                        let srow = sy * f.w;
+                        for ax in 0..aw {
+                            let sx = ax * ae_step;
+                            let si = (srow + sx) * 3;
+                            let r0 = (f.rgb[si] & 0x3ff) as f32;
+                            let g0 = (f.rgb[si + 1] & 0x3ff) as f32;
+                            let b0 = (f.rgb[si + 2] & 0x3ff) as f32;
+                            let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
+                            let di = (ay * aw + ax) * 3;
+                            ae_rgb[di] = under_over_dippa12_for_base_with_tables(dp12[0] * fe_slope[0] + pre_shift[0], base_uo_g, ou_w, tables_ref).round().clamp(0.0, 4095.0) as u16;
+                            ae_rgb[di + 1] = under_over_dippa12_for_base_with_tables(dp12[1] * fe_slope[1] + pre_shift[1], base_uo_g, ou_w, tables_ref).round().clamp(0.0, 4095.0) as u16;
+                            ae_rgb[di + 2] = under_over_dippa12_for_base_with_tables(dp12[2] * fe_slope[2] + pre_shift[2], base_uo_g, ou_w, tables_ref).round().clamp(0.0, 4095.0) as u16;
+                        }
+                    }
+                    crate::frontier_setup::compute_nega_ae(&ae_rgb, aw, ah, false, t)
+                })
             } else {
-                (d_mean, 10.0)
+                None
             };
-            let d_ae = d_ae_base + ae_delta + delta_scene;
-            let d_shift = 512.0 - d_ae;
+            let (d_ae, d_shift) = if let Some(ae) = official_ae {
+                (ae.density_code as f32, ae.density_shift as f32)
+            } else {
+                let (d_ae_base, ae_delta) = if f.w >= 64 && f.h >= 64 {
+                    estimate_nega_ae_12(
+                        &f.rgb, f.w, f.h, inset, filter_carrier, is_carrier_artifact_px,
+                        self.nega_profile, self.color_boost, &self.nega_input,
+                        fe_slope, pre_shift, base_uo_g, ou_w,
+                    )
+                    .unwrap_or((d_mean, 0.0))
+                } else {
+                    (d_mean, 10.0)
+                };
+                let dae = d_ae_base + ae_delta + delta_scene;
+                (dae, 512.0 - dae)
+            };
 
             // Unused on the PD-space path (kept initialized for the slide/legacy branch below).
             dark_frac = 0.0;
@@ -3271,7 +3428,15 @@ impl Renderer for SimplePositive {
             // Stage 8: CONTRAST — exact NegaRefParam.dat @0x208a curve (`288..416` above post-UNDER_OVER base),
             // staying at 1.000x on normal/high-contrast daylight frames and boosting thin negatives up to 1.333x.
             let c_gain = if f.w >= 64 && f.h >= 64 {
-                nega_under_contrast_gain(d_ae - base_uo[1], contrast_damp_pct, ou_w)
+                if let Some(ck) = tables_ref.and_then(|t| t.contrast_k.as_ref()) {
+                    let exp_above_base = (d_ae - base_uo[1]).max(0.0);
+                    let idx = (round_half_up(exp_above_base * 0.5) as usize).min(255);
+                    let k_tbl = ck[idx] as f32;
+                    let damp = ((133.0 - (100.0 * contrast_damp_pct.max(0.0)) / 15.0) / 100.0).clamp(0.0, 1.0);
+                    ((1000.0 + ou_w * damp * (k_tbl - 1000.0)) * 0.001).max(1.0)
+                } else {
+                    nega_under_contrast_gain(d_ae - base_uo[1], contrast_damp_pct, ou_w)
+                }
             } else {
                 1.0
             };
@@ -3297,108 +3462,172 @@ impl Renderer for SimplePositive {
                 let pre = pre_shift[c];
                 let post = d_shift + blsl_master[c] + scene_ch_bias_12[c] + adj_12[c];
                 for k in 0..LUT_N {
-                    let mut x = under_over_dippa12_for_base(k as f32 * sl + pre, base_uo_g, ou_w);
+                    let mut x = under_over_dippa12_for_base_with_tables(k as f32 * sl + pre, base_uo_g, ou_w, tables_ref);
                     x += post;
                     x = 512.0 + c_gain * (x - 512.0);
                     x = apply_contrast_key_12(x, sh_ctrl, mid_ctrl, hi_ctrl);
-                    d10_luts[c][k] = (0.875 * x + 64.0).clamp(0.0, 1023.0);
+                    d10_luts[c][k] = if tables_ref.is_some() {
+                        round_half_up(0.875 * x + 64.0).clamp(0.0, 1023.0)
+                    } else {
+                        (0.875 * x + 64.0).clamp(0.0, 1023.0)
+                    };
                 }
+                let use_official_st = (k_scale - 1.0).abs() < 1e-3 && eff_shoulder <= 1e-4;
+                let st_ch = if use_frontier_toning { c } else { 1 };
                 for k in 0..ST_N {
-                    stdtone_luts[c][k] = frontier_stdtone_pd_dippa10(c, k as f32, k_scale, eff_shoulder, use_frontier_toning);
+                    stdtone_luts[c][k] = if use_official_st {
+                        tables_ref
+                            .and_then(|t| t.eval_stdtone_pd(st_ch, k as f32))
+                            .unwrap_or_else(|| {
+                                frontier_stdtone_pd_dippa10(c, k as f32, k_scale, eff_shoulder, use_frontier_toning)
+                            })
+                    } else {
+                        frontier_stdtone_pd_dippa10(c, k as f32, k_scale, eff_shoulder, use_frontier_toning)
+                    };
                 }
             }
 
-            // Stage 17 (`HYPER_TONE`, IceScript.ini order: pre-STDTONE in 10-bit DippA log-density space)
-            // Independent shadow (`d10_p01 < 272`) and highlight (`d10_p99 > 792`) triggers matching
-            // Frontier `FdiaSetup.dll` (`TBL / 4.0` in 10-bit DippA units).
-            let d10_p01 = 0.875 * (512.0 + c_gain * (d_min - d_ae)) + 64.0;
-            let d10_p99 = 0.875 * (512.0 + c_gain * (d_max - d_ae)) + 64.0;
-            let (ht_sh_codes, ht_hi_codes) = if rf.w >= 16 && rf.h >= 16 && fp.hypertone != HypertoneLevel::Off {
-                let auto_sh = if d10_p01 < 272.0 {
-                    let excess = (271.0 - d10_p01).max(0.0);
-                    let entry = ((272.0 - d10_p01) * 0.5).clamp(0.0, 1.0);
-                    let entry_s = entry * entry * (3.0 - 2.0 * entry);
-                    entry_s * 60.0 + 145.0 * (1.0 - (-excess * (1.0 / 30.0)).exp())
-                } else {
-                    0.0
-                };
-                let auto_hi = if d10_p99 > 792.0 {
-                    let excess = (d10_p99 - 794.0).max(0.0);
-                    let entry = ((d10_p99 - 792.0) * (1.0 / 6.0)).clamp(0.0, 1.0);
-                    let entry_s = entry * entry * (3.0 - 2.0 * entry);
-                    entry_s * 90.0 + 155.0 * (1.0 - (-excess * (1.0 / 60.0)).exp())
-                } else {
-                    0.0
-                };
-                match fp.hypertone {
-                    HypertoneLevel::Off => (0.0f32, 0.0f32),
-                    HypertoneLevel::Low => (85.0, 95.0),
-                    HypertoneLevel::Normal => (145.0, 165.0),
-                    HypertoneLevel::High => (205.0, 240.0),
-                    HypertoneLevel::Auto => match fp.scene {
-                        SceneMode::Backlight => (auto_sh.max(150.0), auto_hi.max(130.0)),
-                        SceneMode::Strobe => (auto_sh.max(115.0), auto_hi.max(175.0)),
-                        _ => (auto_sh, auto_hi),
-                    },
-                }
-            } else {
-                (0.0f32, 0.0f32)
-            };
-
-            let ht_map = if ht_sh_codes > 0.5 || ht_hi_codes > 0.5 {
-                let scale = ((rf.w.max(rf.h) as f32) / 160.0).ceil().max(1.0) as usize;
-                let sw = rf.w.div_ceil(scale);
-                let sh = rf.h.div_ceil(scale);
-                let mut small = vec![0.0f32; sw * sh];
-                for sy in 0..sh {
-                    let y0 = sy * scale;
-                    let y1 = (y0 + scale).min(rf.h);
-                    let y_step = ((y1 - y0) / 2).max(1);
-                    for sx in 0..sw {
-                        let x0 = sx * scale;
-                        let x1 = (x0 + scale).min(rf.w);
-                        let x_step = ((x1 - x0) / 2).max(1);
-                        let mut acc = 0.0f32;
-                        let mut cnt = 0u32;
-                        let mut y = y0;
-                        while y < y1 {
-                            let row = y * rf.w;
-                            let mut x = x0;
-                            while x < x1 {
-                                let i = (row + x) * 3;
-                                let r0 = (rf.rgb[i] & 0x3ff) as f32;
-                                let g0 = (rf.rgb[i + 1] & 0x3ff) as f32;
-                                let b0 = (rf.rgb[i + 2] & 0x3ff) as f32;
-                                let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
-                                let l0 = d10_luts[0][dp12[0].round().clamp(0.0, 4095.0) as usize];
-                                let l1 = d10_luts[1][dp12[1].round().clamp(0.0, 4095.0) as usize];
-                                let l2 = d10_luts[2][dp12[2].round().clamp(0.0, 4095.0) as usize];
-                                acc += 0.3125 * l0 + 0.3750 * l1 + 0.3125 * l2;
-                                cnt += 1;
-                                x += x_step;
-                            }
-                            y += y_step;
+            // Stage 17 (`HYPER_TONE`, IceScript.ini order: pre-STDTONE in 10-bit DippA log-density space).
+            // When opt-in `NegaRefParam.dat` (`+0x7C98`) is loaded and `scene == Normal`, run Fuji's
+            // auto `HYPER_TONE` LUT + parallel zero-phase 2D exponential IIR blur at <=1300 px working grid
+            // (identical spatial blur radius to full-res at ~1/15th the RAM, early-out on zero LUT).
+            let use_fuji_auto_ht = tables_ref.and_then(|t| t.hypertone_base.as_ref()).is_some()
+                && rf.w >= 16
+                && rf.h >= 16
+                && fp.hypertone == HypertoneLevel::Auto
+                && fp.scene == SceneMode::Normal;
+            let ht_map = if use_fuji_auto_ht {
+                let ht_step = (rf.w.max(rf.h) / 1300).max(1);
+                let bw = (rf.w / ht_step).max(1);
+                let bh = (rf.h / ht_step).max(1);
+                let dy5 = (5 * bh) / 100;
+                let dx5 = (5 * bw) / 100;
+                let mut luma_grid = vec![0.0f32; bw * bh];
+                let mut hist256 = [0u64; 256];
+                for gy in 0..bh {
+                    let sy = gy * ht_step;
+                    let srow = sy * rf.w;
+                    let in_y = gy >= dy5 && gy < bh.saturating_sub(dy5);
+                    for gx in 0..bw {
+                        let sx = gx * ht_step;
+                        let si = (srow + sx) * 3;
+                        let r0 = (rf.rgb[si] & 0x3ff) as f32;
+                        let g0 = (rf.rgb[si + 1] & 0x3ff) as f32;
+                        let b0 = (rf.rgb[si + 2] & 0x3ff) as f32;
+                        let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
+                        let d0 = d10_luts[0][dp12[0].round().clamp(0.0, 4095.0) as usize].round().clamp(0.0, 1023.0) as u32;
+                        let d1 = d10_luts[1][dp12[1].round().clamp(0.0, 4095.0) as usize].round().clamp(0.0, 1023.0) as u32;
+                        let d2 = d10_luts[2][dp12[2].round().clamp(0.0, 4095.0) as usize].round().clamp(0.0, 1023.0) as u32;
+                        let l10 = ((40 * d0 + 48 * d1 + 40 * d2) >> 7).min(1023);
+                        luma_grid[gy * bw + gx] = l10 as f32;
+                        if in_y && gx >= dx5 && gx < bw.saturating_sub(dx5) {
+                            hist256[(l10 >> 2) as usize] += 1;
                         }
-                        small[sy * sw + sx] = if cnt > 0 { acc / cnt as f32 } else { 512.0 };
                     }
                 }
-                let radius = (sw.min(sh) / 18).clamp(3, 14);
-                let mut ht_tbl = [0.0f32; 1024];
-                if ht_sh_codes > 0.5 {
-                    for k in 0..512 {
-                        let t = (512.0 - k as f32) * (1.0 / 512.0);
-                        ht_tbl[k] = ht_sh_codes * t.powf(2.2);
+                let ht_lut = crate::frontier_setup::compute_auto_hypertone_lut(&hist256, tables_ref);
+                if ht_lut.iter().any(|&v| v != 0) {
+                    crate::frontier_setup::blur_fuji_hypertone_iir(&mut luma_grid, bw, bh, 0.75, 3);
+                    let mut ht_tbl = [0.0f32; 1024];
+                    for k in 0..1024 {
+                        ht_tbl[k] = ht_lut[k] as f32 * 0.25;
                     }
+                    Some((bw, bh, luma_grid, ht_tbl))
+                } else {
+                    None
                 }
-                if ht_hi_codes > 0.5 {
-                    for k in 513..1024 {
-                        let t = (k as f32 - 512.0) * (1.0 / 511.0);
-                        ht_tbl[k] = -ht_hi_codes * t.powf(1.78);
-                    }
-                }
-                Some((sw, sh, blur_grid(&small, sw, sh, radius), ht_tbl))
             } else {
-                None
+                // Independent shadow (`d10_p01 < 272`) and highlight (`d10_p99 > 792`) triggers matching
+                // Frontier `FdiaSetup.dll` (`TBL / 4.0` in 10-bit DippA units).
+                let d10_p01 = 0.875 * (512.0 + c_gain * (d_min - d_ae)) + 64.0;
+                let d10_p99 = 0.875 * (512.0 + c_gain * (d_max - d_ae)) + 64.0;
+                let (ht_sh_codes, ht_hi_codes) = if rf.w >= 16 && rf.h >= 16 && fp.hypertone != HypertoneLevel::Off {
+                    let auto_sh = if d10_p01 < 272.0 {
+                        let excess = (271.0 - d10_p01).max(0.0);
+                        let entry = ((272.0 - d10_p01) * 0.5).clamp(0.0, 1.0);
+                        let entry_s = entry * entry * (3.0 - 2.0 * entry);
+                        entry_s * 60.0 + 145.0 * (1.0 - (-excess * (1.0 / 30.0)).exp())
+                    } else {
+                        0.0
+                    };
+                    let auto_hi = if d10_p99 > 792.0 {
+                        let excess = (d10_p99 - 794.0).max(0.0);
+                        let entry = ((d10_p99 - 792.0) * (1.0 / 6.0)).clamp(0.0, 1.0);
+                        let entry_s = entry * entry * (3.0 - 2.0 * entry);
+                        entry_s * 90.0 + 155.0 * (1.0 - (-excess * (1.0 / 60.0)).exp())
+                    } else {
+                        0.0
+                    };
+                    match fp.hypertone {
+                        HypertoneLevel::Off => (0.0f32, 0.0f32),
+                        HypertoneLevel::Low => (85.0, 95.0),
+                        HypertoneLevel::Normal => (145.0, 165.0),
+                        HypertoneLevel::High => (205.0, 240.0),
+                        HypertoneLevel::Auto => match fp.scene {
+                            SceneMode::Backlight => (auto_sh.max(150.0), auto_hi.max(130.0)),
+                            SceneMode::Strobe => (auto_sh.max(115.0), auto_hi.max(175.0)),
+                            _ => (auto_sh, auto_hi),
+                        },
+                    }
+                } else {
+                    (0.0f32, 0.0f32)
+                };
+
+                if ht_sh_codes > 0.5 || ht_hi_codes > 0.5 {
+                    let scale = ((rf.w.max(rf.h) as f32) / 160.0).ceil().max(1.0) as usize;
+                    let sw = rf.w.div_ceil(scale);
+                    let sh = rf.h.div_ceil(scale);
+                    let mut small = vec![0.0f32; sw * sh];
+                    for sy in 0..sh {
+                        let y0 = sy * scale;
+                        let y1 = (y0 + scale).min(rf.h);
+                        let y_step = ((y1 - y0) / 2).max(1);
+                        for sx in 0..sw {
+                            let x0 = sx * scale;
+                            let x1 = (x0 + scale).min(rf.w);
+                            let x_step = ((x1 - x0) / 2).max(1);
+                            let mut acc = 0.0f32;
+                            let mut cnt = 0u32;
+                            let mut y = y0;
+                            while y < y1 {
+                                let row = y * rf.w;
+                                let mut x = x0;
+                                while x < x1 {
+                                    let i = (row + x) * 3;
+                                    let r0 = (rf.rgb[i] & 0x3ff) as f32;
+                                    let g0 = (rf.rgb[i + 1] & 0x3ff) as f32;
+                                    let b0 = (rf.rgb[i + 2] & 0x3ff) as f32;
+                                    let dp12 = input_dippa12_with(r0, g0, b0, self.nega_profile, self.color_boost, &self.nega_input);
+                                    let l0 = d10_luts[0][dp12[0].round().clamp(0.0, 4095.0) as usize];
+                                    let l1 = d10_luts[1][dp12[1].round().clamp(0.0, 4095.0) as usize];
+                                    let l2 = d10_luts[2][dp12[2].round().clamp(0.0, 4095.0) as usize];
+                                    acc += 0.3125 * l0 + 0.3750 * l1 + 0.3125 * l2;
+                                    cnt += 1;
+                                    x += x_step;
+                                }
+                                y += y_step;
+                            }
+                            small[sy * sw + sx] = if cnt > 0 { acc / cnt as f32 } else { 512.0 };
+                        }
+                    }
+                    let radius = (sw.min(sh) / 18).clamp(3, 14);
+                    let mut ht_tbl = [0.0f32; 1024];
+                    if ht_sh_codes > 0.5 {
+                        for k in 0..512 {
+                            let t = (512.0 - k as f32) * (1.0 / 512.0);
+                            ht_tbl[k] = ht_sh_codes * t.powf(2.2);
+                        }
+                    }
+                    if ht_hi_codes > 0.5 {
+                        for k in 513..1024 {
+                            let t = (k as f32 - 512.0) * (1.0 / 511.0);
+                            ht_tbl[k] = -ht_hi_codes * t.powf(1.78);
+                        }
+                    }
+                    Some((sw, sh, blur_grid(&small, sw, sh, radius), ht_tbl))
+                } else {
+                    None
+                }
             };
 
             #[inline(always)]
@@ -3472,7 +3701,7 @@ impl Renderer for SimplePositive {
                             let yg = eval_stdtone_lerp(&st_ref[1], d1);
                             let yb = eval_stdtone_lerp(&st_ref[2], d2);
 
-                            let rgb = apply_frontier_color(yr, yg, yb, &fp, true, true);
+                            let rgb = apply_frontier_color(yr, yg, yb, &fp, true, true, tables_ref);
                             out_band[base] = (rgb[0] * 65535.0).round() as u16;
                             out_band[base + 1] = (rgb[1] * 65535.0).round() as u16;
                             out_band[base + 2] = (rgb[2] * 65535.0).round() as u16;
@@ -3495,7 +3724,7 @@ impl Renderer for SimplePositive {
                         let yg = eval_stdtone_lerp(&st_ref[1], d1);
                         let yb = eval_stdtone_lerp(&st_ref[2], d2);
 
-                        let rgb = apply_frontier_color(yr, yg, yb, &fp, true, true);
+                        let rgb = apply_frontier_color(yr, yg, yb, &fp, true, true, tables_ref);
                         out_band[base] = (rgb[0] * 65535.0).round() as u16;
                         out_band[base + 1] = (rgb[1] * 65535.0).round() as u16;
                         out_band[base + 2] = (rgb[2] * 65535.0).round() as u16;
@@ -3820,7 +4049,7 @@ impl Renderer for SimplePositive {
                     let yg = luts[1][(tg * lut_scale).round() as usize];
                     let yb = luts[2][(tb * lut_scale).round() as usize];
 
-                    let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg, false);
+                    let rgb = apply_frontier_color(yr, yg, yb, &fp, is_neg, false, None);
                     out_chunk[base] = (rgb[0] * 65535.0).round() as u16;
                     out_chunk[base + 1] = (rgb[1] * 65535.0).round() as u16;
                     out_chunk[base + 2] = (rgb[2] * 65535.0).round() as u16;
@@ -4331,7 +4560,7 @@ mod tests {
             let pr = frontier_stdtone_pd_dippa10(0, d10[0], 1.0, 0.0, fp.green_shift);
             let pg = frontier_stdtone_pd_dippa10(1, d10[1], 1.0, 0.0, fp.green_shift);
             let pb = frontier_stdtone_pd_dippa10(2, d10[2], 1.0, 0.0, fp.green_shift);
-            apply_frontier_color(pr, pg, pb, fp, true, true)
+            apply_frontier_color(pr, pg, pb, fp, true, true, None)
         };
 
         // Shadow toe neutral (~330 in 12-bit DippA post-DENSITY): 100% per-channel STDTONE +
@@ -5001,6 +5230,8 @@ mod tests {
             roll_mean_dippa: Some([370.0, 450.0, 490.0]),
             base_from_gap: true,
             frame_count: 1,
+            film_end_raw_slopes: [1024; 3],
+            film_end_raw_offsets: [0; 3],
         };
         let mut fp_on = FrontierParams::default();
         fp_on.over_under = ExposureCorrection::Normal;
@@ -5059,6 +5290,8 @@ mod tests {
             roll_mean_dippa: Some([base_dp[0] * 0.5 + 150.0, base_dp[1] * 0.5 + 150.0, base_dp[2] * 0.5 + 150.0]),
             base_from_gap: true,
             frame_count: 1,
+            film_end_raw_slopes: [1024; 3],
+            film_end_raw_offsets: [0; 3],
         };
         let mut fp_on = FrontierParams::default();
         fp_on.over_under = ExposureCorrection::Normal;

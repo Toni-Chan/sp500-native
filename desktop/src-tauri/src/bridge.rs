@@ -200,6 +200,18 @@ fn default_mag_100() -> u16 { 100 }
 fn default_af_mode() -> String { "each-film".into() }
 fn default_active_format_id() -> String { "16base".into() }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FrontierTablesStatusDto {
+    pub enabled: bool,
+    pub active: bool,
+    pub data_dir: String,
+    pub has_colordata: bool,
+    pub has_fs3d: bool,
+    pub has_negaref: bool,
+    pub has_negaae: bool,
+    pub loaded_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigDto {
     pub backend: BackendKind,
@@ -274,6 +286,10 @@ pub struct ConfigDto {
     pub manual_first_frame: bool,
     #[serde(default = "default_true")]
     pub deferred_export: bool,
+    #[serde(default)]
+    pub use_frontier_tables: bool,
+    #[serde(default)]
+    pub frontier_tables_status: FrontierTablesStatusDto,
     #[serde(default = "default_true")]
     pub contact_sheet_enabled: bool,
     #[serde(default = "default_cs_style")]
@@ -742,6 +758,9 @@ pub struct BridgeInner {
     pub frames: Vec<FrameSlotData>,
     pub saved_files: Vec<SavedFileDto>,
     pub deferred_export: bool,
+    pub use_frontier_tables: bool,
+    pub frontier_tables_dir: PathBuf,
+    pub loaded_frontier_tables: Option<Arc<sp500_core::frontier_tables::FrontierTables>>,
     pub roll_deferred_export: bool,
     pub roll_cache_dir: Option<PathBuf>,
     pub roll_export_cfg: Option<QuickScanConfig>,
@@ -762,6 +781,36 @@ pub struct BridgeInner {
 }
 
 impl BridgeInner {
+    pub fn active_frontier_tables(&self) -> Option<Arc<sp500_core::frontier_tables::FrontierTables>> {
+        if self.use_frontier_tables {
+            self.loaded_frontier_tables.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn sync_frontier_tables_cfg(&mut self) {
+        self.cfg.frontier_tables = self.active_frontier_tables();
+    }
+
+    pub fn frontier_tables_status(&self) -> FrontierTablesStatusDto {
+        let sum = self
+            .loaded_frontier_tables
+            .as_deref()
+            .map(|t| t.summary())
+            .unwrap_or_default();
+        FrontierTablesStatusDto {
+            enabled: self.use_frontier_tables,
+            active: self.use_frontier_tables && sum.loaded_count > 0,
+            data_dir: self.frontier_tables_dir.display().to_string(),
+            has_colordata: sum.has_colordata,
+            has_fs3d: sum.has_fs3d,
+            has_negaref: sum.has_negaref,
+            has_negaae: sum.has_negaae,
+            loaded_count: sum.loaded_count,
+        }
+    }
+
     pub fn is_frame_tone_editable(&self, slot: &FrameSlotData) -> bool {
         if matches!(self.roll_stage, RollStageDto::Exporting | RollStageDto::Complete) {
             return false;
@@ -1358,6 +1407,8 @@ pub struct PersistentSettings {
     pub copyright: String,
     #[serde(default = "default_true")]
     pub deferred_export: bool,
+    #[serde(default)]
+    pub use_frontier_tables: bool,
     #[serde(default = "default_true")]
     pub contact_sheet_enabled: bool,
     #[serde(default = "default_cs_style")]
@@ -1409,6 +1460,7 @@ impl Default for PersistentSettings {
             author: String::new(),
             copyright: String::new(),
             deferred_export: true,
+            use_frontier_tables: false,
             contact_sheet_enabled: true,
             contact_sheet_style: default_cs_style(),
             contact_sheet_title: String::new(),
@@ -1456,6 +1508,12 @@ pub fn settings_path() -> PathBuf {
 /// Saved scanner ID files, `<serial>.bin`, next to the settings file.
 pub fn units_dir() -> PathBuf {
     settings_path().with_file_name("units")
+}
+
+/// Optional user-supplied official Frontier S2 lookup tables (`ColorData.dat`, `FS3D_PD2Srgb.prf`,
+/// `NegaRefParam.dat`, `NegaAeParam.dat`), stored next to `settings.json` (never inside the repo).
+pub fn frontier_data_dir() -> PathBuf {
+    settings_path().with_file_name("frontier-data")
 }
 
 impl PersistentSettings {
@@ -1748,13 +1806,14 @@ fn generate_roll_contact_sheet(
                 }
                 sp500_core::payload::ScanMask::Half135 => sp500_core::render::Orientation::Rot0,
             };
-            let rend = sp500_core::export::renderer_for_with_base_mag_and_unit(
+            let rend = sp500_core::export::renderer_for_with_base_mag_unit_and_tables(
                 cfg.film,
                 s.adjust,
                 fp,
                 g.roll_base,
                 cfg.mag_rate_pct,
                 cfg.unit_nega_input,
+                cfg.frontier_tables.clone(),
             );
             let px16 = sp500_core::render::Renderer::render(&rend, &active);
             let (ow, oh) = fp.orientation.output_dims(active.w, active.h);
@@ -1901,6 +1960,46 @@ impl AppState {
             saved.afc_feed_half.clamp(1900, 2000),
         );
         cfg.fixed_feed_mode = saved.fixed_feed_mode;
+        let frontier_tables_dir = frontier_data_dir();
+        let (loaded_frontier_tables, use_frontier_tables) = if cfg!(test) {
+            (None, saved.use_frontier_tables)
+        } else if let Ok(env_dir) = std::env::var("SP500_FRONTIER_DATA_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                let t = sp500_core::frontier_tables::FrontierTables::load_from_dir(std::path::Path::new(trimmed));
+                if !t.is_empty() {
+                    let s = t.summary();
+                    log.note(format!(
+                        "DESKTOP frontier-tables: loaded {}/4 official tables from SP500_FRONTIER_DATA_DIR ({trimmed})",
+                        s.loaded_count
+                    ));
+                    (Some(Arc::new(t)), true)
+                } else {
+                    (None, saved.use_frontier_tables)
+                }
+            } else {
+                (None, saved.use_frontier_tables)
+            }
+        } else {
+            let t = sp500_core::frontier_tables::FrontierTables::load_from_dir(&frontier_tables_dir);
+            if !t.is_empty() {
+                let s = t.summary();
+                log.note(format!(
+                    "DESKTOP frontier-tables: found {}/4 official tables in {} (enabled={})",
+                    s.loaded_count,
+                    frontier_tables_dir.display(),
+                    saved.use_frontier_tables
+                ));
+                (Some(Arc::new(t)), saved.use_frontier_tables)
+            } else {
+                (None, saved.use_frontier_tables)
+            }
+        };
+        cfg.frontier_tables = if use_frontier_tables {
+            loaded_frontier_tables.clone()
+        } else {
+            None
+        };
         let mock_fine_ms = std::env::var("SP500_MOCK_FINE_MS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1965,6 +2064,9 @@ impl AppState {
             frames: vec![],
             saved_files: vec![],
             deferred_export: saved.deferred_export,
+            use_frontier_tables,
+            frontier_tables_dir,
+            loaded_frontier_tables,
             roll_deferred_export: false,
             roll_cache_dir: None,
             roll_export_cfg: None,
@@ -2028,6 +2130,48 @@ impl AppState {
         }
     }
 
+    pub fn import_frontier_tables_from_dir(&self, src_dir: &std::path::Path) -> Result<SnapshotDto, String> {
+        let dst_dir = {
+            let g = self.inner.lock().unwrap();
+            g.frontier_tables_dir.clone()
+        };
+        let (tables, count) = sp500_core::frontier_tables::FrontierTables::import_from_dir(src_dir, &dst_dir)?;
+        let summary = tables.summary();
+        let arc = Arc::new(tables);
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.loaded_frontier_tables = Some(arc);
+            g.use_frontier_tables = true;
+            g.sync_frontier_tables_cfg();
+            g.status = format!(
+                "Imported {count} official Frontier S2 table file(s) ({}/4 loaded) — exact Frontier mode enabled.",
+                summary.loaded_count
+            );
+            g.status_kind = StatusKind::Ok;
+        }
+        self.save_persistent_settings();
+        Ok(self.snapshot())
+    }
+
+    pub fn clear_frontier_tables(&self) -> Result<SnapshotDto, String> {
+        let dst_dir = {
+            let g = self.inner.lock().unwrap();
+            g.frontier_tables_dir.clone()
+        };
+        sp500_core::frontier_tables::FrontierTables::clear_dir(&dst_dir)
+            .map_err(|e| format!("Failed to clear Frontier tables folder: {e}"))?;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.loaded_frontier_tables = None;
+            g.use_frontier_tables = false;
+            g.sync_frontier_tables_cfg();
+            g.status = "Cleared official Frontier S2 tables — reverted to clean-room renderer.".into();
+            g.status_kind = StatusKind::Info;
+        }
+        self.save_persistent_settings();
+        Ok(self.snapshot())
+    }
+
     /// Persist storage location, order ID, roll prefix, requested user, folder template, and author info across restarts.
     pub fn save_persistent_settings(&self) {
         if cfg!(test) {
@@ -2049,6 +2193,7 @@ impl AppState {
             author: g.cfg.meta.author.clone(),
             copyright: g.cfg.meta.copyright.clone(),
             deferred_export: g.deferred_export,
+            use_frontier_tables: g.use_frontier_tables,
             contact_sheet_enabled: g.contact_sheet_enabled,
             contact_sheet_style: g.contact_sheet_style.clone(),
             contact_sheet_title: g.contact_sheet_title.clone(),
@@ -2141,6 +2286,8 @@ impl AppState {
             auto_lightexp: g.cfg.auto_lightexp,
             manual_first_frame: g.cfg.manual_first_frame,
             deferred_export: g.deferred_export,
+            use_frontier_tables: g.use_frontier_tables,
+            frontier_tables_status: g.frontier_tables_status(),
             contact_sheet_enabled: g.contact_sheet_enabled,
             contact_sheet_style: g.contact_sheet_style.clone(),
             contact_sheet_title: g.contact_sheet_title.clone(),
@@ -3294,7 +3441,8 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_profile(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input);
+                                        let ft = g.active_frontier_tables();
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_tables(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input, ft.as_deref());
                                     }
                                     frame_ready = Some(frame);
                                 }
@@ -3311,7 +3459,8 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_profile(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input);
+                                        let ft = g.active_frontier_tables();
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_tables(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input, ft.as_deref());
                                     }
                                     g.status = format!(
                                         "Frame F{frame:02} positioned to {:+.2} mm",
@@ -3339,7 +3488,8 @@ impl AppState {
                                     }
                                     if g.cfg.film == FilmType::ColorNeg {
                                         let refs: Vec<&Frame10> = g.frames.iter().filter_map(|s| s.img.as_ref()).collect();
-                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_profile(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input);
+                                        let ft = g.active_frontier_tables();
+                                        g.roll_base = RollBaseDensity::estimate_from_prescans_with_tables(&refs, true, sp500_core::render::DEFAULT_NEGA_COLOR_BOOST, g.cfg.unit_nega_input, ft.as_deref());
                                     }
                                     let found = if g.frames.is_empty() {
                                         frames as usize
@@ -6523,5 +6673,51 @@ mod tests {
         assert!(!cache_dismiss.exists(), "dismiss must delete retained cache dir");
         assert!(state.snapshot().bg_exports.iter().all(|j| j.job_id != job2));
         let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn persistent_settings_use_frontier_tables_defaults_false_and_roundtrips() {
+        let legacy: PersistentSettings = serde_json::from_str(r#"{"order_id": 7}"#).unwrap();
+        assert!(!legacy.use_frontier_tables, "use_frontier_tables must default to false (opt-in)");
+
+        let custom = PersistentSettings {
+            use_frontier_tables: true,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: PersistentSettings = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.use_frontier_tables);
+    }
+
+    #[test]
+    fn import_and_clear_frontier_tables_updates_status_and_toggle() {
+        let base = std::env::temp_dir().join(format!("sp500-ft-bridge-{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("installed");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src).unwrap();
+        let mut negaref = vec![0u8; sp500_core::frontier_tables::NEGAREF_FULL_MIN_LEN];
+        negaref[0x20..0x22].copy_from_slice(&1126i16.to_le_bytes());
+        std::fs::write(src.join("NegaRefParam.dat"), negaref).unwrap();
+
+        let state = AppState::new();
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.frontier_tables_dir = dst.clone();
+            assert!(!g.use_frontier_tables);
+            assert!(g.active_frontier_tables().is_none());
+        }
+
+        let snap_after_import = state.import_frontier_tables_from_dir(&src).expect("import");
+        assert!(snap_after_import.config.use_frontier_tables);
+        assert!(snap_after_import.config.frontier_tables_status.active);
+        assert!(snap_after_import.config.frontier_tables_status.has_negaref);
+        assert_eq!(snap_after_import.config.frontier_tables_status.loaded_count, 1);
+
+        let snap_after_clear = state.clear_frontier_tables().expect("clear");
+        assert!(!snap_after_clear.config.use_frontier_tables);
+        assert!(!snap_after_clear.config.frontier_tables_status.active);
+        assert_eq!(snap_after_clear.config.frontier_tables_status.loaded_count, 0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

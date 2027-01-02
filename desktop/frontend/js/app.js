@@ -49,6 +49,11 @@ const ui = {
   fmtManagerSummary: $("fmt-manager-summary"),
   btnFmtAdd: $("btn-fmt-add"),
   chkDeferredExport: $("chk-deferred-export"),
+  chkUseFrontierTables: $("chk-use-frontier-tables"),
+  frontierTablesStatus: $("frontier-tables-status"),
+  btnImportFrontierTables: $("btn-import-frontier-tables"),
+  btnClearFrontierTables: $("btn-clear-frontier-tables"),
+  lblFrontierTablesDir: $("lbl-frontier-tables-dir"),
   chkCsEnabled: $("chk-cs-enabled"),
   csSettingsFields: $("cs-settings-fields"),
   selCsStyle: $("sel-cs-style"),
@@ -374,6 +379,7 @@ const appState = {
   reviewExportPaused: false,
   reviewExportTimer: null,
   prevReviewStage: false,
+  prevFrontierTablesKey: "",
   drawerOpen: false,
   drawerTab: "log",
   logFilter: "all",
@@ -3343,6 +3349,45 @@ function updateHardwareTelemetry(snap) {
   }
 }
 
+function renderFrontierTablesStatus(ft) {
+  if (!ui.frontierTablesStatus) return;
+  ui.frontierTablesStatus.innerHTML = "";
+  const st = ft || {};
+  const loaded = Number(st.loaded_count || 0);
+  if (ui.lblFrontierTablesDir) {
+    ui.lblFrontierTablesDir.textContent = st.data_dir || "";
+  }
+  if (ui.btnClearFrontierTables) {
+    ui.btnClearFrontierTables.disabled = loaded === 0;
+  }
+  if (loaded === 0) {
+    const pill = document.createElement("span");
+    pill.className = "pill pill-muted";
+    pill.textContent = t("dlg.frontier_tables_none");
+    ui.frontierTablesStatus.appendChild(pill);
+    return;
+  }
+  const items = [
+    ["ColorData", Boolean(st.has_colordata)],
+    ["FS3D", Boolean(st.has_fs3d)],
+    ["NegaRef", Boolean(st.has_negaref)],
+    ["NegaAe", Boolean(st.has_negaae)],
+  ];
+  const summary = document.createElement("span");
+  summary.className = `pill ${st.active ? "pill-emerald" : "pill-muted"} mono`;
+  summary.textContent = t("dlg.frontier_tables_loaded", {
+    count: loaded,
+    state: st.active ? "ON" : "OFF",
+  });
+  ui.frontierTablesStatus.appendChild(summary);
+  for (const [label, ok] of items) {
+    const chip = document.createElement("span");
+    chip.className = `pill ${ok ? "pill-sky" : "pill-muted"} mono`;
+    chip.textContent = `${ok ? "✓" : "–"} ${label}`;
+    ui.frontierTablesStatus.appendChild(chip);
+  }
+}
+
 function updateOutputsTab(snap) {
   const files = snap.saved_files || [];
   const mainCount = files.filter((f) => f.kind === "image" || f.kind === "bin").length;
@@ -3549,8 +3594,12 @@ function applySnapshot(snap) {
   }
 
   // Clear cached images if film type changed, roll reset, or whole-roll BaseDensity just finalized after prescan
+  const ftSt = snap.config?.frontier_tables_status;
+  const ftKey = `${Boolean(ftSt?.active)}:${ftSt?.loaded_count || 0}`;
+  const ftChanged = Boolean(appState.prevFrontierTablesKey) && appState.prevFrontierTablesKey !== ftKey;
+  appState.prevFrontierTablesKey = ftKey;
   const prescanJustFinished = prevPhase === "prescanning" && snap.phase === "adjusting";
-  if (snap.frames.length === 0 || (prevFilm && prevFilm !== snap.config.film) || prescanJustFinished) {
+  if (snap.frames.length === 0 || (prevFilm && prevFilm !== snap.config.film) || prescanJustFinished || ftChanged) {
     appState.thumbCache.clear();
     appState.loupeCache.clear();
     appState.neutralCache.clear();
@@ -3669,6 +3718,12 @@ function applySnapshot(snap) {
   updateWorkerBanner(snap);
   updateBgExportUi(snap);
   updateHardwareTelemetry(snap);
+  if (ui.authorDialog?.open) renderFrontierTablesStatus(snap.config?.frontier_tables_status);
+  if (ftChanged && appState.selectedFrame !== null) {
+    refreshSelectedFrameDisplay(false);
+    renderFilmstripView();
+    if (appState.viewMode === "contact") renderContactView();
+  }
   updateOutputsTab(snap);
 
   // Smart frame selection on phase transitions (arbitrary frame numbers)
@@ -4616,6 +4671,8 @@ function bindEvents() {
       appState.draftFormatPresets = sourcePresets.map((p) => Object.assign({}, p));
       renderFormatManager();
       if (ui.chkDeferredExport) ui.chkDeferredExport.checked = cfg?.deferred_export !== false;
+      if (ui.chkUseFrontierTables) ui.chkUseFrontierTables.checked = Boolean(cfg?.use_frontier_tables);
+      renderFrontierTablesStatus(cfg?.frontier_tables_status);
       if (ui.chkCsEnabled) ui.chkCsEnabled.checked = cfg?.contact_sheet_enabled !== false;
       if (ui.selCsStyle) ui.selCsStyle.value = cfg?.contact_sheet_style || "fuji";
       const acc = cfg?.contact_sheet_accent || "#00915A";
@@ -4714,11 +4771,38 @@ function bindEvents() {
     const closeAuthor = () => ui.authorDialog.close();
     ui.btnCloseAuthor?.addEventListener("click", closeAuthor);
     ui.btnAuthorCancel?.addEventListener("click", closeAuthor);
+    ui.btnImportFrontierTables?.addEventListener("click", async () => {
+      if (!hasTauri()) return;
+      try {
+        const snap = await api.importFrontierTables();
+        if (snap) {
+          if (ui.chkUseFrontierTables) ui.chkUseFrontierTables.checked = Boolean(snap.config?.use_frontier_tables);
+          applySnapshot(snap);
+        }
+      } catch (err) {
+        console.error("import_frontier_tables failed:", err);
+        window.alert(String(err));
+      }
+    });
+    ui.btnClearFrontierTables?.addEventListener("click", async () => {
+      if (!hasTauri()) return;
+      try {
+        const snap = await api.clearFrontierTables();
+        if (snap) {
+          if (ui.chkUseFrontierTables) ui.chkUseFrontierTables.checked = false;
+          applySnapshot(snap);
+        }
+      } catch (err) {
+        console.error("clear_frontier_tables failed:", err);
+        window.alert(String(err));
+      }
+    });
     ui.btnAuthorSave?.addEventListener("click", async () => {
       const settings = {
         author: ui.inpAuthorName?.value || "",
         copyright: ui.inpAuthorCopyright?.value || "",
         deferred_export: Boolean(ui.chkDeferredExport?.checked),
+        use_frontier_tables: Boolean(ui.chkUseFrontierTables?.checked),
         contact_sheet_enabled: Boolean(ui.chkCsEnabled?.checked),
         contact_sheet_style: ui.selCsStyle?.value || "fuji",
         contact_sheet_title: ui.inpCsTitle?.value || "",

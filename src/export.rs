@@ -40,10 +40,23 @@ pub fn renderer_for_with_base_and_mag(
 pub fn renderer_for_with_base_mag_and_unit(
     film: FilmType,
     adjust: Adjust,
+    frontier: FrontierParams,
+    roll_base: Option<RollBaseDensity>,
+    mag_rate_pct: u16,
+    unit_nega: Option<NegaInputProfile>,
+) -> SimplePositive {
+    renderer_for_with_base_mag_unit_and_tables(film, adjust, frontier, roll_base, mag_rate_pct, unit_nega, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn renderer_for_with_base_mag_unit_and_tables(
+    film: FilmType,
+    adjust: Adjust,
     mut frontier: FrontierParams,
     roll_base: Option<RollBaseDensity>,
     mag_rate_pct: u16,
     unit_nega: Option<NegaInputProfile>,
+    frontier_tables: Option<std::sync::Arc<crate::frontier_tables::FrontierTables>>,
 ) -> SimplePositive {
     let base = match film {
         FilmType::ColorPos => {
@@ -66,6 +79,7 @@ pub fn renderer_for_with_base_mag_and_unit(
         .with_roll_base(roll_base)
         .with_border_inset(crate::render::border_inset_for_mag(mag_rate_pct))
         .with_nega_input(unit_nega)
+        .with_frontier_tables(frontier_tables)
 }
 
 pub fn to8(px16: &[u16]) -> Vec<u8> { px16.iter().map(|&v| (v >> 8) as u8).collect() }
@@ -443,7 +457,15 @@ fn write_frame_inner(
     roll_dx: Option<&crate::dx::DxFilm135>,
     had_ir: bool,
 ) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
-    let r = renderer_for_with_base_mag_and_unit(cfg.film, adjust, cfg.frontier, roll_base, cfg.mag_rate_pct, cfg.unit_nega_input)
+    let r = renderer_for_with_base_mag_unit_and_tables(
+        cfg.film,
+        adjust,
+        cfg.frontier,
+        roll_base,
+        cfg.mag_rate_pct,
+        cfg.unit_nega_input,
+        cfg.frontier_tables.clone(),
+    )
         .with_output_target(cfg.effective_output_target());
     let (out_w, out_h, px) = r.render_with_dims(f);
     let date = local_date();

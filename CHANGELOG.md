@@ -12,6 +12,10 @@ Ports clean-room Frontier `NegaAe` metering and independent `HYPER_TONE` Auto cu
   - 9-roll `FdiaSetup.dll` oracle (`N=84`, `HypertoneLevel::Off`): `dE76` `7.73 → 6.94`, `dY50` `+9.8 → +3.8`, `dYstd` `21.5 → 15.1` (−30%), `G_rat` `0.976 → 0.992`, `HP4rat` `0.982 → 0.990`.
   - `3642.bin` vs `FdiaSetup.dll` VM oracle (`N=36`, `HYPER_TONE / 4`): `dP50 = +2.5` (`MAE=10.2`), `dP95 = -3.3`.
   - `3642` vs genuine Frontier FE `bak\00571` (`N=35`, ZNCC `z ≥ 0.72`): `dP50` `-13.8 (MAE 22.7) → +8.7 (MAE 16.0)`, `dP95` `-8.9 (MAE 11.9) → +4.2 (MAE 11.2)`.
+- **Opt-In Official Frontier S2 Profile Tables & Parallel `FdiaHyperTone` (`frontier_tables.rs`, `frontier_setup.rs`):**
+  - Added an opt-in, cross-platform (Windows & macOS) runtime loader for user-supplied Frontier S2 lookup tables (`ColorData.dat`, `FS3D_PD2Srgb.prf`, `NegaRefParam.dat`, `NegaAeParam.dat`) stored in the local app data `frontier-data/` folder (or via `SP500_FRONTIER_DATA_DIR`), keeping the repository 100% clean-room with zero proprietary files embedded.
+  - Wired an **Official Frontier S2 Profile Tables (Optional)** section into User & Lab Settings with live Import/Clear controls, per-table status chips, and instant darkroom preview switching; falls back seamlessly to the clean-room `v1.7.2` engine when disabled or absent.
+  - Added exact `FdiaPreference.dll` `CHROMA` (`FUN_10007fe4`) and parallelized `FdiaHyperTone` zero-phase 2D exponential IIR blur running at a `<=1300 px` working grid (identical spatial blur radius at ~1/15th the RAM, early-out on zero LUT).
 
 ### Deferred Post-Scan Grading & Auto-Export
 - **Editable & Passable Scanned Frames (`39c640f`):**
