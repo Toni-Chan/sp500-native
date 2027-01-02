@@ -236,13 +236,11 @@ pub fn compute_film_end_roll(
         .unwrap_or((DEFAULT_SLOPE_MAX, DEFAULT_SLOPE_MIN));
     let rw = rw_tbl[n_frames.min(31)] as i32;
 
-    let mut s_base_clamped = [1024i32; 3];
     let mut slopes_1024 = [1024i32; 3];
     for ch in 0..3 {
-        s_base_clamped[ch] = s_raw[ch].clamp(smin_raw[ch] as i32, smax_raw[ch] as i32);
         let smax = (smax_raw[ch] as i32 * rw + 1024 * (100 - rw)) / 100;
         let smin = (smin_raw[ch] as i32 * rw + 1024 * (100 - rw)) / 100;
-        slopes_1024[ch] = s_base_clamped[ch].clamp(smin, smax);
+        slopes_1024[ch] = s_raw[ch].clamp(smin, smax);
     }
 
     FilmEndRollResult {
@@ -252,7 +250,7 @@ pub fn compute_film_end_roll(
             slopes_1024[1] as f32 / 1024.0,
             slopes_1024[2] as f32 / 1024.0,
         ],
-        raw_slopes_1024: s_base_clamped,
+        raw_slopes_1024: s_raw,
         raw_offsets: o_raw,
     }
 }
@@ -434,6 +432,7 @@ pub fn extract_ae_52_features(
     let mut bin_sw = [0i64; 512];
     let mut bin_luma = [0i64; 512];
     let mut bin_ymw = [0i64; 512];
+    let mut px_bin = vec![0usize; n];
     let sp0 = (ch_p97[0] - ch_p03[0]).max(1);
     let sp1 = (ch_p97[1] - ch_p03[1]).max(1);
     let sp2 = (ch_p97[2] - ch_p03[2]).max(1);
@@ -461,6 +460,7 @@ pub fn extract_ae_52_features(
             let bg = (((g - ch_p03[1]) * 8) / sp1).clamp(0, 7) as usize;
             let bb = (((b - ch_p03[2]) * 8) / sp2).clamp(0, 7) as usize;
             let bin = (br << 6) | (bg << 3) | bb;
+            px_bin[idx] = bin;
 
             let mut s = [r, g, b];
             s.sort_unstable();
@@ -477,6 +477,7 @@ pub fn extract_ae_52_features(
     let mut w_tot = 0i64;
     let mut l_tot = 0i64;
     let mut ymw_tot = 0i64;
+    let mut bin_weight = [0i64; 512];
     for b in 0..512 {
         let cnt = bin_cnt[b];
         if cnt == 0 {
@@ -489,6 +490,7 @@ pub fn extract_ae_52_features(
                 None => (100 - (idx as i64 / 12)).clamp(10, 100),
             };
             let w = ((bin_sw[b] / cnt) * bw_val) / 10;
+            bin_weight[b] = w;
             w_tot += w;
             l_tot += (bin_luma[b] / cnt) * w;
             ymw_tot += (bin_ymw[b] / cnt) * w;
@@ -496,6 +498,20 @@ pub fn extract_ae_52_features(
     }
     let subj_mean = if w_tot > 0 { (l_tot / w_tot) as i32 } else { mean_l };
     let subj_ymw = if w_tot > 0 { (ymw_tot / w_tot) as i32 } else { (ymw_sum / n as i64) as i32 };
+    let (mut fg_w90, mut fg_w70, mut fg_w30, mut fg_w10, mut fg_wtot) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let b = px_bin[i];
+        let bw = bin_weight[b];
+        if bw > 0 && bin_cnt[b] > 0 {
+            let w = (bw as f64) / (bin_cnt[b] as f64).sqrt();
+            let v = luma[i] as f64;
+            fg_wtot += w;
+            if v > t90 { fg_w90 += w; }
+            if v >= t70 { fg_w70 += w; }
+            if v <= t30 { fg_w30 += w; }
+            if v < t10 { fg_w10 += w; }
+        }
+    }
 
     let mut diff_sum = 0i64;
     let mut pair_cnt = 0i64;
@@ -591,7 +607,17 @@ pub fn extract_ae_52_features(
     f[18] = r18; f[19] = r19; f[20] = r20; f[21] = r21;
     f[22] = (cen_mean - mean_l) as f64;
     f[23] = (cen_mean - per_mean) as f64;
-    f[24] = p6; f[25] = p7; f[26] = p8; f[27] = p9;
+    let (fg6, fg7, fg8, fg9) = if fg_wtot > 0.0 {
+        (
+            fg_w90 * 100.0 / fg_wtot,
+            fg_w70 * 100.0 / fg_wtot,
+            fg_w30 * 100.0 / fg_wtot,
+            fg_w10 * 100.0 / fg_wtot,
+        )
+    } else {
+        (p6, p7, p8, p9)
+    };
+    f[24] = fg6; f[25] = fg7; f[26] = fg8; f[27] = fg9;
     f[28] = p6; f[29] = p7; f[30] = p8; f[31] = p9;
     f[34] = (mean_l - per_mean) as f64;
     f[35] = (mean_l - per_mean) as f64;
@@ -599,7 +625,7 @@ pub fn extract_ae_52_features(
     f[37] = (subj_ymw - mean_l) as f64;
     f[38] = f[1];
     f[40] = (subj_mean - m_lo_half) as f64;
-    f[41] = f[5];
+    f[41] = if span < 0x33 { 50.0 } else { (((subj_mean - lo) * 100) / span) as f64 };
     f[42] = (m_hi_half - m_lo_half).max(0) as f64;
     f[43] = if p97 - p03 < 50 { 50.0 } else { (((subj_mean - p03) * 100) / (p97 - p03)) as f64 };
     f[45] = f[41];
@@ -975,6 +1001,12 @@ mod tests {
         assert_eq!(res.slopes_1024[0], 1075, "6-frame R slope clamp must be 1075 (1.0498)");
         assert_eq!(res.slopes_1024[1], 1024, "G slope must always be 1024 (1.0000)");
         assert_eq!(res.slopes_1024[2], 1101, "6-frame B slope clamp must be 1101 (1.0752)");
+        assert!(res.raw_slopes_1024[0] > 1126, "raw R slope must stay unclamped: {}", res.raw_slopes_1024[0]);
+        assert!(res.raw_slopes_1024[2] > 1178, "raw B slope must stay unclamped: {}", res.raw_slopes_1024[2]);
+        let pred_r = 900.0 * (res.raw_slopes_1024[0] as f64 / 1024.0) + res.raw_offsets[0] as f64;
+        assert!((pred_r - 1262.0).abs() < 8.0, "pred_r={pred_r}");
+        let pred_b = 1135.0 * (res.raw_slopes_1024[2] as f64 / 1024.0) + res.raw_offsets[2] as f64;
+        assert!((pred_b - 1262.0).abs() < 8.0, "pred_b={pred_b}");
 
         let m0 = compute_film_end_roll(&pts, [900.0, 1262.0, 1135.0], [200.0, 445.0, 487.0], 1, None);
         assert_eq!(m0.slopes_1024, [1024, 1024, 1024]);

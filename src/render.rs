@@ -1187,7 +1187,7 @@ fn compute_film_end_transform_12(
     if let Some(rb) = roll_base {
         let base12 = rb.base_dippa12();
         let slope = rb.slope_ratio;
-        if rb.frame_count >= 2 && rb.film_end_raw_slopes != [1024, 1024, 1024] {
+        if rb.frame_count >= 2 && (rb.film_end_raw_slopes != [1024, 1024, 1024] || rb.film_end_raw_offsets != [0, 0, 0]) {
             // Official FdiaSetup.dll FUN_100494ac: evaluate raw regression at cur_mean and
             // re-anchor the damped roll slope at cur_mean (`k * slope + off == mc * raw_s + raw_o` at `k = mc`).
             let mut off = [0.0f32; 3];
@@ -1200,7 +1200,7 @@ fn compute_film_end_transform_12(
                     let mc = (sm / tot) as f32;
                     let raw_s = rb.film_end_raw_slopes[c] as f32 / 1024.0;
                     let raw_o = rb.film_end_raw_offsets[c] as f32;
-                    off[c] = (mc * raw_s + raw_o) - mc * slope[c];
+                    off[c] = (mc * raw_s + raw_o).clamp(0.0, 4095.0) - mc * slope[c];
                 }
             }
             off[1] = 0.0;
@@ -1358,7 +1358,7 @@ fn under_over_dippa12_for_base_with_tables(
         if ou_w <= 0.0 {
             return x;
         }
-        let jf = x + (128.0 - base_g);
+        let jf = x + (128.0 - base_g.clamp(200.0, 500.0));
         if jf < 0.0 {
             return jf;
         }
