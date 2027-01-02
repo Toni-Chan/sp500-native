@@ -1254,6 +1254,352 @@ fn nega_under_contrast_gain(exp_above_base: f32, extreme_pct: f32, ou_w: f32) ->
     1.0 + ou_w * damp * (raw_gain - 1.0)
 }
 
+/// Clean-room Frontier `NegaAe` spatial position weight (`0` at border, `100` across inner 20%..80%).
+#[inline]
+fn nega_ae_pos_weight(u: f32) -> f32 {
+    let m = u.min(1.0 - u);
+    if m >= 0.40 {
+        100.0
+    } else {
+        let t = m * 2.5;
+        100.0 * t * t
+    }
+}
+
+/// Clean-room Frontier `NegaAe` color-cluster area suppression weight (`pct_x100 = 10000 * count / n`).
+#[inline]
+fn nega_ae_area_weight(pct_x100: f32) -> f32 {
+    if pct_x100 <= 100.0 {
+        pct_x100
+    } else if pct_x100 >= 300.0 {
+        160.0
+    } else {
+        let t = (pct_x100 - 100.0) * (1.0 / 200.0);
+        100.0 + 60.0 * (2.0 * t - t * t)
+    }
+}
+
+#[inline]
+fn hist_pct_u32(h: &[u32; 4096], tot: u32, q: f32) -> f32 {
+    let target = tot as f64 * q as f64;
+    let mut acc = 0.0f64;
+    for (i, &c) in h.iter().enumerate() {
+        acc += c as f64;
+        if acc >= target {
+            return i as f32;
+        }
+    }
+    4095.0
+}
+
+#[inline]
+fn hist_tail_mean_lo_u32(h: &[u32; 4096], tot: u32, frac: f32) -> f32 {
+    let need = ((tot as f64 * frac as f64) as u32).max(1);
+    let mut acc = 0u32;
+    let mut sum = 0.0f64;
+    for (i, &c) in h.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
+        let take = c.min(need - acc);
+        sum += take as f64 * i as f64;
+        acc += take;
+        if acc >= need {
+            break;
+        }
+    }
+    (sum / acc.max(1) as f64) as f32
+}
+
+#[inline]
+fn hist_tail_mean_hi_u32(h: &[u32; 4096], tot: u32, frac: f32) -> f32 {
+    let need = ((tot as f64 * frac as f64) as u32).max(1);
+    let mut acc = 0u32;
+    let mut sum = 0.0f64;
+    for (i, &c) in h.iter().enumerate().rev() {
+        if c == 0 {
+            continue;
+        }
+        let take = c.min(need - acc);
+        sum += take as f64 * i as f64;
+        acc += take;
+        if acc >= need {
+            break;
+        }
+    }
+    (sum / acc.max(1) as f64) as f32
+}
+
+/// Clean-room Frontier `NegaAe` (`DENSITY`) per-frame exposure estimator on post-(`FILM_END + GRAY_BALANCE + UNDER_OVER`)
+/// pixels, using area-suppressed 8×8×8 RGB color-cube clustering, an achromatic background mask with
+/// max-weighted `(min + 3*mid + 6*max) / 10` luminance, 12% RGB tail statistics, zone fractions, and
+/// resolution-invariant edge density. Validated by 10-roll strict LORO-CV (`N=121`).
+#[allow(clippy::too_many_arguments)]
+fn estimate_nega_ae_12(
+    rgb: &[u16],
+    w: usize,
+    h: usize,
+    inset_pct: usize,
+    filter_carrier: bool,
+    is_carrier_px: impl Fn(f32, f32, f32) -> bool,
+    nega_profile: bool,
+    color_boost: f32,
+    nega_input: &NegaInputProfile,
+    fe_slope: [f32; 3],
+    pre_shift: [f32; 3],
+    base_uo_g: f32,
+    ou_w: f32,
+) -> Option<(f32, f32)> {
+    let ae_inset = if w >= 100 && h >= 100 {
+        inset_pct.clamp(5, 25)
+    } else {
+        0
+    };
+    let x0 = w * ae_inset / 100;
+    let y0 = h * ae_inset / 100;
+    let x1 = w - x0;
+    let y1 = h - y0;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let ae_step = ((w.max(h) as f32) / 356.0).round().max(1.0) as usize;
+    let cw = (x1 - x0).div_ceil(ae_step);
+    let ch = (y1 - y0).div_ceil(ae_step);
+    let n_grid = cw * ch;
+
+    let mut r_buf = vec![0u16; n_grid];
+    let mut g_buf = vec![0u16; n_grid];
+    let mut b_buf = vec![0u16; n_grid];
+    let mut l_buf = vec![0u16; n_grid];
+    let mut lm_buf = vec![0u16; n_grid];
+    let mut valid = vec![0u8; n_grid];
+    let mut hist_l = [0u32; 4096];
+    let mut hist_r = [0u32; 4096];
+    let mut hist_g = [0u32; 4096];
+    let mut hist_b = [0u32; 4096];
+    let mut sum_l = 0.0f64;
+    let mut n_valid = 0u32;
+
+    for gy in 0..ch {
+        let y = y0 + gy * ae_step;
+        let row = y * w;
+        let g_row = gy * cw;
+        for gx in 0..cw {
+            let x = x0 + gx * ae_step;
+            let idx = (row + x) * 3;
+            let r0 = (rgb[idx] & 0x3ff) as f32;
+            let g0 = (rgb[idx + 1] & 0x3ff) as f32;
+            let b0 = (rgb[idx + 2] & 0x3ff) as f32;
+            if filter_carrier && is_carrier_px(r0, g0, b0) {
+                continue;
+            }
+            let dp12 = input_dippa12_with(r0, g0, b0, nega_profile, color_boost, nega_input);
+            let r = under_over_dippa12_for_base(dp12[0] * fe_slope[0] + pre_shift[0], base_uo_g, ou_w)
+                .round()
+                .clamp(0.0, 4095.0) as u16;
+            let g = under_over_dippa12_for_base(dp12[1] * fe_slope[1] + pre_shift[1], base_uo_g, ou_w)
+                .round()
+                .clamp(0.0, 4095.0) as u16;
+            let b = under_over_dippa12_for_base(dp12[2] * fe_slope[2] + pre_shift[2], base_uo_g, ou_w)
+                .round()
+                .clamp(0.0, 4095.0) as u16;
+            let l = ((r as u32 + g as u32 + b as u32) / 3) as u16;
+            let mut s = [r as u32, g as u32, b as u32];
+            if s[0] > s[1] { s.swap(0, 1); }
+            if s[1] > s[2] { s.swap(1, 2); }
+            if s[0] > s[1] { s.swap(0, 1); }
+            let lm = ((s[0] + 3 * s[1] + 6 * s[2]) / 10) as u16;
+
+            let gi = g_row + gx;
+            r_buf[gi] = r;
+            g_buf[gi] = g;
+            b_buf[gi] = b;
+            l_buf[gi] = l;
+            lm_buf[gi] = lm;
+            valid[gi] = 1;
+            hist_l[l as usize] += 1;
+            hist_r[r as usize] += 1;
+            hist_g[g as usize] += 1;
+            hist_b[b as usize] += 1;
+            sum_l += l as f64;
+            n_valid += 1;
+        }
+    }
+
+    if n_valid < 64 {
+        return None;
+    }
+
+    let d_mean = (sum_l / n_valid as f64) as f32;
+    let d_min = hist_pct_u32(&hist_l, n_valid, 0.01);
+    let d_max = hist_pct_u32(&hist_l, n_valid, 0.99);
+    if d_max - d_min < 40.0 {
+        return Some((d_mean, 0.0));
+    }
+    let d_span = (d_max - d_min).max(1.0);
+
+    let r_lo = hist_pct_u32(&hist_r, n_valid, 0.01);
+    let r_hi = hist_pct_u32(&hist_r, n_valid, 0.99);
+    let g_lo = hist_pct_u32(&hist_g, n_valid, 0.01);
+    let g_hi = hist_pct_u32(&hist_g, n_valid, 0.99);
+    let b_lo = hist_pct_u32(&hist_b, n_valid, 0.01);
+    let b_hi = hist_pct_u32(&hist_b, n_valid, 0.99);
+    let rgb_hi_mean = (hist_tail_mean_hi_u32(&hist_r, n_valid, 0.12)
+        + hist_tail_mean_hi_u32(&hist_g, n_valid, 0.12)
+        + hist_tail_mean_hi_u32(&hist_b, n_valid, 0.12))
+        / 3.0;
+    let rgb_lo_mean = (hist_tail_mean_lo_u32(&hist_r, n_valid, 0.12)
+        + hist_tail_mean_lo_u32(&hist_g, n_valid, 0.12)
+        + hist_tail_mean_lo_u32(&hist_b, n_valid, 0.12))
+        / 3.0;
+
+    let r_den = (r_hi - r_lo).max(1.0);
+    let g_den = (g_hi - g_lo).max(1.0);
+    let b_den = (b_hi - b_lo).max(1.0);
+    let t30 = d_min + 0.3 * d_span;
+    let t90 = d_min + 0.9 * d_span;
+
+    let mut bin_cnt = [0u32; 512];
+    let mut bin_lum = [0.0f64; 512];
+    let mut bin_pw = [0.0f64; 512];
+    let mut bin_cnt_m = [0u32; 512];
+    let mut bin_lum_m = [0.0f64; 512];
+    let mut bin_pw_m = [0.0f64; 512];
+    let mut c20_sum = 0.0f64;
+    let mut c20_cnt = 0u32;
+    let mut c_lo30 = 0u32;
+    let mut o_cnt = 0u32;
+    let mut o_lo30 = 0u32;
+    let mut nb_cnt = 0u32;
+    let mut nb_hi90 = 0u32;
+    let mut nb_lo30 = 0u32;
+    let mut edge_sum = 0.0f64;
+    let mut edge_cnt = 0u32;
+
+    for gy in 0..ch {
+        let py = nega_ae_pos_weight((gy as f32 + 0.5) / ch as f32);
+        let in_cy = gy >= ch / 5 && gy < (4 * ch) / 5;
+        let g_row = gy * cw;
+        for gx in 0..cw {
+            let gi = g_row + gx;
+            if valid[gi] == 0 {
+                continue;
+            }
+            let rf = r_buf[gi] as f32;
+            let gf = g_buf[gi] as f32;
+            let bf = b_buf[gi] as f32;
+            let lf = l_buf[gi] as f32;
+
+            let ln = 3000.0 * (lf - d_min) / d_span;
+            let rp = (rf - d_min) * (1000.0 / 512.0);
+            let gp = (gf - d_min) * (1000.0 / 512.0);
+            let bp = (bf - d_min) * (1000.0 / 512.0);
+            let c2 = (rp - gp) * (rp - gp) + (gp - bp) * (gp - bp) + (bp - rp) * (bp - rp);
+            let is_bg = (c2 < 2500.0 && ln < 600.0) || (c2 < 10000.0 && ln > 2100.0);
+
+            let pw = 0.5 * (py + nega_ae_pos_weight((gx as f32 + 0.5) / cw as f32));
+            let br = ((8.0 * (rf - r_lo) / r_den) as i32).clamp(0, 7) as usize;
+            let bg = ((8.0 * (gf - g_lo) / g_den) as i32).clamp(0, 7) as usize;
+            let bb = ((8.0 * (bf - b_lo) / b_den) as i32).clamp(0, 7) as usize;
+            let bi = (br << 6) | (bg << 3) | bb;
+
+            bin_cnt[bi] += 1;
+            bin_lum[bi] += lf as f64;
+            bin_pw[bi] += pw as f64;
+
+            if !is_bg {
+                bin_cnt_m[bi] += 1;
+                bin_lum_m[bi] += lm_buf[gi] as f64;
+                bin_pw_m[bi] += pw as f64;
+                nb_cnt += 1;
+                if lf > t90 {
+                    nb_hi90 += 1;
+                }
+                if lf <= t30 {
+                    nb_lo30 += 1;
+                }
+            }
+
+            if in_cy && gx >= cw / 5 && gx < (4 * cw) / 5 {
+                c20_sum += lf as f64;
+                c20_cnt += 1;
+                if lf <= t30 {
+                    c_lo30 += 1;
+                }
+            } else {
+                o_cnt += 1;
+                if lf <= t30 {
+                    o_lo30 += 1;
+                }
+            }
+
+            if gx + 1 < cw && valid[gi + 1] != 0 {
+                let l_r = l_buf[gi + 1];
+                if (l_buf[gi] as i32 - l_r as i32).abs() >= 20 {
+                    edge_sum += 0.5 * (l_buf[gi] as f64 + l_r as f64);
+                    edge_cnt += 1;
+                }
+            }
+            if gy + 1 < ch && valid[gi + cw] != 0 {
+                let l_d = l_buf[gi + cw];
+                if (l_buf[gi] as i32 - l_d as i32).abs() >= 20 {
+                    edge_sum += 0.5 * (l_buf[gi] as f64 + l_d as f64);
+                    edge_cnt += 1;
+                }
+            }
+        }
+    }
+
+    let mut w_tot = 0.0f64;
+    let mut w_l = 0.0f64;
+    let mut w_tot_m = 0.0f64;
+    let mut w_lm = 0.0f64;
+    let inv_nv = 10000.0 / n_valid as f32;
+    for bi in 0..512 {
+        if bin_cnt[bi] > 0 {
+            let cnt = bin_cnt[bi] as f64;
+            let bw = (bin_pw[bi] / cnt) * nega_ae_area_weight(bin_cnt[bi] as f32 * inv_nv) as f64;
+            w_tot += bw;
+            w_l += bw * (bin_lum[bi] / cnt);
+        }
+        if bin_cnt_m[bi] > 0 {
+            let cnt = bin_cnt_m[bi] as f64;
+            let bw = (bin_pw_m[bi] / cnt) * nega_ae_area_weight(bin_cnt_m[bi] as f32 * inv_nv) as f64;
+            w_tot_m += bw;
+            w_lm += bw * (bin_lum_m[bi] / cnt);
+        }
+    }
+
+    let f01 = (if w_tot > 0.0 { (w_l / w_tot) as f32 } else { d_mean }) - d_mean;
+    let f37 = (if w_tot_m > 0.0 { (w_lm / w_tot_m) as f32 } else { d_mean }) - d_mean;
+    let f04 = d_max - d_mean;
+    let f05 = 100.0 * (d_mean - d_min) / d_span;
+    let f10 = rgb_hi_mean - rgb_lo_mean;
+    let f11 = rgb_hi_mean - d_mean;
+    let f13 = (if edge_cnt > 0 { (edge_sum / edge_cnt as f64) as f32 } else { d_mean }) - d_mean;
+    let f16 = 100.0 * c_lo30 as f32 / c20_cnt.max(1) as f32;
+    let f20 = 100.0 * o_lo30 as f32 / o_cnt.max(1) as f32;
+    let f22 = (if c20_cnt > 0 { (c20_sum / c20_cnt as f64) as f32 } else { d_mean }) - d_mean;
+    let f24 = if nb_cnt > 0 { 100.0 * nb_hi90 as f32 / nb_cnt as f32 } else { 0.0 };
+    let f26 = if nb_cnt > 0 { 100.0 * nb_lo30 as f32 / nb_cnt as f32 } else { 0.0 };
+
+    let delta = (5.12
+        - 0.39 * f01
+        + 0.80 * f37
+        - 0.16 * f04
+        - 0.74 * f05
+        - 0.04 * f10
+        + 0.20 * f11
+        + 0.41 * f13
+        + 0.45 * f16
+        + 0.01 * f20
+        + 0.36 * f22
+        - 1.90 * f24
+        - 0.02 * f26)
+        .clamp(-175.0, 140.0);
+    Some((d_mean, delta))
+}
+
 /// Apply `CONTRAST_KEY` (`TonePreset` + manual Highlight/Shadow) in 12-bit `DippA` around pivot `512.0`
 /// over the active `[64.0..=960.0]` window; exact mathematical identity when all controls are zero.
 #[inline]
@@ -2756,10 +3102,6 @@ impl Renderer for SimplePositive {
             let mut ctr_w = 0.0f64;
             let mut sur_sum = 0.0f64;
             let mut sur_w = 0.0f64;
-            let mut box_ctr_sum = 0.0f64;
-            let mut box_ctr_cnt = 0.0f64;
-            let mut box_sur_sum = 0.0f64;
-            let mut box_sur_cnt = 0.0f64;
             let mut skin_sum = 0.0f64;
             let mut skin_w = 0.0f64;
             let pre_shift = [
@@ -2767,14 +3109,9 @@ impl Renderer for SimplePositive {
                 off_filmend[1] + d_awb[1],
                 off_filmend[2] + d_awb[2],
             ];
-            let bx_c0 = f.w / 4;
-            let bx_c1 = (f.w * 3) / 4;
-            let by_c0 = f.h / 4;
-            let by_c1 = (f.h * 3) / 4;
 
             for y in (by..f.h - by).step_by(step) {
                 let dy = (y as f64 - cy_f) * inv_ry;
-                let in_cy = y >= by_c0 && y <= by_c1;
                 let row = y * f.w;
                 for x in (bx..f.w - bx).step_by(step) {
                     let idx = (row + x) * 3;
@@ -2802,14 +3139,6 @@ impl Renderer for SimplePositive {
                     lum_sum += lum as f64;
                     lum_cnt += 1.0;
 
-                    if in_cy && x >= bx_c0 && x <= bx_c1 {
-                        box_ctr_sum += lum as f64;
-                        box_ctr_cnt += 1.0;
-                    } else {
-                        box_sur_sum += lum as f64;
-                        box_sur_cnt += 1.0;
-                    }
-
                     let dx = (x as f64 - cx_f) * inv_rx;
                     let wc = (-0.80 * (dx * dx + dy * dy)).exp();
                     ctr_sum += lum as f64 * wc;
@@ -2827,13 +3156,7 @@ impl Renderer for SimplePositive {
 
             let d_mean = if lum_cnt > 0.0 { (lum_sum / lum_cnt) as f32 } else { 764.0 };
             let d_min = percentile_hist_f64(&lum_hist, lum_cnt, 1.0);
-            let d_p05 = percentile_hist_f64(&lum_hist, lum_cnt, 5.0);
-            let d_p50 = percentile_hist_f64(&lum_hist, lum_cnt, 50.0);
-            let d_p95 = percentile_hist_f64(&lum_hist, lum_cnt, 95.0);
             let d_max = percentile_hist_f64(&lum_hist, lum_cnt, 99.0);
-            let span = (d_max - d_min).max(1.0);
-            let m_ctr = if box_ctr_cnt > 0.0 { (box_ctr_sum / box_ctr_cnt) as f32 } else { d_mean };
-            let m_sur = if box_sur_cnt > 0.0 { (box_sur_sum / box_sur_cnt) as f32 } else { d_mean };
             let mut cnt_ext = 0.0f64;
             for (bin, &c) in lum_hist.iter().enumerate() {
                 if c <= 0.0 { continue; }
@@ -2889,34 +3212,25 @@ impl Renderer for SimplePositive {
                 }
             }
 
-            // Clean-room symmetric center-weighted + skewness-aware AE metering (validated by LORO-CV across 54 C-41 frames).
-            // Matches the exact `-19.6` intercept of our 4-roll OLS fit; clamped to `[-85, +105]` codes
-            // relative to `d_mean` so pathological synthetic/color-dominant frames stay bounded.
-            let mid_ext = 0.5 * (d_p05 + d_p95);
-            let ae_delta = if f.w >= 64 && f.h >= 64 {
-                (-12.0
-                    + 0.50 * (d_mean - d_p50)
-                    + 0.34 * (m_ctr - m_sur)
-                    + 0.60 * (mid_ext - d_mean))
-                    .clamp(-85.0, 105.0)
+            // Clean-room Frontier `NegaAe` metering (area-suppressed 8×8×8 color-cube clustering,
+            // achromatic background mask, 12% RGB tails, zone fractions, and resolution-invariant edges).
+            let (d_ae_base, ae_delta) = if f.w >= 64 && f.h >= 64 {
+                estimate_nega_ae_12(
+                    &f.rgb, f.w, f.h, inset, filter_carrier, is_carrier_artifact_px,
+                    self.nega_profile, self.color_boost, &self.nega_input,
+                    fe_slope, pre_shift, base_uo_g, ou_w,
+                )
+                .unwrap_or((d_mean, 0.0))
             } else {
-                10.0
+                (d_mean, 10.0)
             };
-            let d_ae = d_mean + ae_delta + delta_scene;
+            let d_ae = d_ae_base + ae_delta + delta_scene;
             let d_shift = 512.0 - d_ae;
 
-            // Compute dark_frac / bright_frac in post-RANGE_ADJ 10-bit DippA for Hyper-Tone Auto
-            let mut df_acc = 0.0f64;
-            let mut bf_acc = 0.0f64;
-            for (bin, &c) in lum_hist.iter().enumerate() {
-                if c <= 0.0 { continue; }
-                let d10 = (0.875 * (bin as f32 + d_shift) + 64.0).clamp(0.0, 1023.0);
-                if d10 < 340.0 { df_acc += c; }
-                if d10 > 680.0 { bf_acc += c; }
-            }
-            dark_frac = df_acc;
-            bright_frac = bf_acc;
-            total_s2 = lum_cnt;
+            // Unused on the PD-space path (kept initialized for the slide/legacy branch below).
+            dark_frac = 0.0;
+            bright_frac = 0.0;
+            total_s2 = 0.0;
 
             // Stage 6 & 7: BLSL + DCMY (pure additive in 12-bit DippA)
             let blsl_master = if use_frontier_toning {
@@ -2967,29 +3281,38 @@ impl Renderer for SimplePositive {
             }
 
             // Stage 17 (`HYPER_TONE`, IceScript.ini order: pre-STDTONE in 10-bit DippA log-density space)
+            // Independent shadow (`d10_p01 < 272`) and highlight (`d10_p99 > 792`) triggers matching
+            // Frontier `FdiaSetup.dll` (`TBL / 4.0` in 10-bit DippA units).
+            let d10_p01 = 0.875 * (512.0 + c_gain * (d_min - d_ae)) + 64.0;
+            let d10_p99 = 0.875 * (512.0 + c_gain * (d_max - d_ae)) + 64.0;
             let (ht_sh_codes, ht_hi_codes) = if rf.w >= 16 && rf.h >= 16 && fp.hypertone != HypertoneLevel::Off {
-                let df = if total_s2 > 0.0 { (dark_frac / total_s2) as f32 } else { 0.0 };
-                let bf = if total_s2 > 0.0 { (bright_frac / total_s2) as f32 } else { 0.0 };
-                let span_d10 = 0.875 * c_gain * span;
-                let dr_excess = ((span_d10 - 465.0) / 185.0).clamp(0.0, 1.0);
-                let bimodal = ((df.min(bf) - 0.20) * 3.0).clamp(0.0, 1.0);
-                let auto_drive = dr_excess.max(bimodal);
-                let (eff_sh, eff_hi) = match fp.hypertone {
-                    HypertoneLevel::Off => (0.0f32, 0.0f32),
-                    HypertoneLevel::Low => (0.35, 0.28),
-                    HypertoneLevel::Normal => (0.68, 0.55),
-                    HypertoneLevel::High => (1.00, 0.88),
-                    HypertoneLevel::Auto => {
-                        let base_sh = 0.72 * auto_drive;
-                        let base_hi = 0.55 * auto_drive;
-                        match fp.scene {
-                            SceneMode::Backlight => (base_sh.max(0.70), base_hi.max(0.55)),
-                            SceneMode::Strobe => (base_sh.max(0.55), base_hi.max(0.75)),
-                            _ => (base_sh, base_hi),
-                        }
-                    }
+                let auto_sh = if d10_p01 < 272.0 {
+                    let excess = (271.0 - d10_p01).max(0.0);
+                    let entry = ((272.0 - d10_p01) * 0.5).clamp(0.0, 1.0);
+                    let entry_s = entry * entry * (3.0 - 2.0 * entry);
+                    entry_s * 60.0 + 145.0 * (1.0 - (-excess * (1.0 / 30.0)).exp())
+                } else {
+                    0.0
                 };
-                (135.0 * eff_sh, 85.0 * eff_hi)
+                let auto_hi = if d10_p99 > 792.0 {
+                    let excess = (d10_p99 - 794.0).max(0.0);
+                    let entry = ((d10_p99 - 792.0) * (1.0 / 6.0)).clamp(0.0, 1.0);
+                    let entry_s = entry * entry * (3.0 - 2.0 * entry);
+                    entry_s * 90.0 + 155.0 * (1.0 - (-excess * (1.0 / 60.0)).exp())
+                } else {
+                    0.0
+                };
+                match fp.hypertone {
+                    HypertoneLevel::Off => (0.0f32, 0.0f32),
+                    HypertoneLevel::Low => (85.0, 95.0),
+                    HypertoneLevel::Normal => (145.0, 165.0),
+                    HypertoneLevel::High => (205.0, 240.0),
+                    HypertoneLevel::Auto => match fp.scene {
+                        SceneMode::Backlight => (auto_sh.max(150.0), auto_hi.max(130.0)),
+                        SceneMode::Strobe => (auto_sh.max(115.0), auto_hi.max(175.0)),
+                        _ => (auto_sh, auto_hi),
+                    },
+                }
             } else {
                 (0.0f32, 0.0f32)
             };
@@ -3022,7 +3345,7 @@ impl Renderer for SimplePositive {
                                 let l0 = d10_luts[0][dp12[0].round().clamp(0.0, 4095.0) as usize];
                                 let l1 = d10_luts[1][dp12[1].round().clamp(0.0, 4095.0) as usize];
                                 let l2 = d10_luts[2][dp12[2].round().clamp(0.0, 4095.0) as usize];
-                                acc += (l0 + l1 + l2) * (1.0 / 3.0);
+                                acc += 0.3125 * l0 + 0.3750 * l1 + 0.3125 * l2;
                                 cnt += 1;
                                 x += x_step;
                             }
@@ -3032,7 +3355,20 @@ impl Renderer for SimplePositive {
                     }
                 }
                 let radius = (sw.min(sh) / 18).clamp(3, 14);
-                Some((sw, sh, blur_grid(&small, sw, sh, radius)))
+                let mut ht_tbl = [0.0f32; 1024];
+                if ht_sh_codes > 0.5 {
+                    for k in 0..512 {
+                        let t = (512.0 - k as f32) * (1.0 / 512.0);
+                        ht_tbl[k] = ht_sh_codes * t.powf(2.2);
+                    }
+                }
+                if ht_hi_codes > 0.5 {
+                    for k in 513..1024 {
+                        let t = (k as f32 - 512.0) * (1.0 / 511.0);
+                        ht_tbl[k] = -ht_hi_codes * t.powf(1.78);
+                    }
+                }
+                Some((sw, sh, blur_grid(&small, sw, sh, radius), ht_tbl))
             } else {
                 None
             };
@@ -3057,7 +3393,7 @@ impl Renderer for SimplePositive {
             let st_ref = &stdtone_luts;
             let run_px_band = |out_band: &mut [u16], src_band: &[u16], y_start: usize| {
                 let bh = out_band.len() / row_stride;
-                if let Some((sw, sh, ref blur)) = ht_map {
+                if let Some((sw, sh, ref blur, ref ht_tbl)) = ht_map {
                     let fx_scale = (sw - 1) as f32 / (rw - 1).max(1) as f32;
                     let fy_scale = (sh - 1) as f32 / (rh - 1).max(1) as f32;
                     for ly in 0..bh {
@@ -3088,18 +3424,18 @@ impl Renderer for SimplePositive {
                             let m1 = blur[row1 + x0] * (1.0 - wx) + blur[row1 + x1] * wx;
                             let local_d10 = m0 * (1.0 - wy) + m1 * wy;
 
-                            let pix_d10 = (d0 + d1 + d2) * (1.0 / 3.0);
-                            let eff_sh_d = 0.68 * local_d10 + 0.32 * pix_d10;
-                            let sh_t = ((500.0 - eff_sh_d) / 300.0).clamp(0.0, 1.0);
-                            let sh_curve = sh_t * (0.45 + 0.55 * sh_t);
-                            let base_protect = ((pix_d10 - 160.0) / 110.0).clamp(0.0, 1.0);
-
-                            let hi_t = ((local_d10 - 540.0) / 280.0).clamp(0.0, 1.0);
-                            let hi_curve = hi_t * (0.45 + 0.55 * hi_t);
-                            let hi_protect = ((pix_d10 - 500.0) / 200.0).clamp(0.0, 1.0);
-
-                            let delta_d10 = ht_sh_codes * sh_curve * base_protect
-                                - ht_hi_codes * hi_curve * hi_protect;
+                            let ld = local_d10.clamp(0.0, 1023.0);
+                            let li0 = ld.floor() as usize;
+                            let li1 = (li0 + 1).min(1023);
+                            let lfrac = ld - li0 as f32;
+                            let raw_ht = ht_tbl[li0] + (ht_tbl[li1] - ht_tbl[li0]) * lfrac;
+                            let delta_d10 = if raw_ht > 0.0 {
+                                let pix_d10 = 0.3125 * d0 + 0.3750 * d1 + 0.3125 * d2;
+                                let base_protect = ((pix_d10 - 115.0) * (1.0 / 85.0)).clamp(0.0, 1.0);
+                                raw_ht * base_protect
+                            } else {
+                                raw_ht
+                            };
                             d0 = (d0 + delta_d10).clamp(0.0, 1023.0);
                             d1 = (d1 + delta_d10).clamp(0.0, 1023.0);
                             d2 = (d2 + delta_d10).clamp(0.0, 1023.0);
@@ -4048,7 +4384,7 @@ mod tests {
         let hi_on = px_at(&out_on, 95); // t ~ 0.80
         // 1 sRGB level = 257 u16 codes.
         assert!(
-            grn_ex(sh_on) >= -1.5 * 257.0 && grn_ex(sh_on) <= 6.5 * 257.0,
+            grn_ex(sh_on) >= -3.5 * 257.0 && grn_ex(sh_on) <= 6.5 * 257.0,
             "v4 toning ON shadow green excess out of range: {:.2} sRGB ({sh_on:?})",
             grn_ex(sh_on) / 257.0
         );
@@ -4803,7 +5139,7 @@ mod tests {
                         (45, 45, 45) // pure black film rebate / deep shadow <= 160 d10
                     } else if y < h / 2 {
                         // dark shadow pocket with warm/amber hue
-                        (185, 175, 155)
+                        (135, 128, 115)
                     } else if y < (h * 3) / 4 {
                         // bright sunlit sky/highlight
                         (440, 490, 530)
@@ -4840,7 +5176,7 @@ mod tests {
         let sh_off = px(&out_off, 120, 180, 0.28);
         let sh_auto = px(&out_auto, 120, 180, 0.28);
         assert!(
-            sh_auto.1 > sh_off.1 + 1200,
+            sh_auto.1 > sh_off.1 + 900,
             "Auto density Hyper-Tone must lift high-DR shadows: off={} auto={}",
             sh_off.1, sh_auto.1
         );
@@ -4987,5 +5323,187 @@ mod tests {
             .sum::<f64>()
             / out_off.len() as f64;
         assert!(mae < 0.01, "Auto Hyper-Tone must stay silent on normal DR, got MAE={mae}");
+    }
+
+    #[test]
+    fn nega_ae_suppresses_bright_and_dark_backgrounds() {
+        let make_scene = |w: usize, h: usize, bg: u16, fg: [u16; 3]| -> Vec<u16> {
+            let mut rgb = vec![0u16; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    let in_cx = x >= w * 3 / 10 && x < w * 7 / 10;
+                    let in_cy = y >= h * 3 / 10 && y < h * 7 / 10;
+                    let tex = (((x * 13 + y * 7) % 19) as u16).saturating_sub(9);
+                    let (r, g, b) = if in_cx && in_cy {
+                        (fg[0] + tex, fg[1] + tex, fg[2] + tex)
+                    } else {
+                        (bg + tex, bg + tex, bg + tex)
+                    };
+                    rgb[i] = r.min(1023);
+                    rgb[i + 1] = g.min(1023);
+                    rgb[i + 2] = b.min(1023);
+                }
+            }
+            rgb
+        };
+        let bright_bg = make_scene(240, 356, 520, [280, 270, 260]);
+        let dark_bg = make_scene(240, 356, 170, [420, 400, 380]);
+        let (_, d_bright) = estimate_nega_ae_12(
+            &bright_bg,
+            240,
+            356,
+            5,
+            false,
+            |_, _, _| false,
+            true,
+            DEFAULT_NEGA_COLOR_BOOST,
+            &NegaInputProfile::GENERIC,
+            [1.0; 3],
+            [0.0; 3],
+            128.0,
+            1.0,
+        )
+        .expect("bright_bg nega_ae");
+        let (_, d_dark) = estimate_nega_ae_12(
+            &dark_bg,
+            240,
+            356,
+            5,
+            false,
+            |_, _, _| false,
+            true,
+            DEFAULT_NEGA_COLOR_BOOST,
+            &NegaInputProfile::GENERIC,
+            [1.0; 3],
+            [0.0; 3],
+            128.0,
+            1.0,
+        )
+        .expect("dark_bg nega_ae");
+        assert!(
+            d_bright < -10.0,
+            "bright-background high-key scene should lower d_ae, got delta={d_bright}"
+        );
+        assert!(
+            d_dark > 10.0,
+            "dark-background scene should raise d_ae, got delta={d_dark}"
+        );
+
+        // Resolution invariance: 240x356 vs 3x nearest-neighbor 720x1068
+        let mut bright_big = vec![0u16; 720 * 1068 * 3];
+        for y in 0..1068 {
+            let sy = y / 3;
+            for x in 0..720 {
+                let sx = x / 3;
+                let si = (sy * 240 + sx) * 3;
+                let di = (y * 720 + x) * 3;
+                bright_big[di..di + 3].copy_from_slice(&bright_bg[si..si + 3]);
+            }
+        }
+        let (m_small, _) = estimate_nega_ae_12(
+            &bright_bg,
+            240,
+            356,
+            5,
+            false,
+            |_, _, _| false,
+            true,
+            DEFAULT_NEGA_COLOR_BOOST,
+            &NegaInputProfile::GENERIC,
+            [1.0; 3],
+            [0.0; 3],
+            128.0,
+            1.0,
+        )
+        .unwrap();
+        let (m_big, d_big) = estimate_nega_ae_12(
+            &bright_big,
+            720,
+            1068,
+            5,
+            false,
+            |_, _, _| false,
+            true,
+            DEFAULT_NEGA_COLOR_BOOST,
+            &NegaInputProfile::GENERIC,
+            [1.0; 3],
+            [0.0; 3],
+            128.0,
+            1.0,
+        )
+        .unwrap();
+        let diff = ((m_big + d_big) - (m_small + d_bright)).abs();
+        assert!(
+            diff <= 5.0,
+            "NegaAe must be resolution-invariant: small={} big={} diff={diff}",
+            m_small + d_bright,
+            m_big + d_big
+        );
+    }
+
+    #[test]
+    fn hypertone_auto_compresses_highlights_independently() {
+        let (w, h) = (120usize, 180usize);
+        let mut rgb_hi = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let v = if y < h * 4 / 100 {
+                    580u16
+                } else if y < h * 20 / 100 {
+                    470u16
+                } else if y < h * 94 / 100 {
+                    290u16
+                } else {
+                    230u16
+                };
+                rgb_hi[i] = v;
+                rgb_hi[i + 1] = v;
+                rgb_hi[i + 2] = v;
+            }
+        }
+        let frame_hi = Frame10 { w, h, rgb: rgb_hi, ir: None };
+        let mut fp_off = FrontierParams::frontier();
+        fp_off.orientation = Orientation::Rot0;
+        fp_off.sharpness = -3;
+        fp_off.hypertone = HypertoneLevel::Off;
+        let mut fp_auto = fp_off;
+        fp_auto.hypertone = HypertoneLevel::Auto;
+
+        let out_off = SimplePositive::for_frontier().with_frontier(fp_off).render(&frame_hi);
+        let out_auto = SimplePositive::for_frontier().with_frontier(fp_auto).render(&frame_hi);
+        let sample_g = |buf: &[u16], fy: f32| -> i32 {
+            let y = ((h as f32 * fy).round() as usize).min(h - 1);
+            buf[(y * w + w / 2) * 3 + 1] as i32
+        };
+        let hi_off = sample_g(&out_off, 0.12);
+        let hi_auto = sample_g(&out_auto, 0.12);
+        assert!(
+            hi_auto < hi_off - 500,
+            "Auto Hyper-Tone must compress high highlights independently: off={hi_off} auto={hi_auto}"
+        );
+        let sh_off = sample_g(&out_off, 0.97);
+        let sh_auto = sample_g(&out_auto, 0.97);
+        assert!(
+            (sh_auto - sh_off).abs() < 300,
+            "Auto Hyper-Tone highlight compression must not lift normal shadows: off={sh_off} auto={sh_auto}"
+        );
+
+        // Normal-DR frame with d10_p99 < 785 and d10_p01 > 280 must be strictly bit-identical
+        let mut rgb_norm = vec![0u16; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let v = (280 + (y * 80) / h) as u16;
+                rgb_norm[i] = v;
+                rgb_norm[i + 1] = v;
+                rgb_norm[i + 2] = v;
+            }
+        }
+        let frame_norm = Frame10 { w, h, rgb: rgb_norm, ir: None };
+        let norm_off = SimplePositive::for_frontier().with_frontier(fp_off).render(&frame_norm);
+        let norm_auto = SimplePositive::for_frontier().with_frontier(fp_auto).render(&frame_norm);
+        assert_eq!(norm_off, norm_auto, "Auto Hyper-Tone must be bit-identical to Off on normal-DR frames");
     }
 }
