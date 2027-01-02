@@ -653,7 +653,7 @@ fn real_wire_241x384_prescan_decodes_without_pgeom() {
     let mut imgs = vec![];
     let mut warns = vec![];
     c.intake_prescan(&cf, &sh, &mut |e| match e {
-        scanflow::Event::Prescan { frame, img } => imgs.push((frame, img.w, img.h, img.rgb.len(), *img.rgb.iter().max().unwrap_or(&0))),
+        scanflow::Event::Prescan { frame, img, .. } => imgs.push((frame, img.w, img.h, img.rgb.len(), *img.rgb.iter().max().unwrap_or(&0))),
         scanflow::Event::Warn(w) => warns.push(w),
         _ => {}
     }).expect("real-wire 6-frame prescan");

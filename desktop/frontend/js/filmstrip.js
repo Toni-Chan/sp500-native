@@ -99,14 +99,19 @@ export function renderFilmstrip({
 
       const foot = document.createElement("div");
       foot.className = "thumb-foot";
+      const footLeft = document.createElement("span");
+      footLeft.className = "thumb-foot-left";
       const fn = document.createElement("span");
       fn.className = "mono";
       fn.style.fontWeight = "700";
       fn.textContent = `F${String(f.frame).padStart(2, "0")}`;
+      const fnsTag = document.createElement("span");
+      fnsTag.className = "thumb-fns-tag hidden";
+      footLeft.append(fn, fnsTag);
       const st = document.createElement("span");
       st.className = "muted thumb-st-lbl";
       st.style.fontSize = "10px";
-      foot.append(fn, st);
+      foot.append(footLeft, st);
 
       const bar = document.createElement("div");
       bar.className = "thumb-state-bar";
@@ -157,6 +162,17 @@ export function renderFilmstrip({
 
     const waitTag = card.querySelector(".thumb-wait-tag");
     waitTag.classList.toggle("hidden", !isWaiting);
+
+    const fnsTag = card.querySelector(".thumb-fns-tag");
+    if (fnsTag) {
+      if (f.fns_label) {
+        const fnsText = `#${f.fns_label}`;
+        if (fnsTag.textContent !== fnsText) fnsTag.textContent = fnsText;
+        fnsTag.classList.remove("hidden");
+      } else {
+        fnsTag.classList.add("hidden");
+      }
+    }
 
     const stLbl = card.querySelector(".thumb-st-lbl");
     const stText = shortState(f.state);

@@ -698,7 +698,8 @@ fn main() {
                         let _ = std::io::stdout().flush();
                     }
                     Event::RtScan { .. } => {}
-                    Event::Prescan { frame, img } => println!("  frame {frame}: MFC prescan {}x{}", img.w, img.h),
+                    Event::DxDetected(dx) => println!("  DX: {}", dx.badge_text()),
+                    Event::Prescan { frame, img, .. } => println!("  frame {frame}: MFC prescan {}x{}", img.w, img.h),
                     Event::FineStart { frame } => println!("  fine scan frame {frame} ..."),
                     Event::Saved { frame, path } => println!("  frame {frame}: saved {}", path.display()),
                     Event::Done { saved } => println!("done: {saved} frame(s) saved to {}", goal_dir.display()),
@@ -739,8 +740,10 @@ fn main() {
                     Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
                     Event::FrameAlignRequired { reason, .. } => println!("  [ALIGN] {reason}"),
                     Event::RtScan { .. } => {}
-                    Event::Prescan { frame, img } => {
-                        println!("  frame {frame}: intake prescan {}x{}", img.w, img.h);
+                    Event::DxDetected(dx) => println!("  DX: {}", dx.badge_text()),
+                    Event::Prescan { frame, img, fns_label, .. } => {
+                        let fns_s = fns_label.as_deref().map(|l| format!(" (#{l})")).unwrap_or_default();
+                        println!("  frame {frame}{fns_s}: intake prescan {}x{}", img.w, img.h);
                         if prescan_only {
                             let cropped = img.crop_135_prescan_active();
                             let _ = std::fs::create_dir_all(&pre_dir);
@@ -899,7 +902,11 @@ fn main() {
                 Event::Step(m) => println!("  {m}"), Event::Warn(m) => println!("  WARNING: {m}"),
                 Event::FrameAlignRequired { reason, .. } => println!("  [ALIGN] {reason}"),
                 Event::RtScan { .. } => {}
-                Event::Prescan { frame, img } => println!("  frame {frame}: prescan {}x{}", img.w, img.h),
+                Event::DxDetected(dx) => println!("  DX: {}", dx.badge_text()),
+                Event::Prescan { frame, img, fns_label, .. } => {
+                    let fns_s = fns_label.as_deref().map(|l| format!(" (#{l})")).unwrap_or_default();
+                    println!("  frame {frame}{fns_s}: prescan {}x{}", img.w, img.h);
+                }
                 Event::RePrescan { frame, shift_001mm, .. } => println!("  frame {frame}: re-prescan shifted to {:+.2} mm", shift_001mm as f32 * 0.01),
                 Event::RePrescanFailed { frame, error } => println!("  WARNING: frame {frame} re-prescan failed: {error}"),
                 Event::PrescanDone { frames } => println!("  prescan of {frames} frame(s) done; all accepted as-is; fine scan now runs N..1"),

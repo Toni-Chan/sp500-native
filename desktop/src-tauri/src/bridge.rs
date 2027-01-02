@@ -456,6 +456,39 @@ impl From<&IdFile> for UnitIdDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DxInfoDto {
+    pub raw_w0: u16,
+    pub raw_w1: u16,
+    pub product_group: u8,
+    pub specified_film: u8,
+    pub code: String,
+    pub brand: Option<String>,
+    pub film_name: Option<String>,
+    pub display_name: String,
+    pub badge: String,
+    pub is_fuji: bool,
+    pub suggested_channel: String,
+}
+
+impl From<&sp500_core::dx::DxFilm135> for DxInfoDto {
+    fn from(d: &sp500_core::dx::DxFilm135) -> Self {
+        Self {
+            raw_w0: d.raw_w0,
+            raw_w1: d.raw_w1,
+            product_group: d.product_group,
+            specified_film: d.specified_film,
+            code: d.code.clone(),
+            brand: d.brand.clone(),
+            film_name: d.film_name.clone(),
+            display_name: d.display_name(),
+            badge: d.badge_text(),
+            is_fuji: d.is_fuji,
+            suggested_channel: d.suggested_channel.as_str().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct FrameDto {
     pub frame: u32,
     pub state: String,
@@ -472,6 +505,10 @@ pub struct FrameDto {
     pub metrics: AdjustMetricsDto,
     /// Signed per-frame film-advance shift offset in `0.01 mm` units (`100` = `1.00 mm`).
     pub frame_shift: i32,
+    /// Raw edge Frame Number Barcode (`Fns`, `0xb10e`/`0xb115` `+0x164`).
+    pub fns_code: Option<u16>,
+    /// Decoded edge Frame Number label (e.g. `"1"`, `"1A"`).
+    pub fns_label: Option<String>,
     pub outputs: Vec<String>,
     pub error: Option<String>,
 }
@@ -569,6 +606,7 @@ pub struct SnapshotDto {
     pub active_mask: String,
     pub active_errors: Vec<ScannerErrorDto>,
     pub film_detected: Option<String>,
+    pub roll_dx: Option<DxInfoDto>,
     pub unit_id: Option<UnitIdDto>,
     pub unit_profile: Option<UnitProfileDto>,
     pub watch_lines: Vec<String>,
@@ -602,6 +640,10 @@ pub struct FrameSlotData {
     /// Film-advance shift already baked into `img` (0 for normal prescan, `shift_001mm` after `RePrescan`).
     pub img_shift_001mm: i32,
     pub center_offset_ccd: (i32, i32),
+    /// Raw edge Frame Number Barcode (`Fns`, `0xb10e`/`0xb115` `+0x164`).
+    pub fns_code: Option<u16>,
+    /// Decoded edge Frame Number label (e.g. `"1"`, `"1A"`).
+    pub fns_label: Option<String>,
     pub state: FrameState,
     pub outputs: Vec<String>,
     pub error: Option<String>,
@@ -630,6 +672,8 @@ pub struct BridgeInner {
     pub align_prompt: Option<String>,
     pub align_auto_failed: bool,
     pub roll_base: Option<RollBaseDensity>,
+    pub roll_dx: Option<DxInfoDto>,
+    pub roll_dx_core: Option<sp500_core::dx::DxFilm135>,
     pub last_roll_summary: Option<RollCompleteDto>,
     pub status: String,
     pub status_kind: StatusKind,
@@ -680,6 +724,8 @@ impl BridgeInner {
         self.align_prompt = None;
         self.align_auto_failed = false;
         self.roll_base = None;
+        self.roll_dx = None;
+        self.roll_dx_core = None;
         self.last_roll_summary = None;
         self.film_detected = None;
         self.shared = None;
@@ -1353,6 +1399,8 @@ impl AppState {
             align_prompt: None,
             align_auto_failed: false,
             roll_base: None,
+            roll_dx: None,
+            roll_dx_core: None,
             last_roll_summary: None,
             status: "Ready to connect".into(),
             status_kind: StatusKind::Info,
@@ -1615,6 +1663,8 @@ impl AppState {
                 frontier: slot.frontier.into(),
                 metrics: slot.adjust.into(),
                 frame_shift: slot.frame_shift,
+                fns_code: slot.fns_code,
+                fns_label: slot.fns_label.clone(),
                 outputs: slot.outputs.clone(),
                 error: slot.error.clone(),
             });
@@ -1661,6 +1711,7 @@ impl AppState {
             active_mask: g.active_mask.code().into(),
             active_errors: g.active_errors.clone(),
             film_detected: g.film_detected.clone(),
+            roll_dx: g.roll_dx.clone(),
             unit_id: g.unit_id.clone(),
             unit_profile: g.unit_profile.clone(),
             watch_lines: g.watch_lines.clone(),
@@ -2056,6 +2107,8 @@ impl AppState {
         inner.active_errors = rd.active_errors.iter().copied().map(ScannerErrorDto::from).collect();
         if rd.carrier_link_error {
             inner.film_detected = None;
+            inner.roll_dx = None;
+            inner.roll_dx_core = None;
         } else if let Some(f) = rd.film {
             if inner.film_detected.is_none() {
                 inner.film_detected = Some(ec::name(f).to_string());
@@ -2083,6 +2136,8 @@ impl AppState {
             g.carrier = None;
             g.carrier_link_error = false;
             g.film_detected = None;
+            g.roll_dx = None;
+            g.roll_dx_core = None;
             g.unit_id = None;
             g.unit_profile = None;
             g.watch_lines.clear();
@@ -2505,6 +2560,8 @@ impl AppState {
             g.align_prompt = None;
             g.align_auto_failed = false;
             g.roll_base = None;
+            g.roll_dx = None;
+            g.roll_dx_core = None;
         }
         let state_ref = self.clone();
 
@@ -2582,7 +2639,12 @@ impl AppState {
                                 Event::RtScan { .. } => {
                                     rtscan_ready = true;
                                 }
-                                Event::Prescan { frame, img } => {
+                                Event::DxDetected(dx) => {
+                                    log.note(format!("DX detected: {}", dx.badge_text()));
+                                    g.roll_dx_core = Some(dx.clone());
+                                    g.roll_dx = Some(DxInfoDto::from(&dx));
+                                }
+                                Event::Prescan { frame, img, fns_raw, fns_label } => {
                                     g.insert_prompt = None;
                                     g.align_prompt = None;
                                     g.align_auto_failed = false;
@@ -2606,6 +2668,8 @@ impl AppState {
                                         slot.center_offset_ccd = center_off;
                                         slot.frame_shift = auto_shift;
                                         slot.img_shift_001mm = 0;
+                                        slot.fns_code = fns_raw;
+                                        slot.fns_label = fns_label;
                                         slot.state = FrameState::Prescanned;
                                     } else {
                                         let default_fp = g.cfg.frontier;
@@ -2619,6 +2683,8 @@ impl AppState {
                                             frame_shift: auto_shift,
                                             img_shift_001mm: 0,
                                             center_offset_ccd: center_off,
+                                            fns_code: fns_raw,
+                                            fns_label,
                                             state: FrameState::Prescanned,
                                             outputs: vec![],
                                             error: None,
@@ -2798,6 +2864,7 @@ impl AppState {
                                                     h: fh,
                                                     rgb8: rgb8.clone(),
                                                     current_orientation: Some(s.frontier.orientation),
+                                                    fns_label: s.fns_label.clone(),
                                                 });
                                             } else if let Some(ref raw) = s.img {
                                                 let active = raw.crop_135_prescan_active();
@@ -2815,6 +2882,7 @@ impl AppState {
                                                     h: oh,
                                                     rgb8: sp500_core::export::to8(&px16),
                                                     current_orientation: Some(fp.orientation),
+                                                    fns_label: s.fns_label.clone(),
                                                 });
                                             }
                                         }
@@ -2823,6 +2891,14 @@ impl AppState {
                                             FilmType::ColorPos => "E-6",
                                             FilmType::BwNeg => "B&W",
                                         };
+                                        let cs_film_stock = if cfg.meta.film_stock.trim().is_empty() {
+                                            g.roll_dx
+                                                .as_ref()
+                                                .map(|d| d.display_name.clone())
+                                                .unwrap_or_default()
+                                        } else {
+                                            cfg.meta.film_stock.clone()
+                                        };
                                         let cs_meta = sp500_core::contact_sheet::ContactSheetMeta {
                                             order_id: scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits),
                                             roll_name: cfg.resolved_folder_name(&done_date),
@@ -2830,7 +2906,7 @@ impl AppState {
                                             date: done_date.clone(),
                                             camera: cfg.meta.camera.clone(),
                                             lens: cfg.meta.lens.clone(),
-                                            film_stock: cfg.meta.film_stock.clone(),
+                                            film_stock: cs_film_stock.clone(),
                                             film_type: film_type_lbl.into(),
                                             author: cfg.meta.author.clone(),
                                             copyright: cfg.meta.copyright.clone(),
@@ -2841,7 +2917,7 @@ impl AppState {
                                             sp500_core::contact_sheet::SHEET_H as u32,
                                             &cfg.meta.camera,
                                             &cfg.meta.lens,
-                                            &cfg.meta.film_stock,
+                                            &cs_film_stock,
                                             film_type_lbl,
                                             &cs_meta.roll_name,
                                             0,
@@ -3367,6 +3443,8 @@ impl AppState {
                 match r {
                     Ok(_) => {
                         g.film_detected = None;
+                        g.roll_dx = None;
+                        g.roll_dx_core = None;
                         if let Some(sum) = g.last_roll_summary.as_mut() {
                             sum.ejected = true;
                         }
@@ -3801,6 +3879,8 @@ impl AppState {
                         g.film_jam_locked = false;
                         g.carrier_removed_seen = false;
                         g.film_detected = None;
+                        g.roll_dx = None;
+                        g.roll_dx_core = None;
                         g.active_mask = s.active_mask;
                         g.cfg.mask = s.active_mask;
                         g.apply_active_format();
@@ -4010,9 +4090,11 @@ mod tests {
                 {
                     let mut g = inner.lock().unwrap();
                     match e {
-                        Event::Prescan { frame, img } => {
+                        Event::Prescan { frame, img, fns_raw, fns_label } => {
                             if let Some(s) = g.frames.iter_mut().find(|s| s.frame == frame) {
                                 s.img = Some(img);
+                                s.fns_code = fns_raw;
+                                s.fns_label = fns_label;
                                 s.state = FrameState::Prescanned;
                             } else {
                                 g.frames.push(FrameSlotData {
@@ -4025,6 +4107,8 @@ mod tests {
                                     frame_shift: 0,
                                     img_shift_001mm: 0,
                                     center_offset_ccd: (0, 0),
+                                    fns_code: fns_raw,
+                                    fns_label,
                                     state: FrameState::Prescanned,
                                     outputs: vec![],
                                     error: None,
@@ -4126,6 +4210,8 @@ mod tests {
                     frame_shift: 0,
                     img_shift_001mm: 0,
                     center_offset_ccd: (0, 0),
+                    fns_code: None,
+                    fns_label: None,
                     state: FrameState::Prescanned,
                     outputs: vec![],
                     error: None,
@@ -4569,6 +4655,8 @@ mod tests {
                 frame_shift: 0,
                 img_shift_001mm: 0,
                 center_offset_ccd: (0, 0),
+                fns_code: None,
+                fns_label: None,
                 state: st,
                 outputs: vec![],
                 error: None,
@@ -4790,6 +4878,8 @@ mod tests {
             frame_shift: 0,
             img_shift_001mm: 0,
             center_offset_ccd: (0, 0),
+            fns_code: None,
+            fns_label: None,
             state: FrameState::Prescanned,
             outputs: vec![],
             error: None,

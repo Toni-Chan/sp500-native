@@ -196,6 +196,8 @@ pub struct MockScanner {
     pub mock_slot_positions_mm: Vec<f64>,
     /// Current `135AfcFeedFull` (`0.01 mm`) updated whenever `CY_AFC_FEED 0x3440` arrives (default `3810`).
     pub mock_afc_feed_full: u16,
+    /// Last non-zero `FlmKnd` word received in `WRT_MODE 0x3130 +0x06` (`1=CN, 2=CR, 3=BW`).
+    pub last_wrt_film_mode: u16,
     xpan_half_counter: usize,
 }
 
@@ -222,7 +224,7 @@ impl MockScanner {
                routes_known: false, powered: false, blocks: HashMap::new(), next_tag: 0x100,
                fine_delay_ms: 0, prescan_order: vec![], fine_order: vec![], carrier_pos: 0, order_violations: 0,
                loader_mode: false, resolves_sent: vec![], app_starts: 0, silent: false, scanner_seq: 0,
-               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, mock_xpan_strip: false, mock_xpan_frames: 3, mock_xpan_optical: true, mfc_mode: false, mfc_mask_raw: 0x10, mfc_stage_seated: true, mfc_frame_decided: false, mock_slot_positions_mm: vec![], mock_afc_feed_full: 3810, xpan_half_counter: 0, film_on_init: true,
+               upload: None, pending_init: None, upload_replies: vec![], upload_withhold_data: false, refuse_pwron_when_init: false, film_adjust_keys: vec![], mask_press_cmds: vec![], mock_film_offset: 0, fail_auto_frame_search: false, fail_auto_frame_search_w2_zero: false, represcan_requests: vec![], finescan_shifts: vec![], drop_runninglog_replies: 0, mock_xpan_strip: false, mock_xpan_frames: 3, mock_xpan_optical: true, mfc_mode: false, mfc_mask_raw: 0x10, mfc_stage_seated: true, mfc_frame_decided: false, mock_slot_positions_mm: vec![], mock_afc_feed_full: 3810, last_wrt_film_mode: 1, xpan_half_counter: 0, film_on_init: true,
                carrier_link_error: false, film_jammed: false, carrier_block: vec![0; 0x1c], init_payloads: vec![], carrier_requests: vec![], film_insert_after: None, init_at: None, film_inserted: false, film_ejected: false, listen_manual_insert: false, last_insert_seq: MOCK_INSERT_SEQ.load(std::sync::atomic::Ordering::SeqCst), film_insert_after_prompt: None, frame_loaded: false, frame_executions: 0, whole_roll_prescan: true, prescan_requests: vec![], fast_prescan_stays_in_root4: true, root_fast: false, frame_decisions: 0, wrt_modes: vec![], wrt_mode_payloads: vec![], sk_starts: 0, sk_mask_ids: vec![], rtscan_dims: (121, 181), half_mask_installed: true, pending_carrier_uploads: VecDeque::new(), pending_carrier_upload_active: None, rtscan_active: false, rtscan_starts: 0, rtscan_stops: 0, rtscan_pulls: 0, prescan_payloads: vec![], dtm_flags: vec![], real_wire_prescan: false, af_executions: vec![], rtscan_film_modes: vec![], af_film_modes: vec![], finescan_payloads: vec![], sk_stops: 0, real_wire_finescan: false, real_wire_finescan_ccd: None, multi_blocks: HashMap::new(), scanner_correct: vec![], calib_words: (1, 1), refuse_prescan_status1_no_b129: false, gmb_stuck_in_m0_4: false }
     }
 
@@ -872,6 +874,12 @@ impl MockScanner {
             ec::WRT_MODE => {
                 let mode = u32::from_be_bytes(e.payload.get(4..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
                 self.wrt_modes.push(mode);
+                if e.payload.len() >= 8 {
+                    let fm = u16::from_be_bytes([e.payload[6], e.payload[7]]);
+                    if fm != 0 {
+                        self.last_wrt_film_mode = fm;
+                    }
+                }
                 self.wrt_mode_payloads.push(e.payload.clone());
                 self.reply(&e, resp(e.ec), 8, |_| {});
             }
@@ -1066,7 +1074,22 @@ impl MockScanner {
                                 .round()
                                 .clamp(0.0, u16::MAX as f64) as u16;
                             let pas_count: u32 = if optical_xpan && f > 1 { 1 } else { 0 };
-                            let dx_code: u16 = if self.mock_xpan_strip { 0x8010u16.wrapping_add((f * 10) as u16) } else { 0 };
+                            let dx_code: u16 = if self.mock_xpan_strip {
+                                0x8010u16.wrapping_add((f * 10) as u16)
+                            } else if !self.mfc_mode && self.last_wrt_film_mode == 1 {
+                                0x8015u16.wrapping_add(((f - 1) * 6) as u16)
+                            } else {
+                                0
+                            };
+                            if !self.mfc_mode && !self.mock_xpan_strip && self.last_wrt_film_mode == 1 && f == n.min(2) {
+                                // Emit real mid-prescan IND_FILM_135 (DX 95-7 · Kodak UltraMax 400)
+                                self.send_edb(Edb::new(
+                                    ids::oid::GMB_MAIN,
+                                    e.sid,
+                                    ec::IND_FILM_135,
+                                    vec![0x32, 0x01, 0x31, 0x01, 0x8e, 0x7d, 0x00, 0x02],
+                                ));
+                            }
                             self.reply(&e, ind.0, ind.1, |p| {
                                 // Real hardware 0xb10e: tag area A populated, 280 bytes at +0x4c..+0x164 all zero [DATA]
                                 p[0x0c..0x10].copy_from_slice(&f.to_be_bytes());
@@ -1085,7 +1108,26 @@ impl MockScanner {
                         } else {
                             let tag = self.stage_block(pi, f);
                             let size = self.blocks.get(&tag).map(|b| b.len() as u32).unwrap_or(0);
-                            self.reply(&e, ind.0, ind.1, |p| { Self::put_prescan_area(p, pi, tag, size, f); if f == n { p[end_off..end_off + 4].copy_from_slice(&1u32.to_be_bytes()); } });
+                            let dx_code: u16 = if !self.mfc_mode && !self.mock_xpan_strip && self.last_wrt_film_mode == 1 {
+                                0x8015u16.wrapping_add(((f - 1) * 6) as u16)
+                            } else {
+                                0
+                            };
+                            if !self.mfc_mode && !self.mock_xpan_strip && self.last_wrt_film_mode == 1 && f == n.min(2) {
+                                self.send_edb(Edb::new(
+                                    ids::oid::GMB_MAIN,
+                                    e.sid,
+                                    ec::IND_FILM_135,
+                                    vec![0x32, 0x01, 0x31, 0x01, 0x8e, 0x7d, 0x00, 0x02],
+                                ));
+                            }
+                            self.reply(&e, ind.0, ind.1, |p| {
+                                Self::put_prescan_area(p, pi, tag, size, f);
+                                if p.len() >= 0x166 && dx_code != 0 {
+                                    p[0x164..0x166].copy_from_slice(&dx_code.to_be_bytes());
+                                }
+                                if f == n { p[end_off..end_off + 4].copy_from_slice(&1u32.to_be_bytes()); }
+                            });
                         }
                     }
                     if fast && self.fast_prescan_stays_in_root4 { self.root_fast = true; }

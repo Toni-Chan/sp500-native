@@ -1155,8 +1155,10 @@ pub enum Event {
     FrameAlignRequired { reason: String, auto_failed: bool },
     /// Live 8-bit greyscale strip frame pulled from `GET_RTSCAN 0x3109` during film alignment.
     RtScan { frame: RtScanFrame },
+    /// Roll-level DX edge-barcode identification (`0xb11e IND_FILM_135`) decoded mid-prescan.
+    DxDetected(crate::dx::DxFilm135),
     /// Forward prescan finished for this frame (arrives in order 1..N).
-    Prescan { frame: u32, img: Frame10 },
+    Prescan { frame: u32, img: Frame10, fns_raw: Option<u16>, fns_label: Option<String> },
     /// Per-frame position re-prescan (`REPRESCAN_EXECUTION 0x310f`) finished with updated preview and
     /// accumulated signed shift offset (`0.01 mm` units).
     RePrescan { frame: u32, img: Frame10, shift_001mm: i32 },
@@ -1221,6 +1223,10 @@ pub struct FrameSlot {
     pub center_offset_ccd: (i32, i32),
     /// XPan two-half carrier slot & prescan overlap geometry (`Some` only for `ScanMask::XPan135`).
     pub xpan_geom: Option<crate::stitch::XPanFrameGeom>,
+    /// Raw per-frame edge Frame Number Barcode (`Fns`, `0xb10e`/`0xb115` `+0x164`).
+    pub fns_raw: Option<u16>,
+    /// Decoded per-frame edge Frame Number label (e.g. `"1"`, `"1A"`, `"36A"`).
+    pub fns_label: Option<String>,
 }
 
 /// Shared roll state between the operator side (GUI/CLI) and the fine-scan worker.
@@ -1242,12 +1248,14 @@ pub struct Pipeline {
     pub represcan_in_flight: bool,
     /// Exact real carrier strip anchor positions (`0.01 mm` relative to slot 1 = `0`) from `0xb10e` `FrmPos`.
     pub xpan_slot_positions_001mm: Vec<i32>,
+    /// Roll-level DX edge-barcode identity decoded from `0xb11e` (`IND_FILM_135`).
+    pub roll_dx: Option<crate::dx::DxFilm135>,
 }
 pub type Shared = Arc<(Mutex<Pipeline>, Condvar)>;
 
 pub fn new_pipeline(n: u32) -> Shared {
-    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None, frame_shift: 0, center_offset_ccd: (0, 0), xpan_geom: None }).collect();
-    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false, roll_base: None, pending_represcan: None, represcan_in_flight: false, xpan_slot_positions_001mm: Vec::new() }), Condvar::new()))
+    let frames = (0..n).map(|_| FrameSlot { state: FrameState::Pending, adjust: Adjust::default(), frontier: None, outputs: vec![], error: None, prescan_sig: None, frame_shift: 0, center_offset_ccd: (0, 0), xpan_geom: None, fns_raw: None, fns_label: None }).collect();
+    Arc::new((Mutex::new(Pipeline { frames, prescan_done: false, cancel: false, waiting_for: None, scanning: None, finished: false, roll_base: None, pending_represcan: None, represcan_in_flight: false, xpan_slot_positions_001mm: Vec::new(), roll_dx: None }), Condvar::new()))
 }
 
 /// Operator confirms a frame (Enter): it joins the fine-scan queue. Only possible once the whole
@@ -2743,7 +2751,11 @@ impl<T: Transport> Scanner<T> {
             }
             // messages already queued first
             let e = if let Some(i) = self.c.inbox.iter().position(|e| {
-                e.ec == ind || e.ec == resp_ || e.ec == ec::IND_STATE || e.ec == ec::IND_MSG_DISPLAY
+                e.ec == ind
+                    || e.ec == resp_
+                    || e.ec == ec::IND_STATE
+                    || e.ec == ec::IND_MSG_DISPLAY
+                    || e.ec == ec::IND_FILM_135
             }) {
                 self.c.inbox.remove(i).unwrap()
             } else {
@@ -2762,6 +2774,19 @@ impl<T: Transport> Scanner<T> {
                 }
             };
             if e.ec == ec::IND_STATE { self.note_calibration(&e, emit); continue; }
+            if e.ec == ec::IND_FILM_135 {
+                self.c.log.note(format!(
+                    "during the whole-roll prescan: {}",
+                    crate::status::describe_ec(e.ec, &e.payload)
+                        .unwrap_or_else(|| format!("{} {:04x}->{:04x} len {}", ec::name(e.ec), e.sid, e.did, e.payload.len()))
+                ));
+                if let Some(dx) = crate::dx::DxFilm135::decode_payload(&e.payload) {
+                    sh.0.lock().unwrap().roll_dx = Some(dx.clone());
+                    emit(Event::DxDetected(dx));
+                }
+                self.others.push_back(e);
+                continue;
+            }
             if e.ec == ec::IND_MSG_DISPLAY {
                 if let Some(info) = Self::carrier_abort_fault(&e.payload) {
                     self.c.log.err(format!("prescan aborted by carrier fault: [{}] {} (0x{:04x}) — {}", info.error_id, info.title, info.code, info.action));
@@ -3586,7 +3611,12 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
     let mut decoded_prescans: Vec<Frame10> = Vec::new();
     let mut warned_uncalibrated_prescan = false;
     let log_ref = s.c.log.clone();
-    let found = s.prescan_whole_roll_streaming(cfg, fast, sh, emit, |frame, _ind, pre, emit_inner| {
+    let found = s.prescan_whole_roll_streaming(cfg, fast, sh, emit, |frame, ind, pre, emit_inner| {
+        let raw_fns = crate::prescan::Completion::decode(ind.ec, &ind.payload).and_then(|c| c.dx_code);
+        let fns_label = raw_fns
+            .and_then(|r| crate::dx::decode_fns(r, cfg.mask == crate::payload::ScanMask::Half135))
+            .map(|f| f.label);
+        let fns_raw = raw_fns.filter(|&r| r != 0);
         let (sig, center_offset, auto_shift) = match pre.decode_frame() {
             Some(img) => {
                 let sig = crate::expcorr::compute_fine_exposure(&img);
@@ -3596,8 +3626,12 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     (0, 0)
                 };
                 let (_, auto_shift_001mm) = cfg.split_vertical_centering(center_off);
+                let fns_note = fns_label
+                    .as_deref()
+                    .map(|l| format!(", fns=#{l}"))
+                    .unwrap_or_default();
                 log_ref.note(format!(
-                    "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?}, center_off_ccd={:?}, auto_shift={:+.2}mm)",
+                    "Frame {frame} FineKoryo: Lightexp R={} G={} B={} (p008={:?}, ave={:?}, center_off_ccd={:?}, auto_shift={:+.2}mm{fns_note})",
                     sig.lightexp.r, sig.lightexp.g, sig.lightexp.b, sig.p_min, sig.p_ave, center_off,
                     auto_shift_001mm as f32 * 0.01
                 ));
@@ -3611,7 +3645,7 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     ));
                 }
                 decoded_prescans.push(img.clone());
-                emit_inner(Event::Prescan { frame, img });
+                emit_inner(Event::Prescan { frame, img, fns_raw, fns_label: fns_label.clone() });
                 (Some(sig), center_off, auto_shift_001mm)
             }
             None => {
@@ -3633,6 +3667,8 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                 frame_shift: 0,
                 center_offset_ccd: (0, 0),
                 xpan_geom: None,
+                fns_raw: None,
+                fns_label: None,
             });
         }
         let slot = &mut g.frames[idx - 1];
@@ -3640,6 +3676,8 @@ fn whole_roll_pass<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
         slot.prescan_sig = sig;
         slot.center_offset_ccd = center_offset;
         slot.frame_shift = auto_shift;
+        slot.fns_raw = fns_raw;
+        slot.fns_label = fns_label;
     })?;
     {
         let (m, _) = &**sh;
@@ -3942,6 +3980,20 @@ fn whole_roll_pass_xpan<T: Transport>(
         }
 
         decoded_prescans.push(img.clone());
+        let (fns_raw, fns_label) = {
+            let ca = slots.get(slot_a_idx).map(|sl| sl.dx_code).unwrap_or(0);
+            let cb = slots.get(slot_b_idx).map(|sl| sl.dx_code).unwrap_or(0);
+            let la = if ca != 0 { crate::dx::decode_fns(ca, false).map(|f| f.label) } else { None };
+            let lb = if cb != 0 { crate::dx::decode_fns(cb, false).map(|f| f.label) } else { None };
+            let lbl = match (la, lb) {
+                (Some(a), Some(b)) if a != b => Some(format!("{a}-{b}")),
+                (Some(a), _) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let raw = if ca != 0 { Some(ca) } else if cb != 0 { Some(cb) } else { None };
+            (raw, lbl)
+        };
         {
             let (m, _) = &**sh;
             let mut g = m.lock().unwrap();
@@ -3957,6 +4009,8 @@ fn whole_roll_pass_xpan<T: Transport>(
                     frame_shift: 0,
                     center_offset_ccd: (0, 0),
                     xpan_geom: None,
+                    fns_raw: None,
+                    fns_label: None,
                 });
             }
             let slot = &mut g.frames[idx - 1];
@@ -3965,8 +4019,10 @@ fn whole_roll_pass_xpan<T: Transport>(
             slot.center_offset_ccd = (0, 0);
             slot.frame_shift = 0;
             slot.xpan_geom = Some(geom);
+            slot.fns_raw = fns_raw;
+            slot.fns_label = fns_label.clone();
         }
-        emit(Event::Prescan { frame: det.index, img });
+        emit(Event::Prescan { frame: det.index, img, fns_raw, fns_label });
         count = det.index;
     }
 
@@ -4060,6 +4116,8 @@ struct ExportJob {
     eff_ir: packed::IrScratchStrength,
     eff_res: Resolution,
     roll_base: Option<crate::render::RollBaseDensity>,
+    fns_label: Option<String>,
+    roll_dx: Option<crate::dx::DxFilm135>,
     payload: ExportJobPayload,
 }
 
@@ -4088,6 +4146,8 @@ fn run_export_job(
         eff_ir,
         eff_res,
         roll_base,
+        fns_label,
+        roll_dx,
         payload,
     } = job;
     let mut warn: Option<String> = None;
@@ -4215,8 +4275,8 @@ fn run_export_job(
                     }
                 }
                 let pi = PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } };
-                let (mut paths, preview) = export::write_frame_with_base_and_preview(
-                    &f, &cfg, &stem, &pi, frame, adjust, roll_base, Some(1440),
+                let (mut paths, preview) = export::write_frame_with_base_preview_and_dx(
+                    &f, &cfg, &stem, &pi, frame, adjust, roll_base, Some(1440), fns_label.as_deref(), roll_dx.as_ref(),
                 ).map_err(Error::Io)?;
                 if cfg.also_raw {
                     let raw_a = stem.with_file_name(format!("{}_halfA.bin", stem.file_name().unwrap_or_default().to_string_lossy()));
@@ -4257,7 +4317,7 @@ fn run_export_job(
                             }
                         }
                         let pi = blk.geom.unwrap_or(PackInfo { xsize: f.w, ysize: f.h, dummy: 0, planes: if f.ir.is_some() { 4 } else { 3 } });
-                        let (mut paths, preview) = export::write_frame_with_base_and_preview(&f, &cfg, &stem, &pi, frame, adjust, roll_base, Some(1440)).map_err(Error::Io)?;
+                        let (mut paths, preview) = export::write_frame_with_base_preview_and_dx(&f, &cfg, &stem, &pi, frame, adjust, roll_base, Some(1440), fns_label.as_deref(), roll_dx.as_ref()).map_err(Error::Io)?;
                         if cfg.also_raw && blk.finescan_ccd.is_some() {
                             let raw_bin = stem.with_extension("bin");
                             std::fs::write(&raw_bin, &blk.bytes).map_err(|e| Error::Io(e.to_string()))?;
@@ -4456,6 +4516,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                                     slot.frame_shift,
                                     slot.center_offset_ccd,
                                     slot.xpan_geom,
+                                    slot.fns_label.clone(),
                                 ));
                             }
                         }
@@ -4662,7 +4723,7 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                     }
                 }
             };
-            let Some((adjust, slot_frontier, prescan_sig, frame_shift, slot_center_offset, slot_xpan_geom)) = step else {
+            let Some((adjust, slot_frontier, prescan_sig, frame_shift, slot_center_offset, slot_xpan_geom, fns_label)) = step else {
                 emit(Event::Step(format!("Frame {frame}: PASS (skipped)")));
                 emit(Event::FramePassed { frame });
                 continue;
@@ -4702,7 +4763,10 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
             let stem = output_stem(&goal_dir, &cfg.roll, &date, frame, cfg.format.ext());
             let mut frame_cfg = cfg.clone();
             if let Some(fp) = slot_frontier { frame_cfg.frontier = fp; }
-            let roll_base = m.lock().unwrap().roll_base;
+            let (roll_base, roll_dx) = {
+                let g = m.lock().unwrap();
+                (g.roll_base, g.roll_dx.clone())
+            };
 
             let capture_res: Result<ExportJobPayload> = (|| {
                 if cfg.mask.is_xpan() {
@@ -4800,6 +4864,8 @@ pub fn fine_worker<T: Transport>(s: &mut Scanner<T>, cfg: &QuickScanConfig, sh: 
                         eff_ir,
                         eff_res,
                         roll_base,
+                        fns_label,
+                        roll_dx,
                         payload,
                     };
                     if let Some(ref tx) = tx_job {
@@ -5236,6 +5302,8 @@ pub fn mfc_manual_roll_worker<T: Transport>(
                         frame_shift: 0,
                         center_offset_ccd: (0, 0),
                         xpan_geom: None,
+                        fns_raw: None,
+                        fns_label: None,
                     });
                 }
                 let slot = &mut g.frames[next_frame as usize - 1];
@@ -5248,7 +5316,7 @@ pub fn mfc_manual_roll_worker<T: Transport>(
                 g.roll_base = roll_base;
                 g.prescan_done = true;
             }
-            emit(Event::Prescan { frame: next_frame, img: pre_img });
+            emit(Event::Prescan { frame: next_frame, img: pre_img, fns_raw: None, fns_label: None });
 
             // 4. Wait for operator to grade & confirm (or pass) Frame F{next_frame}.
             let mut announced = false;
@@ -5371,6 +5439,8 @@ pub fn mfc_manual_roll_worker<T: Transport>(
                 eff_ir,
                 eff_res,
                 roll_base,
+                fns_label: None,
+                roll_dx: None,
                 payload: ExportJobPayload::Regular { blk },
             };
             if let Some(ref tx) = tx_job {

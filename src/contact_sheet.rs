@@ -97,6 +97,8 @@ pub struct ContactFrame {
     /// Orientation currently baked into `rgb8` (if known), so the contact sheet can undo
     /// per-frame user rotation cleanly back to the strip's horizontal orientation.
     pub current_orientation: Option<Orientation>,
+    /// Optional decoded edge Frame Number Barcode label (`Fns`, e.g. `"1"`, `"1A"`).
+    pub fns_label: Option<String>,
 }
 
 /// Maximum frames that fit on a single 2:3 sheet for a given scanning mask.
@@ -765,8 +767,11 @@ pub fn render_contact_sheet_page(
         canvas.blit_rgb8(tx, ty, dw, dh, &thumb);
         canvas.stroke_rect(tx, ty, dw, dh, 1, thumb_border);
 
-        // Frame number label centered below each thumbnail (`01`, `02`, ...)
-        let lbl = format!("{:02}", cf.frame);
+        // Frame number label centered below each thumbnail (`01`, `01 (#1)`, ...)
+        let lbl = match cf.fns_label.as_deref().filter(|s| !s.is_empty()) {
+            Some(fns) => format!("{:02} (#{})", cf.frame, sanitize_ascii_line(fns, 6)),
+            None => format!("{:02}", cf.frame),
+        };
         let ly = by + thumb_max_h + label_gap;
         canvas.draw_text_centered(cx + cell_w / 2, ly, &lbl, label_scale, !is_half, text_primary);
     }
@@ -864,7 +869,7 @@ mod tests {
                 rgb8[i + 2] = ((frame * 37) % 256) as u8;
             }
         }
-        ContactFrame { frame, w, h, rgb8, current_orientation: cur }
+        ContactFrame { frame, w, h, rgb8, current_orientation: cur, fns_label: None }
     }
 
     #[test]

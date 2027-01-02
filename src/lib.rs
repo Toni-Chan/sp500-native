@@ -17,6 +17,7 @@ pub mod dtm;
 pub mod transport;
 pub mod mock;
 pub mod decode;
+pub mod dx;
 pub mod expcorr;
 pub mod exif;
 pub mod tiff;

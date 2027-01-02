@@ -250,6 +250,7 @@ const ui = {
   contactGrid: $("contact-grid"),
 
   // Filmstrip
+  filmstripDxPill: $("filmstrip-dx-pill"),
   filmstripOrder: $("filmstrip-order"),
   filmstripCounts: $("filmstrip-counts"),
   miniProgressBar: $("mini-progress-bar"),
@@ -1781,7 +1782,17 @@ function updateViewportVisibility() {
 }
 
 function renderFilmstripView() {
-  if (!appState.snap) return;
+  const snap = appState.snap;
+  if (!snap) return;
+  if (ui.filmstripDxPill) {
+    const dxBadge = snap.roll_dx?.badge ? snap.roll_dx.badge : "";
+    if (dxBadge) {
+      ui.filmstripDxPill.textContent = dxBadge;
+      ui.filmstripDxPill.classList.remove("hidden");
+    } else {
+      ui.filmstripDxPill.classList.add("hidden");
+    }
+  }
   renderFilmstrip({
     railEl: ui.filmstripRail,
     orderEl: ui.filmstripOrder,
@@ -1911,11 +1922,12 @@ function updateInspectorPanel() {
   }
 
   ui.inspFrameNum.textContent = `F${String(f.frame).padStart(2, "0")}`;
+  const fnsPart = f.fns_label ? `#${f.fns_label} · ` : "";
   if (snap.discovered_frames !== null && snap.discovered_frames !== undefined) {
     const pos = [...snap.frames].reverse().findIndex((x) => x.frame === f.frame) + 1;
-    ui.inspFrameOf.textContent = `(${pos} of ${n} found)`;
+    ui.inspFrameOf.textContent = `(${fnsPart}${pos} of ${n} found)`;
   } else {
-    ui.inspFrameOf.textContent = "(prescanning…)";
+    ui.inspFrameOf.textContent = f.fns_label ? `(#${f.fns_label} · prescanning…)` : "(prescanning…)";
   }
   ui.inspFrameState.className = `pill pill-${stateTone(f.state)}`;
   ui.inspFrameState.textContent = shortState(f.state);

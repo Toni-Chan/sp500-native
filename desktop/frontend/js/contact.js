@@ -108,14 +108,23 @@ export function renderContactSheet({
 
     const foot = document.createElement("div");
     foot.className = "contact-tile-foot";
+    const fWrap = document.createElement("span");
+    fWrap.className = "thumb-foot-left";
     const fLbl = document.createElement("span");
     fLbl.className = "mono";
     fLbl.style.fontWeight = "700";
     fLbl.textContent = `F${String(f.frame).padStart(2, "0")}`;
+    fWrap.appendChild(fLbl);
+    if (f.fns_label) {
+      const fnsEl = document.createElement("span");
+      fnsEl.className = "thumb-fns-tag";
+      fnsEl.textContent = `#${f.fns_label}`;
+      fWrap.appendChild(fnsEl);
+    }
     const stLbl = document.createElement("span");
     stLbl.className = `pill pill-${isStagedPass ? "amber" : stateTone(f.state)}`;
     stLbl.textContent = isStagedPass ? "PASS*" : shortState(f.state);
-    foot.append(fLbl, stLbl);
+    foot.append(fWrap, stLbl);
 
     tile.append(media, foot);
 

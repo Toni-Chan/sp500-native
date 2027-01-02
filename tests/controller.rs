@@ -571,7 +571,7 @@ fn per_frame_represcan_shifts_preview_and_finescan_concurrently() {
             capture::CaptureLog::memory(),
         ));
         let mut emit = |e: scanflow::Event| match e {
-            scanflow::Event::Prescan { frame, img } => {
+            scanflow::Event::Prescan { frame, img, .. } => {
                 orig_w.lock().unwrap().push((frame, img.rgb));
             }
             scanflow::Event::RePrescan { frame, img, shift_001mm } => {
@@ -959,7 +959,7 @@ fn xpan_end_to_end_survey_prescan_and_finescan_stitch() {
     let sh = scanflow::new_pipeline(scfg.frames);
     let mut prescan_dims = Vec::new();
     c.prescan_roll(&scfg, &sh, &mut |ev| {
-        if let Event::Prescan { frame, img } = ev {
+        if let Event::Prescan { frame, img, .. } = ev {
             prescan_dims.push((frame, img.w, img.h));
         }
     }).expect("XPan prescan_roll failed");
@@ -1560,6 +1560,90 @@ fn calibrate_recovers_from_stuck_m0_4_state_via_filmeject() {
         .expect("calibrate should recover from 0x3201 stuck m0_4 via FILMEJECT");
     assert_eq!(count(&sent(&c2), ec::FILMEJECT), 1);
     assert_eq!(c2.scanner.c.link.t.scanner_correct, vec![2, 2]);
+}
+
+#[test]
+fn dx_and_per_frame_fns_labels_decoded_and_exported() {
+    use sp500_core::scanflow::{Event, Format, Resolution};
+    let dir = std::env::temp_dir().join(format!("sp500-dx-fns-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut m = MockScanner::app().with_upload_demo().with_frames_on_strip(3);
+    m.real_wire_prescan = true;
+    m.real_wire_finescan = true;
+    let mut c = ctl(m, Arming { allow_hw: true, start_app: false });
+    assert!(connect(&mut c));
+
+    let mut scfg = cfg();
+    scfg.out_dir = dir.clone();
+    scfg.roll = "dx_roll".into();
+    scfg.frames = 3;
+    scfg.resolution = Resolution::Mode0;
+    scfg.format = Format::Jpeg;
+    scfg.write_sidecar = true;
+    scfg.meta.film_stock.clear();
+
+    let rep = c.prepare(
+        &ProbeOptions {
+            listen_ms: 50,
+            stage_wait_ms: 200,
+            query_timeout_ms: 500,
+            app_wait_ms: 300,
+            followup_ms: 50,
+            scan: scfg.clone(),
+            watch_ms: 0,
+            ..Default::default()
+        },
+        &mut |_| {},
+    );
+    assert!(rep.initialized, "prepare failed: {:?}", rep.steps);
+
+    let sh = scanflow::new_pipeline(scfg.frames);
+    let mut dx_events = vec![];
+    let mut fns_events = vec![];
+    c.prescan_roll(&scfg, &sh, &mut |ev| match ev {
+        Event::DxDetected(dx) => dx_events.push(dx),
+        Event::Prescan { frame, fns_label, .. } => fns_events.push((frame, fns_label)),
+        _ => {}
+    })
+    .expect("prescan_roll with DX + FNS");
+
+    assert_eq!(dx_events.len(), 1, "expected 1 Event::DxDetected, got {dx_events:?}");
+    assert_eq!(dx_events[0].badge_text(), "DX 95-7 · Kodak UltraMax 400");
+    assert_eq!(
+        sh.0.lock().unwrap().roll_dx.as_ref().map(|d| d.badge_text()),
+        Some("DX 95-7 · Kodak UltraMax 400".to_string())
+    );
+
+    fns_events.sort_by_key(|(f, _)| *f);
+    // MockScanner emits real-capture FNS codes starting at 0x8015 ("0"), step +6 per full frame.
+    assert_eq!(
+        fns_events,
+        vec![
+            (1, Some("0".to_string())),
+            (2, Some("1".to_string())),
+            (3, Some("2".to_string())),
+        ]
+    );
+
+    assert_eq!(scanflow::confirm_all(&sh), 3);
+    let mut saved_paths = vec![];
+    let saved = scanflow::fine_worker(&mut c.scanner, &scfg, &sh, &mut |ev| {
+        if let Event::Saved { path, .. } = ev {
+            saved_paths.push(path);
+        }
+    })
+    .expect("fine_worker export");
+    assert_eq!(saved, 3);
+
+    let json_path = saved_paths
+        .iter()
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .expect("expected JSON sidecar");
+    let raw = std::fs::read_to_string(json_path).expect("read sidecar");
+    assert!(raw.contains("\"edge_frame_number\""), "sidecar missing edge_frame_number: {raw}");
+    assert!(raw.contains("\"dx\""), "sidecar missing dx: {raw}");
+    assert!(raw.contains("Kodak UltraMax 400"), "sidecar missing DX film stock: {raw}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 

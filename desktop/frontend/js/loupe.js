@@ -277,7 +277,8 @@ export class LoupeController {
 
     if (this.frameMeta) {
       const f = this.frameMeta;
-      this.statusPillEl.textContent = `F${String(f.frame).padStart(2, "0")} • ${f.state_label}`;
+      const fnsTxt = f.fns_label ? ` (#${f.fns_label})` : "";
+      this.statusPillEl.textContent = `F${String(f.frame).padStart(2, "0")}${fnsTxt} • ${f.state_label}`;
       const irTxt = this.graded.hasIr ? " • 10-bit + IR" : " • 10-bit";
       const rotTxt = this.rotation ? ` • Preview ${this.rotation}°` : "";
       const clipTxt = this.showClipping ? " • Clipping ON" : "";

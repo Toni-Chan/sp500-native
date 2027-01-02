@@ -212,18 +212,39 @@ pub fn write_frame_with_base_and_preview(
     roll_base: Option<RollBaseDensity>,
     preview_max_dim: Option<usize>,
 ) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
+    write_frame_with_base_preview_and_dx(f, cfg, stem, pi, frame, adjust, roll_base, preview_max_dim, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_frame_with_base_preview_and_dx(
+    f: &Frame10,
+    cfg: &QuickScanConfig,
+    stem: &Path,
+    pi: &PackInfo,
+    frame: u32,
+    adjust: Adjust,
+    roll_base: Option<RollBaseDensity>,
+    preview_max_dim: Option<usize>,
+    fns_label: Option<&str>,
+    roll_dx: Option<&crate::dx::DxFilm135>,
+) -> Result<(Vec<PathBuf>, Option<FinePreview>), String> {
     let r = renderer_for_with_base_mag_and_unit(cfg.film, adjust, cfg.frontier, roll_base, cfg.mag_rate_pct, cfg.unit_nega_input)
         .with_output_target(cfg.effective_output_target());
     let (out_w, out_h, px) = r.render_with_dims(f);
     let date = local_date();
     let dt = local_exif_datetime();
     let roll_folder = cfg.resolved_folder_name(&date);
+    let film_stock_eff = if cfg.meta.film_stock.trim().is_empty() {
+        roll_dx.map(|d| d.display_name()).unwrap_or_default()
+    } else {
+        cfg.meta.film_stock.clone()
+    };
     let exif = ExifInfo::for_scan(
         out_w as u32,
         out_h as u32,
         &cfg.meta.camera,
         &cfg.meta.lens,
-        &cfg.meta.film_stock,
+        &film_stock_eff,
         cfg.film.label(),
         &roll_folder,
         frame,
@@ -272,7 +293,7 @@ pub fn write_frame_with_base_and_preview(
             f.h as u32,
             &cfg.meta.camera,
             &cfg.meta.lens,
-            &cfg.meta.film_stock,
+            &film_stock_eff,
             cfg.film.label(),
             &roll_folder,
             frame,
@@ -297,7 +318,24 @@ pub fn write_frame_with_base_and_preview(
     if cfg.write_sidecar {
         let fp = r.frontier;
         let json = stem.with_extension("json");
-        let j = format!(concat!("{{\n  \"schema\": \"sp500-native/frame/v1\",\n  \"frame\": {},\n  \"image\": \"{}\",\n  \"raw_tiff\": {},\n",
+        let fns_json = fns_label
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\"{}\"", json_esc(s)))
+            .unwrap_or_else(|| "null".into());
+        let dx_json = roll_dx
+            .map(|d| {
+                format!(
+                    "{{\"code\": \"{}\", \"product_group\": {}, \"specified_film\": {}, \"brand\": {}, \"film_name\": {}, \"is_fuji\": {}}}",
+                    json_esc(&d.code),
+                    d.product_group,
+                    d.specified_film,
+                    d.brand.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
+                    d.film_name.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
+                    d.is_fuji,
+                )
+            })
+            .unwrap_or_else(|| "null".into());
+        let j = format!(concat!("{{\n  \"schema\": \"sp500-native/frame/v1\",\n  \"frame\": {},\n  \"edge_frame_number\": {},\n  \"dx\": {},\n  \"image\": \"{}\",\n  \"raw_tiff\": {},\n",
             "  \"width\": {},\n  \"height\": {},\n  \"pack\": {{\"xsize\": {}, \"ysize\": {}, \"dummy\": {}, \"planes\": {}}},\n",
             "  \"raw_sample_bits\": 10,\n  \"raw_stored_as\": \"uint16, 10-bit code scaled to 16-bit ((v << 6) | (v >> 4); exact 10-bit = u16 >> 6)\",\n  \"raw_encoding\": \"log/density-like; ~256 codes per 1.0 D in Normal mode [DATA]\",\n",
             "  \"raw_channel_order\": \"R,G,B from planes 3,2,1 [ESTIMATE naming]\",\n  \"ir_plane\": {},\n  \"honeycomb_interpolated\": {},\n",
@@ -307,11 +345,11 @@ pub fn write_frame_with_base_and_preview(
             "  \"renderer\": \"{}\",\n",
             "  \"output_definition\": \"{}\",\n  \"mag_rate_pct\": {},\n  \"effective_resolution\": \"{:?}\",\n",
             "  \"film\": \"{:?}\",\n  \"carrier\": \"{:?}\",\n  \"resolution\": \"{:?}\",\n  \"roll\": \"{}\"\n}}\n"),
-            frame, main.file_name().unwrap().to_string_lossy(), raw_name, out_w, out_h, pi.xsize, pi.ysize, pi.dummy, pi.planes, f.ir.is_some(), pi.planes == 4,
+            frame, fns_json, dx_json, main.file_name().unwrap().to_string_lossy(), raw_name, out_w, out_h, pi.xsize, pi.ysize, pi.dummy, pi.planes, f.ir.is_some(), pi.planes == 4,
             json_esc(&exif.make), json_esc(&exif.model),
             exif.lens_make.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
             exif.lens_model.as_ref().map(|s| format!("\"{}\"", json_esc(s))).unwrap_or_else(|| "null".into()),
-            json_esc(cfg.meta.camera.trim()), json_esc(cfg.meta.lens.trim()), json_esc(cfg.meta.film_stock.trim()),
+            json_esc(cfg.meta.camera.trim()), json_esc(cfg.meta.lens.trim()), json_esc(film_stock_eff.trim()),
             cfg.meta.roll_id % crate::scanflow::order_id_modulus(cfg.meta.order_id_digits), crate::scanflow::format_order_id_digits(cfg.meta.roll_id, cfg.meta.order_id_digits), json_esc(cfg.meta.request_user.trim()), json_esc(&roll_folder), json_esc(&exif.datetime),
             adjust.c, adjust.m, adjust.y, adjust.d, ku[0], ku[1], ku[2], ho[0], ho[1], ho[2], dd[0], dd[1], dd[2],
             fp.scene.as_str(), fp.tone.as_str(), fp.highlight, fp.shadow, fp.hypertone.as_str(), fp.sharpness, fp.grain_suppress, fp.saturation, fp.awb_high, fp.skin_weight, fp.green_shift, fp.film_channel.as_str(), fp.monotone.as_str(), fp.orientation.degrees(),

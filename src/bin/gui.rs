@@ -214,7 +214,8 @@ impl App {
                 Msg::Ev(e) => match e {
                     Event::Step(s) => { self.status = s.clone(); }
                     Event::Warn(s) => { self.log.note(format!("WARNING {s}")); self.status = format!("WARNING: {s}"); }
-                    Event::Prescan { frame, img } => { self.views[frame as usize - 1].img = Some(img); self.render_tex(ctx, frame); }
+                    Event::DxDetected(dx) => { self.log.note(format!("DX detected: {}", dx.badge_text())); }
+                    Event::Prescan { frame, img, .. } => { self.views[frame as usize - 1].img = Some(img); self.render_tex(ctx, frame); }
                     Event::PrescanDone { .. } => {
                         self.phase = Phase::Adjusting; self.selected = self.cfg.frames;
                         if self.auto { // demo: confirm the last two frames, start adjusting the third
