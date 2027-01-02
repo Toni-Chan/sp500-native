@@ -27,6 +27,8 @@ pub mod capture;
 pub mod safety;
 pub mod handshake;
 pub mod packed;
+pub mod frontier_setup;
+pub mod frontier_tables;
 pub mod render;
 pub mod scanflow;
 pub mod nn;
